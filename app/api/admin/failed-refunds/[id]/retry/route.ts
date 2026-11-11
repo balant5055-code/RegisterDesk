@@ -22,10 +22,22 @@
 // and every side effect after the gateway refund is AWAITED (F9) — the registration update and the
 // ledger reversal no longer run in a detached promise. Once the money has moved a failed follow-up
 // is recorded for reconciliation and the response still reports the refund truthfully.
+//
+// PL-A5 · P2-05 — the retry is held to the SAME refund model as the protected refund route. In the claim transaction
+// (reads before the claim write) it refuses:
+//   • a payment with ANY dispute record that is not WON (open / review / lost — a refund on top of a chargeback pays twice);
+//   • a registration whose refund is already claimed / in progress (refund_pending, refundClaim) or completed (refunded);
+//   • a refund operation of the payment still in flight;
+//   • an amount the payment can no longer refund — refundBalance + planRefund (charged − counted gateway refunds −
+//     manual refunds − in-flight operations − confirmed / pending dispute chargebacks, fail-closed on ambiguous evidence).
+// And a refund the gateway only ACCEPTED (not processed) is never counted as money out: the registration is left
+// refund_pending with its claim and the settlement held (holdSettlementForPendingRefund), exactly as the refund route
+// does — the refund.processed webhook (or the refund recovery) finalizes it with gateway evidence.
 
 import { NextRequest, NextResponse }    from 'next/server'
 import { captureFinancialError }         from '@/lib/monitoring/sentry'
 import { releaseRegistrationSessions }   from '@/lib/sessions/allocation'
+import { releaseRefundedReservation } from '@/lib/firebase/firestore/registrationCounters'
 import { FieldValue }                   from 'firebase-admin/firestore'
 import { adminDb }                      from '@/lib/firebase/admin'
 import { logAdminActionOrRecord }       from '@/lib/admin/audit'
@@ -34,8 +46,10 @@ import { recordRefundLedgerReconciliation } from '@/lib/payments/registrationRec
 import { razorpay }                     from '@/lib/razorpay/client'
 import { updatePaymentIntentRefund }    from '@/lib/firebase/firestore/paymentIntents'
 import { reversePlatformTransactionAndDebit } from '@/lib/firebase/firestore/platformTransactions'
-import { ensureRegistrationRefundRecord } from '@/lib/refunds/registrationRefunds'
+import { ensureRegistrationRefundRecord, holdSettlementForPendingRefund } from '@/lib/refunds/registrationRefunds'
 import { readProvider }                  from '@/lib/payments/providers/types'
+import { refundBalance, planRefund, readOperations, isInFlight, disputeChargebackGross } from '@/lib/refunds/refundOperations'
+import { PAYMENT_DISPUTES }              from '@/lib/disputes/disputePolicy'
 
 // ─── Response type ────────────────────────────────────────────────────────────
 
@@ -50,7 +64,7 @@ export interface RetryRefundResponse {
 }
 
 type ExistingRefundLookup =
-  | { kind: 'found'; refundId: string }
+  | { kind: 'found'; refundId: string; status: string | null }
   | { kind: 'none' }
   | { kind: 'uncertain'; why: string }
 
@@ -71,7 +85,7 @@ async function findExistingGatewayRefund(paymentId: string, amountPaise: number)
     .filter((r): r is { id?: unknown; amount?: unknown; status?: unknown } => !!r && r.status !== 'failed')
   if (live.length === 0) return { kind: 'none' }
   const exact = live.filter(r => r.amount === amountPaise && typeof r.id === 'string' && r.id)
-  if (exact.length === 1 && live.length === 1) return { kind: 'found', refundId: exact[0].id as string }
+  if (exact.length === 1 && live.length === 1) return { kind: 'found', refundId: exact[0].id as string, status: typeof exact[0].status === 'string' ? exact[0].status : null }
   // More than one live refund, or one of a different amount: the payment has been (partly)
   // refunded some other way — never guess which one is ours, and never add another.
   return { kind: 'uncertain', why: exact.length > 1 ? 'multiple_matching_refunds' : 'other_refund_on_payment' }
@@ -131,8 +145,37 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
     // RD-FIN-02 · read the payment intent in THIS transaction (reads before the claim write).
     const pi = d.orderId
       ? (await txn.get(adminDb.doc(`paymentIntents/${d.orderId}`))).data() as
-          { status?: string; paymentId?: string; registrationId?: string; provider?: unknown; organizerUid?: string; eventSlug?: string; manualRefundsPaise?: Record<string, unknown> } | undefined
+          { status?: string; paymentId?: string; registrationId?: string; provider?: unknown; organizerUid?: string; eventSlug?: string; manualRefundsPaise?: Record<string, unknown>
+            amount?: unknown; gatewayRefundsPaise?: unknown; refundOperations?: unknown; disputeChargebacks?: unknown } | undefined
       : undefined
+    // PL-A5 · P2-05 — every read the refund model needs, in THIS transaction, before the claim write
+    const regRef = d.registrationId ? adminDb.doc(`registrations/${d.registrationId}`) : null
+    const [regSnap, ptxSnap, disputeSnap] = await Promise.all([
+      regRef ? txn.get(regRef) : Promise.resolve(null),
+      d.registrationId ? txn.get(adminDb.doc(`platformTransactions/ptx_${d.registrationId}`)) : Promise.resolve(null),
+      d.paymentId ? txn.get(adminDb.collection(PAYMENT_DISPUTES).where('paymentId', '==', d.paymentId).limit(20)) : Promise.resolve(null),
+    ])
+    if (disputeSnap && disputeSnap.docs.some(x => x.get('status') !== 'won')) {
+      return { ok: false as const, status: 409, error: 'This payment has an open, lost or under-review payment dispute. A refund on top of a chargeback would pay twice — resolve the dispute first.' }
+    }
+    // the payment being refunded is the one this intent (and registration) settled
+    const samePayment = !!pi && (!pi.paymentId || pi.paymentId === d.paymentId)
+    const reg = regSnap?.exists ? regSnap.data() as { paymentStatus?: string; refundClaim?: unknown; manualRefunds?: { refundedPaise?: unknown } } : null
+    if (samePayment && reg && (reg.paymentStatus === 'refund_pending' || reg.paymentStatus === 'refunded' || reg.refundClaim)) {
+      return { ok: false as const, status: 409, error: `A refund of this registration is already ${reg.paymentStatus === 'refunded' ? 'complete' : 'in progress'} — nothing was sent.` }
+    }
+    if (samePayment && pi) {
+      if (readOperations(pi.refundOperations).some(isInFlight)) {
+        return { ok: false as const, status: 409, error: 'A refund of this payment is already in progress — nothing was sent.' }
+      }
+      const cb = disputeChargebackGross({ row: ptxSnap?.exists ? ptxSnap.data() : null, chargedPaise: pi.amount, entries: pi.disputeChargebacks })
+      const balance = refundBalance({
+        chargedPaise: pi.amount, gatewayRefundsPaise: pi.gatewayRefundsPaise, manualRefundedPaise: reg?.manualRefunds?.refundedPaise, operations: pi.refundOperations,
+        disputeRecoveredPaise: cb.confirmedPaise, disputePendingPaise: cb.pendingPaise, disputeBlocked: cb.blocked, disputeFullPending: cb.fullPending,
+      })
+      const plan = planRefund(balance, d.amountPaise)
+      if (!plan.ok) return { ok: false as const, status: 409, error: `${plan.error} — nothing was sent.` }
+    }
     // RD-REFUND-MANUAL-01 — the attendee is being / was repaid MANUALLY for this payment (a transfer the gateway
     // cannot see): a gateway refund from here would pay twice. Refused before the claim.
     if (pi?.manualRefundsPaise && Object.keys(pi.manualRefundsPaise).length > 0 && (!pi.paymentId || pi.paymentId === d.paymentId)) {
@@ -182,6 +225,8 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
   let refundId: string
   // RD-FIN-02 · the amount the GATEWAY refunded (exact for an adopted refund by construction).
   let refundedPaise = amountPaise
+  // PL-A5 · P2-05 — the gateway's status for a refund created here ('pending' | 'processed' | …)
+  let refundCreatedStatus: string | null = null
   const reconciled = existing.kind === 'found'
   if (existing.kind === 'found') {
     refundId = existing.refundId
@@ -194,6 +239,7 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
     })
     refundId = refund.id
     if (typeof (refund as { amount?: unknown }).amount === 'number') refundedPaise = (refund as { amount: number }).amount
+    refundCreatedStatus = typeof (refund as { status?: unknown }).status === 'string' ? (refund as { status: string }).status : null
   } catch (err) {
     captureFinancialError(err, { scope: 'failed-refunds.retry_razorpay_failed', id, paymentId })
     // Release the claim so the record can be retried again.
@@ -253,7 +299,7 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
   // RD-FIN-02 · B6 — a duplicate-payment hold's refund is of a DIFFERENT payment than the one that
   // settled this order: stamping it on the paid intent would make the settled attendee read "refunded".
   if (claim.data.kind !== 'duplicate_payment_hold') {
-    await updatePaymentIntentRefund(orderId, refundId, 'pending', refundedPaise)
+    await updatePaymentIntentRefund(orderId, refundId, (reconciled ? existing.status : refundCreatedStatus) === 'processed' ? 'processed' : 'pending', refundedPaise)
       .catch(err => {
         captureFinancialError(err, { scope: 'failed-refunds.retry_intent_update_failed', orderId })
         reconciliation.push('payment_intent_update_failed')
@@ -267,7 +313,29 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
   // was already 'refunded' the wallet debit was already applied; skip to prevent
   // double-debit.
 
-  if (registrationId) {
+  // PL-A5 · P2-05 — the gateway only ACCEPTED the refund (or the adopted one is not processed): it is NOT money out yet.
+  // The registration keeps / takes a refund_pending claim for exactly this payment and amount and the settlement is held;
+  // the refund.processed webhook finalizes it (finalizePendingRegistrationRefund — the claim matches), refund.failed
+  // flags it for review. Nothing is reversed here.
+  const gatewayStatus = reconciled ? existing.status : refundCreatedStatus
+  if (registrationId && gatewayStatus !== 'processed') {
+    try {
+      const regRef = adminDb.doc(`registrations/${registrationId}`)
+      await adminDb.runTransaction(async tx => {
+        const snap = await tx.get(regRef)
+        if (!snap.exists || snap.get('paymentStatus') !== 'paid') return
+        tx.update(regRef, {
+          paymentStatus: 'refund_pending',
+          refundClaim:   { paymentId, amountPaise: refundedPaise, by: adminUid, at: FieldValue.serverTimestamp(), origin: 'failed_refund_retry', refundId },
+          updatedAt:     FieldValue.serverTimestamp(),
+        })
+      })
+      await holdSettlementForPendingRefund(registrationId, refundId)
+    } catch (err) {
+      captureFinancialError(err, { scope: 'failed-refunds.retry_pending_claim_failed', registrationId, refundId })
+      reconciliation.push('pending_claim_failed')
+    }
+  } else if (registrationId) {
     try {
       const regRef  = adminDb.doc(`registrations/${registrationId}`)
       const regSnap = await regRef.get()
@@ -292,6 +360,10 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
         // P1-1: release held conference session seats (idempotent; reconciliation backstop).
         await releaseRegistrationSessions(registrationId)
           .catch(err => captureFinancialError(err, { scope: 'failed-refunds.retry_session_release_failed', registrationId }))
+        // RD-B11 R1 — and a pending paid registration's reserved seat (its own transaction, exactly once;
+        // the reservation reconciliation is the backstop).
+        await releaseRefundedReservation(registrationId)
+          .catch(err => captureFinancialError(err, { scope: 'failed-refunds.retry_reservation_release_failed', registrationId }))
 
         // Reverse platform ledger + debit wallet — ATOMIC (status flip + debit in
         // one transaction; idempotent). The organizerUid + amount are read from

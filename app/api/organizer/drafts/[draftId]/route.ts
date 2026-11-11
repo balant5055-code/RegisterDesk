@@ -5,7 +5,7 @@
 // the corresponding events/{slug} document is also deleted.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { FieldValue }                from 'firebase-admin/firestore'
+import { FieldValue, Timestamp }     from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { deriveLifecycleStatus }     from '@/lib/events/lifecycle'
@@ -16,6 +16,13 @@ import { EVENT_LICENSES_COLLECTION, LICENSE_ORDERS_COLLECTION } from '@/lib/lice
 import { sanitizeDraftPayload, pinPublishedDraftFields, serializeDraft } from '@/lib/events/draftWrite'
 import { resolveOwnedEventSlug, liveEventBelongsTo } from '@/lib/events/liveEventRef'
 import { galleryChangeProblem, galleryOf } from '@/lib/events/galleryLimits'
+import { supersededActivationOrderId, RAZORPAY_ORDER_ID_RE } from '@/lib/licensing/manualRefundHold'
+import { contentEditLock, changedContentFields, editLockMessage, EDIT_LOCKED_CODE } from '@/lib/events/editing/editEligibility'
+import { guardDraftEventDetails } from '@/lib/events/editing/draftDetailsGuard'
+import {
+  DRAFT_CONFLICT_CODE, DRAFT_CONFLICT_MESSAGE, DRAFT_VERSION_HEADER, DRAFT_VERSION_REQUIRED_CODE, DRAFT_VERSION_REQUIRED_MESSAGE,
+  draftVersionOf, parseDraftVersion,
+} from '@/lib/events/draftVersion'
 
 // RD-CE-FIX M2/H6 · GET + PATCH: the wizard's ONLY read/write path for an event draft. The draft
 // always lives under the WORKSPACE (users/{workspaceUid}/eventDrafts), so a team member with the
@@ -49,6 +56,8 @@ export async function PATCH(
   if (!check.ok) return NextResponse.json({ error: check.error, field: check.field ?? null }, { status: 400 })
 
   const ref = adminDb.doc(`users/${authz.workspaceUid}/eventDrafts/${draftId}`)
+  // RD-EDIT-04 — the version this save was based on. RD-SETTINGS-06 — REQUIRED once the draft has one.
+  const baseVersion = parseDraftVersion(req.headers.get(DRAFT_VERSION_HEADER))
   // RD-EVENT-TYPES-01 — read only when the save carries a type (the wizard's type step).
   const availability = check.fields.eventType !== undefined ? (await getEventTypeAvailability()).availability : null
   const result = await adminDb.runTransaction(async txn => {
@@ -58,6 +67,11 @@ export async function PATCH(
     // RD-REVIEW-02 — an event closed during review is permanently closed for ordinary editing.
     // Checked on the transactional snapshot, so a save racing the closure cannot slip in after it.
     if (isReviewClosed(snap.data() as Record<string, unknown>)) return { closed: true as const }
+    // RD-EDIT-04 — a stale session never replaces newer data: the draft moved since this save's base.
+    const serverVersion = draftVersionOf(current)
+    // RD-SETTINGS-06 — a versioned draft requires the version (an older editor tab omits it; 428).
+    if (baseVersion === null && serverVersion !== null) return { versionRequired: true as const }
+    if (baseVersion !== null && serverVersion !== baseVersion) return { conflict: true as const, serverVersion }
     // RD-GALLERY-01 — 6 uploaded / 20 URL gallery images. Growth-only against what is stored, so a
     // gallery saved under the old limit stays editable; nothing is written when it is refused.
     if (check.fields.eventDetails !== undefined) {
@@ -71,8 +85,23 @@ export async function PATCH(
     if (availability && fields.eventType !== undefined && fields.eventType !== snap.get('eventType') && !isEventTypeAvailable(availability, fields.eventType)) {
       return { typeUnavailable: true as const }
     }
-    txn.update(ref, { ...fields, updatedAt: FieldValue.serverTimestamp(), updatedBy: authz.callerUid })
-    return { refused }
+    // RD-EDIT-04 — eventDetails keeps what this save did not send (ownership marker, type-specific and
+    // unknown fields, sponsor/person fields the editor does not carry), and its sponsor list is validated.
+    if (fields.eventDetails !== undefined && fields.eventDetails !== null) {
+      const typeChanged = (fields.eventType !== undefined && fields.eventType !== (current.eventType ?? null))
+        || (fields.eventSubtype !== undefined && fields.eventSubtype !== (current.eventSubtype ?? null))
+      const guarded = guardDraftEventDetails(fields.eventDetails as Record<string, unknown>, current.eventDetails, { typeChanged })
+      if (!guarded.ok) return { invalid: guarded }
+      fields.eventDetails = guarded.eventDetails
+    }
+    // RD-EDIT-04 — the shared lifecycle rule. A locked event's wizard can still be stepped through
+    // (navigation and licence selection are saved); content that would CHANGE is refused, whole.
+    const lock = contentEditLock(current)
+    if (lock && changedContentFields(fields as Record<string, unknown>, current).length > 0) return { locked: lock }
+    // A concrete stamp (not serverTimestamp) so the new version can be returned to the browser.
+    const stamp = Timestamp.now()
+    txn.update(ref, { ...fields, updatedAt: stamp, updatedBy: authz.callerUid })
+    return { refused, version: stamp.toMillis() }
   })
   if (!result) return NextResponse.json({ error: 'Draft not found' }, { status: 404 })
   if ('closed' in result) {
@@ -82,7 +111,17 @@ export async function PATCH(
     return NextResponse.json({ error: EVENT_TYPE_UNAVAILABLE_MESSAGE, code: EVENT_TYPE_UNAVAILABLE_CODE, field: 'eventType' }, { status: 403 })
   }
   if ('galleryError' in result) return NextResponse.json({ error: result.galleryError, field: 'eventDetails.media.galleryImages', code: 'GALLERY_LIMIT' }, { status: 422 })
-  return NextResponse.json({ ok: true, dropped: check.dropped, refused: result.refused })
+  if ('versionRequired' in result && result.versionRequired) {
+    return NextResponse.json({ error: DRAFT_VERSION_REQUIRED_MESSAGE, code: DRAFT_VERSION_REQUIRED_CODE }, { status: 428 })
+  }
+  if ('conflict' in result) {
+    return NextResponse.json({ error: DRAFT_CONFLICT_MESSAGE, code: DRAFT_CONFLICT_CODE, serverVersion: result.serverVersion }, { status: 409 })
+  }
+  if ('locked' in result && result.locked) {
+    return NextResponse.json({ error: editLockMessage(result.locked), code: EDIT_LOCKED_CODE, lock: result.locked }, { status: 409 })
+  }
+  if ('invalid' in result && result.invalid) return NextResponse.json({ error: result.invalid.error, field: result.invalid.field }, { status: 400 })
+  return NextResponse.json({ ok: true, dropped: check.dropped, refused: result.refused, version: result.version })
 }
 
 export async function DELETE(
@@ -149,26 +188,69 @@ export async function DELETE(
     )
   }
 
-  // ── 6. Atomic batch delete ─────────────────────────────────────────────────
-  const batch = adminDb.batch()
-  batch.delete(draftRef)
-
-  if (slug) {
-    const eventRef  = adminDb.collection('events').doc(slug)
-    const eventSnap = await eventRef.get()
-    if (eventSnap.exists) {
-      const eventData = eventSnap.data() as Record<string, unknown>
-      // Only delete the public doc if it belongs to this draft AND this workspace
-      if (liveEventBelongsTo(eventData, uid, draftId)) {
-        batch.delete(eventRef)
-      }
-    }
-  }
-
+  // ── 6. Atomic delete (F-05b: one transaction with the activation order) ────
+  // A pending activation checkout (`lic_{draftId}` still `created`) stays payable at Razorpay. It is SUPERSEDED here,
+  // exactly as publish does (archive `lic_{draft}__sup_{rzp}`, failed / superseded, evidence copied), in the transaction
+  // that removes the draft, and `lic_` records the deletion (`draftDeletedAt`, read by draftSubmission). The activation
+  // transaction reads both documents, so the two serialize: activation first ⇒ the order is `paid` and this refuses
+  // (PAID_EVENT_CANNOT_DELETE); deletion first ⇒ a later capture finds the archive and is HELD (superseded_paid) —
+  // never activated for a deleted draft. The payment and order identity are never discarded.
+  const orderRef = adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(`lic_${draftId}`)
+  const eventRef = slug ? adminDb.collection('events').doc(slug) : null
+  let deleted: { outcome: 'deleted' | 'gone' | 'paid' | 'not_draft' | 'unarchivable'; supersededRazorpayOrderId: string | null }
   try {
-    await batch.commit()
+    deleted = await adminDb.runTransaction(async txn => {
+      const draftNow = await txn.get(draftRef)
+      const orderNow = await txn.get(orderRef)
+      const eventNow = eventRef ? await txn.get(eventRef) : null
+      if (!draftNow.exists) return { outcome: 'gone' as const, supersededRazorpayOrderId: null }
+      if (deriveLifecycleStatus(draftNow.data() as Record<string, unknown>) !== 'draft') return { outcome: 'not_draft' as const, supersededRazorpayOrderId: null }
+      const order = orderNow.exists ? orderNow.data() as Record<string, unknown> : undefined
+      if (order?.status === 'paid') return { outcome: 'paid' as const, supersededRazorpayOrderId: null }
+      const pendingRzp = order?.status === 'created' && typeof order.razorpayOrderId === 'string' && order.razorpayOrderId ? order.razorpayOrderId : null
+      // A Razorpay id that cannot name an archive is never dropped: the deletion is refused instead.
+      if (pendingRzp && !RAZORPAY_ORDER_ID_RE.test(pendingRzp)) return { outcome: 'unarchivable' as const, supersededRazorpayOrderId: null }
+      const archiveRef = pendingRzp ? orderRef.parent.doc(supersededActivationOrderId(draftId, pendingRzp)) : null
+      const archiveNow = archiveRef ? await txn.get(archiveRef) : null
+      // WRITES.
+      if (archiveRef && !archiveNow?.exists) {
+        txn.create(archiveRef, {
+          ...order, orderId: archiveRef.id, status: 'failed', failReason: 'superseded',
+          supersededFrom: orderRef.id, supersededBy: 'draft_deletion',
+          supersededAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+        })
+      }
+      if (order) {
+        txn.update(orderRef, {
+          ...(order.status === 'created' ? {
+            status: 'failed', failReason: 'superseded', razorpayOrderId: null, supersededBy: 'draft_deletion',
+            supersededAt: FieldValue.serverTimestamp(),
+          } : {}),
+          draftDeletedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+        })
+      }
+      txn.delete(draftRef)
+      // Only delete the public doc if it belongs to this draft AND this workspace
+      if (eventRef && eventNow?.exists && liveEventBelongsTo(eventNow.data() as Record<string, unknown>, uid, draftId)) {
+        txn.delete(eventRef)
+      }
+      return { outcome: 'deleted' as const, supersededRazorpayOrderId: pendingRzp }
+    })
   } catch {
     return NextResponse.json({ error: 'Failed to delete draft' }, { status: 500 })
+  }
+  if (deleted.outcome === 'gone') return NextResponse.json({ error: 'Draft not found' }, { status: 404 })
+  if (deleted.outcome === 'paid') {
+    return NextResponse.json(
+      { success: false, code: 'PAID_EVENT_CANNOT_DELETE', message: 'This event has an active license and cannot be permanently deleted.' },
+      { status: 409 },
+    )
+  }
+  if (deleted.outcome === 'not_draft') {
+    return NextResponse.json({ error: 'Only draft events can be deleted.' }, { status: 409 })
+  }
+  if (deleted.outcome === 'unarchivable') {
+    return NextResponse.json({ error: 'A payment for this event could not be verified, so it was not deleted. Please contact support.', code: 'CHECKOUT_PENDING' }, { status: 409 })
   }
 
   // ── 7. Audit log (organizer-scoped, fire-and-forget — never blocks delete) ──
@@ -180,7 +262,7 @@ export async function DELETE(
     action:       'event.deleted',
     entityType:   'event',
     entityId:     draftId,
-    metadata:     { name: eventName, slug, hadPublicDoc: Boolean(slug) },
+    metadata:     { name: eventName, slug, hadPublicDoc: Boolean(slug), supersededCheckout: deleted.supersededRazorpayOrderId },
     createdAt:    FieldValue.serverTimestamp(),
   }).catch(() => { /* best-effort audit */ })
 

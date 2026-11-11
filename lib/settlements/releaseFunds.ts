@@ -1,13 +1,20 @@
 // Automated T+2 settlement release (P0-4). Server-only.
 //
 // Moves an organizer's net proceeds from pendingPaise → availablePaise once a
-// platform transaction has been held ≥ 48h. Shared by the hourly cron AND the
-// manual admin endpoint, so there is ONE implementation of the money movement.
+// platform transaction has been held ≥ settlements.holdHours (default 48). Shared by
+// the HOURLY cron (F-10: cron-cleanup.yml, the only scheduled path) AND the manual
+// Super Admin endpoint, so there is ONE implementation of the money movement.
 //
-// Eligibility:
+// Eligibility (F-10: unchanged — exact elapsed hours, absolute time; no calendar days,
+// weekends or holidays; the clock starts at paidAt = the LEDGER-CREDIT time, written by
+// recordPlatformTransactionAndCredit, not the gateway capture time):
 //   platformTransactions.status        == 'completed'
 //   platformTransactions.releaseStatus == 'pending'
-//   platformTransactions.paidAt        <= now − 48h
+//   platformTransactions.paidAt        <= now − holdHours
+// Oldest first; at most min(limit, maximumSettlementsPerRun) rows and RELEASE_RUN_BUDGET_MS per run — rows not
+// reached stay eligible for the next (hourly) run. Every row is re-read and every hold re-checked in its own
+// transaction below; a row that is eligible but held (refund review, cancellation, payment dispute, approval,
+// integrity, event protection) or under-funded is not released.
 //
 // Exactly-once guarantee: each transaction is released inside a Firestore
 // transaction that RE-READS releaseStatus and aborts if it is already 'released'.
@@ -29,6 +36,9 @@ import type { PlatformTransactionDocument, ReleaseStatus, OrganizerRevenueWallet
 import { planClawbackRecovery, type RecoverableClawback } from '@/lib/clawbacks/recoveryPlan'
 import { logClawbackEvent } from '@/lib/clawbacks/clawbackService'
 import { releasableNetAfterManualRefunds } from '@/lib/refunds/manualRefundRules'
+import { gatewayPartialReversedNet } from '@/lib/finance/ledgerReversal'
+import { protectionRef, eventProtectionPending } from '@/lib/registrations/eventCancellationProtection'
+import { decideApprovalAtRelease, isRegistrationSettlementRow, ledgerIntentId, type IntegrityHold } from '@/lib/settlements/approvalHold'
 
 // Phase 3 (Option C) — outstanding clawback debt is recovered HERE, inside the release transaction, from
 // the amount being released (oldest debt first), before the remainder is credited to availablePaise.
@@ -58,6 +68,10 @@ export interface ReleaseFundsResult {
   failures:            number   // eligible txns that did NOT release (incl. benign races)
   /** F1 — transactions skipped because a refund of their payment is open for review (present only when > 0). */
   held?:               number
+  /** F-01 — transactions not released because their registration awaits organizer approval (present only when > 0). */
+  approvalHeld?:       number
+  /** F-01 follow-up — transactions not released because their registration is missing and its approval is unverified (present only when > 0). */
+  integrityHeld?:      number
   /** Phase 3.10C — the run stopped STARTING rows because its time budget was spent (present only when true). */
   stoppedByBudget?:    boolean
   /** Phase 3.10C — eligible rows of this run's batch NOT started (still pending; the next run takes them). */
@@ -122,6 +136,8 @@ export async function releaseEligibleFunds(options?: { limit?: number; budgetMs?
   let releasedAmountPaise = 0
   let failures = 0
   let held = 0
+  let approvalHeld = 0
+  let integrityHeld = 0
   // Phase 3.10A — one id per run: release-attempt evidence is idempotent per run (lib/settlements/releaseAttempts.ts)
   const runId = randomUUID()
 
@@ -151,6 +167,62 @@ export async function releaseEligibleFunds(options?: { limit?: number; budgetMs?
         // M1 — defence in depth: only a COMPLETED transaction is ever released (a reversed one never is,
         // whatever its releaseStatus — e.g. after its refund hold was closed by a full refund).
         if (fresh.status !== 'completed') throw new Error('TX_GONE')
+        // F-07 — a paid cancellation's liability holds this row until a Super Admin resolves it (cancellationHold); and a
+        // registration settlement of a CANCELLED event is not released until that event's protection pass has completed
+        // for this cancellation (the pass holds each paid row). The event is read HERE, and the event's cancellation
+        // writes it, so the two serialize: a release that commits first is recorded by the pass as already released.
+        if ((fresh as { cancellationHold?: unknown }).cancellationHold) throw new Error('REFUND_HOLD')
+        // F-09 — an open payment dispute holds the row (disputeHolds.{disputeId}, removed when that dispute is won / lost)
+        if (Object.keys(((fresh as { disputeHolds?: unknown }).disputeHolds ?? {}) as object).length > 0) throw new Error('REFUND_HOLD')
+        const freshEventSlug = (fresh as { entityId?: unknown }).entityId
+        if (typeof freshEventSlug === 'string' && freshEventSlug && isRegistrationSettlementRow(txDoc.id, fresh as unknown as Record<string, unknown>)) {
+          const [eventSnap, protection] = await Promise.all([tx.get(adminDb.collection('events').doc(freshEventSlug)), tx.get(protectionRef(freshEventSlug))])
+          if (eventProtectionPending(eventSnap.data(), protection.data())) throw new Error('REFUND_HOLD')
+        }
+
+        // 1b. F-01 — a registration awaiting organizer approval is never released. The approval marker and the
+        //     registration's status are both read in THIS transaction (approveRegistration writes the
+        //     registration and reads this row, so an approval and this release serialize). A row credited
+        //     before F-01 whose registration is still pending is converted to approval-held here (never
+        //     released); it leaves the 'pending' query, so it cannot occupy later batches. No money moves.
+        const rowData = fresh as unknown as Record<string, unknown>
+        const regSnap = isRegistrationSettlementRow(txDoc.id, rowData)
+          ? await tx.get(adminDb.doc(`registrations/${rowData.sourceId}`)) : null
+        // PL-A5 · P2-01 — a refund of this registration is IN FLIGHT (its claim set paymentStatus 'refund_pending'):
+        // never released while the money may be on its way back. New claims also hold the row (refund operation hold);
+        // this covers claims made before that (and manual claims) — read in THIS transaction, nothing is written: the
+        // row stays 'pending' and is released normally once the refund reaches its outcome.
+        if (regSnap?.exists && regSnap.get('paymentStatus') === 'refund_pending') throw new Error('REFUND_HOLD')
+        // F-01 follow-up — the registration is MISSING: its payment intent (the row's own order id), read in THIS
+        // transaction, is the only remaining approval evidence. A read error aborts the row (never released).
+        const intentId = regSnap && !regSnap.exists ? ledgerIntentId(rowData) : null
+        const intentSnap = intentId ? await tx.get(adminDb.doc(`paymentIntents/${intentId}`)) : null
+        const approval = decideApprovalAtRelease({
+          docId: txDoc.id, row: rowData,
+          registration: regSnap ? { exists: regSnap.exists, status: regSnap.get('status') } : null,
+          intent: intentSnap ? { exists: intentSnap.exists, data: intentSnap.data() } : null,
+        })
+        if (approval.action === 'integrity_hold') {
+          tx.update(txRef, {
+            releaseStatus: 'held' satisfies ReleaseStatus,
+            ...(rowData.integrityHold ? {} : {
+              integrityHold: { reason: 'registration_missing', detectedAt: FieldValue.serverTimestamp(), detectedBy: 'release',
+                approvalMode: approval.approvalMode, evidence: approval.evidence ?? 'intent_missing' } satisfies IntegrityHold,
+            }),
+            updatedAt: FieldValue.serverTimestamp(),
+          })
+          return { integrityHeld: approval.reason }
+        }
+        if (approval.action === 'hold') {
+          tx.update(txRef, {
+            releaseStatus: 'held' satisfies ReleaseStatus,
+            ...(rowData.approvalHold ? {} : {
+              approvalHold: { registrationId: rowData.sourceId, heldAt: FieldValue.serverTimestamp(), convertedByRelease: true },
+            }),
+            updatedAt: FieldValue.serverTimestamp(),
+          })
+          return { approvalHeld: approval.reason }
+        }
 
         // 2. Read wallet — guard against under-funded pending bucket.
         const walletSnap = await tx.get(walletRef)
@@ -159,8 +231,12 @@ export async function releaseEligibleFunds(options?: { limit?: number; budgetMs?
         // RD-REFUND-MANUAL-01 — a manual refund reversed part of this net with a negative reversal row and debited it
         // from pending in the same commit; only what is LEFT of the net is still in pending for this transaction.
         // (Absent on every other row ⇒ the full net, byte-identical to before.)
-        const amt = releasableNetAfterManualRefunds(fresh.netSettlementPaise,
+        // P1-B — likewise a PARTIAL gateway refund RegisterDesk initiated before release reversed its share from pending
+        // (gatewayPartialRefund.reversedNetPaise, lib/refunds/gatewayPartialReversal.ts); only the rest is released.
+        // (F-09 stamps that field only on rows already released, so every row released before P1-B is unaffected.)
+        const amt = Math.max(0, releasableNetAfterManualRefunds(fresh.netSettlementPaise,
           (fresh as { manualRefund?: { reversedNetPaise?: unknown } }).manualRefund?.reversedNetPaise)
+          - gatewayPartialReversedNet((fresh as { gatewayPartialRefund?: unknown }).gatewayPartialRefund))
         if (!Number.isInteger(amt) || amt < 0) throw new Error(`INVALID_AMOUNT:${amt}`)
         if (wallet.pendingPaise < amt) throw new Error(`INSUFFICIENT:${wallet.pendingPaise}:${amt}`)
 
@@ -226,6 +302,10 @@ export async function releaseEligibleFunds(options?: { limit?: number; budgetMs?
 
         return { amt, plan }
       })
+      // F-01 — held for approval (no money moved, nothing released): counted, never a failure or an alert.
+      if ('approvalHeld' in out) { approvalHeld += 1; continue }
+      // F-01 follow-up — held for integrity review (registration missing, approval unverified): likewise never a failure.
+      if ('integrityHeld' in out) { integrityHeld += 1; continue }
       const amount = out.amt
 
       processed += 1
@@ -262,7 +342,7 @@ export async function releaseEligibleFunds(options?: { limit?: number; budgetMs?
   }
 
   return {
-    processed, releasedAmountPaise, failures, ...(held ? { held } : {}),
+    processed, releasedAmountPaise, failures, ...(held ? { held } : {}), ...(approvalHeld ? { approvalHeld } : {}), ...(integrityHeld ? { integrityHeld } : {}),
     ...(stoppedByBudget ? { stoppedByBudget, notStartedForBudget } : {}),
     ...(stoppedByRowCap ? { stoppedByRowCap, rowCap: limit } : {}),
   }

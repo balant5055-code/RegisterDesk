@@ -4,23 +4,42 @@
 // finance page so the finance overview and the Settlement Center share ONE
 // implementation and one POST flow (/api/organizer/settlements). No new logic:
 // min ₹100, capped at available balance, requires a payout profile.
+//
+// PL-A6 · P2-11 — "available" is the SERVER's withdrawable amount (available − in transit − held back: what the
+// request transaction will accept), never the raw available balance, which still contains money already requested
+// and money reserved against refunds / disputes / debts. P2-12 — a payout profile must be VERIFIED (the server's
+// isPayoutProfileVerified); missing, awaiting verification and rejected are each explained. The server stays the
+// authority: these are explanations, not security controls.
 
 import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { AlertCircle, ArrowRight, Clock, Loader2, Send, X } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
-import { formatCompactINR } from '@/lib/finance/format'
+import { formatExactINR } from '@/lib/finance/format'
 import { useSettlementConfig } from '@/lib/settlements/settlementConfigClient'
 import { useFocusTrap } from '@/lib/hooks/useFocusTrap'
+import type { OrganizerBalance, PayoutProfileReadiness } from '@/lib/finance/organizerBalance'
 
 interface RequestModalProps {
-  availablePaise:   number
-  hasPayoutProfile: boolean
+  /** the server's balance (GET /api/organizer/finance → balance) */
+  balance:        OrganizerBalance | null
+  /** the server's payout-profile readiness (GET /api/organizer/finance → payoutProfile) */
+  payoutProfile:  PayoutProfileReadiness | null
   onClose:          () => void
   onSubmit:         (amountPaise: number) => Promise<void>
 }
 
-export function RequestSettlementModal({ availablePaise, hasPayoutProfile, onClose, onSubmit }: RequestModalProps) {
+/** PL-A6 — what each non-ready profile state asks the organizer to do. */
+const PROFILE_BLOCK: Record<Exclude<PayoutProfileReadiness['state'], 'verified'>, { title: string; body: string; cta: string }> = {
+  missing:              { title: 'Payout profile required', body: 'Add your bank or UPI details before requesting a settlement.', cta: 'Set up payout profile' },
+  pending_verification: { title: 'Payout profile awaiting verification', body: 'Your payout details are being reviewed. You can request a settlement once they are verified.', cta: 'View payout profile' },
+  rejected:             { title: 'Payout profile needs changes', body: 'Your payout details were not accepted. Correct them and resubmit for verification.', cta: 'Update payout profile' },
+}
+
+export function RequestSettlementModal({ balance, payoutProfile, onClose, onSubmit }: RequestModalProps) {
+  const availablePaise   = balance?.exposureVerifiable ? balance.withdrawablePaise : 0
+  const profileState     = payoutProfile?.state ?? 'missing'
+  const hasPayoutProfile = payoutProfile?.ready === true
   const [amountStr,   setAmountStr]   = useState('')
   const [submitting,  setSubmitting]  = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -47,8 +66,8 @@ export function RequestSettlementModal({ availablePaise, hasPayoutProfile, onClo
 
   const validationError =
     amountStr && isNaN(parsed)  ? 'Enter a valid amount.' :
-    amountPaise > 0 && amountPaise < minPaise ? `Minimum settlement is ${formatCompactINR(minPaise)}.` :
-    amountPaise > availablePaise ? `Maximum is ${formatCompactINR(availablePaise)}.` :
+    amountPaise > 0 && amountPaise < minPaise ? `Minimum settlement is ${formatExactINR(minPaise)}.` :
+    amountPaise > availablePaise ? `Maximum is ${formatExactINR(availablePaise)}.` :
     null
 
   const canSubmit = availablePaise > 0 && amountPaise >= minPaise && amountPaise <= availablePaise && !validationError
@@ -94,41 +113,56 @@ export function RequestSettlementModal({ availablePaise, hasPayoutProfile, onClo
         </div>
 
         <div className="mb-5 flex items-center justify-between rounded-lg border border-border bg-muted/40 px-4 py-3">
-          <span className="text-[13px] text-muted-foreground">Available balance</span>
-          <span className={cn('text-[15px] font-bold tabular-nums', availablePaise > 0 ? 'text-emerald-600' : 'text-muted-foreground')}>
-            {formatCompactINR(availablePaise)}
+          <span className="text-[13px] text-muted-foreground">Available for withdrawal</span>
+          <span data-testid="settle-withdrawable" className={cn('text-[15px] font-bold tabular-nums', availablePaise > 0 ? 'text-emerald-600' : 'text-muted-foreground')}>
+            {balance && !balance.exposureVerifiable ? '—' : formatExactINR(availablePaise)}
           </span>
         </div>
+        {balance && balance.exposureVerifiable && (balance.inTransitPaise > 0 || (balance.heldBackPaise ?? 0) > 0) && (
+          <p className="-mt-3 mb-5 text-[12px] text-muted-foreground" data-testid="settle-held-note">
+            Not withdrawable: {formatExactINR(balance.inTransitPaise)} in payout requests in progress
+            {(balance.heldBackPaise ?? 0) > 0 && <> · {formatExactINR(balance.heldBackPaise ?? 0)} held back for refunds, disputes or debts under review</>}.
+          </p>
+        )}
 
         {!hasPayoutProfile ? (
-          <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3 dark:border-amber-500/20 dark:bg-amber-500/[0.07]">
+          <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3 dark:border-amber-500/20 dark:bg-amber-500/[0.07]" data-testid={`settle-profile-${profileState}`}>
             <div className="flex items-start gap-2.5">
               <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-600" aria-hidden />
               <div>
-                <p className="text-[13.5px] font-semibold text-amber-800 dark:text-amber-400">Payout profile required</p>
+                <p className="text-[13.5px] font-semibold text-amber-800 dark:text-amber-400">{PROFILE_BLOCK[profileState === 'verified' ? 'missing' : profileState].title}</p>
                 <p className="mt-1 text-[13px] text-amber-700 dark:text-amber-500">
-                  Please configure your payout profile before requesting a settlement.
+                  {PROFILE_BLOCK[profileState === 'verified' ? 'missing' : profileState].body}
                 </p>
+                {profileState === 'rejected' && payoutProfile?.rejectionNote && (
+                  <p className="mt-1 text-[12.5px] text-amber-700 dark:text-amber-500">Reason: {payoutProfile.rejectionNote}</p>
+                )}
                 <Link
                   href="/dashboard/finance/payout-profile"
                   onClick={onClose}
                   className="mt-2.5 inline-flex items-center gap-1 text-[13px] font-semibold text-amber-800 underline-offset-2 hover:underline dark:text-amber-300"
                 >
-                  Set up payout profile
+                  {PROFILE_BLOCK[profileState === 'verified' ? 'missing' : profileState].cta}
                   <ArrowRight className="size-3.5" aria-hidden />
                 </Link>
               </div>
             </div>
+          </div>
+        ) : balance && !balance.exposureVerifiable ? (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3 dark:border-amber-500/20 dark:bg-amber-500/[0.07]">
+            <p className="text-[13.5px] font-semibold text-amber-800 dark:text-amber-400">Your balance cannot be verified right now</p>
+            <p className="mt-1 text-[13px] text-amber-700 dark:text-amber-500">Please try again later or contact support before requesting a payout.</p>
           </div>
         ) : availablePaise === 0 ? (
           <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3 dark:border-amber-500/20 dark:bg-amber-500/[0.07]">
             <div className="flex items-start gap-2.5">
               <Clock className="mt-0.5 size-4 shrink-0 text-amber-600" aria-hidden />
               <div>
-                <p className="text-[13.5px] font-semibold text-amber-800 dark:text-amber-400">No funds available yet</p>
+                <p className="text-[13.5px] font-semibold text-amber-800 dark:text-amber-400">Nothing available for withdrawal</p>
                 <p className="mt-1 text-[13px] text-amber-700 dark:text-amber-500">
-                  Your revenue is currently in Pending Balance. Funds will move to Available Balance
-                  when the settlement cycle runs.
+                  {(balance?.inTransitPaise ?? 0) > 0 || (balance?.heldBackPaise ?? 0) > 0
+                    ? 'Your released balance is already requested for payout or held back while refunds, disputes or debts are resolved.'
+                    : 'Your revenue is still pending. It becomes available when the settlement cycle releases it.'}
                 </p>
               </div>
             </div>
@@ -154,7 +188,7 @@ export function RequestSettlementModal({ availablePaise, hasPayoutProfile, onClo
               )}
             />
             <p className="mt-1.5 text-[12px] text-muted-foreground">
-              Minimum {formatCompactINR(minPaise)} · Maximum {formatCompactINR(availablePaise)}
+              Minimum {formatExactINR(minPaise)} · Maximum {formatExactINR(availablePaise)}
             </p>
 
             {(validationError ?? submitError) && (
@@ -186,7 +220,7 @@ export function RequestSettlementModal({ availablePaise, hasPayoutProfile, onClo
           </form>
         )}
 
-        {(!hasPayoutProfile || availablePaise === 0) && (
+        {(!hasPayoutProfile || availablePaise === 0 || (balance && !balance.exposureVerifiable)) && (
           <div className="mt-5 flex justify-end">
             <button
               onClick={onClose}

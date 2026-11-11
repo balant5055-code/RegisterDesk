@@ -25,7 +25,11 @@ import {
   REQUEST_STATUS_LABEL, REQUEST_STATUS_TONE, SERVICE_LABEL,
   type ServiceRequestKind, type ServiceRequestStatus, type ServiceRequestView, type ServiceRequestAction,
   type ServiceState, type ValuationPart,
+  refundDeductionPaise, DEDUCTION_SERVICES,
 } from '@/lib/wallet/serviceRequestRules'
+
+/** UCR-1 — the server-side Razorpay payout is its own action (not a decision). */
+type UiAction = ServiceRequestAction | 'process_gateway_refund'
 
 const BASE = '/api/admin/wallet-service-requests'
 const rupees = (paise: number | null | undefined) =>
@@ -52,6 +56,9 @@ type Filter = ServiceRequestStatus | 'all'
 const FILTERS: Record<ServiceRequestKind, ReadonlyArray<{ value: Filter; label: string }>> = {
   refund: [
     { value: 'submitted', label: 'Awaiting review' }, { value: 'approved', label: 'Approved · not refunded' },
+    // Financial remediation Phase 6 — payout tracking and reversals.
+    { value: 'payout_initiated', label: 'Payout started' }, { value: 'payout_failed', label: 'Payout failed' },
+    { value: 'review_required', label: 'Under review' }, { value: 'reversed', label: 'Approval reversed' },
     { value: 'processed', label: 'Refunded' }, { value: 'rejected', label: 'Rejected' }, { value: 'all', label: 'All' },
   ],
   carry_forward: [
@@ -77,6 +84,10 @@ interface Detail { request: ServiceRequestView; current: Current | null }
 function statusLabel(kind: ServiceRequestKind, status: ServiceRequestView['status']): string {
   if (kind === 'refund' && status === 'approved') return 'Approved · not refunded yet'
   if (kind === 'refund' && status === 'processed') return 'Refunded'
+  if (kind === 'refund' && status === 'payout_initiated') return 'Payout started · not confirmed'
+  if (kind === 'refund' && status === 'payout_failed') return 'Payout failed · units still retired'
+  if (kind === 'refund' && status === 'review_required') return 'Under review · reversal refused'
+  if (kind === 'refund' && status === 'reversed') return 'Approval reversed · units restored'
   if (kind === 'carry_forward' && status === 'approved') return 'Approved · units moved'
   return REQUEST_STATUS_LABEL[status]
 }
@@ -146,11 +157,12 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
   const { showToast } = useToast()
   const [detail, setDetail] = useState<Detail | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [action, setAction] = useState<ServiceRequestAction | null>(null)
+  const [action, setAction] = useState<UiAction | null>(null)
   const [reason, setReason] = useState('')
   const [amount, setAmount] = useState('')
   const [reference, setReference] = useState('')
   const [refunded, setRefunded] = useState('')
+  const [payoutMethod, setPayoutMethod] = useState<'manual_bank' | 'razorpay_refund'>('manual_bank')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -167,12 +179,31 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
   const submit = async () => {
     if (!r || !action) return
     const body: Record<string, unknown> = { action, reason }
+    if (action === 'process_gateway_refund') {
+      setBusy(true)
+      const res = await call(`/${encodeURIComponent(r.id)}`, body)
+      setBusy(false)
+      const st = (res.body as { gateway?: { status?: string; pending?: number } }).gateway
+      if (res.ok) {
+        const failed = st?.status === 'payout_failed'
+        showToast(st?.status === 'processed' ? 'Refunded through Razorpay.' : failed ? 'Razorpay refused a refund — the payout is recorded as failed.'
+          : `Refund issued — waiting for Razorpay to confirm ${st?.pending ?? ''} payment(s).`, failed ? 'error' : 'success')
+        onDecided(); onClose()
+      } else showToast(typeof res.body.error === 'string' ? res.body.error : `Action failed (${res.status})`, 'error')
+      return
+    }
     if (action === 'approve' && r.kind === 'refund') {
       const paise = Math.round(Number(amount) * 100)
       if (!Number.isFinite(paise) || paise <= 0) { showToast('Enter the amount to refund.', 'error'); return }
       body.approvedAmountPaise = paise
     }
+    // Phase 6 — the payout method is chosen explicitly; a Razorpay refund is never recorded as a bank transfer.
+    if (action === 'mark_payout_initiated') {
+      body.payoutMethod = payoutMethod
+      if (reference.trim()) body.externalReference = reference.trim()
+    }
     if (action === 'mark_processed') {
+      body.payoutMethod = payoutMethod
       body.externalReference = reference.trim()
       // S2 — the amount actually refunded (may be less than approved); the server enforces ≤ approved.
       const paise = Math.round(Number(refunded) * 100)
@@ -189,7 +220,19 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
   }
 
   const canApprove = r?.status === 'submitted'
-  const canProcess = r?.kind === 'refund' && r.status === 'approved'
+  // Phase 6 — the same transitions the server allows (serviceRequestRules decisionTransition).
+  const isRefund = r?.kind === 'refund'
+  const canProcess = isRefund && (r.status === 'approved' || r.status === 'payout_initiated' || r.status === 'payout_failed')
+  const canStartPayout = isRefund && (r.status === 'approved' || r.status === 'payout_failed')
+  const canFailPayout = isRefund && (r.status === 'approved' || r.status === 'payout_initiated')
+  const canReverse = isRefund && (r.status === 'approved' || r.status === 'payout_failed' || r.status === 'review_required')
+  // UCR-1 — a payout RegisterDesk issues at Razorpay: offered for WhatsApp / certificate / photo refunds approved with the
+  // deduction; while one is in flight it is completed only by Razorpay (the manual payout records are hidden).
+  const serverPayout = !!r?.gateway?.entries?.length && r.status === 'payout_initiated'
+  const canGateway = isRefund && !!r.deduction && DEDUCTION_SERVICES.includes(r.service)
+    && (r.status === 'approved' || r.status === 'payout_failed' || serverPayout)
+  const upperNow = detail?.current?.currentUpperBoundPaise ?? null
+  const approveLimit = r?.deduction && upperNow !== null ? Math.min(r.deduction.netPaise, upperNow - refundDeductionPaise(upperNow)) : upperNow
   return (
     <Dialog open onClose={onClose} size="lg" title={r ? `${r.kind === 'refund' ? 'Refund' : 'Carry-forward'} request` : 'Request'}>
       {error ? <ErrorBanner>{error}</ErrorBanner> : !r || !detail ? (
@@ -209,6 +252,7 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
               <div><dt className="text-muted-foreground">Upper bound now</dt><dd className="font-semibold text-foreground">{rupees(detail.current?.currentUpperBoundPaise ?? null)}</dd></div>
             )}
             {r.groupId && <div><dt className="text-muted-foreground">Submitted with</dt><dd className="font-mono text-[11.5px] text-foreground">group {r.groupId}</dd></div>}
+            {r.deduction && <div className="col-span-2"><dt className="text-muted-foreground">Refund (frozen at submission)</dt><dd className="tabular-nums text-foreground">{rupees(r.deduction.grossPaise)} gross − {r.deduction.percent}% deduction {rupees(r.deduction.deductionPaise)} = <strong>{rupees(r.deduction.netPaise)}</strong> net</dd></div>}
             {r.approvedAmountPaise !== null && <div><dt className="text-muted-foreground">Approved amount</dt><dd className="text-foreground">{rupees(r.approvedAmountPaise)}</dd></div>}
             {r.status === 'processed' && <div><dt className="text-muted-foreground">Actually refunded</dt><dd className="font-semibold text-foreground">{r.refundedAmountPaise === null ? 'Not recorded (recorded before amounts were captured)' : rupees(r.refundedAmountPaise)}</dd></div>}
             {r.capacity && <div className="col-span-2"><dt className="text-muted-foreground">Registration capacity</dt><dd className="tabular-nums text-foreground">{r.capacity.before.toLocaleString('en-IN')} − {r.capacity.refunded.toLocaleString('en-IN')} refunded = {r.capacity.after.toLocaleString('en-IN')}</dd></div>}
@@ -254,8 +298,8 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
           {detail.current && <Evidence c={detail.current} kind={r.kind} decidable={r.status === 'submitted'} />}
           {r.kind === 'refund' && (
             <p className="text-[12px] text-muted-foreground">
-              The upper bound is the verified refundable amount: unused units × the original paid order line, incl. GST (D6). Approve the
-              amount within it. Approving does not move money: make the refund outside RegisterDesk, then mark it processed with its reference.
+              The upper bound is the verified refundable amount: unused units × the original paid order line, incl. GST (D6){r.deduction ? `, less the ${r.deduction.percent}% deduction` : ''}. Approve the
+              amount within it. Approving does not move money: {r.deduction ? 'refund it through Razorpay here, or ' : ''}make the refund outside RegisterDesk and mark it processed with its reference.
             </p>
           )}
           {r.organizerNote && <p className="rounded-lg bg-muted/40 px-3 py-2 text-muted-foreground">Organizer note: {r.organizerNote}</p>}
@@ -263,25 +307,76 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
             {r.history.map((h, i) => <li key={i}><span className="text-foreground">{h.action}</span> · {when(h.at)} · {ROLE_LABEL[h.role] ?? h.role} <span className="font-mono text-[11px]">{h.by}</span>{h.note ? ` — ${h.note}` : ''}</li>)}
           </ol>
 
-          {(canApprove || canProcess) && (
+          {r.gateway && r.gateway.entries.length > 0 && (
+            <div className="rounded-xl border border-border p-3 text-[12.5px]">
+              <p className="mb-1.5 font-semibold text-foreground">Razorpay refunds issued by RegisterDesk · attempt {r.gateway.attempt}</p>
+              <ul className="space-y-1">
+                {r.gateway.entries.map(e => (
+                  <li key={e.key} className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-all font-mono text-[11.5px] text-muted-foreground">{e.paymentId} · {e.orderId}{e.refundId ? ` · ${e.refundId}` : ''}</span>
+                    <span className="flex items-center gap-2">
+                      <span className="tabular-nums text-foreground">{rupees(e.amountPaise)}</span>
+                      <StatusPill tone={e.status === 'processed' ? 'success' : e.status === 'failed' ? 'danger' : 'warning'}>{e.status === 'processed' ? 'Refunded' : e.status === 'failed' ? 'Failed' : 'Pending at Razorpay'}</StatusPill>
+                    </span>
+                    {e.failure && <span className="w-full text-destructive">{e.failure}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {r.payout && <p className="text-[12.5px] text-muted-foreground">Payout: {r.payout.method === 'razorpay_refund' ? 'Razorpay refund' : 'bank transfer'}{r.payout.reference ? ` · ${r.payout.reference}` : ''} · {when(r.payout.at)}</p>}
+          {(r.payoutFailures?.length ?? 0) > 0 && (
+            <ul className="space-y-0.5 text-[12.5px] text-destructive">{r.payoutFailures!.map((f, i) => <li key={i}>Payout failed {when(f.at)} ({f.source === 'gateway' ? 'reported by Razorpay' : 'recorded by a Super Admin'}): {f.reason}</li>)}</ul>
+          )}
+          {r.reversal && <p className="text-[12.5px] text-foreground">Approval reversed {when(r.reversal.at)} — {r.reversal.unitsRestored !== null ? `${r.reversal.unitsRestored} unit(s) restored` : `capacity ${r.reversal.capacityBefore} → ${r.reversal.capacityAfter}`}: {r.reversal.reason}</p>}
+          {r.restorationReview && r.status === 'review_required' && <ErrorBanner>Reversal refused ({r.restorationReview.problem}) — nothing was restored. {r.restorationReview.reason}</ErrorBanner>}
+
+          {(canApprove || canProcess || canStartPayout || canFailPayout || canReverse || canGateway) && (
             <div className="space-y-3 border-t border-border pt-3">
               <div className="flex flex-wrap gap-2">
                 {canApprove && <Button size="sm" variant={action === 'approve' ? 'primary' : 'outline'} onClick={() => setAction('approve')}>Approve</Button>}
                 {canApprove && <Button size="sm" variant={action === 'reject' ? 'primary' : 'outline'} onClick={() => setAction('reject')}>Reject</Button>}
-                {canProcess && <Button size="sm" variant={action === 'mark_processed' ? 'primary' : 'outline'} onClick={() => setAction('mark_processed')}>Mark refunded</Button>}
+                {canGateway && <Button size="sm" variant={action === 'process_gateway_refund' ? 'primary' : 'outline'} onClick={() => setAction('process_gateway_refund')}>{serverPayout ? 'Check Razorpay status' : r.status === 'payout_failed' ? 'Retry through Razorpay' : 'Refund through Razorpay'}</Button>}
+                {canStartPayout && !serverPayout && <Button size="sm" variant={action === 'mark_payout_initiated' ? 'primary' : 'outline'} onClick={() => setAction('mark_payout_initiated')}>{r.status === 'payout_failed' ? 'Retry payout' : 'Payout started'}</Button>}
+                {canProcess && !serverPayout && <Button size="sm" variant={action === 'mark_processed' ? 'primary' : 'outline'} onClick={() => { setPayoutMethod(r.payout?.method ?? 'manual_bank'); setReference(r.payout?.reference ?? ''); setAction('mark_processed') }}>Mark refunded</Button>}
+                {canFailPayout && !serverPayout && <Button size="sm" variant={action === 'mark_payout_failed' ? 'primary' : 'outline'} onClick={() => setAction('mark_payout_failed')}>Payout failed</Button>}
+                {canReverse && <Button size="sm" variant={action === 'reverse_approval' ? 'primary' : 'outline'} onClick={() => setAction('reverse_approval')}>Reverse approval</Button>}
               </div>
               {action && (
                 <div className="space-y-2">
                   {action === 'approve' && r.kind === 'refund' && (
                     <label className="block space-y-1">
-                      <span className="text-[12.5px] text-muted-foreground">Amount to refund (₹) — at most {rupees(detail.current?.currentUpperBoundPaise ?? null)}</span>
+                      <span className="text-[12.5px] text-muted-foreground">Amount to refund (₹) — at most {rupees(approveLimit)}{r.deduction ? ` (after the ${r.deduction.percent}% deduction)` : ''}</span>
                       <input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)}
                         className="w-full rounded-lg border border-border bg-card px-3 py-2 text-[13px] text-foreground" />
                     </label>
                   )}
+                  {(action === 'mark_payout_initiated' || action === 'mark_processed') && (
+                    <label className="block space-y-1">
+                      <span className="text-[12.5px] text-muted-foreground">Payout method</span>
+                      <select value={payoutMethod} onChange={e => setPayoutMethod(e.target.value as 'manual_bank' | 'razorpay_refund')}
+                        className="w-full rounded-lg border border-border bg-card px-3 py-2 text-[13px] text-foreground">
+                        <option value="manual_bank">Bank transfer (reference = UTR)</option>
+                        <option value="razorpay_refund">Razorpay refund (reference = rfnd_… — verified against the gateway record)</option>
+                      </select>
+                    </label>
+                  )}
+                  {action === 'mark_payout_initiated' && (
+                    <label className="block space-y-1">
+                      <span className="text-[12.5px] text-muted-foreground">Reference {payoutMethod === 'razorpay_refund' ? '(the Razorpay refund id — required)' : '(optional)'}</span>
+                      <input value={reference} onChange={e => setReference(e.target.value)} placeholder={payoutMethod === 'razorpay_refund' ? 'rfnd_…' : 'UTR…'}
+                        className="w-full rounded-lg border border-border bg-card px-3 py-2 font-mono text-[13px] text-foreground" />
+                    </label>
+                  )}
+                  {action === 'process_gateway_refund' && (
+                    <p className="text-[12.5px] text-muted-foreground">RegisterDesk refunds the approved {rupees(r.approvedAmountPaise)} to the organizer&apos;s original Razorpay payment(s) — one partial refund per purchase. It completes only when Razorpay confirms each refund; sending this again resumes the same refunds and never pays twice.</p>
+                  )}
+                  {action === 'reverse_approval' && (
+                    <p className="text-[12.5px] text-muted-foreground">Restores exactly the units / capacity this approval retired — only if the event, licence and ledger still allow it. Otherwise nothing changes and the request is held for review.</p>
+                  )}
                   {action === 'mark_processed' && (
                     <label className="block space-y-1">
-                      <span className="text-[12.5px] text-muted-foreground">Amount actually refunded (₹) — at most the approved {rupees(r.approvedAmountPaise)}</span>
+                      <span className="text-[12.5px] text-muted-foreground">Amount actually refunded (₹, more than 0) — at most the approved {rupees(r.approvedAmountPaise)}</span>
                       <input inputMode="decimal" value={refunded} onChange={e => setRefunded(e.target.value)}
                         className="w-full rounded-lg border border-border bg-card px-3 py-2 text-[13px] text-foreground" />
                     </label>
@@ -300,7 +395,9 @@ function DecisionDialog({ id, onClose, onDecided }: { id: string; onClose: () =>
                   </label>
                   <Button size="sm" disabled={busy || reason.trim().length === 0 || (action === 'mark_processed' && (reference.trim().length < 3 || refunded.trim() === ''))} onClick={() => void submit()}>
                     {busy && <Loader2 className="size-3.5 animate-spin" aria-hidden />}
-                    {action === 'approve' ? 'Confirm approval' : action === 'reject' ? 'Confirm rejection' : 'Record refund'}
+                    {action === 'process_gateway_refund' ? (serverPayout ? 'Check status' : 'Refund through Razorpay') : action === 'approve' ? 'Confirm approval' : action === 'reject' ? 'Confirm rejection'
+                      : action === 'mark_payout_initiated' ? 'Record payout started' : action === 'mark_payout_failed' ? 'Record payout failure'
+                      : action === 'reverse_approval' ? 'Reverse approval' : 'Record refund'}
                   </Button>
                 </div>
               )}
@@ -415,7 +512,7 @@ export default function ServiceRequestsQueue({ kind }: { kind: ServiceRequestKin
                 <Td>
                   <button type="button" onClick={() => setOpen(r.id)}
                     className="inline-flex items-center rounded-lg border border-border bg-card px-2.5 py-1 text-[12.5px] font-medium text-foreground hover:bg-muted">
-                    {r.status === 'submitted' || (r.kind === 'refund' && r.status === 'approved') ? 'Review' : 'View'}
+                    {r.status === 'submitted' || (r.kind === 'refund' && ['approved', 'payout_initiated', 'payout_failed', 'review_required'].includes(r.status)) ? 'Review' : 'View'}
                   </button>
                 </Td>
               </Tr>

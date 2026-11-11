@@ -302,7 +302,9 @@ describe('the URL is the durable state', () => {
 
   it('round-trips without drift — which is what makes Back/Forward restore exactly', () => {
     const states: EventsUrlState[] = [
-      { tab: 'active', search: '', page: 1, pageSize: DEFAULT_PAGE_SIZE },
+      { tab: 'all', search: '', page: 1, pageSize: DEFAULT_PAGE_SIZE },
+      { tab: 'completed', search: '', page: 2, pageSize: 20 },
+      { tab: 'cancelled', search: 'run', page: 1, pageSize: DEFAULT_PAGE_SIZE },
       { tab: 'drafts', search: 'மாரத்தான்', page: 3, pageSize: 50 },
       { tab: 'archived', search: 'a b c', page: 1, pageSize: 5 },
     ]
@@ -331,16 +333,16 @@ describe('the URL is the durable state', () => {
   })
 
   it('changing the filter resets the page — otherwise you land on an empty window', () => {
-    const at3: EventsUrlState = { tab: 'active', search: '', page: 3, pageSize: 10 }
+    const at3: EventsUrlState = { tab: 'published', search: '', page: 3, pageSize: 10 }
     expect(nextUrlState(at3, { tab: 'drafts' }).page).toBe(1)
     expect(nextUrlState(at3, { search: 'x' }).page).toBe(1)
     expect(nextUrlState(at3, { pageSize: 20 }).page).toBe(1)
   })
 
   it('paging does not reset itself, and a no-op patch changes nothing', () => {
-    const at3: EventsUrlState = { tab: 'active', search: '', page: 3, pageSize: 10 }
+    const at3: EventsUrlState = { tab: 'published', search: '', page: 3, pageSize: 10 }
     expect(nextUrlState(at3, { page: 4 }).page).toBe(4)
-    expect(nextUrlState(at3, { tab: 'active' })).toEqual(at3)
+    expect(nextUrlState(at3, { tab: 'published' })).toEqual(at3)
   })
 
   it('the client drives navigation through the router, never a document reload', () => {

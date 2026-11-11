@@ -53,6 +53,9 @@ vi.mock('@/lib/razorpay/client', () => ({
 
 vi.mock('@/lib/registrations/sendConfirmationEmail', () => ({
   sendConfirmationEmail: async (a: { registrationId: string }) => { gw.emailsSent.push(a.registrationId) },
+  // PL-A8B — a paid confirmation is delivered through the durable outbox, which calls these (same counter)
+  sendConfirmationEmailOutcome: async (a: { registrationId: string }) => { gw.emailsSent.push(a.registrationId); return { kind: 'sent' } },
+  sendConfirmationWhatsApp: async () => undefined,
 }))
 
 vi.mock('@/lib/firebase/firestore/platformTransactions', () => ({

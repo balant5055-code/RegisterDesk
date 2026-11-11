@@ -125,7 +125,7 @@ describe('every figure comes from the commercial terms', () => {
     // without a deploy. The DISPLAY resolver (which fell back to the code defaults on a corrupt
     // config) is no longer used: an unresolvable config now shows "unavailable".
     expect(PAGE).toContain('const pricing = await getPublicPricing()')
-    expect(PAGE).toContain('buildPricingPlans(pricing.terms, pricing.ticketFee)')
+    expect(PAGE).toContain('buildPricingPlans(pricing.terms, pricing.ticketFee, pricing)')
     expect(PAGE).toContain('initialPricing={pricing}')
     expect(PAGE).toMatch(/export const revalidate = 60\b/)
     expect(PAGE_CODE).not.toContain('getDisplayCommercialTerms')

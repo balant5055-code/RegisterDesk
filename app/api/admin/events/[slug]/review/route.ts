@@ -23,6 +23,7 @@ import { NextRequest, NextResponse, after } from 'next/server'
 import { adminDb }              from '@/lib/firebase/admin'
 import { resolveAdminUid }      from '@/lib/admin/auth'
 import { applyLifecycleTransition } from '@/lib/events/lifecycle'
+import { hasRecordedAcceptance, feePolicyApplies } from '@/lib/legal/organizerAgreement'
 import { ensureCounterExists }  from '@/lib/firebase/firestore/registrationCounters'
 import { sendEventReviewEmail } from '@/lib/events/reviewNotifications'
 import type { EventReviewMeta } from '@/types/events'
@@ -97,6 +98,16 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
   }
   if (!uid || !draftId) {
     return NextResponse.json({ error: 'Event is missing owner/draft references' }, { status: 500 })
+  }
+  // RD-B7 Task 9 — approval publishes a SUBMISSION, so it requires that the submission carries the
+  // organizer's recorded Publish Agreement acceptance (written by the server at publish / resubmit /
+  // republish — never by a client). Without one, request changes: the organizer's resubmission records
+  // it. Reject and request-changes are unaffected.
+  if (action === 'approve' && !hasRecordedAcceptance(ev.publishAgreement, { paidEvent: feePolicyApplies(ev) })) {   // RD-B11 D3
+    return NextResponse.json(
+      { error: 'This submission has no recorded Publish Agreement acceptance. Request changes so the organizer can accept it and resubmit.', code: 'AGREEMENT_NOT_ON_RECORD' },
+      { status: 409 },
+    )
   }
 
   // Reuse the shared lifecycle transition.

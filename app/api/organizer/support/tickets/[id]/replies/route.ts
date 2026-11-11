@@ -8,6 +8,7 @@ import { checkRateLimit } from '@/lib/rateLimit'
 import { validateReply } from '@/lib/support/types'
 import { organizerReply } from '@/lib/support/service'
 import { parseMessageRequest, organizerCaller, supportErrorResponse, rateLimited, ID_RE, NO_STORE } from '@/lib/support/http'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 
 type Ctx = { params: Promise<{ id: string }> }
 
@@ -21,6 +22,12 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
 
   const parsed = await parseMessageRequest(req)
   if (!parsed.ok) return parsed.response
+  // RD-B11 D9 — attached screenshots are uploads: the platform File Uploads switch applies (it is
+  // read fresh and fails closed). A text-only message is not an upload and is never refused here.
+  if (parsed.files.length > 0) {
+    const refused = await uploadsRefusal()
+    if (refused) return refused
+  }
   const v = validateReply(parsed.payload)
   if (!v.ok) return NextResponse.json({ error: Object.values(v.errors)[0], fields: v.errors, code: 'INVALID' }, { status: 400 })
   try {

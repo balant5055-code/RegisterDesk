@@ -201,6 +201,9 @@ function SupportHealthStrip({ health }: { health: SupportHealth | null }) {
     { label: 'Expired licenses', value: health?.expiredLicenses ?? null, icon: KeyRound, bad: (health?.expiredLicenses ?? 0) > 0 },
     { label: 'Suspended organizers', value: health?.suspendedOrganizers ?? null, icon: Ban, bad: (health?.suspendedOrganizers ?? 0) > 0 },
     { label: 'Payment issues', value: health?.paymentIssues ?? null, icon: CreditCard, bad: (health?.paymentIssues ?? 0) > 0 },
+    // F-01 follow-up — captured payments deliberately NOT refunded: never counted as payment issues above
+    { label: 'Held for settlement review', value: health?.settlementHoldsAwaitingReview ?? null, icon: CreditCard, bad: (health?.settlementHoldsAwaitingReview ?? 0) > 0 },
+    { label: 'Held, refund approved', value: health?.settlementHoldsApprovedForRefund ?? null, icon: CreditCard, bad: (health?.settlementHoldsApprovedForRefund ?? 0) > 0 },
   ]
   return (
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">

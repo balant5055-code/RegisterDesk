@@ -51,17 +51,19 @@ describe('the dead-cron monitor expects each cron at its real schedule', () => {
     }
   })
 
-  it('release-funds is expected DAILY (it runs at 02:00 UTC), never hourly', () => {
-    expect(real.get('release-funds')).toBe(24 * 60 * MIN)
-    expect(CRON_INTERVAL_MS['release-funds']).toBe(24 * 60 * MIN)
+  // F-10 — release-funds moved from the daily Group D run (02:00 UTC) to the HOURLY Group C workflow.
+  it('release-funds is expected HOURLY (cron-cleanup.yml, Group C) — the workflow and the monitor agree', () => {
+    expect(real.get('release-funds')).toBe(60 * MIN)
+    expect(CRON_INTERVAL_MS['release-funds']).toBe(60 * MIN)
   })
 
-  it('a daily run that succeeded hours ago is healthy; one missing for two days is stopped', () => {
-    const now = Date.UTC(2026, 9, 24, 12, 0)
-    const lastRun = Date.UTC(2026, 9, 24, 2, 1)                     // today's 02:00 UTC run
-    expect(isStale('release-funds', lastRun, now)).toBe(false)       // was TRUE under the hourly expectation
-    expect(isStale('release-funds', now - 30 * 60 * MIN, now)).toBe(false)   // a late run is tolerated
-    expect(isStale('release-funds', now - 49 * 60 * MIN, now)).toBe(true)    // two missed days = stopped
+  it('an hourly release that missed ONE run is healthy; one missing for over two hours is stopped', () => {
+    const now = Date.UTC(2026, 10, 5, 12, 10)
+    expect(isStale('release-funds', Date.UTC(2026, 10, 5, 12, 2), now)).toBe(false)      // this hour's run
+    expect(isStale('release-funds', now - 70 * MIN, now)).toBe(false)                     // one missed / failed run: no alert
+    expect(isStale('release-funds', now - 124 * MIN, now)).toBe(false)                    // within 2 h 5 min
+    expect(isStale('release-funds', now - 126 * MIN, now)).toBe(true)                     // stopped
+    expect(isStale('release-funds', now - 49 * 60 * MIN, now)).toBe(true)                 // (the old daily threshold)
   })
 
   it('webhooks (every 10 min) is not flagged between runs, and is when it has really stopped', () => {

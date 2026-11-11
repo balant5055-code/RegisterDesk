@@ -109,16 +109,25 @@ export function readiness(event: EventDetailResponse): Readiness {
 
 // ─── Item model ───────────────────────────────────────────────────────────────
 
+// RD-SETUP-05 · the configuration sections. A–F follow what the event editor holds; operations and
+// workspace tools follow. A section with no item for this event is not rendered (an event type
+// never has to show a section that does not apply to it).
 export type SetupSection =
-  | 'essentials' | 'registration' | 'operations' | 'audience' | 'advanced'
+  | 'information' | 'schedule' | 'registration' | 'passes' | 'media' | 'details'
+  | 'operations' | 'advanced'
 
 export const SECTION_ORDER: { key: SetupSection; label: string; blurb: string }[] = [
-  { key: 'essentials',   label: 'Event essentials',      blurb: 'What the event is, when and where.' },
-  { key: 'registration', label: 'Registration & tickets', blurb: 'How attendees sign up and pay.' },
-  { key: 'operations',   label: 'Operations',             blurb: 'Running the event on the day.' },
-  { key: 'audience',     label: 'Audience & content',     blurb: 'Your public page and how you reach attendees.' },
-  { key: 'advanced',     label: 'Advanced',               blurb: 'Workspace-level and optional capabilities.' },
+  { key: 'information',  label: 'Event information',        blurb: 'What the event is, who runs it and who can find it.' },
+  { key: 'schedule',     label: 'Schedule & venue',         blurb: 'When and where it happens.' },
+  { key: 'registration', label: 'Registration',             blurb: 'How attendees sign up, and how many can.' },
+  { key: 'passes',       label: 'Passes & pricing',         blurb: 'Tickets, prices and discounts.' },
+  { key: 'media',        label: 'Media & branding',         blurb: 'Images, gallery and your public page.' },
+  { key: 'details',      label: 'Agenda & event details',   blurb: 'People, sponsors, sessions and details specific to this event type.' },
+  { key: 'operations',   label: 'Operations',               blurb: 'Running the event and following up.' },
+  { key: 'advanced',     label: 'Workspace & advanced',     blurb: 'Workspace-level and optional capabilities.' },
 ]
+
+export interface ItemLink { label: string; href: string; external?: boolean }
 
 export interface ResolvedItem {
   key:      string
@@ -129,7 +138,51 @@ export interface ResolvedItem {
   summary:  string
   /** Set when this item maps to a publish requirement, so the UI can deep-link a fix. */
   checkId?: string
-  action?:  { label: string; href: string; external?: boolean }
+  /** The primary action — for event content, ALWAYS the event editor (lib/eventSetup/editorLinks). */
+  action?:  ItemLink
+  /** RD-SETUP-05 · a secondary destination (e.g. the Passes tab's sales view beside "Edit passes"). */
+  secondary?: ItemLink
+}
+
+// ─── Setup header (lifecycle-aware) ───────────────────────────────────────────
+//
+// RD-SETUP-05 · `readiness()` above talks only about PUBLISHING. On a live event it still said
+// "2 items block publishing" — the items no longer block anything (publishChecksApply), and the
+// event's moderation state (in review, changes requested) was not shown at all, so configuration
+// and approval read as one thing. `readiness()` is unchanged (the Command Center and the event home
+// use it); the Setup page's headline comes from here, from the same counts.
+
+export interface SetupStatus {
+  tone:     'ready' | 'blocked' | 'review' | 'changes' | 'locked' | 'unknown'
+  headline: string
+  detail:   string
+}
+
+export function setupStatus(event: EventDetailResponse, locked: string | null): SetupStatus {
+  const r = readiness(event)
+  const tally = r.known
+    ? `${r.criticalPassed} of ${r.criticalTotal} required checks ready${r.warningOpen > 0 ? ` · ${r.warningOpen} recommended ${r.warningOpen === 1 ? 'item' : 'items'} open` : ''}`
+    : 'Some setup checks could not be run, so readiness is unknown. Nothing here is claimed as ready.'
+  if (locked) return { tone: 'locked', headline: locked, detail: 'Its configuration is shown for reference.' }
+  switch (event.lifecycleStatus) {
+    case 'pending_review':
+      return { tone: 'review', headline: 'Submitted — awaiting review.',
+        detail: `Approval is a separate step from setup. Changes you make in the editor now stay in your draft and are not part of this review. ${tally}` }
+    case 'changes_requested':
+      return { tone: 'changes', headline: 'The reviewer requested changes.',
+        detail: event.changesComment ? `“${event.changesComment}” · ${tally}` : tally }
+    case 'published':
+    case 'registration_closed':
+      return { tone: 'ready', headline: event.lifecycleStatus === 'published' ? 'Your event is live.' : 'Your event is live · registrations are closed.',
+        detail: r.known
+          ? (r.blockers.length + r.warningOpen > 0
+              ? `${r.blockers.length + r.warningOpen} recommended ${r.blockers.length + r.warningOpen === 1 ? 'improvement' : 'improvements'} below — none blocks the live event.`
+              : 'Everything the platform checks is configured.')
+          : tally }
+    default:
+      if (!r.known) return { tone: 'unknown', headline: r.headline, detail: tally }
+      return { tone: r.canPublish ? 'ready' : 'blocked', headline: r.headline, detail: tally }
+  }
 }
 
 // ─── Gating ───────────────────────────────────────────────────────────────────

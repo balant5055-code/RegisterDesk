@@ -42,6 +42,7 @@ import { captureFinancialError } from '@/lib/monitoring/sentry'
 import { atomicTopupCredit, TopupCreditError } from '@/lib/firebase/firestore/wallet'
 import { flagSuspiciousPayment } from '@/lib/payments/flagSuspicious'
 import { readCursor, writeCursor } from '@/lib/reconciliation/cursor'
+import { parseSweepMode } from '@/lib/cron/sweepMode'
 
 const COLLECTION = 'walletTopupReconciliation'
 
@@ -545,9 +546,9 @@ const STALE_SWEEP_CURSOR_KEY = 'walletTopups.staleSweep'
 
 export type WalletTopupSweepMode = 'report' | 'enforce'
 
-/** D5 — only the exact value 'enforce' (case / whitespace-insensitive) enforces; everything else reports. */
+/** D5 — only the exact value 'enforce' (case / whitespace-insensitive) enforces; everything else reports (F-08 — the shared parser). */
 export function resolveWalletTopupSweepMode(raw: string | undefined = process.env.WALLET_TOPUP_SWEEP_MODE): WalletTopupSweepMode {
-  return (raw ?? '').trim().toLowerCase() === 'enforce' ? 'enforce' : 'report'
+  return parseSweepMode(raw)
 }
 
 /** The adapter's normalized payment, as the sweep reads it (NormalizedPayment, minus provider/time). */

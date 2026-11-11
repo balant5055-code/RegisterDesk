@@ -16,11 +16,15 @@ import {
 } from '@/lib/events/builder/types'
 import { readFeeCollection, buildFeeCollection } from '@/lib/fees/explicitFeeModel'
 import { useAuth } from '@/components/auth/AuthProvider'
-import { draftKeyFor, indexOfStep, resumeStepFor, isSubmittedDraftStatus, type WizardFlow } from '@/lib/events/builder/stepRegistry'
+import { draftKeyFor, indexOfStep, resumeStepFor, isSubmittedDraftStatus, flowForType, remapProgressForFlow, type WizardFlow } from '@/lib/events/builder/stepRegistry'
 import { readReviewDeadline, currentDueAt } from '@/lib/events/reviewDeadline'
 import { isReviewClosed } from '@/lib/events/lifecycleStateMachine'
+import { extractSponsors, featuredPeopleList } from '@/lib/events/eventPeople'
 import { ReviewDeadlineCountdown } from '@/components/events/ReviewDeadlineCountdown'
-import { readIntent, clearIntent, returnLabelFor } from '@/lib/wallet/purchaseIntent'
+import { readIntent } from '@/lib/wallet/purchaseIntent'
+import { takeEditorSection, resolveEditorSection, type DetailsTab } from '@/lib/events/editorPath'
+import { editLockMessage } from '@/lib/events/editing/editEligibility'
+import { DRAFT_CONFLICT_CODE, DRAFT_VERSION_HEADER } from '@/lib/events/draftVersion'
 import { validateStep } from '@/lib/events/builder/stepValidation'
 import { EASE, WIZARD_STEPS } from '@/lib/events/builder/constants'
 import { Stepper } from '@/components/event-builder/Stepper'
@@ -47,9 +51,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import {
   AlertCircle,
   ArrowLeft,
-  ArrowRight,
   ArrowUpDown,
-  Award,
   Check,
   CheckCircle2,
   Calendar,
@@ -67,13 +69,11 @@ import {
   MoreHorizontal,
   Phone,
   RefreshCw,
-  Settings2,
   Shield,
   Tag,
   Ticket,
   TrendingUp,
   Upload,
-  UserCheck,
   Users,
   X,
   XCircle,
@@ -84,7 +84,7 @@ import { buttonVariants } from '@/components/ui'
 import { WizardFooter } from '@/components/wizard/WizardFooter'
 import { type EventPassFull } from '@/components/wizard/AddPassEditor'
 import type { FormField, FormSection, RegistrationRules } from '@/components/wizard/registrationFormConfig'
-import { calcStepHealth, normalizeEventDetailsDraft, type EventDetailsDraft, type Speaker, type Sponsor, type AgendaSession, ONLINE_PLATFORM_LABELS, SPONSOR_TIER_LABELS, SESSION_TYPE_LABELS } from '@/components/wizard/eventDetailsConfig'
+import { calcStepHealth, normalizeEventDetailsDraft, getTab6Config, type EventDetailsDraft, type Speaker, type Sponsor, type AgendaSession, ONLINE_PLATFORM_LABELS, SPONSOR_TIER_LABELS, SESSION_TYPE_LABELS } from '@/components/wizard/eventDetailsConfig'
 import { ROUTES } from '@/config/navigation'
 import { cn } from '@/lib/utils/cn'
 import { auth } from '@/lib/firebase/auth'
@@ -101,7 +101,8 @@ import { LicenseServicesStep, type LicenseServicesStepProps, type PaygServiceFla
 import { PublishPlanSection } from '@/components/wizard/PublishPlanSection'
 import { buildPlanSummary } from '@/components/wizard/publishPlanSummary'
 import { isChannelImplemented } from '@/lib/communications/health/channels'
-import { PUBLISH_AGREEMENT_DOCUMENTS, type PublishAgreementInput } from '@/lib/legal/organizerAgreement'
+import { PUBLISH_AGREEMENT_DOCUMENTS, ORGANIZER_AGREEMENT_VERSION, SETTLEMENT_SUMMARY, feePolicyApplies, type PublishAgreementInput } from '@/lib/legal/organizerAgreement'
+import { PublishAgreementDialog } from '@/components/legal/PublishAgreementDialog'
 import { EMPTY_SELECTION, parseServiceSelection, type ServiceSelection } from '@/lib/licensing/serviceAllowances'
 import { useFeesConfig } from '@/lib/fees/feesConfigClient'
 import type { PublicFeesConfig } from '@/lib/fees/publicFeesShared'
@@ -110,6 +111,12 @@ import { useConfirm } from '@/components/ui/ConfirmDialog'
 import { planTypeTransition } from '@/lib/events/builder/typeTransition'
 import { publishValueIssues } from '@/lib/events/eventValueRules'
 import { useEventContext } from '@/components/dashboard/EventContextProvider'
+import { SubmissionSuccess } from '@/components/event-builder/SubmissionSuccess'
+import {
+  submissionOutcomeFrom, rememberSubmission, readRememberedSubmission, forgetSubmission,
+  type SubmissionOutcome, type SubmittedResult,
+} from '@/lib/events/builder/submissionOutcome'
+import { loadEventDraft } from '@/lib/firebase/firestore/drafts'
 
 // GA-7C S2/P4: lazy-load the heavy per-step builders so the initial /dashboard/events/new
 // bundle doesn't ship them all up front. Steps are already conditionally mounted, so each
@@ -136,7 +143,7 @@ const DonationSettingsBuilder = dynamic(
 
 // WizardStep type extracted to lib/events/builder/types.ts (RD-PRODUCT-01G Phase 4).
 
-// event_plus_donation — inserts 'Fundraising' after Details, then 'License' before Review
+// event_plus_donation — inserts 'Fundraising' after Details; then Review, and License & Services last (9 steps)
 const FUNDRAISING_EVENT_WIZARD_STEPS: WizardStep[] = [
   { name: 'Event Type' },
   { name: 'Visibility' },
@@ -440,16 +447,12 @@ function EventPagePreviewModal({
   const showOrgInfo   = publicPage?.showOrganizerInfo !== false
   const showSocialLinks = publicPage?.showSocialLinks !== false
 
-  // Extract type-specific speakers, sponsors
-  const td = safe?.typeDetails as Record<string, unknown> | null | undefined
-  const speakers: Speaker[] = Array.isArray(td?.speakers)
-    ? (td!.speakers as Speaker[])
-    : Array.isArray(td?.trainers) ? (td!.trainers as Speaker[])
-    : Array.isArray(td?.artists)  ? (td!.artists  as Speaker[])
-    : []
-  const sponsors: Sponsor[]  = Array.isArray(td?.sponsors) ? (td!.sponsors as Sponsor[]) : []
-  const namedSpeakers = speakers.filter(s => s.name?.trim())
-  const namedSponsors = sponsors.filter(s => s.name?.trim())
+  // RD-PEOPLE-01 Phase 2 · the shared resolvers (lib/events/eventPeople.ts): the people the event
+  // TYPE features (speakers / trainers / artists / judges — never merged), and the canonical
+  // sponsor list with the legacy fallback. The preview used to read only the legacy
+  // `typeDetails.sponsors`, so sponsors entered in this wizard never appeared in its own preview.
+  const namedSpeakers: Speaker[] = featuredPeopleList(eventTypeId, eventSubtype, safe)
+  const namedSponsors: Sponsor[] = extractSponsors(safe)
   const agendaItems   = agenda.filter(a => a.title?.trim())
 
   // Group agenda by date
@@ -1379,12 +1382,10 @@ function CommercialAgreementModal({
           <div className="rounded-xl border border-border bg-card p-4">
             <p className="mb-3 text-[12px] font-semibold text-foreground">Settlement Timeline</p>
             <div className="flex flex-col gap-0">
-              {([
-                { label: 'Event Ends',     sub: 'Registrations close'                },
-                { label: 'Review',         sub: 'Within 24h of event end'            },
-                { label: 'Bank Transfer',  sub: 'NEFT / RTGS to registered account'  },
-                { label: 'Funds Received', sub: 'T+3 Business Days after event'      },
-              ] as const).map(({ label, sub }, i, arr) => (
+              {/* RD-B7 Task 9 — what settlement ACTUALLY does (lib/legal/organizerAgreement SETTLEMENT_SUMMARY).
+                  It replaced "Review within 24h of event end · Funds received T+3 business days after
+                  event", which nothing in the platform implements. Part of the agreement version. */}
+              {SETTLEMENT_SUMMARY.map(({ label, sub }, i, arr) => (
                 <div key={label} className="flex items-start gap-3">
                   <div className="flex flex-col items-center">
                     <div className={cn(
@@ -1530,7 +1531,8 @@ function PublishConfirmModal({
                 { label: 'Visibility',   val: visibility === 'public' ? 'Public' : visibility === 'private' ? 'Private' : '—', cls: 'font-medium text-foreground' },
                 { label: 'Registration', val: regStatus,                                           cls: 'font-medium text-foreground' },
                 { label: 'Fee Model',    val: isFreeEvent ? 'Free Event' : FEE_MODEL_LABELS[feeModel], cls: 'font-medium text-foreground' },
-                { label: 'Settlement',   val: isFreeEvent ? 'N/A' : 'T+3 Business Days',           cls: 'font-medium text-foreground' },
+                // RD-B7 Task 9 — what is implemented (SETTLEMENT_SUMMARY), not an unimplemented "T+3" promise.
+                { label: 'Settlement',   val: isFreeEvent ? 'N/A' : 'On request · 48h after payment', cls: 'font-medium text-foreground' },
               ] as Array<{ label: string; val: string; cls: string }>).map(({ label, val, cls }) => (
                 <div key={label} className="flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]">
                   <span className="text-muted-foreground">{label}</span>
@@ -1963,10 +1965,23 @@ function buildReadinessReport(
 // fee-collection choice, the server's activation state and the publish agreement, and submits.
 function Step7View({
   currentStep, completedValues, onNext, onBack, initialData, onGoToStep, wizardSteps,
-  onSettle, phase = 'review', renderLicense, onServerSaved, onFeeModelChange, onNavigateIssue,
+  onSettle, phase = 'review', renderLicense, onServerSaved, onFeeModelChange, onNavigateIssue, onSubmitted,
+  getDraftVersion, onDraftConflict,
 }: StepViewProps & {
-  /** RD-EVENT-COMMERCE-05D — called after the SERVER confirmed Save Changes (re-align the draft baseline). */
-  onServerSaved?: () => void
+  /**
+   * RD-EVENT-COMMERCE-05D — called after the SERVER confirmed Save Changes (re-align the draft baseline).
+   * RD-EDIT-04 — with the draft's new version when the server returned one.
+   */
+  onServerSaved?: (version?: number | null) => void
+  /** RD-EDIT-04 — the draft version this session is based on (useDraft.getVersion), sent with Save Changes. */
+  getDraftVersion?: () => number | null
+  /** RD-SETTINGS-06 — Save Changes was refused because the draft moved: resync this session (useDraft.syncWithServer). */
+  onDraftConflict?: () => Promise<'prompt' | 'reloaded' | 'failed'>
+  /**
+   * RD-B2 Task 10 — the server accepted a submission (publish or resubmit). The wizard shows
+   * SubmissionSuccess from it, so the result survives a re-render and a reload.
+   */
+  onSubmitted?: (result: SubmittedResult) => void
   /**
    * RD-EVENT-COMMERCE-05B — the new-event wizard ends Review → License & Services.
    *   review  Step 7: the event's information ONLY (readiness, summary, warnings, preview). No
@@ -2014,6 +2029,9 @@ function Step7View({
   const detailsData  = (initialData?.eventDetails     as EventDetailsDraft | null) ?? null
 
   const isFreeEvent        = pricingData?.eventType === 'free'
+  // RD-B11 D3 — the settlement & fee-policy agreement item: paid tickets OR a linked donation
+  // campaign (the SAME shared rule the server enforces). Pricing displays keep isFreeEvent.
+  const feeItemApplies     = feePolicyApplies(initialData)
   const isAlreadyPublished = draftStatus === 'published'
   // RD-EVENT-COMMERCE-02 — 'pending_review' is SUBMITTED too (awaiting approval): it is neither a
   // draft that may be submitted again nor a published event that may Save Changes.
@@ -2029,24 +2047,8 @@ function Step7View({
   const reviewInSecondWindow = reviewDeadline !== null && reviewDeadline.phase === 'action_required'
   const reviewDueAtMs      = reviewDeadline !== null ? currentDueAt(reviewDeadline) : null
 
-  // Build shareable event URL once — used by both the publish success screen
-  // and the "Changes saved" banner.
-  // RD-EVENT-44 — canonical public slug from the publish response. Null until published.
-  // Declared here because `eventPath` below consumes it.
-  const [publishedSlug, setPublishedSlug] = useState<string | null>(null)
-
-  const _slug     = (detailsData ? normalizeEventDetailsDraft(detailsData) : null)?.seo as Record<string, unknown> | null | undefined
-  const eventSlug = _slug?.urlSlug as string | undefined
-  // RD-EVENT-44 — order matters: the published slug wins, then the organizer's SEO slug
-  // (pre-publish preview), and there is deliberately NO draftId fallback. A draft id is not a
-  // public slug; linking to it produced a guaranteed 404 on the success screen.
-  // RD-EVENT-46 — canonical builder; `/e/${slug}` was never a route and always 404'd.
-  const eventPath = publishedSlug
-    ? buildEventHref(publishedSlug)
-    : eventSlug ? buildEventHref(eventSlug) : null
-  const eventUrl  = eventPath
-    ? `${typeof window !== 'undefined' ? window.location.origin : ''}${eventPath}`
-    : null
+  // RD-B2 Task 10 — the public URL shown after a submission comes from the server's slug (RD-EVENT-44:
+  // never a draft id), carried to the wizard through `onSubmitted`; SubmissionSuccess renders it.
 
   // Registration Form summary vars
   const rfTemplate  = typeof formData?.template  === 'string' ? (formData.template as string) : ''
@@ -2076,9 +2078,6 @@ function Step7View({
   // identity-change warning (409 IDENTITY_CONFIRMATION_REQUIRED), we surface the changed
   // fields here and re-submit through the SAME publish path with confirmIdentityChange:true.
   const [identityConfirm,  setIdentityConfirm]  = useState<PublishGovernanceInfo | null>(null)
-  // Whether the submitted event went live ('published', auto mode) or is awaiting
-  // admin approval ('pending_review', manual mode) — drives the success screen.
-  const [submittedStatus,  setSubmittedStatus]  = useState<'published' | 'pending_review'>('published')
   const [saveChangesState, setSaveChangesState] = useState<'idle' | 'saving'>('idle')
   const [showEventPreview,    setShowEventPreview]    = useState(false)
   const [showPublishConfirm,  setShowPublishConfirm]  = useState(false)
@@ -2087,7 +2086,7 @@ function Step7View({
   const [consentFeeModel,   setConsentFeeModel]   = useState(false)
   const [consentTimeline,   setConsentTimeline]   = useState(false)
   // Published events skip the publish-agreement gate — they already accepted on first publish.
-  const allTermsAccepted = isAlreadyPublished || (isFreeEvent
+  const allTermsAccepted = isAlreadyPublished || (!feeItemApplies
     ? termInfo && consentFeeModel && consentTimeline
     : termInfo && termsFees && consentFeeModel && consentTimeline)
   // RD-EVENT-COMMERCE-05F — the SAME ticks, sent to the server (the draft purchase route and the
@@ -2095,10 +2094,12 @@ function Step7View({
   // never a stored or default value; the fee-policy item exists for paid events only.
   const publishAgreement = useMemo<PublishAgreementInput>(() => ({
     accurateInformation: termInfo,
-    ...(isFreeEvent ? {} : { settlementFeePolicy: termsFees }),
+    ...(feeItemApplies ? { settlementFeePolicy: termsFees } : {}),
     termsOfService:      consentFeeModel,
     privacyPolicy:       consentTimeline,
-  }), [termInfo, isFreeEvent, termsFees, consentFeeModel, consentTimeline])
+    // RD-B7 Task 9 — the agreement version this page displayed; the server refuses any other.
+    version:             ORGANIZER_AGREEMENT_VERSION,
+  }), [termInfo, feeItemApplies, termsFees, consentFeeModel, consentTimeline])
 
   // ── Interactive state — initialized from draft, persisted via onSaveDraft ──
   //
@@ -2243,13 +2244,16 @@ function Step7View({
         // RD-CLOSE — the 'WALLET_INSUFFICIENT' branch was removed: publishing never requires a
         // communication balance (the publish API has no such refusal), so it was unreachable and
         // described the retired "fund the wallet to publish" model.
-        if (json.reason === 'AGREEMENT_REQUIRED') {
+        if (json.reason === 'AGREEMENT_REQUIRED' || json.reason === 'AGREEMENT_VERSION_STALE') {
           // RD-EVENT-COMMERCE-05F — the server did not receive the Publish Agreement.
           setPayNotice({ kind: 'failed', message: json.error ?? 'Please accept the Publish Agreement before publishing.' })
           document.getElementById('publish-agreement')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
           setPublishState('idle')
         } else if (json.reason === 'EVENT_ALREADY_PUBLISHED') {
+          // RD-B2 Task 10 — already submitted (a repeat click, another tab). NOT "live": the response
+          // carries no status, so the wizard re-reads the persisted draft before saying anything.
           setPublishState('published')
+          onSubmitted?.({ kind: 'submitted', lifecycleStatus: null, slug: null })
         } else if (json.reason === 'DRAFT_NOT_FOUND') {
           showToast('Draft not found. Please refresh the page and try again.', 'error')
           setPublishState('idle')
@@ -2294,14 +2298,11 @@ function Step7View({
         return
       }
 
-      // RD-EVENT-44 — the server's slug is the ONLY authority for the public URL.
-      // `json.slug` was already returned and already typed; the client simply ignored it and
-      // rebuilt the URL from draft data, falling back to draftId — a value that is never a
-      // valid public slug, so Preview/Copy/Share 404'd for every event without a custom SEO slug.
-      if (json.slug) setPublishedSlug(json.slug)
-      setSubmittedStatus(json.lifecycleStatus === 'pending_review' ? 'pending_review' : 'published')
+      // RD-EVENT-44 — the server's slug is the ONLY authority for the public URL (never a draftId,
+      // which 404'd). RD-B2 Task 10 — it travels with the server's lifecycle to the success screen.
       onNext('Published', { publishedAt: json.publishedAt })
       setPublishState('published')
+      onSubmitted?.({ kind: 'submitted', lifecycleStatus: json.lifecycleStatus ?? null, slug: json.slug ?? null })
     } catch {
       showToast('Network error — check your connection and try again.', 'error')
       setPublishState('idle')
@@ -2310,7 +2311,7 @@ function Step7View({
         payCtx?.refresh()
       }
     }
-  }, [publishState, draftId, onNext, showToast, setIdentityConfirm, settleDraft, phase, payCtx, publishAgreement])
+  }, [publishState, draftId, onNext, showToast, setIdentityConfirm, settleDraft, phase, payCtx, publishAgreement, onSubmitted])
 
   // RD-CE-FIX (double publish) — React state alone could not stop a double click: both clicks saw
   // 'idle' in the same render and sent two submissions; the loser's ENTITLEMENT_ALREADY_USED then
@@ -2327,8 +2328,13 @@ function Step7View({
   // the same identity governance as publishing, opens a new review cycle and ends the deadline. On a
   // refusal the organizer sees the server's own reason and nothing they saved is lost.
   const resubmitInFlight = useRef(false)
+  // RD-B7 Task 9 — resubmitting is a new act of submission: the organizer accepts the CURRENT Publish
+  // Agreement again (dialog). Kept for the identity-confirmation re-call, which sends it unchanged.
+  const [resubmitAgreementOpen, setResubmitAgreementOpen] = useState(false)
+  const resubmitAgreement = useRef<PublishAgreementInput | null>(null)
   async function handleResubmit(confirmIdentityChange = false) {
     if (resubmitInFlight.current || publishState !== 'idle' || !draftId) return
+    if (!resubmitAgreement.current) { setResubmitAgreementOpen(true); return }
     resubmitInFlight.current = true
     setPublishState('publishing')
     try {
@@ -2337,7 +2343,7 @@ function Step7View({
       const res = await fetch(`/api/organizer/events/${encodeURIComponent(draftId)}/resubmit`, {
         method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ confirmIdentityChange }),
+        body: JSON.stringify({ confirmIdentityChange, agreement: resubmitAgreement.current }),
       })
       const json = await res.json().catch(() => ({})) as {
         success?: boolean; error?: string; reason?: string
@@ -2345,17 +2351,20 @@ function Step7View({
         governance?: PublishGovernanceInfo
       }
       if (res.ok && json.success) {
-        setSubmittedStatus('pending_review')
         setPublishState('published')
+        onSubmitted?.({ kind: 'resubmitted', lifecycleStatus: 'pending_review', slug: null })
         return
       }
       setPublishState('idle')
       if (json.reason === 'IDENTITY_CONFIRMATION_REQUIRED') {
+        // The identity re-call is the SAME act, so it keeps this acceptance; every other refusal
+        // (a blocker, a stale version) ends the act — the next attempt shows the agreement again.
         setIdentityConfirm(json.governance ?? {
           decision: 'warn', level: 'moderate', changedFields: [], requiresConfirmation: true, suggestDuplicate: false,
         })
         return
       }
+      resubmitAgreement.current = null
       const first = json.blockers?.[0]
       showToast(
         first ? `${first.title} — ${first.description} (Step: ${first.step})`
@@ -2363,6 +2372,7 @@ function Step7View({
         'error',
       )
     } catch {
+      resubmitAgreement.current = null
       setPublishState('idle')
       showToast('Network error — your changes are saved. Check your connection and try again.', 'error')
     } finally {
@@ -2384,161 +2394,77 @@ function Step7View({
     saveInFlight.current = true
     setSaveChangesState('saving')
     try {
+      // RD-EDIT-04 — Save Changes copies the STORED draft to the live page, so every queued edit must
+      // land first (as publish does); otherwise the live page would get an older version than shown.
+      if (onSettle && !(await onSettle())) {
+        showToast('Your latest changes haven’t finished saving, so the live page was not updated. Check the message above and try again.', 'error')
+        return
+      }
       const token = await auth.currentUser?.getIdToken()
+      const baseVersion = getDraftVersion?.() ?? null
       const res   = await fetch(`/api/organizer/events/${draftId}/save-changes`, {
         method:  'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(baseVersion !== null ? { [DRAFT_VERSION_HEADER]: String(baseVersion) } : {}),
         },
         body: JSON.stringify({}),
       })
-      const json = await res.json().catch(() => ({})) as { success?: boolean; error?: string }
+      const json = await res.json().catch(() => ({})) as {
+        success?: boolean; error?: string; code?: string; version?: number
+        notificationRequired?: boolean; impactfulFields?: string[]
+      }
       if (!res.ok || json.success !== true) {
         // Nothing was saved; every edited value stays exactly as the organizer left it.
+        if (json.code === DRAFT_CONFLICT_CODE) {
+          // RD-SETTINGS-06 — bring this session up to date instead of only asking for a reload: with
+          // unsaved edits the version prompt opens; without, the latest version is loaded here.
+          const outcome = await onDraftConflict?.()
+          showToast(
+            outcome === 'reloaded'
+              ? 'This event was changed somewhere else, so nothing was published. The latest version is now loaded — review it and press Save Changes again.'
+              : outcome === 'prompt'
+                ? 'This event was changed somewhere else, so nothing was published. Choose which version to keep, then press Save Changes again.'
+                : `${json.error ?? 'This event was changed somewhere else.'} Reload the editor to see the latest version.`,
+            'error',
+          )
+          return
+        }
         showToast(json.error ?? 'Your changes couldn’t be saved. Nothing was changed — please try again.', 'error')
         return
       }
       // RD-EVENT-COMMERCE-05D — success ONLY after the server confirmed. save-changes also stamps the
-      // draft's updatedAt, so re-align the local draft baseline (as after a publish); otherwise the
-      // next autosave / reopen would read the server's newer stamp as a conflicting edit.
-      onServerSaved?.()
-      showToast('Changes saved successfully', 'success')
+      // draft's updatedAt, so re-align the local draft baseline (RD-EDIT-04: to the version it returned).
+      onServerSaved?.(typeof json.version === 'number' ? json.version : null)
+      // RD-EDIT-04 — the same attendee-notification SIGNAL as a Settings edit. Nothing is sent from
+      // here: the organizer decides, and sends through the existing broadcast flow.
+      showToast(
+        json.notificationRequired
+          ? 'Changes saved. The date, time or venue changed — consider sending registered attendees an update from Broadcasts.'
+          : 'Changes saved successfully',
+        'success',
+      )
     } catch {
       showToast('We couldn’t reach the server, so your changes were not saved. Check your connection and try again.', 'error')
     } finally {
       saveInFlight.current = false
       setSaveChangesState('idle')
     }
-  }, [saveChangesState, draftId, showToast, onServerSaved])
+  }, [saveChangesState, draftId, showToast, onServerSaved, onSettle, getDraftVersion, onDraftConflict])
 
   const scoreGrade   = report.score >= 80 ? 'great' : report.score >= 50 ? 'fair' : 'poor'
   const scoreTextCls = scoreGrade === 'great' ? 'text-emerald-600' : scoreGrade === 'fair' ? 'text-amber-500' : 'text-rose-500'
 
-  // -- Submitted success screen (draft → submitted for the first time) -------
+  // -- Submitted -----------------------------------------------------------------
+  // RD-B2 Task 10 — the wizard replaces this view with SubmissionSuccess as soon as `onSubmitted`
+  // reports the result (an "already submitted" answer first re-reads the draft's status). Until then
+  // nothing here can submit again: publishState is no longer 'idle'.
   if (publishState === 'published' && !isAlreadyPublished) {
-    const isPendingReview = submittedStatus === 'pending_review'
-
     return (
-      <motion.div
-        initial={{ opacity: 0, scale: 0.98 }}
-        animate={{ opacity: 1, scale: 1 }}
-        transition={{ duration: 0.45, ease: EASE }}
-        className="flex min-h-full flex-col items-center justify-center gap-8 py-10 text-center"
-      >
-        <motion.div
-          initial={{ scale: 0.7, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          transition={{ delay: 0.1, duration: 0.45, ease: EASE }}
-          className={cn(
-            'flex size-24 items-center justify-center rounded-full shadow-lg ring-8',
-            isPendingReview ? 'bg-amber-50 ring-amber-100/50' : 'bg-emerald-50 ring-emerald-100/50',
-          )}
-        >
-          <CheckCircle2 className={cn('size-12', isPendingReview ? 'text-amber-500' : 'text-emerald-500')} aria-hidden />
-        </motion.div>
-
-        <div className="max-w-sm">
-          <h1 className="text-[1.4rem] font-bold tracking-tight text-foreground">
-            {isPendingReview
-              ? 'Event Submitted Successfully'
-              : `${eventName || 'Your event'} is live!`}
-          </h1>
-          <p className="mt-2 text-[13.5px] leading-relaxed text-muted-foreground">
-            {isPendingReview
-              ? 'Status: Pending Approval. Your event has been submitted for review — you’ll be notified once an admin approves it and it goes live.'
-              : isFreeEvent
-                ? 'Your event is now accepting registrations.'
-                : 'Your event is now accepting paid registrations.'}
-          </p>
-        </div>
-
-        {/* Event URL copy row — only once live (hidden while pending approval) */}
-        {!isPendingReview && eventUrl && (
-          <div className="flex w-full max-w-md items-center gap-2 rounded-xl border border-border bg-muted/[0.04] px-4 py-3">
-            <p className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">{eventUrl}</p>
-            <button
-              type="button"
-              onClick={() => { navigator.clipboard.writeText(eventUrl).catch(() => null) }}
-              className={cn(buttonVariants({ variant: 'outline' }), 'shrink-0 gap-1.5 text-[12px]')}
-            >
-              <Copy className="size-3.5" aria-hidden />Copy Link
-            </button>
-          </div>
-        )}
-
-        {/* The Wallet's "Increase Limit" hand-off (lib/wallet/purchaseIntent): a draft's purchase is paid
-            together with its submission, so the organizer sees this confirmation first, then returns to
-            the same event's Wallet from here. (This screen only renders client-side, after a submit.) */}
-        {(() => {
-          const walletIntent = readIntent(draftId)
-          return walletIntent ? (
-            <Link href={walletIntent.returnTo} onClick={() => clearIntent()} className={cn(buttonVariants({ variant: 'primary' }), 'gap-1.5')}>
-              {/* RD-PURCHASE-RETURN-01 — named after where it goes (Wallet / Certificates / Broadcasts). */}
-              <ArrowLeft className="size-4" aria-hidden />{returnLabelFor(walletIntent.returnTo)}
-            </Link>
-          ) : null
-        })()}
-
-        {/* Action grid */}
-        <div className="grid w-full max-w-md grid-cols-1 gap-3 sm:grid-cols-3">
-          {([
-            {
-              icon: ExternalLink,
-              label: 'Open Live Event',
-              desc:  'View your event page',
-              href:  eventUrl ?? ROUTES.DASHBOARD,
-              external: !!eventUrl,
-            },
-            {
-              icon: Users,
-              label: 'Attendees',
-              desc:  'Manage registrations',
-              href:  ROUTES.DASHBOARD_ATTENDEES ?? ROUTES.DASHBOARD,
-              external: false,
-            },
-            {
-              icon: TrendingUp,
-              label: 'Analytics',
-              desc:  'Track performance',
-              href:  ROUTES.DASHBOARD,
-              external: false,
-            },
-          ] as Array<{ icon: LucideIcon; label: string; desc: string; href: string; external: boolean }>).map(({ icon: Icon, label, desc, href, external }) => (
-            <Link key={label} href={href} {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
-              className="flex flex-col items-center gap-2.5 rounded-xl border border-border bg-card p-4 shadow-sm transition-all hover:border-primary/30 hover:bg-primary/[0.02]">
-              <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10">
-                <Icon className="size-4 text-primary" aria-hidden />
-              </div>
-              <div>
-                <p className="text-[14px] font-semibold text-foreground">{label}</p>
-                <p className="text-[12px] text-muted-foreground">{desc}</p>
-              </div>
-            </Link>
-          ))}
-        </div>
-
-        <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 text-left shadow-sm">
-          <p className="mb-3 text-[12px] font-semibold uppercase tracking-wider text-muted-foreground">Next Steps</p>
-          {[
-            { icon: Award,      text: 'Share your event link on social media and email campaigns'  },
-            { icon: UserCheck,  text: 'Review incoming registrations from your Attendees dashboard' },
-            { icon: Settings2,  text: 'Edit event details anytime — changes apply immediately'     },
-            { icon: TrendingUp, text: 'Monitor check-ins on event day via the Check-in panel'      },
-          ].map(({ icon: Icon, text }, i) => (
-            <div key={i} className="flex items-start gap-3 py-2 first:pt-0 last:pb-0">
-              <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-muted/50">
-                <Icon className="size-3.5 text-muted-foreground" aria-hidden />
-              </div>
-              <p className="text-[13px] leading-relaxed text-foreground">{text}</p>
-            </div>
-          ))}
-        </div>
-
-        <Link href={ROUTES.DASHBOARD} className={cn(buttonVariants({ variant: 'primary' }), 'gap-2')}>
-          Go to Dashboard <ArrowRight className="size-4" aria-hidden />
-        </Link>
-      </motion.div>
+      <div role="status" className="flex min-h-[40vh] items-center justify-center text-[13px] text-muted-foreground">
+        Confirming your event’s status…
+      </div>
     )
   }
 
@@ -2549,13 +2475,13 @@ function Step7View({
   // RD-WIZARD-HEALTH — Review lists every publish finding (each navigates to the step that fixes
   // it); License & Services adds what the final action itself waits on: the agreement ticks and a
   // capacity / services refusal. The SAME inputs as isNextDisabled below, so they cannot disagree.
-  const licenseRequiredCtx = { license: { isPaid: !isFreeEvent, published: isAlreadyPublished } }
+  const licenseRequiredCtx = { license: { isPaid: feeItemApplies, published: isAlreadyPublished } }
   const publishFindingIssues = reviewIssues({ critical: report.findings.critical, warning: report.findings.warning })
   const health = phase === 'review'
     ? healthReport('review', publishFindingIssues)
     : healthReport('license', mergeIssues(
         licenseIssues({
-          published: isAlreadyPublished, isPaid: !isFreeEvent,
+          published: isAlreadyPublished, isPaid: feeItemApplies,
           terms: { info: termInfo, fees: termsFees, tos: consentFeeModel, privacy: consentTimeline },
           blockedReason: payCtx?.blockedReason ?? null,
         }),
@@ -2898,8 +2824,8 @@ function Step7View({
             </button>
             <InlineIssue field={FIELD.termInfo} className="mt-0 pb-3" />
 
-            {/* 2: settlement modal — paid events only */}
-            {!isFreeEvent && (
+            {/* 2: settlement modal — paid events, or a linked donation campaign (RD-B11 D3) */}
+            {feeItemApplies && (
               <div className="flex items-center gap-3 py-3.5">
                 {/* RD-EVENT-23 — this checkbox had NO accessible name: its only content is an
                     aria-hidden icon, and its label is the sibling <p> below. The usual fixes
@@ -3034,14 +2960,24 @@ function Step7View({
       </AnimatePresence>
       {phase === 'review' && isChangesRequested ? (
         // RD-REVIEW-02 — the event's own "Submit for review": resubmits the saved event (no payment).
+        <>
+        <PublishAgreementDialog
+          open={resubmitAgreementOpen}
+          title="Submit for review"
+          confirmLabel="Accept and submit"
+          paidEvent={feeItemApplies}
+          onCancel={() => setResubmitAgreementOpen(false)}
+          onConfirm={agreement => { resubmitAgreement.current = agreement; setResubmitAgreementOpen(false); void handleResubmit() }}
+        />
         <WizardFooter
           onBack={onBack}
-          onNext={() => { void handleResubmit() }}
+          onNext={() => { resubmitAgreement.current = null; void handleResubmit() }}
           isFinalStep
           nextLabel={publishState === 'publishing' ? 'Submitting…' : 'Submit for review'}
           isNextDisabled={!report.canPublish || publishState !== 'idle'}
           stepContext={stepContext}
         />
+        </>
       ) : phase === 'review' ? (
         // RD-EVENT-COMMERCE-05B — Review collects nothing: it continues to License & Services.
         // A LIVE event keeps "Save Changes" here (buying more is one click away, above).
@@ -3198,7 +3134,9 @@ function DonationCampaignWizard({
     }
   }
 
-  async function handlePublish() {
+  // RD-B7 Task 9 — publishing a donation campaign requires the Publish Agreement (dialog first).
+  const [campaignAgreementOpen, setCampaignAgreementOpen] = useState(false)
+  async function handlePublish(agreement: PublishAgreementInput) {
     setPublishState('publishing')
     setPublishError(null)
     try {
@@ -3208,7 +3146,7 @@ function DonationCampaignWizard({
       const res   = await fetch('/api/campaigns/publish', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body:    JSON.stringify({ draftId: draft?.id }),
+        body:    JSON.stringify({ draftId: draft?.id, agreement }),
       })
       const json = await res.json() as { success: boolean; slug?: string; error?: string }
       if (!json.success) throw new Error(json.error ?? 'Publish failed')
@@ -3464,9 +3402,16 @@ function DonationCampaignWizard({
         )}
       </div>
 
+      <PublishAgreementDialog
+        open={campaignAgreementOpen}
+        title="Publish campaign"
+        confirmLabel="Accept and publish"
+        onCancel={() => setCampaignAgreementOpen(false)}
+        onConfirm={agreement => { setCampaignAgreementOpen(false); void handlePublish(agreement) }}
+      />
       <WizardFooter
         onBack={goBack}
-        onNext={handlePublish}
+        onNext={() => setCampaignAgreementOpen(true)}
         nextLabel={publishState === 'publishing' ? 'Publishing…' : 'Publish Campaign'}
         isNextDisabled={!canPublish || publishState === 'publishing' || publishState === 'success'}
         stepContext={stepContext}
@@ -3496,25 +3441,36 @@ export default function CreateEventWizard() {
   const {
     draft, isLoading, createDraft, updateDraft, autosaveDraft, flushNow, settle, markPublished, syncRenderState,
     saveState, lastSavedAt, hasUnsavedChanges, conflict, resolveConflict,
+    saveError, editLock, getVersion, syncWithServer,
   } = useDraft()
 
   // RD-PRODUCT-01B: warn on tab close/reload while a save is pending or in flight.
   useUnsavedChangesWarning(hasUnsavedChanges, flushNow)
   // RD-CE-FIX (draft recovery) — bumped on every recovery choice to remount the step views.
   const [stepEpoch, setStepEpoch] = useState(0)
+  // RD-SETTINGS-06 — after a Save Changes conflict: resync; a reloaded draft remounts the steps on it.
+  const handleDraftConflict = useCallback(async () => {
+    const outcome = await syncWithServer()
+    if (outcome === 'reloaded') setStepEpoch(e => e + 1)
+    return outcome
+  }, [syncWithServer])
 
   // RD-CE-FIX (header/breadcrumb) — the header selector and breadcrumb show the GLOBALLY selected
   // event, which could be a different draft from the one open here ("Untitled Event" over a named
-  // draft). The wizard selects the draft it is editing; a brand-new draft is not in the list yet, so
-  // the list is refreshed once for it (never in a loop).
+  // draft). The wizard shows the draft it is editing as a PAGE hint (setPageEvent): never
+  // remembered and never written to the URL, so it neither replaces the organizer's remembered
+  // event nor fights a pick made in the selector (which leaves the wizard). A brand-new draft is not
+  // in the list yet, so the list is refreshed once for it (never in a loop).
   const eventCtx = useEventContext()
+  const { setPageEvent, refresh: refreshEvents } = eventCtx
   const refreshedForRef = useRef<string | null>(null)
   useEffect(() => {
     const id = draft?.id
     if (!id || eventCtx.loading || eventCtx.selectedEventId === id) return
-    if (eventCtx.events.some(e => e.draftId === id)) { eventCtx.selectEvent(id); return }
+    if (eventCtx.events.some(e => e.draftId === id)) { setPageEvent(id); return }
     if (refreshedForRef.current !== id) { refreshedForRef.current = id; eventCtx.refresh() }
-  }, [draft?.id, eventCtx])
+  }, [draft?.id, eventCtx, setPageEvent])
+  useEffect(() => () => setPageEvent(null), [setPageEvent])
 
   // RD-WIZARD-01 · …and once more whenever the SAVED name changes, so the header stops reading
   // "Untitled Event" for an event the organizer has already named (it only caught up on reload).
@@ -3546,12 +3502,16 @@ export default function CreateEventWizard() {
   )
   // Prevents rendering before draft state is hydrated into local state
   const [hydrated, setHydrated] = useState(false)
+  // RD-EDIT-04 — the Details tab a deep link opens (consumed by the Details step's first mount).
+  const [detailsInitialTab, setDetailsInitialTab] = useState<DetailsTab | null>(null)
+  // RD-B2 Task 10 — a submission result, shown INSTEAD of the steps (SubmissionSuccess).
+  const [submission, setSubmission] = useState<{ draftId: string; outcome: SubmissionOutcome; slug: string | null } | null>(null)
 
   // isDonationOnly: true when user selected Fundraising + Donation Only and advanced past step 0
   const isDonationOnly =
     draft?.eventType === 'fundraising' && draft?.campaignType === 'donation_only'
 
-  // isEventPlusDonation: fundraising event with a linked donation campaign (8-step wizard)
+  // isEventPlusDonation: fundraising event with a linked donation campaign (9-step wizard)
   const isEventPlusDonation =
     draft?.eventType === 'fundraising' && draft?.campaignType === 'event_plus_donation'
 
@@ -3637,9 +3597,17 @@ export default function CreateEventWizard() {
       // RD-REVIEW-02 — an event whose changes were requested opens on Review: the requested changes,
       // the deadline and "Submit for review" are there (License & Services would read "awaiting approval").
       const changesRequested = (draft as unknown as Record<string, unknown>).lifecycleStatus === 'changes_requested'
+      // RD-EDIT-04 — a deep link (eventEditorPath(draftId, section)) opens its section of THIS draft.
+      // Resolved against the draft's own flow; a section the flow lacks falls back to the usual resume.
+      const section = takeEditorSection(draft.id)
+      const deepLink = resolveEditorSection(section, draftFlow, {
+        hasTypeTab: getTab6Config(draft.eventType ?? null, draft.eventSubtype ?? null) !== null,
+      })
+      if (deepLink?.tab) setDetailsInitialTab(deepLink.tab)
       setCurrentStep(draft.eventType === 'fundraising' && draft.campaignType === 'donation_only'
         ? (draft.currentStep ?? 0)   // the campaign wizard keeps its own indexing, untouched
         : walletIntent ? indexOfStep(draftFlow, 'license')
+        : deepLink ? deepLink.stepIndex
         : changesRequested ? indexOfStep(draftFlow, 'review')
         : resumeStepFor(draftFlow, draft.currentStep))
       setCompletedValues(
@@ -3647,6 +3615,12 @@ export default function CreateEventWizard() {
           v => (v as string | null | undefined) ?? undefined,
         ),
       )
+      // RD-B2 Task 10 — this tab submitted the event, then reloaded: show the success screen again,
+      // with the status re-read from the PERSISTED draft (it may have been approved since).
+      const submittedKind = readRememberedSubmission(draft.id)
+      const outcome = submittedKind ? submissionOutcomeFrom(draft as unknown as Record<string, unknown>, submittedKind) : null
+      if (outcome) setSubmission({ draftId: draft.id, outcome, slug: null })
+      else if (submittedKind) forgetSubmission()
     }
     setHydrated(true)
   }, [isLoading, draft, hydrated])
@@ -3677,6 +3651,12 @@ export default function CreateEventWizard() {
       const typePatch = step === eventTypeStep ? await confirmTypeChange(step0) : {}
       if (typePatch === null) return
       if (step === eventTypeStep || step === visibilityStep) setPending({ step0, visibility })
+      // RD-B2 Task 4 — a type change re-keys the POSITIONAL progress to the new flow's steps (and drops
+      // the label of a step whose data it reset), so a resume restores the right step and labels.
+      const progress = step === eventTypeStep && draft?.id
+        ? remapProgressForFlow(wizardFlow, flowForType(step0), newValues,
+            'registrationForm' in typePatch && typePatch.registrationForm === null ? ['form'] : [])
+        : newValues
 
       // ── First Firestore write — happens ONLY here, on an explicit Continue ──
       // • donation-only commits at the Category step (it has no Visibility step
@@ -3702,14 +3682,14 @@ export default function CreateEventWizard() {
         return
       }
 
-      setCompletedValues(newValues)
+      setCompletedValues(progress)
       setCurrentStep(nextStep)
 
       // Draft already exists (Resume, or any post-creation step) — persist the
       // partial payload for this step exactly as before.
       const payload: Record<string, unknown> = {
         currentStep:     nextStep,
-        completedValues: newValues.map(v => v ?? null),
+        completedValues: progress.map(v => v ?? null),
       }
       // Persists steps 0–5, plus Fundraising in the fundraising flow. License and Review
       // are deliberately NOT persisted on advance — see the registry.
@@ -3724,7 +3704,7 @@ export default function CreateEventWizard() {
       void updateDraft(payload)
     },
     [currentStep, completedValues, createDraft, updateDraft, markPublished, isEventPlusDonation, draft?.id, pending,
-     applyStepPayload, eventTypeStep, visibilityStep, syncRenderState, confirmTypeChange],
+     applyStepPayload, eventTypeStep, visibilityStep, syncRenderState, confirmTypeChange, wizardFlow],
   )
 
   const goBack = useCallback(
@@ -3744,6 +3724,26 @@ export default function CreateEventWizard() {
     },
     [syncRenderState],
   )
+
+  // RD-B2 Task 10 — Review / License & Services report an accepted submission here. The status shown
+  // is the one the server wrote: the publish response's lifecycle or, when the server answered
+  // "already submitted", the draft re-read from Firestore. Nothing here submits again.
+  const handleSubmitted = useCallback(async (r: SubmittedResult) => {
+    const id = draft?.id
+    if (!id) return
+    rememberSubmission(id, r.kind)
+    let lifecycle: unknown = r.lifecycleStatus
+    let slug = r.slug
+    if (!lifecycle) {
+      const uid = auth.currentUser?.uid
+      const fresh = (uid ? await loadEventDraft(uid, id).catch(() => null) : null) as unknown as Record<string, unknown> | null
+      lifecycle = fresh?.lifecycleStatus ?? fresh?.status ?? null
+      const seoSlug = ((fresh?.eventDetails as { seo?: { urlSlug?: unknown } } | undefined)?.seo?.urlSlug)
+      slug = slug ?? (typeof seoSlug === 'string' && seoSlug ? seoSlug : null)
+    }
+    setSubmission({ draftId: id, outcome: submissionOutcomeFrom({ lifecycleStatus: lifecycle }, r.kind) ?? 'submitted', slug })
+    refreshEvents()
+  }, [draft?.id, refreshEvents])
 
   // Called by "Save Draft" buttons (no step advance)
   const saveDraft = useCallback(
@@ -3774,11 +3774,24 @@ export default function CreateEventWizard() {
       // is why the registry carries a flag per call site rather than one shared flag.
       applyStepPayload(payload, step, data, 'saveDraft')
       Object.assign(payload, typePatch)
+      // RD-B2 Task 4 — Save Draft did not persist the step position, so a type change that switched
+      // the flow reopened on the OLD flow's index (standard License → event + donations Review). The
+      // progress is re-keyed like goNext's, and the draft reopens on this step, where the organizer is.
+      if (step === eventTypeStep) {
+        const toFlow    = flowForType(step0)
+        const formReset = 'registrationForm' in typePatch && typePatch.registrationForm === null
+        if (toFlow !== wizardFlow || formReset) {
+          const progress = remapProgressForFlow(wizardFlow, toFlow, completedValues, formReset ? ['form'] : [])
+          setCompletedValues(progress)
+          payload.completedValues = progress.map(v => v ?? null)
+          if (toFlow !== wizardFlow) payload.currentStep = step
+        }
+      }
       if (Object.keys(payload).length) {
         void updateDraft(payload)
       }
     },
-    [createDraft, updateDraft, draft?.id, pending,
+    [createDraft, updateDraft, draft?.id, pending, completedValues, wizardFlow,
      applyStepPayload, eventTypeStep, visibilityStep, confirmTypeChange],
   )
 
@@ -3999,7 +4012,9 @@ export default function CreateEventWizard() {
     eventSubtype:     draft?.eventSubtype      ?? null,
     pricing:          draft?.pricing          ?? null,
     accessControl:    draft?.accessControl    ?? null,
-  }), [draft?.registrationForm, draft?.eventType, draft?.eventSubtype, draft?.pricing, draft?.accessControl])
+    // RD-REG-DOCS-01 — the builder reads this event's participant-document permission by draft id.
+    draftId:          draft?.id               ?? null,
+  }), [draft?.registrationForm, draft?.eventType, draft?.eventSubtype, draft?.pricing, draft?.accessControl, draft?.id])
 
   const detailsInitialData = useMemo(() => ({
     eventDetails: draft?.eventDetails ?? null,
@@ -4011,7 +4026,9 @@ export default function CreateEventWizard() {
     // can be shown as the frozen identity it already is server-side. Review has carried
     // `status` all along; this is the same value, not a new one.
     status:       draft?.status       ?? null,
-  }), [draft?.eventDetails, draft?.eventType, draft?.eventSubtype, draft?.pricing, draft?.id, draft?.status])
+    // RD-EDIT-04 — the tab a deep link asked for (null ⇒ the step's first tab, as before).
+    initialTab:   detailsInitialTab,
+  }), [draft?.eventDetails, draft?.eventType, draft?.eventSubtype, draft?.pricing, draft?.id, draft?.status, detailsInitialTab])
 
   const fundraisingInitialData = useMemo(() => ({
     linkedCampaign: draft?.linkedCampaign ?? null,
@@ -4110,6 +4127,20 @@ export default function CreateEventWizard() {
     )
   }
 
+  // RD-B2 Task 10 — after a submission (or a reload of one in this tab) the result replaces the steps.
+  if (submission && submission.draftId === draft?.id) {
+    return (
+      <SubmissionSuccess
+        outcome={submission.outcome}
+        draftId={submission.draftId}
+        eventName={draftName}
+        isFree={(draft?.pricing as { eventType?: unknown } | null | undefined)?.eventType === 'free'}
+        publicPath={submission.slug ? buildEventHref(submission.slug) : livePublicHref}
+        onReviewChanges={() => { setSubmission(null); goToStep(reviewStepIndex) }}
+      />
+    )
+  }
+
   return (
     <>
       <FieldFocusDriver />
@@ -4117,6 +4148,18 @@ export default function CreateEventWizard() {
       <div className="sticky top-0 z-30 -mb-1 flex justify-end px-1 pt-0.5">
         <SaveStatusIndicator state={saveState} lastSavedAt={lastSavedAt} />
       </div>
+      {/* RD-EDIT-04 — why changes are not being saved: the event's lifecycle (the server's own rule),
+          or a save the server refused. Shown, never silently swallowed. */}
+      {editLock && (
+        <div role="status" data-testid="wizard-edit-locked" className="mb-3 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-2 text-[13px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+          {editLockMessage(editLock)} You can still look through every section; changes are not saved.
+        </div>
+      )}
+      {!editLock && !conflict && saveError && saveState === 'error' && (
+        <div role="alert" data-testid="wizard-save-error" className="mb-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[13px] text-destructive">
+          {saveError}
+        </div>
+      )}
       {conflict && <DraftRecoveryPrompt conflict={conflict} onResolve={keepLocal => { resolveConflict(keepLocal); setStepEpoch(e => e + 1) }} />}
       {/* RD-CE-FIX (draft recovery) — the steps seed their state ONCE from the draft; after a recovery
           choice the draft changes underneath them, so they are remounted to re-seed from it (otherwise
@@ -4186,6 +4229,7 @@ export default function CreateEventWizard() {
           onSaveDraft={handleSaveDraft}
           wizardSteps={FUNDRAISING_EVENT_WIZARD_STEPS}
           initialData={fundraisingInitialData}
+          onNavigateIssue={navigateIssue}
         />
       )}
       {/* RD-EVENT-COMMERCE-05B — Review, then License & Services (the final step). Mounted by
@@ -4194,7 +4238,10 @@ export default function CreateEventWizard() {
         <Step7View
           phase="review"
           onSettle={settle}
+          onSubmitted={handleSubmitted}
           onServerSaved={markPublished}
+          getDraftVersion={getVersion}
+          onDraftConflict={handleDraftConflict}
           currentStep={reviewStepIndex}
           {...sharedProps}
           onGoToStep={goToStep}
@@ -4244,6 +4291,7 @@ export default function CreateEventWizard() {
         <Step7View
           phase="final"
           onSettle={settle}
+          onSubmitted={handleSubmitted}
           currentStep={licenseStepIndex}
           {...sharedProps}
           onGoToStep={goToStep}

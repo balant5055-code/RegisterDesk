@@ -68,6 +68,8 @@ const FINAL_REASONS = new Set([
   'INVALID_SIGNATURE',    // 400 — the client's own payload was not signed by Razorpay
   'INTENT_NOT_FOUND',     // 404 — no such order; nothing to settle
   'PAYMENT_REFUNDED',     // 409 — terminal intent guard; already refunded
+  'PAYMENT_MISMATCH',     // 409 — PL-A2: the gateway's record contradicts the claim; parked for review
+  'PAYMENT_FAILED',       // 409 — PL-A2: the gateway reports this payment failed; nothing was taken
   'DUPLICATE_EMAIL',      // 409 — refunded
   'DUPLICATE_MOBILE',     // 409 — refunded
   'EVENT_CAPACITY_FULL',  // 409 — refunded

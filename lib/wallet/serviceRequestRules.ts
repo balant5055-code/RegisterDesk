@@ -18,15 +18,24 @@
 //   • the Super Admin approves an amount ≤ the cap re-derived at decision time, with a reason;
 //     approval never moves money; "processed" needs the external refund reference;
 //   • carry-forward: Super Admin approval, to an open event of the same organizer, units only.
+// UCR-1 (approved 2026-11-10):
+//   • a REFUND needs a MANUAL closure — completed / cancelled / archived by the organizer. An event cancelled
+//     AUTOMATICALLY because its review deadline passed (reviewClosure.source 'deadline_expired') is not one until
+//     the organizer archives it; that automatic cancellation never starts the 24-hour window;
+//   • a 2% deduction (REFUND_DEDUCTION_PERCENT) on refunds of WhatsApp, certificate and photo units submitted from
+//     2026-11-10 — computed ONCE on the request's gross amount, frozen on the request (gross / deduction / net), and
+//     the approval limit is the net. Registration-capacity refunds, ID badges and earlier requests are unchanged;
+//   • an approved refund may be PAID by a server-side Razorpay refund against each original captured payment
+//     (lib/wallet/serviceRefundGateway.ts) — the existing manual payout stays available.
 //
 // Services:
 //   whatsapp, certificates — ledger counters (purchased / consumed), reconciled against paid order
 //                            lines and usage records. Refund + carry-forward.
-//   media (event photos)   — purchased units raise the event's photo limit; used = photos stored
-//                            above the base limit RECORDED ON THE PURCHASE LINE (baseCapAtPurchase,
-//                            from 2026-10-02). Lines without it → Super Admin review, no amount.
-//                            Refund + carry-forward. (Organizer-wide media CREDITS are a different
-//                            entitlement with their own refund flow — never refunded here.)
+//   media (event photos)   — purchased units ARE the event's photo capacity (RD-PHOTO-01: no free
+//                            base); used = every photo the event currently holds (stored or
+//                            uploading). baseCapAtPurchase is no longer read. Refund + carry-forward.
+//                            (Organizer-wide media CREDITS are a different, RETIRED entitlement —
+//                            never refunded here.)
 //   registrations          — capacity-priced events only: paid capacity units above the free
 //                            allowance; used = registrations above the free allowance. Refund ONLY
 //                            (decided 2026-10-02): approval lowers the event's enforced capacity.
@@ -46,7 +55,21 @@ export const SERVICE_REQUESTS_COLLECTION = 'walletServiceRequests'
 export type ServiceRequestKind = 'refund' | 'carry_forward'
 export const SERVICE_REQUEST_KINDS: readonly ServiceRequestKind[] = ['refund', 'carry_forward']
 export type ServiceRequestStatus = 'submitted' | 'approved' | 'rejected' | 'processed'
-export const SERVICE_REQUEST_STATUSES: readonly ServiceRequestStatus[] = ['submitted', 'approved', 'rejected', 'processed']
+  // Financial remediation Phase 6 (P2-4) — a refund's payout is tracked after approval, and an approval
+  // whose payout failed can be REVERSED (the retired units / capacity restored, exactly once):
+  //   payout_initiated — the payout was started (method + reference recorded); money may be in flight
+  //   payout_failed    — the payout failed (recorded); the units stay retired until a decision
+  //   review_required  — a reversal was refused because restoring was not provably safe: held for review
+  //   reversed         — the approval was reversed: the exact units / capacity restored; no money moved
+  | 'payout_initiated' | 'payout_failed' | 'review_required' | 'reversed'
+export const SERVICE_REQUEST_STATUSES: readonly ServiceRequestStatus[] = ['submitted', 'approved', 'rejected', 'processed', 'payout_initiated', 'payout_failed', 'review_required', 'reversed']
+/**
+ * Phase 6 — the refund statuses in which the approved units / capacity are RETIRED and the approved money
+ * is committed (a payout pending, in flight, failed or under review, or done). Every count of "refunded
+ * units" and every licence-refund guard uses this set; `reversed` and `rejected` are not in it.
+ */
+export const REFUND_UNITS_RETIRED_STATUSES: readonly ServiceRequestStatus[] = ['approved', 'payout_initiated', 'payout_failed', 'review_required', 'processed']
+export const unitsRetiredStatus = (s: unknown): boolean => (REFUND_UNITS_RETIRED_STATUSES as readonly unknown[]).includes(s)
 
 /** Every event service the Wallet shows, in display order. */
 // RD-PRINT-BILL-P4 — 'print_badges': prepaid ID-badge units (bought only through a badge purchase
@@ -79,6 +102,9 @@ export type StateProblemCode =
   | 'USAGE_UNVERIFIABLE'           // usage could not be read right now
   | 'HISTORICAL_DATA_UNAVAILABLE'  // the records needed to value / measure these units do not exist
   | 'CAPACITY_TERMS_CHANGED'       // capacity orders were priced under different free allowances
+  // Financial remediation Phase 8 — the event's delivered-photo history cannot establish the used units
+  | 'PHOTO_HISTORY_INCOMPLETE'     // photo activity predates the history (deleted deliveries unknown)
+  | 'PHOTO_HISTORY_CONTRADICTORY'  // the usage counter and the delivery records disagree
 
 export interface ServiceState {
   service:     RequestableService
@@ -175,10 +201,11 @@ export type IneligibleCode =
   | 'SERVICE_NOT_SUPPORTED'
   | 'REFUND_WINDOW_CLOSED'
   | 'CLOSURE_DATE_UNKNOWN'
+  | 'CLOSURE_NOT_MANUAL'
   | StateProblemCode
 
 export type Eligibility =
-  | { eligible: true; quantity: number; upperBoundPaise?: number; valuation?: ValuationPart[] }
+  | { eligible: true; quantity: number; upperBoundPaise?: number; valuation?: ValuationPart[]; deduction?: RefundDeduction | null }
   | { eligible: false; code: IneligibleCode; reason: string }
 
 export interface EligibilityContext {
@@ -191,12 +218,14 @@ export interface EligibilityContext {
   windowAt?:    number
   /** Σ amounts already approved / refunded for this event + service. */
   approvedPaise: number
+  /** UCR-1 — the event was closed AUTOMATICALLY (review deadline expired), not by the organizer. */
+  closedAutomatically?: boolean
 }
 
 /** Pure. Can `kind` be requested for this service now — and for a refund, up to what amount? */
 export function requestEligibility(kind: ServiceRequestKind, s: ServiceState, c: EligibilityContext): Eligibility {
   const no = (code: IneligibleCode, reason: string): Eligibility => ({ eligible: false, code, reason })
-  if (!isClosedLifecycle(c.lifecycle)) return no('EVENT_NOT_CLOSED', 'Available once the event is marked completed, cancelled or archived.')
+  if (!isClosedLifecycle(c.lifecycle)) return no('EVENT_NOT_CLOSED', 'Available once the event is closed — open the event, then Actions › Mark Complete (or Cancel Event / Archive).')
   if (c.campaignType === 'donation_only') return no('DONATION_CAMPAIGN', 'Donation campaigns have no prepaid services.')
   if (kind === 'carry_forward' && !CARRYABLE_SERVICES.includes(s.service)) {
     return no('SERVICE_NOT_SUPPORTED', 'Registration capacity cannot be carried to another event.')
@@ -206,6 +235,9 @@ export function requestEligibility(kind: ServiceRequestKind, s: ServiceState, c:
   if (s.ownUnused <= 0) return no('NOTHING_UNUSED', 'No unused units from this event’s own purchase.')
   if (c.openRequest) return no('REQUEST_OPEN', 'A request for this service is already awaiting a decision.')
   if (kind === 'carry_forward') return { eligible: true, quantity: s.ownUnused }
+  if (c.closedAutomatically) {
+    return no('CLOSURE_NOT_MANUAL', 'This event was closed automatically when its review deadline passed. Archive the event to request a refund of its unused units.')
+  }
   if (c.windowAt !== undefined) {
     const w = refundWindowProblem({ closedAtMs: c.closedAtMs, windowAt: c.windowAt })
     if (w) return w
@@ -214,7 +246,38 @@ export function requestEligibility(kind: ServiceRequestKind, s: ServiceState, c:
   if (!v) return no('LEDGER_UNRECONCILED', 'The unused units do not match the paid purchase lines — requires Super Admin review.')
   const cap = Math.max(0, Math.min(v.valuePaise, s.paidPaise - Math.max(0, c.approvedPaise)))
   if (cap <= 0) return no('NO_PAID_BASIS', 'No paid amount is on record for these units — requires Super Admin review.')
-  return { eligible: true, quantity: s.ownUnused, upperBoundPaise: cap, valuation: v.parts }
+  return { eligible: true, quantity: s.ownUnused, upperBoundPaise: cap, valuation: v.parts, deduction: refundDeduction(s.service, cap) }
+}
+
+// ── UCR-1 · the 2% deduction on unused-service refunds ────────────────────────────────────────────
+export const REFUND_DEDUCTION_PERCENT = 2
+/** The services the deduction applies to (registration capacity and ID badges keep their own terms). */
+export const DEDUCTION_SERVICES: readonly RequestableService[] = ['whatsapp', 'certificates', 'media']
+export interface RefundDeduction { percent: number; grossPaise: number; deductionPaise: number; netPaise: number }
+/** Pure, integer paise: 2% of the gross, rounded half up — computed once, on the request total. */
+export function refundDeductionPaise(grossPaise: number): number {
+  const g = Math.max(0, Math.trunc(grossPaise))
+  return Math.floor((g * REFUND_DEDUCTION_PERCENT + 50) / 100)
+}
+/** Pure. The deduction for a refund of `service` worth `grossPaise`, or null when the service carries none. */
+export function refundDeduction(service: RequestableService, grossPaise: number): RefundDeduction | null {
+  if (!DEDUCTION_SERVICES.includes(service)) return null
+  const g = Math.max(0, Math.trunc(grossPaise))
+  const d = refundDeductionPaise(g)
+  return { percent: REFUND_DEDUCTION_PERCENT, grossPaise: g, deductionPaise: d, netPaise: g - d }
+}
+/** Pure. Split `totalPaise` across parts in proportion to their weights (largest remainder; exact sum). */
+export function allocateProportionally(totalPaise: number, weights: readonly number[]): number[] {
+  const total = Math.max(0, Math.trunc(totalPaise))
+  const w = weights.map(x => Math.max(0, Math.trunc(x)))
+  const sum = w.reduce((n, x) => n + x, 0)
+  if (sum <= 0) return w.map(() => 0)
+  const raw = w.map(x => (x * total) / sum)
+  const out = raw.map(Math.floor)
+  let left = total - out.reduce((n, x) => n + x, 0)
+  const order = raw.map((x, i) => ({ i, frac: x - Math.floor(x) })).sort((a, b) => b.frac - a.frac || a.i - b.i)
+  for (const { i } of order) { if (left <= 0) break; out[i]++; left-- }
+  return out
 }
 
 // ── The event-service refund window: 24 HOURS from closure (2026-10-06; D6 had 30 days) ──────────
@@ -228,9 +291,11 @@ export const REFUND_WINDOW_MS = REFUND_WINDOW_HOURS * 3_600_000
  * stamp is the closure; the only way back is restore (which stamps restoredAt), so stamps from before
  * the last restore belong to an earlier closure and are ignored. null when none is recorded.
  */
-export function eventClosedAtMs(stamps: { completedAt: number | null; cancelledAt: number | null; archivedAt: number | null; restoredAt: number | null }): number | null {
+export function eventClosedAtMs(stamps: { completedAt: number | null; cancelledAt: number | null; archivedAt: number | null; restoredAt: number | null; cancelledAutomatically?: boolean }): number | null {
   const after = stamps.restoredAt ?? -Infinity
-  const closes = [stamps.completedAt, stamps.cancelledAt, stamps.archivedAt].filter((t): t is number => t !== null && t > after)
+  // UCR-1 — an AUTOMATIC cancellation (review deadline expired) is not a closure by the organizer: it never
+  // starts the refund window; the organizer's own later archive does.
+  const closes = [stamps.completedAt, stamps.cancelledAutomatically ? null : stamps.cancelledAt, stamps.archivedAt].filter((t): t is number => t !== null && t > after)
   return closes.length ? Math.min(...closes) : null
 }
 
@@ -268,12 +333,36 @@ export function destinationProblem(d: { draftId: string; lifecycle: EventLifecyc
 
 // ── decisions ───────────────────────────────────────────────────────────────────────────────────
 export type ServiceRequestAction = 'approve' | 'reject' | 'mark_processed'
-export const isServiceRequestAction = (v: unknown): v is ServiceRequestAction =>
-  v === 'approve' || v === 'reject' || v === 'mark_processed'
+  // Phase 6 — refunds only.
+  | 'mark_payout_initiated' | 'mark_payout_failed' | 'reverse_approval'
+export const SERVICE_REQUEST_ACTIONS: readonly ServiceRequestAction[] = ['approve', 'reject', 'mark_processed', 'mark_payout_initiated', 'mark_payout_failed', 'reverse_approval']
+export const isServiceRequestAction = (v: unknown): v is ServiceRequestAction => (SERVICE_REQUEST_ACTIONS as readonly unknown[]).includes(v)
 
-/** The status a decision moves a request to. */
+/** The status a decision moves a request to (a refused reversal goes to `review_required` instead). */
 export function targetStatus(action: ServiceRequestAction): ServiceRequestStatus {
-  return action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'processed'
+  switch (action) {
+    case 'approve': return 'approved'
+    case 'reject': return 'rejected'
+    case 'mark_processed': return 'processed'
+    case 'mark_payout_initiated': return 'payout_initiated'
+    case 'mark_payout_failed': return 'payout_failed'
+    case 'reverse_approval': return 'reversed'
+  }
+}
+
+/**
+ * Phase 6 — from which statuses each refund action may run:
+ *   mark_payout_initiated  approved | payout_failed (a retry)
+ *   mark_payout_failed     approved | payout_initiated
+ *   mark_processed         approved | payout_initiated | payout_failed (a payout confirmed after a failure report)
+ *   reverse_approval       approved | payout_failed | review_required — NEVER payout_initiated (money may be
+ *                          in flight: record the failure first) and never processed (money moved)
+ */
+const REFUND_ACTION_FROM: Readonly<Record<'mark_processed' | 'mark_payout_initiated' | 'mark_payout_failed' | 'reverse_approval', readonly ServiceRequestStatus[]>> = {
+  mark_payout_initiated: ['approved', 'payout_failed'],
+  mark_payout_failed:    ['approved', 'payout_initiated'],
+  mark_processed:        ['approved', 'payout_initiated', 'payout_failed'],
+  reverse_approval:      ['approved', 'payout_failed', 'review_required'],
 }
 
 /**
@@ -283,10 +372,60 @@ export function targetStatus(action: ServiceRequestAction): ServiceRequestStatus
  *   'refuse'  — not a valid transition.
  */
 export function decisionTransition(kind: ServiceRequestKind, status: ServiceRequestStatus, action: ServiceRequestAction): 'apply' | 'already' | 'refuse' {
-  if (action === 'mark_processed' && kind !== 'refund') return 'refuse'      // a carry-forward completes at approval
+  if (action !== 'approve' && action !== 'reject' && kind !== 'refund') return 'refuse'   // a carry-forward completes at approval
   if (status === targetStatus(action)) return 'already'
-  if (action === 'mark_processed') return status === 'approved' ? 'apply' : 'refuse'
-  return status === 'submitted' ? 'apply' : 'refuse'
+  if (action === 'approve' || action === 'reject') return status === 'submitted' ? 'apply' : 'refuse'
+  return REFUND_ACTION_FROM[action].includes(status) ? 'apply' : 'refuse'
+}
+
+/** Phase 6 — how a refund was paid out. A Razorpay refund is NEVER confused with a bank transfer. */
+export type PayoutMethod = 'manual_bank' | 'razorpay_refund'
+export const isPayoutMethod = (v: unknown): v is PayoutMethod => v === 'manual_bank' || v === 'razorpay_refund'
+/** A Razorpay refund id (the Phase 4 gateway-refund record key). */
+export const RAZORPAY_REFUND_ID = /^rfnd_[A-Za-z0-9]{6,40}$/
+
+/**
+ * Phase 6 — pure: may the approval's retired entitlement be restored? null when every check passes, else
+ * the reason the reversal is refused and held for review. Restoration is only ever of the EXACT units /
+ * capacity the approval recorded.
+ */
+export interface ReversalFacts {
+  approvedQuantity: number
+  /** Services: the ledger line now. Capacity: null. */
+  ledger: { purchased: number; consumed: number; carriedIn: number; carriedOut: number; refunded: number } | null
+  /** Capacity refunds: what the approval recorded, and the event's enforced capacity / sold count now. */
+  capacity: { recordedAfter: number | null; recordedBefore: number | null; now: number | null; sold: number | null } | null
+  licenceActive: boolean
+  licenceRefundInFlight: boolean
+  eventEligible: boolean
+  /** Another request of this event + service is open, or another approval holds the lock. */
+  otherRequestOpen: boolean
+  /** The paid order(s) the approval was valued from are still paid (not refunded / reversed). */
+  backingOrdersPaid: boolean
+  /** Money was recorded as refunded for this request. */
+  moneyRecorded: boolean
+}
+export function reversalProblem(f: ReversalFacts): string | null {
+  if (f.moneyRecorded) return 'payout_recorded'
+  if (!Number.isInteger(f.approvedQuantity) || f.approvedQuantity <= 0) return 'approved_quantity_unknown'
+  if (f.licenceRefundInFlight) return 'licence_refund_in_progress'
+  if (!f.licenceActive) return 'licence_inactive'
+  if (!f.eventEligible) return 'event_not_eligible'
+  if (f.otherRequestOpen) return 'other_request_in_progress'
+  if (!f.backingOrdersPaid) return 'backing_order_not_paid'
+  if (f.capacity) {
+    const c = f.capacity
+    if (c.recordedAfter === null || c.recordedBefore === null || c.recordedBefore - c.recordedAfter !== f.approvedQuantity) return 'capacity_record_missing'
+    if (c.now === null || c.now !== c.recordedAfter) return 'capacity_changed_since_approval'
+    if (c.sold === null || c.sold > c.now) return 'registrations_exceed_capacity'
+    return null
+  }
+  if (!f.ledger) return 'ledger_missing'
+  const l = f.ledger
+  if (l.refunded < f.approvedQuantity) return 'units_already_restored_or_changed'
+  // Before the restore the line must still add up; otherwise units were consumed / moved beyond it.
+  if (l.consumed + l.carriedOut + l.refunded > l.purchased + l.carriedIn) return 'units_consumed_or_changed'
+  return null
 }
 
 /** An external refund reference: entered by the Super Admin, recorded as entered (never invented). */
@@ -309,6 +448,8 @@ export interface ServiceRequestHistoryEntry {
   by:     string
   role:   'organizer' | 'super_admin'
   action: 'submitted' | 'approved' | 'rejected' | 'processed'
+    // Phase 6
+    | 'payout_initiated' | 'payout_failed' | 'review_required' | 'reversed'
   note:   string
 }
 
@@ -345,7 +486,23 @@ export interface ServiceRequestView {
   refundedAmountPaise: number | null
   /** Refund-history S4 — registration-capacity refunds: the event's enforced capacity before / refunded / after, recorded in the approval transaction. */
   capacity:      CapacityRefundRecord | null
+  /** UCR-1 — the 2% deduction frozen at submission (gross / deduction / net). null on capacity / badge / older requests. */
+  deduction?:    RefundDeduction | null
+  /** UCR-1 — a server-side Razorpay payout: one refund per original payment, with its gateway state. */
+  gateway?:      ServiceRefundGatewayView | null
+  /** Phase 6 — the payout as recorded (method + reference), every recorded failure, the reversal, and a refused reversal's review. */
+  payout?:       { method: PayoutMethod; reference: string | null; by: string; at: string | null } | null
+  payoutFailures?: Array<{ at: string; by: string; reason: string; source: 'super_admin' | 'gateway'; gatewayRefundId: string | null }>
+  reversal?:     { by: string; reason: string; at: string | null; unitsRestored: number | null; capacityBefore: number | null; capacityAfter: number | null } | null
+  restorationReview?: { by: string; reason: string; problem: string; at: string | null } | null
 }
+
+/** UCR-1 — one Razorpay refund of a server-side payout (per original captured payment). */
+export interface ServiceRefundGatewayEntry {
+  key: string; orderId: string; paymentId: string; razorpayOrderId: string; amountPaise: number
+  refundId: string | null; status: 'pending' | 'processed' | 'failed'; failure: string | null
+}
+export interface ServiceRefundGatewayView { attempt: number; entries: ServiceRefundGatewayEntry[] }
 
 export interface RefundWindowSnapshot {
   closureAt:             string | null
@@ -370,6 +527,9 @@ export function refundWindowSnapshot(closedAtMs: number | null, submittedMs: num
 export function refundedAmountProblem(refundedPaise: unknown, approvedPaise: number | null): string | null {
   if (typeof refundedPaise !== 'number' || !Number.isInteger(refundedPaise)) return 'Enter the amount actually refunded (whole paise).'
   if (refundedPaise < 0) return 'The refunded amount cannot be negative.'
+  // Phase 6 (S-D5 / D-7) — "processed" means money reached the organizer: ₹0 is never a completed payout.
+  // A payout that did not happen is recorded as failed (and the approval may be reversed), not as ₹0 refunded.
+  if (refundedPaise === 0) return 'A refund recorded as paid must be more than ₹0. If no money was paid, record the payout as failed instead.'
   if (approvedPaise === null) return 'This request has no approved amount.'
   if (refundedPaise > approvedPaise) return `The refunded amount cannot exceed the approved amount (₹${(approvedPaise / 100).toFixed(2)}).`
   return null
@@ -412,7 +572,9 @@ export const REQUEST_KIND_LABEL: Record<ServiceRequestKind, string> = { refund: 
 /** What each status MEANS — "approved" never means the money has moved. */
 export const REQUEST_STATUS_LABEL: Record<ServiceRequestStatus, string> = {
   submitted: 'Awaiting review', approved: 'Approved', rejected: 'Rejected', processed: 'Refunded',
+  payout_initiated: 'Payout started', payout_failed: 'Payout failed', review_required: 'Under review', reversed: 'Approval reversed',
 }
 export const REQUEST_STATUS_TONE: Record<ServiceRequestStatus, 'neutral' | 'success' | 'warning' | 'danger' | 'info'> = {
   submitted: 'warning', approved: 'info', rejected: 'danger', processed: 'success',
+  payout_initiated: 'info', payout_failed: 'danger', review_required: 'warning', reversed: 'neutral',
 }

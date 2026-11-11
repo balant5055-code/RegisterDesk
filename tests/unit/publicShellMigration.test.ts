@@ -207,6 +207,8 @@ describe('every representative public route mounts exactly one navbar and one fo
     '/privacy':          'app/privacy/page.tsx',
     '/terms':            'app/terms/page.tsx',
     '/causes':           'app/causes/page.tsx',
+    // RD-SEO-EVENTS — /events is a real page now (the public event index), on the shared shell.
+    '/events':           'app/events/page.tsx',
   }
 
   for (const [route, file] of Object.entries(ROUTES)) {
@@ -426,25 +428,27 @@ describe('surfaces outside the public site keep their own shells', () => {
   })
 })
 
-describe('/events is still the compatibility redirect', () => {
+describe('/events: the event index, and the query-string compatibility redirect', () => {
+  // RD-SEO-EVENTS — bare /events is the public event index; /events?… keeps its 307 to /?….
+  const mw = code(read('middleware.ts'))
   const src = code(read('app/events/page.tsx'))
 
-  it('redirects to the landing page, carrying any query with it', () => {
+  it('redirects a query to the landing page, carrying it with it', () => {
     // `/events?type=sports` is what the event breadcrumb links to, and `type` is a
     // documented alias in lib/discovery/urlState.ts. A redirect that dropped the query
     // landed every breadcrumb on the unfiltered homepage.
-    expect(src).toContain("import { redirect } from 'next/navigation'")
-    expect(src).toContain("redirect(query ? `/?${query}` : '/')")
-    expect(src).toContain('await searchParams')
+    expect(mw).toContain("pathname === '/events' && request.nextUrl.search")
+    expect(mw).toContain('new URL(`/${request.nextUrl.search}`, request.url), 307')
   })
 
   it('answers 307 and not 308', () => {
-    // permanentRedirect() is cached hard by browsers and intermediaries; if /events is ever
-    // given a page again, everyone who saw a 308 would keep skipping it.
-    expect(src).not.toContain('permanentRedirect')
+    // A 308 is cached hard; /events was given a page again, exactly the case this guarded.
+    expect(mw).not.toContain('permanentRedirect')
+    expect(mw).not.toContain('308')
   })
 
-  it('renders no chrome of its own', () => {
-    expect(mountsIn('app/events/page.tsx')).toEqual([])
+  it('renders on the shared shell, through MarketingPageLayout only', () => {
+    expect(mountsIn('app/events/page.tsx')).toEqual(['MarketingPageLayout'])
+    expect(src).not.toContain('searchParams')   // stays an ISR prerender
   })
 })

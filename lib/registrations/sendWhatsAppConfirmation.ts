@@ -106,6 +106,34 @@ function logComm(
   })
 }
 
+/**
+ * RD-CLOSE / RD-B6 Task 8 — Meta's verdict is UNKNOWN (no HTTP answer, or "accepted" without a wamid):
+ * the message may have gone out. The registration's 'unknown' status and its deterministic log row
+ * are written TOGETHER, keyed on the registration, and only if Meta's webhook has not already
+ * recorded the message as accepted ('sent'); the acceptance record reads the same registration, so
+ * the two serialise. The prepaid hold is KEPT for the webhook to settle, and 'unknown' is never
+ * re-sent automatically (the one-attempt guard; the retry route refuses it without confirmation).
+ */
+// RD-B11 D2 — exported for the approval dispatcher's interrupted-attempt recovery (same row, same rules).
+export async function recordUnknownOutcome(
+  args: WhatsAppConfirmationArgs, email: string, phone: string, unitKey: string, reason: string, providerResponse: string,
+): Promise<void> {
+  const regRef = adminDb.collection('registrations').doc(args.registrationId)
+  const logRef = adminDb.collection('emailLogs').doc(unknownLogId(unitKey))
+  await adminDb.runTransaction(async txn => {
+    const cur = await txn.get(regRef)
+    if (cur.exists && (cur.data() as { whatsappStatus?: unknown }).whatsappStatus === 'sent') return
+    if (cur.exists) txn.update(regRef, { whatsappStatus: 'unknown', whatsappFailureReason: reason })
+    txn.set(logRef, {
+      organizerUid: args.organizerUid, eventId: args.eventSlug, eventSlug: args.eventSlug, eventName: args.eventName,
+      templateKey: 'registration_confirmation', recipientEmail: email, recipientName: args.attendeeName,
+      subject: `WhatsApp: Registration confirmation — ${args.eventName}`, status: 'failed', provider: 'meta', channel: 'whatsapp',
+      recipientPhone: phone, costPaise: 0, error: reason, providerResponse, deliveryUnknown: true, registrationId: args.registrationId,
+      createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+  }).catch(err => console.error('[whatsapp] unknown-outcome write failed', err))
+}
+
 // RD-CLOSE — the charge, usage record, log row and registration status for an ACCEPTED message are
 // written by ONE idempotent transaction (acceptConfirmation → lib/whatsapp/acceptance.ts), retried,
 // and replayable from Meta's status webhook. The former separate debit + fire-and-forget usage/log/
@@ -115,7 +143,13 @@ function logComm(
  * Send the attendee WhatsApp confirmation, applying the communication policy and
  * wallet charging. Never throws — the registration and its email are already done.
  */
-export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): Promise<void> {
+/**
+ * RD-B11 D2 — the only outcome a caller acts on: 'already_held' means another attempt for this
+ * registration already holds the prepaid unit (a concurrent send, or one interrupted between the
+ * hold and the Meta call) and NOTHING was sent now. Every other outcome is recorded on the
+ * registration / comm log as before and returns undefined.
+ */
+export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): Promise<'already_held' | undefined> {
   // Set once a prepaid unit is reserved, so an unexpected error can hand it back.
   let releaseOnError: () => Promise<unknown> = async () => undefined
   try {
@@ -185,7 +219,7 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
     })
     if (!funding.ok) {
       // A concurrent duplicate of this confirmation already holds (or used) this attempt: it sends.
-      if (funding.reason === 'already_held') return
+      if (funding.reason === 'already_held') return 'already_held'
       // Email already sent; WhatsApp skipped and LOGGED (dashboard warning surface).
       recordStatus(args.registrationId, 'skipped_allowance_exhausted', { reason: 'WhatsApp capacity required' })
       logComm(args, email, normalizedPhone, 'skipped', { error: WHATSAPP_CAPACITY_REQUIRED })
@@ -266,25 +300,8 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
       // The log row keeps status 'failed' so every existing consumer stays byte-identical;
       // deliveryUnknown is the additive flag the WhatsApp surfaces read.
       if (deliveryUnknown) {
-        // RD-CLOSE — the UNKNOWN status and its deterministic log row are written TOGETHER, in one
-        // transaction keyed on the registration, and only if Meta's webhook has not already
-        // recorded the message as accepted ('sent'). The acceptance record reads the same
-        // registration, so the two serialise: whichever lands second sees the other — the
-        // webhook upgrades this row in place, or this write steps aside. One row per message.
-        const regRef = adminDb.collection('registrations').doc(args.registrationId)
-        const logRef = adminDb.collection('emailLogs').doc(unknownLogId(unitKey))
-        await adminDb.runTransaction(async txn => {
-          const cur = await txn.get(regRef)
-          if (cur.exists && (cur.data() as { whatsappStatus?: unknown }).whatsappStatus === 'sent') return
-          if (cur.exists) txn.update(regRef, { whatsappStatus: 'unknown', whatsappFailureReason: reason })
-          txn.set(logRef, {
-            organizerUid: args.organizerUid, eventId: args.eventSlug, eventSlug: args.eventSlug, eventName: args.eventName,
-            templateKey: 'registration_confirmation', recipientEmail: email, recipientName: args.attendeeName,
-            subject: `WhatsApp: Registration confirmation — ${args.eventName}`, status: 'failed', provider: 'meta', channel: 'whatsapp',
-            recipientPhone: phone, costPaise: 0, error: reason, providerResponse, deliveryUnknown: true, registrationId: args.registrationId,
-            createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
-          }, { merge: true })
-        }).catch(err => console.error('[whatsapp] unknown-outcome write failed', err))
+        // The webhook upgrades this row in place if Meta accepted it; one row per message.
+        await recordUnknownOutcome(args, email, phone, unitKey, reason, providerResponse)
       } else {
         recordStatus(args.registrationId, 'failed', { reason })
         logComm(args, email, phone, 'failed', { error: reason, providerResponse, deliveryUnknown })
@@ -298,7 +315,13 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
     // status webhook replays the same record from the callback data.
     releaseOnError = async () => undefined
     if (!result.messageId) {
-      console.error(`[whatsapp] accepted without a wamid — cannot record acceptance for ${args.registrationId}`)
+      // RD-B6 Task 8 — Meta said "accepted" but returned no wamid, so this attempt cannot record the
+      // acceptance (or its charge). It used to log and stop, leaving NO status: the registration looked
+      // never-attempted. It is now UNKNOWN, exactly like a timeout: hold kept, deterministic row, never
+      // re-sent automatically; Meta's status webhook (callback data) settles the charge.
+      console.error(`[whatsapp] accepted without a wamid — recorded as unknown for ${args.registrationId}`)
+      await recordUnknownOutcome(args, email, phone, unitKey,
+        'Delivery status unknown — Meta accepted the message but returned no message id', 'HTTP 200 · no message id')
     } else {
       try {
         await acceptConfirmation({

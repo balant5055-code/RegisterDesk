@@ -10,13 +10,27 @@
 //   4. Optional capabilities that are simply unset are `optional`, never
 //      "needs attention" — an event with no coupons is not a broken event.
 //
+// RD-SETUP-05 · Setup is a configuration and readiness CENTER, not an editor:
+//
+//   5. Every action that changes event CONTENT opens the existing event wizard at its section
+//      (`ctx.editor(section)` → lib/eventSetup/editorLinks.ts → the Phase 4 deep link). No field,
+//      save path or business rule lives here. When the wizard has no editor for something (the
+//      gallery, a custom event's sponsors) the existing editor elsewhere is linked and the gap is
+//      documented — a parallel editor is never created.
+//   6. Items that report data with no publish requirement behind them (people, sponsors, gallery,
+//      capacity) show what is STORED: `ready` when present, `optional` when absent. They invent no
+//      requirement and change nothing about publishing.
+//   7. An item that does not apply to the event type returns null and is not rendered.
+//
 // Pure — no React, no Firebase, no DOM.
 
 import { eventHasWaitlist } from '@/lib/events/eventCapabilities'
+import { featuredPeopleRole, PEOPLE_ROLE_FIELD, type PeopleRole } from '@/lib/events/eventPeople'
+import type { EditorSection } from '@/lib/events/editorPath'
 import type { EventDetailResponse, EventPublishCheck } from '@/app/api/organizer/events/[eventId]/route'
 import {
   gateState, isLive, publishChecksApply,
-  type GateContext, type ItemState, type ResolvedItem, type SetupSection,
+  type GateContext, type ItemLink, type ItemState, type ResolvedItem, type SetupSection,
 } from './readiness'
 
 /** Signals fetched alongside the event. `'unavailable'` is a first-class value. */
@@ -45,9 +59,23 @@ export interface ItemContext {
   tab: (key: string) => string
   /** `?eventId=` links into standalone modules. */
   scoped: (path: string) => string
+  /**
+   * RD-SETUP-05 · the event editor at a section, or null when the wizard has no such editor for
+   * this event or its content is locked (lib/eventSetup/editorLinks.ts `editorHref`).
+   * Optional for backward compatibility: absent ⇒ no editor links are offered.
+   */
+  editor?: (section: EditorSection) => string | null
+  /** RD-SETUP-05 · the event-specific tab's title for this type ("Awards Details"), or null. */
+  typeTabTitle?: string | null
 }
 
 const n = (v: number) => v.toLocaleString('en-IN')
+
+/** An editor action, or undefined when the editor offers no such section for this event. */
+function edit(ctx: ItemContext, section: EditorSection, label: string): ItemLink | undefined {
+  const href = ctx.editor?.(section) ?? null
+  return href ? { label, href } : undefined
+}
 
 // ─── Publish-requirement-backed items ─────────────────────────────────────────
 
@@ -73,17 +101,31 @@ function fromCheck(
 
 // ─── Item definitions ─────────────────────────────────────────────────────────
 
+type Resolved = Omit<ResolvedItem, 'key' | 'label' | 'section'>
+
 interface ItemDef {
   key:     string
-  label:   string
+  label:   string | ((ctx: ItemContext) => string)
   section: SetupSection
-  resolve: (ctx: ItemContext) => Omit<ResolvedItem, 'key' | 'label' | 'section'>
+  /** null ⇒ the item does not apply to this event and is not shown. */
+  resolve: (ctx: ItemContext) => Resolved | null
 }
 
+/** People roles, as the organizer reads them. */
+const ROLE_LABEL: Record<PeopleRole, string> = {
+  speaker: 'Speakers', trainer: 'Trainers', artist: 'Artists & performers', judge: 'Jury', guestSpeaker: 'Guest speakers',
+}
+
+const TYPE_LABEL: Record<string, string> = {
+  conference: 'Conference', workshop: 'Workshop', cultural: 'Cultural', awards: 'Awards', meetup: 'Meetup',
+  sports: 'Sports', exhibition: 'Exhibition', fundraising: 'Fundraising', community: 'Community', custom: 'Custom',
+}
+const titleCase = (s: string) => s.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+
 const DEFS: ItemDef[] = [
-  // ── Essentials ────────────────────────────────────────────────────────────
+  // ── A · Event information ────────────────────────────────────────────────
   {
-    key: 'basics', label: 'Event name & description', section: 'essentials',
+    key: 'basics', label: 'Event name & description', section: 'information',
     resolve: ctx => {
       const title = fromCheck(ctx, 'event_title')
       const desc  = fromCheck(ctx, 'event_description')
@@ -98,43 +140,28 @@ const DEFS: ItemDef[] = [
             ? ctx.event.name
             : `${ctx.event.name} · description is thin`,
         checkId: title.state !== 'ready' ? 'event_title' : 'event_description',
-        action: { label: 'Edit details', href: ctx.tab('settings') },
+        action: edit(ctx, 'details', state === 'ready' ? 'Edit details' : 'Complete'),
       }
     },
   },
   {
-    key: 'schedule', label: 'Schedule', section: 'essentials',
+    key: 'event_type', label: 'Event type', section: 'information',
     resolve: ctx => {
-      const { state } = fromCheck(ctx, 'event_schedule')
+      // Shown, not judged: the editor's first step cannot be passed without a type, and the type
+      // is identity — fixed from the first submission (editorLinks offers no link after it).
       const e = ctx.event
-      const when = e.startDate
-        ? [e.startDate, e.endDate && e.endDate !== e.startDate ? `→ ${e.endDate}` : null]
-            .filter(Boolean).join(' ')
-        : 'Not scheduled'
+      if (!e.eventType) return { state: 'attention', summary: 'No event type chosen yet.', action: edit(ctx, 'event-type', 'Choose type') }
+      const type = TYPE_LABEL[e.eventType] ?? titleCase(e.eventType)
+      const summary = e.eventSubtype ? `${type} · ${titleCase(e.eventSubtype)}` : type
       return {
-        state,
-        summary: e.timezone ? `${when} · ${e.timezone}` : when,
-        checkId: 'event_schedule',
-        action: { label: 'Edit schedule', href: ctx.tab('settings') },
+        state: 'ready',
+        summary: e.publishedAt ? `${summary} — fixed once the event was submitted.` : summary,
+        action: edit(ctx, 'event-type', 'Change type'),
       }
     },
   },
   {
-    key: 'venue', label: 'Venue', section: 'essentials',
-    resolve: ctx => {
-      const { state } = fromCheck(ctx, 'event_venue')
-      const e = ctx.event
-      const where = e.venueType === 'online'
-        ? (e.onlinePlatform ? `Online · ${e.onlinePlatform}` : 'Online · platform not set')
-        : [e.venueName, e.venueCity].filter(Boolean).join(', ') || 'Location not set'
-      return {
-        state, summary: where, checkId: 'event_venue',
-        action: { label: 'Edit venue', href: ctx.tab('settings') },
-      }
-    },
-  },
-  {
-    key: 'organizer', label: 'Organizer contact', section: 'essentials',
+    key: 'organizer', label: 'Organizer contact', section: 'information',
     resolve: ctx => {
       // RD-EVENT-04 · This card DID NOT EXIST. `event_organizer` is a CRITICAL publish
       // requirement, so an event could show every Setup card green and still be refused
@@ -150,48 +177,54 @@ const DEFS: ItemDef[] = [
             ? 'Name, email and phone are set.'
             : 'No contact phone — attendees have no way to reach you urgently.',
         checkId: org.state !== 'ready' ? 'event_organizer' : 'organizer_phone',
-        action: { label: 'Edit organizer', href: ctx.tab('settings') },
+        action: edit(ctx, 'organizer', state === 'ready' ? 'Edit organizer' : 'Complete'),
       }
     },
   },
   {
-    key: 'visibility', label: 'Visibility', section: 'essentials',
+    key: 'visibility', label: 'Visibility', section: 'information',
     resolve: ctx => {
       const v = ctx.event.visibility
-      if (v === 'public')  return { state: 'ready', summary: 'Public — listed on your events page.', action: { label: 'Change', href: ctx.tab('settings') } }
-      if (v === 'private') return { state: 'ready', summary: 'Private — reachable by direct link only.', action: { label: 'Change', href: ctx.tab('settings') } }
-      return { state: 'attention', summary: 'Not set — attendees may not be able to find this event.', action: { label: 'Set visibility', href: ctx.tab('settings') } }
+      // Visibility is identity after the first submission — the editor link disappears then.
+      if (v === 'public')  return { state: 'ready', summary: 'Public — listed on your events page.', action: edit(ctx, 'visibility', 'Change') }
+      if (v === 'private') return { state: 'ready', summary: 'Private — reachable by direct link only.', action: edit(ctx, 'visibility', 'Change') }
+      return { state: 'attention', summary: 'Not set — attendees may not be able to find this event.', action: edit(ctx, 'visibility', 'Set visibility') }
     },
   },
 
-  // ── Registration & tickets ────────────────────────────────────────────────
+  // ── B · Schedule & venue ─────────────────────────────────────────────────
   {
-    key: 'pricing', label: 'Pricing model', section: 'registration',
+    key: 'schedule', label: 'Dates & times', section: 'schedule',
     resolve: ctx => {
-      const { state } = fromCheck(ctx, 'pricing_model')
+      const { state } = fromCheck(ctx, 'event_schedule')
+      const e = ctx.event
+      const start = [e.startDate, e.startTime].filter(Boolean).join(' ')
+      const endParts = [e.endDate && e.endDate !== e.startDate ? e.endDate : null, e.endTime].filter(Boolean).join(' ')
+      const when = e.startDate ? (endParts ? `${start} → ${endParts}` : start) : 'Not scheduled'
       return {
         state,
-        summary: ctx.event.isFreeEvent ? 'Free event.' : 'Paid event.',
-        checkId: 'pricing_model',
-        action: { label: 'Edit pricing', href: ctx.tab('passes') },
+        summary: e.timezone ? `${when} · ${e.timezone}` : when,
+        checkId: 'event_schedule',
+        action: edit(ctx, 'schedule', state === 'ready' ? 'Edit schedule' : 'Complete'),
       }
     },
   },
   {
-    key: 'passes', label: 'Passes & capacity', section: 'registration',
+    key: 'venue', label: 'Venue', section: 'schedule',
     resolve: ctx => {
-      const gated = gateState('passes', ctx.gate)
-      if (gated) return { state: gated, summary: 'You do not have access to passes.' }
-      const { state } = fromCheck(ctx, 'passes')
-      const p = ctx.event.passes
-      const unlimited = p.some(x => x.unlimited)
-      const seats = unlimited ? null : p.reduce((s, x) => s + (x.capacity ?? 0), 0)
-      const summary = p.length === 0
-        ? 'No passes created yet.'
-        : `${p.length} pass${p.length === 1 ? '' : 'es'} · ${unlimited ? 'unlimited capacity' : `${n(seats ?? 0)} seats`}`
-      return { state, summary, checkId: 'passes', action: { label: 'Manage passes', href: ctx.tab('passes') } }
+      const { state } = fromCheck(ctx, 'event_venue')
+      const e = ctx.event
+      const where = e.venueType === 'online'
+        ? (e.onlinePlatform ? `Online · ${e.onlinePlatform}` : 'Online · platform not set')
+        : [e.venueName, e.venueCity].filter(Boolean).join(', ') || 'Location not set'
+      return {
+        state, summary: where, checkId: 'event_venue',
+        action: edit(ctx, 'venue', state === 'ready' ? 'Edit venue' : 'Complete'),
+      }
     },
   },
+
+  // ── C · Registration ─────────────────────────────────────────────────────
   {
     key: 'registration_form', label: 'Registration form', section: 'registration',
     resolve: ctx => {
@@ -202,7 +235,25 @@ const DEFS: ItemDef[] = [
           ? 'Attendee fields are configured.'
           : 'Choose a template or build a custom form.',
         checkId: 'registration_form',
-        action: { label: 'Edit form', href: ctx.tab('settings') },
+        action: edit(ctx, 'registration-form', state === 'ready' ? 'Edit form' : 'Complete'),
+      }
+    },
+  },
+  {
+    key: 'capacity', label: 'Registration capacity', section: 'registration',
+    resolve: ctx => {
+      // The capacity the registration gate ENFORCES (`enforcedCapacity`, read from the live event).
+      // It is bought and changed through the existing License & Services flow — never here.
+      const e = ctx.event
+      const action = edit(ctx, 'license', 'Manage capacity')
+      if (!isLive(e)) return { state: 'optional', summary: 'Chosen on License & Services before the event is submitted.', action }
+      if (e.enforcedCapacity === undefined) return { state: 'unavailable', summary: "The enforced capacity couldn't be read.", action }
+      return {
+        state: 'ready',
+        summary: e.enforcedCapacity === null
+          ? 'Unlimited registrations.'
+          : `Up to ${n(e.enforcedCapacity)} registrations${e.statsUnavailable ? '' : ` · ${n(e.totalRegistrations)} registered`}.`,
+        action,
       }
     },
   },
@@ -225,7 +276,72 @@ const DEFS: ItemDef[] = [
     },
   },
   {
-    key: 'coupons', label: 'Coupons', section: 'registration',
+    key: 'waitlist', label: 'Waitlist', section: 'registration',
+    resolve: ctx => {
+      // RD-EVENT-04 · Also missed: a working tab and nav entry with no Setup card.
+      const gated = gateState('waitlist', ctx.gate)
+      if (gated) return { state: gated, summary: 'You do not have access to the waitlist.' }
+      const s = ctx.signals.waitlist
+
+      // RD-EVENT-16 · the Waitlist TAB is hidden when this event's waitlist is switched
+      // off, so linking there would land on the command center. Off is also not the same
+      // as "nobody waiting": entries collected before the switch was turned off are still
+      // counted here, and turning it back on is what makes them manageable again.
+      // RD-SETUP-05 · the switch lives in the registration form's rules — the editor's Form step.
+      const setting = edit(ctx, 'registration-form', 'Waitlist setting')
+      const on = eventHasWaitlist(ctx.event.registrationRules)
+      if (!on) {
+        if (s === 'unavailable') {
+          return { state: 'unavailable', summary: "Waitlist couldn't be loaded.", action: setting }
+        }
+        return s.count > 0
+          ? { state: 'attention', summary: `Switched off, but ${n(s.count)} still queued from before.`, action: setting }
+          : { state: 'optional',  summary: 'Not collecting a waitlist.', action: setting }
+      }
+
+      const action = { label: 'Open waitlist', href: ctx.tab('waitlist') }
+      if (s === 'unavailable') return { state: 'unavailable', summary: "Waitlist couldn't be loaded.", action, secondary: setting }
+      return s.count > 0
+        ? { state: 'attention', summary: `${n(s.count)} waiting for a place.`, action, secondary: setting }
+        : { state: 'optional',  summary: 'Nobody waiting.', action, secondary: setting }
+    },
+  },
+
+  // ── D · Passes & pricing ─────────────────────────────────────────────────
+  {
+    key: 'pricing', label: 'Pricing model', section: 'passes',
+    resolve: ctx => {
+      const { state } = fromCheck(ctx, 'pricing_model')
+      return {
+        state,
+        summary: ctx.event.isFreeEvent ? 'Free event.' : 'Paid event.',
+        checkId: 'pricing_model',
+        action: edit(ctx, 'passes', state === 'ready' ? 'Edit pricing' : 'Complete'),
+      }
+    },
+  },
+  {
+    key: 'passes', label: 'Passes & capacity', section: 'passes',
+    resolve: ctx => {
+      const gated = gateState('passes', ctx.gate)
+      if (gated) return { state: gated, summary: 'You do not have access to passes.' }
+      const { state } = fromCheck(ctx, 'passes')
+      const p = ctx.event.passes
+      const unlimited = p.some(x => x.unlimited)
+      const seats = unlimited ? null : p.reduce((s, x) => s + (x.capacity ?? 0), 0)
+      const summary = p.length === 0
+        ? 'No passes created yet.'
+        : `${p.length} pass${p.length === 1 ? '' : 'es'} · ${unlimited ? 'unlimited capacity' : `${n(seats ?? 0)} seats`}`
+      const editPasses = edit(ctx, 'passes', state === 'ready' ? 'Edit passes' : 'Complete')
+      const manage = { label: 'Manage passes', href: ctx.tab('passes') }
+      // The editor sets the passes up; the Passes tab is where sales and capacity are managed.
+      return editPasses
+        ? { state, summary, checkId: 'passes', action: editPasses, secondary: manage }
+        : { state, summary, checkId: 'passes', action: manage }
+    },
+  },
+  {
+    key: 'coupons', label: 'Coupons', section: 'passes',
     resolve: ctx => {
       // RD-EVENT-04 · A missed feature: coupons have a working tab and a nav entry but
       // no Setup card existed.
@@ -239,34 +355,145 @@ const DEFS: ItemDef[] = [
         : { state: 'optional', summary: 'None created — optional.', action }
     },
   },
+
+  // ── E · Media & branding ─────────────────────────────────────────────────
   {
-    key: 'waitlist', label: 'Waitlist', section: 'registration',
+    key: 'branding', label: 'Cover image & logo', section: 'media',
     resolve: ctx => {
-      // RD-EVENT-04 · Also missed: a working tab and nav entry with no Setup card.
-      const gated = gateState('waitlist', ctx.gate)
-      if (gated) return { state: gated, summary: 'You do not have access to the waitlist.' }
-      const s = ctx.signals.waitlist
-
-      // RD-EVENT-16 · the Waitlist TAB is hidden when this event's waitlist is switched
-      // off, so linking there would land on the command center. Off is also not the same
-      // as "nobody waiting": entries collected before the switch was turned off are still
-      // counted here, and turning it back on is what makes them manageable again.
-      const on = eventHasWaitlist(ctx.event.registrationRules)
-      if (!on) {
-        const settings = { label: 'Registration settings', href: ctx.tab('settings') }
-        if (s === 'unavailable') {
-          return { state: 'unavailable', summary: "Waitlist couldn't be loaded.", action: settings }
-        }
-        return s.count > 0
-          ? { state: 'attention', summary: `Switched off, but ${n(s.count)} still queued from before.`, action: settings }
-          : { state: 'optional',  summary: 'Not collecting a waitlist.', action: settings }
+      // The COVER is a warning; the LOGO is only a suggestion. The old card treated a
+      // missing logo as "Needs Attention", which promoted a suggestion to a problem.
+      const cover = fromCheck(ctx, 'event_cover')
+      const logo  = fromCheck(ctx, 'event_branding')
+      const state = cover.state === 'ready' ? logo.state : cover.state
+      return {
+        state,
+        summary: cover.state !== 'ready'
+          ? 'No cover image — events with one convert significantly better.'
+          : logo.state === 'ready' ? 'Cover image and logo are set.' : 'Cover image set · logo is optional.',
+        checkId: cover.state !== 'ready' ? 'event_cover' : 'event_branding',
+        action: edit(ctx, 'details', cover.state === 'ready' ? 'Edit images' : 'Add cover'),
       }
+    },
+  },
+  {
+    key: 'gallery', label: 'Photo gallery', section: 'media',
+    resolve: ctx => {
+      // No publish requirement — reported as stored. RD-SETTINGS-06 · corrected: the event editor
+      // DOES manage the gallery (Details → Branding & media: uploads and links); Settings keeps its
+      // link-only gallery list as a second entry point (both save through validated, limit-checked
+      // paths). Without an editor link (locked / campaign flow) Settings remains reachable.
+      const g = ctx.event.galleryImages ?? []
+      const settings = { label: 'Gallery in Settings', href: ctx.tab('settings') }
+      const editor = edit(ctx, 'details', 'Edit gallery')
+      const links = editor ? { action: editor, secondary: settings } : { action: settings }
+      return g.length > 0
+        ? { state: 'ready',    summary: `${n(g.length)} image${g.length === 1 ? '' : 's'} in the gallery.`, ...links }
+        : { state: 'optional', summary: 'No gallery images — optional.', ...links }
+    },
+  },
+  {
+    key: 'social', label: 'Social links', section: 'media',
+    resolve: ctx => {
+      const { state } = fromCheck(ctx, 'event_social')
+      return {
+        state,
+        summary: state === 'ready' ? 'Social profiles linked.' : 'None linked — optional.',
+        checkId: 'event_social',
+        action: edit(ctx, 'organizer', state === 'ready' ? 'Edit links' : 'Add links'),
+      }
+    },
+  },
+  {
+    key: 'public_page', label: 'Public event page', section: 'media',
+    resolve: ctx => {
+      const e = ctx.event
+      if (isLive(e) && e.slug) {
+        return {
+          state: 'ready', summary: 'Live and accepting visitors.',
+          action: { label: 'View page', href: e.campaignType === 'donation_only' ? `/campaign/${e.slug}` : `/events/${e.slug}`, external: true },
+          secondary: edit(ctx, 'seo', 'Edit SEO'),
+        }
+      }
+      return { state: 'optional', summary: 'Goes live when the event is published.', action: edit(ctx, 'seo', 'Edit SEO') }
+    },
+  },
+  {
+    key: 'media', label: 'Media studio', section: 'media',
+    resolve: ctx => {
+      const gated = gateState('media', ctx.gate)
+      if (gated) return { state: gated, summary: 'You do not have access to media.' }
+      return { state: 'optional', summary: 'Event photos and galleries.', action: { label: 'Open media studio', href: ctx.scoped('/dashboard/media-studio') } }
+    },
+  },
 
-      const action = { label: 'Open waitlist', href: ctx.tab('waitlist') }
-      if (s === 'unavailable') return { state: 'unavailable', summary: "Waitlist couldn't be loaded.", action }
+  // ── F · Agenda & event details ───────────────────────────────────────────
+  {
+    key: 'people', section: 'details',
+    // The ONE role this event type features — never merged with another (a judge is not a speaker).
+    label: ctx => {
+      const role = featuredPeopleRole(ctx.event.eventType, ctx.event.eventSubtype)
+      return role ? ROLE_LABEL[role] : 'People'
+    },
+    resolve: ctx => {
+      const role = featuredPeopleRole(ctx.event.eventType, ctx.event.eventSubtype)
+      if (!role) return null
+      const list = (ctx.event.people as unknown as Record<string, unknown[]> | undefined)?.[PEOPLE_ROLE_FIELD[role]] ?? []
+      const label = ROLE_LABEL[role]
+      const action = edit(ctx, 'event-specific', `Edit ${label.toLowerCase()}`)
+      return list.length > 0
+        ? { state: 'ready',    summary: `${n(list.length)} listed.`, action }
+        : { state: 'optional', summary: `No ${label.toLowerCase()} added — optional.`, action }
+    },
+  },
+  {
+    key: 'sponsors', label: 'Sponsors', section: 'details',
+    resolve: ctx => {
+      const s = ctx.event.sponsors ?? []
+      // The editor's event-specific tab holds the sponsor list for every type that has the tab;
+      // a type without one (custom) keeps the existing Settings sponsor editor — only while the
+      // event's content can still change (the same lock that withholds editor links).
+      const action = edit(ctx, 'event-specific', 'Edit sponsors')
+        ?? (ctx.editor?.('details') ? { label: 'Edit sponsors', href: ctx.tab('settings') } : undefined)
+      return s.length > 0
+        ? { state: 'ready',    summary: `${n(s.length)} sponsor${s.length === 1 ? '' : 's'} listed.`, action }
+        : { state: 'optional', summary: 'No sponsors added — optional.', action }
+    },
+  },
+  {
+    key: 'type_details', section: 'details',
+    label: ctx => ctx.typeTabTitle ?? 'Event-specific details',
+    resolve: ctx => {
+      // The event-specific fields (categories, tracks, race details, waiver…) have no publish
+      // requirement and are not in this payload, so Setup does not grade them. It says where they
+      // are edited — nothing more.
+      if (!ctx.typeTabTitle) return null
+      return {
+        state: 'optional',
+        summary: `Details specific to this type of event — reviewed in the editor's ${ctx.typeTabTitle} tab.`,
+        action: edit(ctx, 'event-specific', 'Review details'),
+      }
+    },
+  },
+  {
+    key: 'sessions', label: 'Sessions & agenda', section: 'details',
+    resolve: ctx => {
+      const s = ctx.signals.sessions
+      const action = { label: 'Manage sessions', href: ctx.tab('conference') }
+      if (s === 'unavailable') return { state: 'unavailable', summary: "Session data couldn't be loaded.", action }
       return s.count > 0
-        ? { state: 'attention', summary: `${n(s.count)} waiting for a place.`, action }
-        : { state: 'optional',  summary: 'Nobody waiting.', action }
+        ? { state: 'ready',    summary: `${n(s.count)} session${s.count === 1 ? '' : 's'} scheduled.`, action }
+        : { state: 'optional', summary: 'No agenda added — optional.', action }
+    },
+  },
+  {
+    key: 'fundraising', label: 'Fundraising campaign', section: 'details',
+    resolve: ctx => {
+      if (ctx.event.campaignType !== 'event_plus_donation') return null
+      const e = ctx.event
+      const action = edit(ctx, 'fundraising', 'Edit fundraising')
+      return e.linkedCampaignSlug
+        ? { state: 'ready', summary: `Linked campaign · ${n(e.donorCount)} donor${e.donorCount === 1 ? '' : 's'}.`, action }
+        : { state: 'optional', summary: 'Set up in the editor’s Fundraising step; the campaign is created when the event is published.', action }
     },
   },
 
@@ -297,14 +524,28 @@ const DEFS: ItemDef[] = [
     },
   },
   {
-    key: 'sessions', label: 'Sessions & agenda', section: 'operations',
+    key: 'communications', label: 'Communications', section: 'operations',
     resolve: ctx => {
-      const s = ctx.signals.sessions
-      const action = { label: 'Manage sessions', href: ctx.tab('conference') }
-      if (s === 'unavailable') return { state: 'unavailable', summary: "Session data couldn't be loaded.", action }
-      return s.count > 0
-        ? { state: 'ready',    summary: `${n(s.count)} session${s.count === 1 ? '' : 's'} scheduled.`, action }
-        : { state: 'optional', summary: 'No agenda added — optional.', action }
+      const gated = gateState('communications', ctx.gate)
+      if (gated) return { state: gated, summary: 'Communications are not enabled for this workspace.' }
+      return {
+        state: 'ready',
+        summary: 'Confirmation, ticket and receipt emails are always sent.',
+        action: { label: 'Open communications', href: ctx.scoped('/dashboard/communications') },
+      }
+    },
+  },
+  {
+    key: 'certificates', label: 'Certificates', section: 'operations',
+    resolve: ctx => {
+      const gated = gateState('certificates', ctx.gate)
+      if (gated) return { state: gated, summary: 'Certificates are not enabled for this workspace.' }
+      const s = ctx.signals.certificates
+      const action = { label: 'Configure certificates', href: ctx.tab('certificates') }
+      if (s === 'unavailable') return { state: 'unavailable', summary: "Certificate status couldn't be loaded.", action }
+      if (s.generated > 0) return { state: 'ready', summary: `${n(s.generated)} issued.`, action }
+      if (s.pending > 0)   return { state: 'attention', summary: `${n(s.pending)} attendees eligible, none issued yet.`, action }
+      return { state: 'optional', summary: 'No template configured — optional.', action }
     },
   },
   {
@@ -327,94 +568,16 @@ const DEFS: ItemDef[] = [
       action: { label: 'Open reports', href: '/dashboard/finance/reports' },
     }),
   },
-
-  // ── Audience & content ────────────────────────────────────────────────────
   {
-    key: 'branding', label: 'Cover image & logo', section: 'audience',
-    resolve: ctx => {
-      // The COVER is a warning; the LOGO is only a suggestion. The old card treated a
-      // missing logo as "Needs Attention", which promoted a suggestion to a problem.
-      const cover = fromCheck(ctx, 'event_cover')
-      const logo  = fromCheck(ctx, 'event_branding')
-      const state = cover.state === 'ready' ? logo.state : cover.state
-      return {
-        state,
-        summary: cover.state !== 'ready'
-          ? 'No cover image — events with one convert significantly better.'
-          : logo.state === 'ready' ? 'Cover image and logo are set.' : 'Cover image set · logo is optional.',
-        checkId: cover.state !== 'ready' ? 'event_cover' : 'event_branding',
-        action: { label: 'Edit branding', href: ctx.tab('settings') },
-      }
-    },
-  },
-  {
-    key: 'public_page', label: 'Public event page', section: 'audience',
-    resolve: ctx => {
-      const e = ctx.event
-      if (isLive(e) && e.slug) {
-        return {
-          state: 'ready', summary: 'Live and accepting visitors.',
-          action: { label: 'View page', href: e.campaignType === 'donation_only' ? `/campaign/${e.slug}` : `/events/${e.slug}`, external: true },
-        }
-      }
-      return { state: 'optional', summary: 'Goes live when the event is published.', action: { label: 'Open settings', href: ctx.tab('settings') } }
-    },
-  },
-  {
-    key: 'social', label: 'Social links', section: 'audience',
-    resolve: ctx => {
-      const { state } = fromCheck(ctx, 'event_social')
-      return {
-        state,
-        summary: state === 'ready' ? 'Social profiles linked.' : 'None linked — optional.',
-        checkId: 'event_social',
-        action: { label: 'Add links', href: ctx.tab('settings') },
-      }
-    },
-  },
-  {
-    key: 'communications', label: 'Communications', section: 'audience',
-    resolve: ctx => {
-      const gated = gateState('communications', ctx.gate)
-      if (gated) return { state: gated, summary: 'Communications are not enabled for this workspace.' }
-      return {
-        state: 'ready',
-        summary: 'Confirmation, ticket and receipt emails are always sent.',
-        action: { label: 'Open communications', href: ctx.scoped('/dashboard/communications') },
-      }
-    },
-  },
-  {
-    key: 'certificates', label: 'Certificates', section: 'audience',
-    resolve: ctx => {
-      const gated = gateState('certificates', ctx.gate)
-      if (gated) return { state: gated, summary: 'Certificates are not enabled for this workspace.' }
-      const s = ctx.signals.certificates
-      const action = { label: 'Configure certificates', href: ctx.tab('certificates') }
-      if (s === 'unavailable') return { state: 'unavailable', summary: "Certificate status couldn't be loaded.", action }
-      if (s.generated > 0) return { state: 'ready', summary: `${n(s.generated)} issued.`, action }
-      if (s.pending > 0)   return { state: 'attention', summary: `${n(s.pending)} attendees eligible, none issued yet.`, action }
-      return { state: 'optional', summary: 'No template configured — optional.', action }
-    },
-  },
-  {
-    key: 'media', label: 'Media studio', section: 'audience',
-    resolve: ctx => {
-      const gated = gateState('media', ctx.gate)
-      if (gated) return { state: gated, summary: 'You do not have access to media.' }
-      return { state: 'optional', summary: 'Event photos and galleries.', action: { label: 'Open media studio', href: ctx.scoped('/dashboard/media-studio') } }
-    },
-  },
-
-  // ── Advanced ──────────────────────────────────────────────────────────────
-  {
-    key: 'print_assets', label: 'Print & assets', section: 'advanced',
+    key: 'print_assets', label: 'Print & assets', section: 'operations',
     resolve: ctx => {
       const gated = gateState('print_assets', ctx.gate)
       if (gated) return { state: gated, summary: 'You do not have access to print assets.' }
       return { state: 'optional', summary: 'Badges, signage and printable material.', action: { label: 'Open print & assets', href: ctx.scoped('/dashboard/print-assets') } }
     },
   },
+
+  // ── Workspace & advanced ──────────────────────────────────────────────────
   {
     key: 'donations', label: 'Donations', section: 'advanced',
     resolve: ctx => {
@@ -447,14 +610,25 @@ const DEFS: ItemDef[] = [
 
 export function resolveItems(ctx: ItemContext): ResolvedItem[] {
   const locked = ctx.event.lifecycleStatus === 'cancelled' || ctx.event.lifecycleStatus === 'archived'
+  // A cancelled or archived event cannot be reconfigured — the backend refuses those
+  // writes — so no card offers an edit action it would be refused for. (Editor links are
+  // additionally withheld for every content-locked state by lib/eventSetup/editorLinks.)
+  const keep = (l: ItemLink | undefined) => (locked && l && !l.external ? undefined : l)
 
-  return DEFS.map(def => {
+  const out: ResolvedItem[] = []
+  for (const def of DEFS) {
     const r = def.resolve(ctx)
-    // A cancelled or archived event cannot be reconfigured — the backend refuses those
-    // writes — so no card offers an edit action it would be refused for.
-    const action = locked && r.action && !r.action.external ? undefined : r.action
-    return { key: def.key, label: def.label, section: def.section, ...r, action }
-  })
+    if (!r) continue
+    const label = typeof def.label === 'function' ? def.label(ctx) : def.label
+    const action = keep(r.action), secondary = keep(r.secondary)
+    out.push({
+      key: def.key, label, section: def.section, state: r.state, summary: r.summary,
+      ...(r.checkId ? { checkId: r.checkId } : {}),
+      ...(action ? { action } : {}),
+      ...(secondary ? { secondary } : {}),
+    })
+  }
+  return out
 }
 
 /** Item keys, exported so tests can pin the inventory without importing the defs. */

@@ -18,6 +18,7 @@ import type { ProcessReportExportResponse } from '@/app/api/organizer/reports/ex
 // Type-only, so the route module (and its firebase-admin dependencies) is erased at compile
 // time — the same pattern the two imports above already use.
 import type { ReportHistoryResponse, ReportHistoryEntry } from '@/app/api/organizer/reports/history/route'
+import { istDay } from '@/lib/finance/dateRange'
 
 /**
  * RD-ANALYTICS-12-08 · the report list comes from the REGISTRY now.
@@ -52,8 +53,10 @@ function visibleReports(has: (p: ReportDef['permission']) => boolean): ReportDef
   return REPORTS.filter(r => has(r.permission))
 }
 
-const today = () => new Date().toISOString().slice(0, 10)
-const daysAgo = (n: number) => { const d = new Date(); d.setDate(d.getDate() - n); return d.toISOString().slice(0, 10) }
+// PL-A7 · P2-18 — the default range is India calendar days, the same days the server's IST bounds query
+// (toISOString() gave the UTC date: before 05:30 IST "today" was still yesterday).
+const today = () => istDay(Date.now())
+const daysAgo = (n: number) => istDay(Date.now() - n * 86_400_000)
 
 const isStatement = (def: ReportDef) => def.output === 'statement'
 

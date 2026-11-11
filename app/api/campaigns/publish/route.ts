@@ -10,6 +10,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { verifyCaller } from '@/lib/team/access'
+import { checkPublishAgreement, agreementRefusal, buildAgreementRecord, AGREEMENT_ACCEPTANCES_COLLECTION } from '@/lib/legal/organizerAgreement'
 import { organizerStatusGuard } from '@/lib/admin/organizerStatus'
 import {
   type CampaignDetailsDraft,
@@ -87,6 +88,18 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishSucces
     return NextResponse.json({ success: false, reason: 'ALREADY_PUBLISHED', error: 'Campaign is already published' }, { status: 409 })
   }
 
+  // ── 3b. RD-B7 Task 9 — the organizer Publish Agreement, as for an event. Donations are payments that
+  //       go through settlement, so the settlement & fee-policy item applies (all four items), and the
+  //       CURRENT version is required. Checked before anything is written.
+  const agreementCheck = checkPublishAgreement((body as Record<string, unknown> | null)?.agreement, { paidEvent: true })
+  if (!agreementCheck.ok) {
+    const refusal = agreementRefusal(agreementCheck)
+    return NextResponse.json({ success: false, reason: refusal.reason, error: refusal.error }, { status: refusal.status })
+  }
+  const publishAgreementRecord = buildAgreementRecord({
+    check: agreementCheck, organizerUid: uid, acceptedBy: uid, eventId: draftId, action: 'campaign_publish',
+  })
+
   // ── 4. Validate campaign details and donation settings ────────────────────
   const campaignDetails = draftData.campaignDetails as CampaignDetailsDraft | null
   if (!campaignDetails) {
@@ -142,7 +155,15 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishSucces
   try {
     await adminDb.runTransaction(async txn => {
       // All reads before writes (Firestore transaction rule)
-      const existingCampaign = await txn.get(campaignRef)
+      // RD-B11 D10 — the draft is re-read IN the transaction: two concurrent publishes of the same
+      // draft both passed the status check above, but only one can commit — the other is retried,
+      // finds the draft published and stops (no second acceptance row, no reset of the campaign).
+      const [existingCampaign, freshDraft] = await Promise.all([txn.get(campaignRef), txn.get(draftRef)])
+      if (freshDraft.exists && (freshDraft.data() as Record<string, unknown>).status === 'published') {
+        const done = new Error('ALREADY_PUBLISHED')
+        done.name  = 'ALREADY_PUBLISHED'
+        throw done
+      }
 
       if (existingCampaign.exists) {
         const existing = existingCampaign.data() as Record<string, unknown>
@@ -178,10 +199,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishSucces
         status:           'active',
         totalRaisedPaise: 0,
         donorCount:       0,
+        // RD-B7 Task 9 — the consent this campaign was published under (server time and identity).
+        publishAgreement: { ...publishAgreementRecord, acceptedAt: now },
         createdAt:        now,
         publishedAt:      now,
         updatedAt:        now,
       })
+      txn.set(adminDb.collection(AGREEMENT_ACCEPTANCES_COLLECTION).doc(), { ...publishAgreementRecord, eventSlug: slug, acceptedAt: now })
 
       // Write donation counter (separate doc for high-frequency writes)
       txn.set(counterRef, {
@@ -196,6 +220,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishSucces
 
       // Update draft to published state
       txn.update(draftRef, {
+        publishAgreement:    { ...publishAgreementRecord, acceptedAt: now },
         status:              'published',
         publishedCampaignId: slug,
         publishedSlug:       slug,
@@ -204,6 +229,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishSucces
     })
   } catch (err: unknown) {
     const name = (err as Error).name
+    if (name === 'ALREADY_PUBLISHED') {
+      return NextResponse.json({ success: false, reason: 'ALREADY_PUBLISHED', error: 'Campaign is already published' }, { status: 409 })
+    }
     if (name === 'SLUG_CONFLICT') {
       return NextResponse.json({
         success: false,

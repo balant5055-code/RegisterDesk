@@ -10,12 +10,16 @@
 //   visibility   Step2View:287   selectedVisibility !== null
 //   access       Step3View:1577  selectedAccess !== null
 //                                && (selectedAccess !== 'approved_contacts' || approvedContacts.length > 0)
-//   pricing      Step4View:1047  pricing.passes.length > 0        (inline, no `canProceed`)
+//   pricing      Step4View       canProceed = validateStep('pricing') — pricing.passes.length > 0.
+//                                Pass VALUES (a paid pass needs a price, no priced pass on a free
+//                                event) are publish rules (eventValueRules), not this Continue gate.
 //   form         Step5View:70    form.template.length > 0 || form.fields.length > 0
 //   details      page:3549       isCampaignDetailsValid(draft)          — deferred
-//   fundraising  LinkedCampaignStep:483  isLinkedCampaignNavigationValid(draft) — deferred
-//   license      —               no gate today: Continue is always enabled
-//   review       page:3278       publish gate — NOT modelled here, see below
+//   fundraising  LinkedCampaignStep      isLinkedCampaignNavigationValid(draft) — deferred; 80G is advice
+//   review       Step7View       Continue to License & Services (RD-EVENT-COMMERCE-05B: Review no
+//                                longer submits); a changes-requested event resubmits from here
+//   license      Step7View final the LAST step: no Continue — its action is the publish gate,
+//                                NOT modelled here, see below
 //
 // The campaign (donation-only) wizard reuses two of these unchanged: its Visibility gate
 // (page:3505, `!visibility`) is the same rule as `visibility`, and its Review step

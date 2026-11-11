@@ -130,6 +130,14 @@ export interface LicensingConfig {
    * STORED value only (lib/licensing/printBadgePilotServer.ts), never this resolved default.
    */
   printBadgePilot?: PrintBadgePilotConfig
+  /**
+   * 2026-11-02 (owner: "show the offer price — regular ₹2, now ₹1.50"). The REGULAR per-registration
+   * rate, in paise, shown struck through beside the activation rate on the public pricing page.
+   * DISPLAY ONLY: never charged, never quoted, never copied onto an order — and deliberately NOT a
+   * CommercialTerms field, because those are snapshotted onto every order as what was charged.
+   * Default 200 (₹2). The page shows it only while it EXCEEDS the live rate, so 0 hides the offer.
+   */
+  regularActivationRatePaise?: number
 }
 
 /** Per-channel communication policy + per-message cost (paise). Email is free. */
@@ -674,6 +682,9 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     // RD-CAPACITY-01 — capacity-based commercial defaults (100 free · ₹1.50/registration ·
     // 18% GST · 2.5% attendee fee · 1% decrease charge · 200,000 ceiling).
     commercial: { ...DEFAULT_COMMERCIAL_TERMS },
+    // 2026-11-02 (owner) — the launch offer: ₹2 regular, struck through above the ₹1.50 charged.
+    // DISPLAY ONLY. A Super Admin may change it; 0 (or any value not above the rate) hides the offer.
+    regularActivationRatePaise: 200,
     // RD-EVENT-COMMERCE-02 — every prepaid service UNCONFIGURED (not for sale) by default.
     serviceAllowances: {
       whatsapp:     { ...DEFAULT_SERVICE_ALLOWANCES.whatsapp,     presets: [] },
@@ -1049,6 +1060,11 @@ function validateLicensing(v: unknown): ConfigValidationResult {
   if (c?.printBadgeBilling !== undefined) errors.push(...validatePrintBadgeBilling(c.printBadgeBilling))
   // RD-PRINT-P8 (W5) — additive: validated only when present.
   if (c?.printBadgePilot !== undefined) errors.push(...validatePrintBadgePilot(c.printBadgePilot))
+  // Additive and display-only: validated only when present. Whether it EXCEEDS the live rate is
+  // decided where it is shown, so a stale value can only hide the offer — never block a save.
+  if (c?.regularActivationRatePaise !== undefined && !isNonNegInt(c.regularActivationRatePaise)) {
+    errors.push('licensing.regularActivationRatePaise must be a non-negative integer number of paise')
+  }
   return { valid: errors.length === 0, errors }
 }
 

@@ -199,6 +199,11 @@ export async function applyDonationRefundAccounting(refundId: string): Promise<A
     ])
     if (!donationSnap.exists) throw new Error(`donation_not_found:${refund.donationId}`)
     const donation = donationSnap.data() as DonationDocument
+    // OP-A2 · PAY-4 — defence in depth: a refund record whose payment is not the donation's own stored payment is
+    // never accounted (no reversal row, no counter, no organizer debit) — whichever path reaches it (webhook,
+    // organizer route, drain, Super Admin retry). Fails closed before any write; the drain sends it to review.
+    const paymentMismatch = donationRefundPaymentMismatch(donation.razorpayPaymentId, refund.razorpayPaymentId)
+    if (paymentMismatch) throw new Error(`REFUND_PAYMENT_MISMATCH:${refundId}:${paymentMismatch}`)
 
     const origPtx      = origPtxSnap.exists ? (origPtxSnap.data() as PlatformTransactionDocument) : null
     const gross        = donation.amountPaise
@@ -625,7 +630,8 @@ export async function recordDonationRefundGatewayFailure(input: {
     gatewayStatus: 'failed', evidence: 'webhook_refund_processed', source: 'webhook', failureReason: input.failureReason,
     initiatedBy: input.attemptBy ?? 'webhook',
   })
-  return r.record === 'created' ? 'recorded_new' : r.record === 'updated' ? 'recorded' : r.record === 'conflict' ? 'conflict' : 'duplicate'
+  // OP-A2 · PAY-4 — a refund of another payment changed nothing: reported as a conflict (a human decides), never 'duplicate'
+  return r.record === 'created' ? 'recorded_new' : r.record === 'updated' ? 'recorded' : r.record === 'conflict' || r.record === 'payment_mismatch' ? 'conflict' : 'duplicate'
 }
 
 /** A refund applied by another worker: close its recovery state (idempotent). */
@@ -1053,9 +1059,31 @@ export async function resolveReleasedDonationRefundAttempt(input: {
 
 export type RefundOutcomeEvidence = 'webhook_refund_processed' | 'api_refund_processed'
 export interface RefundOutcomeResult {
-  record:  'created' | 'updated' | 'unchanged' | 'conflict'
+  /** OP-A2 · PAY-4 — `payment_mismatch`: the refund's payment is NOT the donation's own stored payment; NOTHING
+   *  was written (no refund record, no donation / ledger / organizer change). The caller records it for review. */
+  record:  'created' | 'updated' | 'unchanged' | 'conflict' | 'payment_mismatch'
   attempt: 'linked' | 'unchanged' | 'conflict' | 'none'
   kind:    'processed' | 'failed' | 'other'
+  /** OP-A2 · PAY-4 — why the binding failed (set only with record 'payment_mismatch'). */
+  mismatch?: DonationRefundPaymentMismatch
+}
+
+/** OP-A2 · PAY-4 — the ways a refund can fail to bind to the donation's own payment. */
+export type DonationRefundPaymentMismatch = 'refund_payment_id_invalid' | 'donation_payment_unrecorded' | 'donation_payment_mismatch'
+
+// Shape only (garbage / missing ⇒ never binds); EQUALITY with the stored id is what binds. Same character set as the
+// gateway-refund review records (lib/payments/gatewayRefunds KEY), so every bindable id is also recordable.
+const RAZORPAY_PAYMENT_ID_RE = /^pay_[A-Za-z0-9_-]{1,124}$/
+
+/**
+ * OP-A2 · PAY-4 — the ONLY evidence that a gateway refund belongs to a donation is the donation's OWN stored
+ * Razorpay payment id (written once, at verified completion). Routing hints — `payment.notes.donationId`, which
+ * the browser's checkout sets — are never ownership evidence. Pure; null = bound.
+ */
+export function donationRefundPaymentMismatch(storedPaymentId: unknown, refundPaymentId: unknown): DonationRefundPaymentMismatch | null {
+  if (typeof refundPaymentId !== 'string' || !RAZORPAY_PAYMENT_ID_RE.test(refundPaymentId)) return 'refund_payment_id_invalid'
+  if (typeof storedPaymentId !== 'string' || !storedPaymentId) return 'donation_payment_unrecorded'
+  return storedPaymentId === refundPaymentId ? null : 'donation_payment_mismatch'
 }
 
 /** The drain may take an accounting-pending record only after this grace (the caller is accounting it now). */
@@ -1078,6 +1106,10 @@ export async function recordDonationRefundGatewayOutcome(input: {
     const [snap, dSnap, ptxSnap] = await Promise.all([tx.get(ref), tx.get(donationRef), tx.get(ptxRef)])
     if (!dSnap.exists) throw new Error(`donation_not_found:${input.donationId}`)
     const d = dSnap.data() as DonationDocument
+    // OP-A2 · PAY-4 — bind BEFORE any write: a refund of any payment other than the donation's own stored payment
+    // changes nothing here (no refund record ⇒ no accounting, drain or recovery path can ever apply it).
+    const mismatch = donationRefundPaymentMismatch(d.razorpayPaymentId, input.paymentId)
+    if (mismatch) return { record: 'payment_mismatch' as const, attempt: 'none' as const, kind, mismatch }
     const now = FieldValue.serverTimestamp()
     const donationUpdate: Record<string, unknown> = {}
     const ptxUpdate: Record<string, unknown> = {}
@@ -1193,7 +1225,7 @@ export async function recordDonationRefundGatewayOutcome(input: {
       scope: 'donationRefundOutcome.conflict', refundId: input.refundId, donationId: input.donationId, attemptId: input.attemptId ?? null,
     })
   }
-  return { record: out.record, attempt: out.attempt, kind: out.kind }
+  return { record: out.record, attempt: out.attempt, kind: out.kind, ...(out.mismatch ? { mismatch: out.mismatch } : {}) }
 }
 
 /**
@@ -1203,7 +1235,7 @@ export async function recordDonationRefundGatewayOutcome(input: {
  */
 export async function settleDonationRefundOutcome(input: Parameters<typeof recordDonationRefundGatewayOutcome>[0]): Promise<RefundOutcomeResult & { applied: boolean; failure?: AccountingFailureOutcome }> {
   const r = await recordDonationRefundGatewayOutcome(input)
-  if (r.kind !== 'processed' || r.record === 'conflict') return { ...r, applied: false }
+  if (r.kind !== 'processed' || r.record === 'conflict' || r.record === 'payment_mismatch') return { ...r, applied: false }
   try {
     const a = await applyDonationRefundAccounting(input.refundId)
     return { ...r, applied: a.applied }

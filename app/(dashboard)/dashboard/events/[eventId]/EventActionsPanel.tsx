@@ -11,6 +11,8 @@ import type { EventDetailResponse } from '@/app/api/organizer/events/[eventId]/r
 import type { EventLifecycleStatus } from '@/types/events'
 import { useToast } from '@/components/ui/Toast'
 import { Dialog } from '@/components/ui/Dialog'
+import { PublishAgreementDialog } from '@/components/legal/PublishAgreementDialog'
+import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 import { PERMANENT_DELETE_TITLE, PERMANENT_DELETE_DESCRIPTION } from '@/lib/events/permanentDeleteCopy'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -106,7 +108,9 @@ function CancellationModal({
         <AlertTriangle className="mt-0.5 size-4 shrink-0" />
         <span>
           Cancelling this event will stop all new registrations immediately and notify attendees
-          via the public event page. This action cannot be undone easily.
+          via the public event page. This action cannot be undone easily. If the event took place, use
+          Mark Complete instead. Unused WhatsApp, certificate and photo credits can be refunded from the
+          event&apos;s Wallet for 24 hours after closing.
         </span>
       </div>
       <label className="block space-y-1.5">
@@ -293,13 +297,16 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
   // Republish an unpublished event: sends it back to admin review via the
   // dedicated route (reuses the paid license — never a payment). Distinct from
   // callStatus because it hits /republish, not /status.
-  async function callRepublish() {
+  // RD-B7 Task 9 — republishing re-submits the event: the organizer accepts the CURRENT Publish
+  // Agreement in the dialog, and it travels with the request (the server re-checks it).
+  async function callRepublish(agreement: PublishAgreementInput) {
     setLoading(true)
     setActionError(null)
     try {
       const res  = await fetch(`/api/organizer/events/${event.draftId}/republish`, {
         method:  'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ agreement }),
       })
       const json = await res.json().catch(() => ({})) as { success?: boolean; error?: string }
       if (res.ok && json.success) {
@@ -422,7 +429,8 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
 
   const canCloseReg  = ls === 'published'
   const canReopenReg = ls === 'registration_closed'
-  const canComplete  = ls === 'published'
+  // UCR-1C — a finished event is usually closed for registration first; it can still be marked complete.
+  const canComplete  = ls === 'published' || ls === 'registration_closed'
   const canCancel    = ls === 'published' || ls === 'registration_closed'
   const canArchive   = ls === 'completed' || ls === 'cancelled'
   const canUnpublish = ls === 'published'
@@ -631,7 +639,7 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
       {modal === 'complete' && (
         <ConfirmModal
           title="Mark as Completed"
-          description="This event will become read-only. Only archiving is allowed after completion."
+          description="This event will become read-only and stop taking registrations and purchases. Only archiving is allowed after completion. For 24 hours after completing it, you can request a refund of unused WhatsApp, certificate and photo credits from the event's Wallet (a 2% deduction applies)."
           confirmLabel="Mark Complete"
           confirmCls="bg-sky-600 hover:bg-sky-700"
           icon={CheckCircle}
@@ -644,7 +652,7 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
       {modal === 'archive' && (
         <ConfirmModal
           title="Archive Event"
-          description="This event will be hidden from active lists. It becomes permanently read-only."
+          description="This event will be hidden from active lists. It becomes permanently read-only. Refunds of unused credits are requested from the event's Wallet within 24 hours of the event being closed."
           confirmLabel="Archive Event"
           confirmCls="bg-muted-foreground hover:opacity-80"
           icon={Archive}
@@ -681,15 +689,15 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
       )}
 
       {modal === 'republish' && (
-        <ConfirmModal
+        <PublishAgreementDialog
+          open
           title="Republish Event"
           description="The event will be submitted for admin review again. Your existing license is reused — there is no new payment. Once approved, it goes live."
           confirmLabel="Submit for Review"
-          confirmCls="bg-primary hover:bg-primary/90"
-          icon={Send}
-          loading={loading}
-          onConfirm={() => callRepublish()}
-          onClose={() => setModal('none')}
+          paidEvent={event.feePolicyApplies ?? true}   // RD-B10 / RD-B11 D3 — the server's shared rule (paid tickets or a linked donation campaign)
+          busy={loading}
+          onConfirm={agreement => { void callRepublish(agreement) }}
+          onCancel={() => setModal('none')}
         />
       )}
 

@@ -13,6 +13,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import { getOwnedGallery, getOwnedAlbum } from '@/features/media-studio/repositories/galleryRepo'
 import { newAssetId } from '@/features/media-studio/repositories/assetRepo'
 import { checkSize, resolveMediaConfig } from '@/lib/config/resolveMediaConfig'
@@ -38,6 +39,9 @@ const MAX_RENDITIONS = MEDIA_RENDITIONS.length
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeMedia(req)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). No upload URL is issued while uploads are off.
+  const uploadsOff = await uploadsRefusal()
+  if (uploadsOff) return uploadsOff
 
   if (!isStorageReady()) {
     return NextResponse.json(

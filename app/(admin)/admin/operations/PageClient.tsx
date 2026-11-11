@@ -9,6 +9,8 @@ import type { OperationsHealth, OperationalAlert, CronHealthEntry } from '@/lib/
 import type { RecoveryHealth, DeadLetterEntry } from '@/lib/operations/recovery'
 import { RUNBOOKS } from '@/lib/operations/runbooks'
 
+// F-09 — an amount in paise for the health grid (-1 / absent = unknown)
+const f09Inr = (p: number | undefined): string => (typeof p !== 'number' || p < 0 ? 'unknown' : `₹${(p / 100).toLocaleString('en-IN')}`)
 const fmtAgo = (iso: string | null): string => {
   if (!iso) return 'never'
   const ms = Date.now() - new Date(iso).getTime()
@@ -92,6 +94,16 @@ export default function OperationsPage() {
       <HealthGrid title="Financial Health" items={[
         { label: 'Pending settlements', value: health.financial.pendingSettlements },
         { label: 'Failed refunds', value: health.financial.failedRefunds, danger: health.financial.failedRefunds > 0 },
+        // F-01 follow-up — captured payments deliberately NOT refunded; never counted as failed refunds above.
+        // a capped read is a LOWER BOUND and says so ("N+")
+        { label: 'Payments awaiting settlement review', value: lowerBound(health.financial.settlementHoldsAwaitingReview, health.financial.capturedHoldsCapped), danger: (health.financial.settlementHoldsAwaitingReview ?? 0) > 0 },
+        { label: 'Settlement holds approved, refund pending', value: lowerBound(health.financial.settlementHoldsApprovedForRefund, health.financial.capturedHoldsCapped), danger: (health.financial.settlementHoldsApprovedForRefund ?? 0) > 0 },
+        { label: 'Duplicate-payment holds', value: lowerBound(health.financial.duplicatePaymentHoldsAwaitingReview, health.financial.capturedHoldsCapped), danger: (health.financial.duplicatePaymentHoldsAwaitingReview ?? 0) > 0 },
+        { label: 'Licence payments held for review', value: health.financial.licencePaymentReviewsAwaitingReview ?? -1, danger: (health.financial.licencePaymentReviewsAwaitingReview ?? 0) > 0 },
+        // F-01 follow-up — the late recovery pass and what it hands to a person
+        { label: 'Stranded captures (recovering)', value: health.financial.strandedCapturesOpen ?? -1 },
+        { label: 'Stranded captures needing review', value: health.financial.strandedCapturesNeedingReview ?? -1, danger: (health.financial.strandedCapturesNeedingReview ?? 0) > 0 },
+        { label: 'Refused credits needing review', value: health.financial.refusedCreditsNeedingReview ?? -1, danger: (health.financial.refusedCreditsNeedingReview ?? 0) > 0 },
         { label: 'Pending wallet topups', value: health.financial.pendingWalletTopups },
         // RD-WALLET-W2.g — held top-ups (Super Admin review); each blocks its organizer's next top-up.
         { label: 'Top-ups needing review', value: health.financial.walletTopupsNeedsReview, danger: health.financial.walletTopupsNeedsReview > 0 },
@@ -100,6 +112,43 @@ export default function OperationsPage() {
         { label: 'Pending registration recon', value: health.financial.pendingRegistrationReconciliation },
         { label: 'Pending donation recon', value: health.financial.pendingDonationReconciliation },
         { label: 'Outstanding clawbacks', value: health.financial.outstandingClawbacks, danger: health.financial.outstandingClawbacks > 0 },
+        // F-09 — the AMOUNTS beside the counts (-1 = unknown)
+        { label: 'Clawback debt owed', value: f09Inr(health.financial.outstandingClawbackPaise), text: true },
+        { label: 'Cancellations over released funds', value: health.financial.cancellationExposureCount ?? -1, danger: (health.financial.cancellationExposureCount ?? 0) > 0 },
+        { label: 'Cancellation exposure reserved', value: f09Inr(health.financial.cancellationExposurePaise), text: true },
+        { label: 'Disputes holding funds', value: health.financial.disputesProtectedCount ?? -1, danger: (health.financial.disputesProtectedCount ?? 0) > 0 },
+        { label: 'Dispute exposure', value: f09Inr(health.financial.disputeExposurePaise), text: true },
+        { label: 'Disputes needing review', value: health.financial.disputesNeedingReview ?? -1, danger: (health.financial.disputesNeedingReview ?? 0) > 0 },
+      ]} />
+
+      {/* F-08 E — what the recovery sweeps ACTUALLY ran as (their last recorded run), and whether a report can be relied on */}
+      <HealthGrid title="Recovery sweeps" items={[
+        { label: 'Capacity / add-on sweep mode', value: health.financial.sweepModes?.serviceOrders ?? 'unknown', text: true },
+        { label: 'Capacity / add-on report', text: true,
+          value: health.financial.sweepModes?.serviceOrders !== 'report' ? '—'
+            : health.financial.sweepModes.serviceReportComplete !== true ? 'incomplete (not yet covered every order)'
+            : health.financial.sweepModes.serviceReportClean ? 'complete · clean' : 'complete · has findings',
+          danger: health.financial.sweepModes?.serviceOrders === 'report' && health.financial.sweepModes.serviceReportClean !== true },
+        { label: 'Report last complete pass', value: health.financial.sweepModes?.serviceReportOldestCycleAt ? fmtAgo(health.financial.sweepModes.serviceReportOldestCycleAt) : '—', text: true },
+        { label: 'Capacity / add-on recovery cases open', value: health.financial.serviceOrderRecoveryOpen ?? -1, danger: (health.financial.serviceOrderRecoveryOpen ?? 0) > 0 },
+        { label: 'Licence activation sweep mode', value: health.financial.sweepModes?.licenceActivation ?? 'unknown', text: true },
+        { label: 'Activation report this run', value: health.financial.sweepModes?.activationReportComplete == null ? '—' : health.financial.sweepModes.activationReportComplete ? 'complete' : 'partial', text: true },
+        { label: 'Wallet top-up sweep mode', value: health.financial.sweepModes?.walletTopups ?? 'unknown', text: true },
+        { label: 'Sweep last run', value: fmtAgo(health.financial.sweepModes?.serviceSweepLastRunAt ?? null), text: true },
+      ]} />
+
+      {/* F-10 — the HOURLY settlement release: what its last run WAS (a disabled run is never a release) and backlog signals */}
+      <HealthGrid title="Settlement release (hourly)" items={[
+        { label: 'Last run', value: health.financial.releaseEngine?.state ?? 'never recorded', text: true,
+          danger: !!health.financial.releaseEngine?.state && ['auto_release_disabled', 'settlements_disabled', 'frozen', 'failed'].includes(health.financial.releaseEngine.state) },
+        { label: 'Last run at', value: fmtAgo(health.financial.releaseEngine?.lastRunAt ?? null), text: true },
+        { label: 'Last release', value: fmtAgo(health.financial.releaseEngine?.lastReleasedAt ?? null), text: true },
+        { label: 'Oldest overdue release', value: health.financial.releaseEngine?.oldestOverdueMs == null ? 'none' : `${Math.round(health.financial.releaseEngine.oldestOverdueMs / 60_000)} min past eligibility`, text: true,
+          danger: (health.financial.releaseEngine?.oldestOverdueMs ?? 0) > 3 * 3_600_000 },
+        { label: 'Runs stopped by row limit (in a row)', value: health.financial.releaseEngine?.consecutiveCappedRuns ?? -1, danger: (health.financial.releaseEngine?.consecutiveCappedRuns ?? 0) >= 3 },
+        { label: 'Runs stopped by time budget (in a row)', value: health.financial.releaseEngine?.consecutiveBudgetRuns ?? -1, danger: (health.financial.releaseEngine?.consecutiveBudgetRuns ?? 0) >= 3 },
+        { label: 'Runs with refused releases (in a row)', value: health.financial.releaseEngine?.consecutiveRefusedRuns ?? -1, danger: (health.financial.releaseEngine?.consecutiveRefusedRuns ?? 0) >= 3 },
+        { label: 'Settlements held by a dispute', value: health.financial.settlementsHeldForDispute ?? -1 },
       ]} />
 
       <HealthGrid title="Webhook Health" items={[
@@ -194,7 +243,7 @@ export default function OperationsPage() {
                   <th className="px-4 py-2.5">Queue</th><th className="px-4 py-2.5 text-right">Count</th><th className="px-4 py-2.5">Oldest</th><th className="px-4 py-2.5">Retry</th>
                 </tr></thead>
                 <tbody className="divide-y divide-border">
-                  {([recovery.deadLetter.webhooks, recovery.deadLetter.refunds, recovery.deadLetter.reconciliations, recovery.deadLetter.settlements, recovery.deadLetter.broadcasts, recovery.deadLetter.walletTopupsHeld] as DeadLetterEntry[]).map(q => (
+                  {([recovery.deadLetter.webhooks, recovery.deadLetter.refunds, recovery.deadLetter.settlementHoldsReview, recovery.deadLetter.settlementHoldsApproved, recovery.deadLetter.reconciliations, recovery.deadLetter.settlements, recovery.deadLetter.broadcasts, recovery.deadLetter.walletTopupsHeld].filter(Boolean) as DeadLetterEntry[]).map(q => (
                     <tr key={q.key} className={cn(q.count > 0 && 'bg-amber-50/40')}>
                       <td className="px-4 py-2.5 font-medium text-foreground">{q.label}</td>
                       <td className={cn('px-4 py-2.5 text-right tabular-nums font-bold', q.count > 0 ? 'text-amber-600' : 'text-foreground')}>{q.count < 0 ? '—' : q.count}</td>
@@ -241,6 +290,11 @@ export default function OperationsPage() {
 }
 
 interface HealthItem { label: string; value: number | string; danger?: boolean; text?: boolean }
+/** F-01 follow-up — a count read with a cap: shown as "N+" when the cap was hit (a lower bound), "—" when it failed. */
+function lowerBound(n: number | undefined, capped: boolean | undefined): number | string {
+  if (n === undefined || n < 0) return -1
+  return capped ? `${n}+` : n
+}
 function HealthGrid({ title, items }: { title: string; items: HealthItem[] }) {
   return (
     <section>

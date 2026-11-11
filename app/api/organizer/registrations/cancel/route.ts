@@ -7,13 +7,17 @@ import { NextRequest, NextResponse }  from 'next/server'
 import { authorizeWorkspace }         from '@/lib/team/workspace'
 import {
   cancelRegistration,
+  writeAuditEntry,
   AlreadyCancelledError,
   RegistrationNotFoundError,
   UnauthorizedCancellationError,
+  PaymentNotRefundedError,
 } from '@/lib/firebase/firestore/registrations'
+import { PAID_REJECTION_MESSAGE } from '@/lib/registrations/paidRejection'
 
 interface CancelBody {
   registrationId: string
+  reason?:        string
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
@@ -37,11 +41,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // ── 3. Cancel atomically: status, counter decrement, claim cleanup ─────────
   try {
-    await cancelRegistration(registrationId, uid)
+    // F-07 — same financial protection and the same audit entry as the per-registration route
+    await cancelRegistration(registrationId, uid, {
+      source: 'organizer_legacy', actorUid: authz.callerUid,
+      reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : null,
+    })
+    writeAuditEntry(registrationId, 'cancelled', authz.callerUid, 'organizer', uid).catch(err =>
+      console.error('[organizer/registrations/cancel] Failed to write audit entry:', err),
+    )
     return NextResponse.json({ success: true })
   } catch (err) {
     if (err instanceof RegistrationNotFoundError) {
       return NextResponse.json({ success: false, error: 'Registration not found' }, { status: 404 })
+    }
+    // RD-B11 D4 — a paid PENDING registration is cancelled only after its refund has completed.
+    if (err instanceof PaymentNotRefundedError) {
+      return NextResponse.json({ success: false, error: PAID_REJECTION_MESSAGE[err.reason], code: err.reason }, { status: 409 })
     }
     if (err instanceof AlreadyCancelledError) {
       return NextResponse.json({ success: false, error: 'Registration is already cancelled' }, { status: 409 })

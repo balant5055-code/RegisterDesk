@@ -20,7 +20,8 @@
 //      capacity — it can never mint a second order for the same delta.
 //   2. ACTIVATION re-reads the current capacity and refuses an order whose recorded
 //      `previousCapacity` no longer matches. A paid order that has been overtaken is
-//      rejected rather than applied, and its captured remainder is refunded.
+//      rejected rather than applied, and its captured remainder is HELD for a manual refund
+//      decision (holdStaleCapacityRemainder) — never refunded automatically.
 //
 // ═══ WHAT IT DELIBERATELY DOES NOT DO ═══════════════════════════════════════
 // It never refunds, reverses, or edits a historical activation payment. A decrease is a
@@ -52,6 +53,9 @@ import { ledgerRef, txnApplyServiceItems, type ServiceLedgerDoc } from './servic
 import { checkPhotoPurchase, mediaUnitsIn, paidPhotoCapacity } from './photoCapacity'
 import { recordManualRefundHold } from './manualRefundHold'
 import { licenceRegistrationBlock } from './licenceRegistrationBlock'
+import { reservedSeats } from '@/lib/registrations/capacityReservation'
+import { txnAssertNotRefundedBeforeSettlement } from './refundBeforeSettlement'
+import { isLicenceCheckoutReusable } from './licenceOrderExpiry'
 
 const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.Timestamp
 
@@ -105,7 +109,9 @@ const counterRef = (slug: string) => adminDb.collection('registrationCounters').
 /** Registrations already taken — the floor a capacity may never be reduced below. */
 export function soldFromCounter(data: Record<string, unknown> | undefined): number {
   const n = data?.totalCount
-  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+  // RD-B11 R1 — seats held by paid registrations awaiting approval are taken as well: reducing
+  // below them would leave approvals of already-paid registrations without a seat.
+  return (typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0) + reservedSeats(data)
 }
 
 /** Read-only: the sold count for a live event. */
@@ -193,8 +199,10 @@ export async function loadCapacityChangeContext(
     ok: true,
     ctx: {
       eventId, organizerUid, currentCapacity,
-      // The EVENT's own terms win, so an event activated under an older rate keeps being
-      // measured against that rate when it changes capacity.
+      // The EVENT's own terms win when present. Note: `events/{slug}.commercial` is written only by
+      // Super Admin routes (e.g. /api/admin/events/[slug]/commercial) — publish does NOT freeze the
+      // activation-time terms there, so without an override a capacity change is priced at the
+      // CURRENT global terms (remediation blueprint P3-b, owner decision D-11).
       terms:   resolveEventCommercialTerms(ev.commercial, globalTerms),
       nextSeq: seq + 1,
     },
@@ -355,7 +363,9 @@ export async function createCapacityChangeOrder(input: {
         // Old enough: its Razorpay step failed and no checkout was ever handed out. Abandoned HERE,
         // in the transaction that re-read it (still created, unheld, no Razorpay id) — then replaced.
         txn.set(latestRef, { status: 'failed', failReason: 'abandoned', updatedAt: FieldValue.serverTimestamp() }, { merge: true })
-      } else if (identical) {
+      } else if (identical && isLicenceCheckoutReusable(latest.createdAt, Date.now())) {
+        // OP-A3 · LIC-8 — reused only inside its 30-minute window; an older identical order is reported PENDING, so the
+        // caller replaces it through the verified-unpaid (M3) + transactional (M4) supersede, exactly like a different one.
         return { kind: 'ok', result: { orderId: latestRef.id, quote, snapshot: pc!, razorpayAmountPaise: pendingAmount, reused: true, razorpayOrderId: pendingRzp } }
       } else {
         return { kind: 'pending', code: 'ORDER_PENDING', message: 'A payment for this event is already being processed. Refresh the status in a moment.', pending }
@@ -484,7 +494,7 @@ export interface ApplyCapacityChangeResult {
  * Refuses a STALE order: if the event's capacity is no longer what the order was priced
  * against, the delta this order paid for is not the delta that would now be applied, so
  * applying it would either sell unpaid capacity or silently discard paid capacity. The
- * caller refunds instead.
+ * caller HOLDS the captured payment for a manual refund decision instead (never an automatic refund).
  */
 export async function applyCapacityChange(input: {
   eventId:           string
@@ -519,6 +529,9 @@ export async function applyCapacityChange(input: {
     if (order.status !== 'created' || (order as { manualRefundHoldId?: unknown }).manualRefundHoldId != null) {
       return { kind: 'ineligible', razorpayAmountPaise, totalPaise: total, newCapacity: snap?.capacity ?? null }
     }
+    // OP-A3 · PAY-9 — a payment fully refunded (or about to be) BEFORE this apply commits never grants capacity: read in
+    // THIS transaction, serialised with the refund recorder's write (refundBeforeSettlement.ts). Throws ⇒ nothing written.
+    await txnAssertNotRefundedBeforeSettlement(txn, input.razorpayPaymentId, razorpayAmountPaise)
     if (!snap || !evSnap.exists) {
       return { kind: 'not_found', razorpayAmountPaise, totalPaise: total, newCapacity: null }
     }

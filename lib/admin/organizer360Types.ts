@@ -151,7 +151,11 @@ export interface Organizer360Business {
     inTransitPaise: number
     settledPaise:   number
   }
-  payout: { exists: boolean; verified: boolean; method: 'bank' | 'upi' | null; verifiedAt: string | null }
+  payout: { exists: boolean; verified: boolean; method: 'bank' | 'upi' | null; verifiedAt: string | null
+    /** PL-A7 — missing / pending_verification / rejected / verified (lib/finance/organizerBalance — the payout gate's rule) */
+    state: import('@/lib/finance/organizerBalance').PayoutProfileState }
+  /** PL-A7 — the organizer's balance as the payout request sees it (withdrawable = available − in transit − held back) */
+  balance: import('@/lib/finance/organizerBalance').OrganizerBalance
   settlements: { id: string; amountPaise: number; status: string; requestedAt: string | null }[]
   revenue: { licenseRevenuePaise: number; eventRevenuePaise: number }
   entitlements: {

@@ -70,6 +70,8 @@ function mapStatus(raw: unknown): NormalizedPaymentStatus {
 interface RazorpayPaymentLike {
   id?: unknown; order_id?: unknown; status?: unknown
   amount?: unknown; currency?: unknown; created_at?: unknown
+  /** S-02b — Razorpay's own captured flag (a refunded payment may never have been captured). */
+  captured?: unknown
 }
 
 function toNormalizedPayment(p: RazorpayPaymentLike): NormalizedPayment {
@@ -83,6 +85,8 @@ function toNormalizedPayment(p: RazorpayPaymentLike): NormalizedPayment {
     // Razorpay reports created_at in SECONDS. Normalizing to ms here is exactly the kind of
     // unit mismatch that must not be left for each caller to remember.
     capturedAtMs:      typeof p.created_at === 'number' ? p.created_at * 1000 : null,
+    // S-02b — only when Razorpay reports it; absent stays absent (unknown), never assumed
+    ...(typeof p.captured === 'boolean' ? { captured: p.captured } : {}),
   }
 }
 
@@ -133,6 +137,12 @@ export const razorpayAdapter: PaymentProviderAdapter & RefundProviderAdapter = {
   },
 
   async verifyWebhookSignature(rawBody: string, signature: string): Promise<boolean> {
+    // OP-A2 · PAY-6 — explicit fail-closed: an HMAC keyed with an EMPTY secret is forgeable by anyone. Never rely on
+    // another module's import-time check (lib/razorpay/client) to stop that. The value is never logged.
+    if (!RAZORPAY_WEBHOOK_SECRET) {
+      console.error('[razorpay] RAZORPAY_WEBHOOK_SECRET is not configured — webhook signature rejected')
+      return false
+    }
     const expected = crypto
       .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
       .update(rawBody)

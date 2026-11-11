@@ -78,6 +78,52 @@ export function isActiveEvent(e: EventSummary): boolean {
   return ACTIVE_LIFECYCLE.has(e.lifecycleStatus)
 }
 
+// ─── Selector eligibility ─────────────────────────────────────────────────────
+
+/**
+ * Lifecycle states the Event Selector does NOT offer: events that are still being prepared
+ * or are with RegisterDesk for review. They have no live operations to scope to, so offering
+ * them as the dashboard's subject only produced zero-filled pages. They stay fully reachable
+ * from the Events page (Drafts / Active / Action Required tabs), and an event NAMED by the
+ * URL — its own workspace page, a deep link — still resolves (see resolveSelectedEvent).
+ *
+ * A deny-list on purpose: any other state, including one added later, stays selectable.
+ */
+const HIDDEN_FROM_SELECTOR = new Set(['draft', 'pending_review', 'changes_requested'])
+/** Selectable, but listed after every operating event. */
+const SELECTOR_BOTTOM = new Set(['cancelled', 'archived', 'unpublished'])
+
+/** True when the Event Selector offers this event. */
+export function isSelectorEligible(e: EventSummary): boolean {
+  return !HIDDEN_FROM_SELECTOR.has(e.lifecycleStatus)
+}
+
+/**
+ * The selector's options: eligible events in the server's order (most recently updated first),
+ * with cancelled / archived / unpublished events moved to the bottom. Stable within each group.
+ */
+export function selectorEvents(events: EventSummary[]): EventSummary[] {
+  const eligible = events.filter(isSelectorEligible)
+  return [
+    ...eligible.filter(e => !SELECTOR_BOTTOM.has(e.lifecycleStatus)),
+    ...eligible.filter(e => SELECTOR_BOTTOM.has(e.lifecycleStatus)),
+  ]
+}
+
+/**
+ * How many events are waiting on the organizer: the Events page's own Action Required rule
+ * (`changes_requested` — returned by the Super Admin, lib/events/listingTabs.ts), counted over
+ * the list the shell has already loaded. No extra request.
+ */
+export function actionRequiredCount(events: EventSummary[]): number {
+  return events.filter(e => e.lifecycleStatus === 'changes_requested').length
+}
+
+/** The cue's screen-reader / tooltip wording (sidebar Events row, Action Required tab). */
+export function actionRequiredLabel(count: number): string {
+  return `${count} ${count === 1 ? 'event needs' : 'events need'} your action`
+}
+
 // ─── Default-selection ranking ────────────────────────────────────────────────
 
 function startMs(e: EventSummary): number {
@@ -162,11 +208,17 @@ export function isAllEventsSelection(value: string | null | undefined): boolean 
   return value === ALL_EVENTS_SELECTION
 }
 
-export type EventSelectionSource = 'url' | 'stored' | 'default' | 'none' | 'all'
+export type EventSelectionSource = 'url' | 'page' | 'stored' | 'default' | 'none' | 'all'
 
 export interface EventSelectionInput {
   /** Event id carried by the URL (path segment or `?event=`). */
   urlEventId: string | null
+  /**
+   * The event a page is editing without naming it in its URL — the event wizard's open draft.
+   * A display hint for this page only: it outranks the remembered choice but is never written
+   * back as one, so leaving the wizard restores the organizer's own selection.
+   */
+  pageEventId?: string | null
   /** Event id remembered from a previous session. NEVER trusted on its own. */
   storedEventId: string | null
   /** The caller's authorized events, exactly as the server returned them. */
@@ -198,9 +250,10 @@ export interface EventSelection {
  * the provider on first load and on every navigation.
  *
  *   1. a valid event named by the URL
- *   2. the remembered event, IF it is still in the authorized list
- *   3. the best default by rank (live → upcoming → active → recent)
- *   4. nothing (empty workspace → empty state)
+ *   2. the event the current page is editing (the wizard's draft), when one is set
+ *   3. the remembered event, IF it is still in the authorized list AND selector-eligible
+ *   4. the best eligible default by rank (live → upcoming → active → recent)
+ *   5. nothing (empty workspace / only drafts → empty state)
  *
  * Steps 1 and 2 both membership-test against `events`, which is the caller's own
  * authorized list from the server. That is what makes a forged or stale id inert
@@ -208,7 +261,13 @@ export interface EventSelection {
  */
 export function resolveSelectedEvent(input: EventSelectionInput): EventSelection {
   const { urlEventId, storedEventId, events, now } = input
-  const known = new Set(events.map(e => e.draftId))
+  const pageEventId = input.pageEventId ?? null
+  // The URL and the page hint may name ANY authorized event — a draft's own workspace page or
+  // the wizard's open draft must still scope to it. A remembered choice and the default only
+  // ever resolve to an event the selector offers (isSelectorEligible).
+  const known    = new Set(events.map(e => e.draftId))
+  const eligible = events.filter(isSelectorEligible)
+  const offered  = new Set(eligible.map(e => e.draftId))
 
   if (urlEventId) {
     // The explicit all-events choice, carried in the URL so Back/Forward move it like any
@@ -222,6 +281,10 @@ export function resolveSelectedEvent(input: EventSelectionInput): EventSelection
     return { eventId: null, source: 'none', urlEventMissing: true }
   }
 
+  if (pageEventId && known.has(pageEventId)) {
+    return { eventId: pageEventId, source: 'page', urlEventMissing: false }
+  }
+
   // A REMEMBERED all-events choice. Also before `known.has`, and deliberately ahead of the
   // default ranking: having chosen all-events last time, an organizer must not be silently
   // put back onto one event on their next visit.
@@ -229,11 +292,12 @@ export function resolveSelectedEvent(input: EventSelectionInput): EventSelection
     return { eventId: null, source: 'all', urlEventMissing: false }
   }
 
-  if (storedEventId && known.has(storedEventId)) {
+  // A remembered draft / pending event (stored by an older build) is no longer restored.
+  if (storedEventId && offered.has(storedEventId)) {
     return { eventId: storedEventId, source: 'stored', urlEventMissing: false }
   }
 
-  const best = rankEventsForDefault(events, now)[0]
+  const best = rankEventsForDefault(eligible, now)[0]
   return best
     ? { eventId: best.draftId, source: 'default', urlEventMissing: false }
     : { eventId: null, source: 'none', urlEventMissing: false }
@@ -301,7 +365,7 @@ export function withEventParam(href: string, eventId: string | null): string {
 export interface EventStatusPresentation {
   label: string
   /** Semantic tone — mapped to tokens by the component, never a raw colour here. */
-  tone:  'live' | 'upcoming' | 'draft' | 'closed' | 'done' | 'stopped'
+  tone:  'live' | 'upcoming' | 'draft' | 'review' | 'attention' | 'closed' | 'done' | 'stopped'
 }
 
 /**
@@ -316,6 +380,11 @@ export function presentEventStatus(e: EventSummary, now: number): EventStatusPre
     case 'archived':  return { label: 'Archived',  tone: 'stopped' }
     case 'completed': return { label: 'Completed', tone: 'done' }
     case 'registration_closed': return { label: 'Registration closed', tone: 'closed' }
+    // Same states the Events list names (lib/ui/statusColors.ts eventLifecycleMeta) — never
+    // "Draft" for an event waiting on RegisterDesk or returned to the organizer.
+    case 'pending_review':      return { label: 'Pending approval',  tone: 'review' }
+    case 'changes_requested':   return { label: 'Changes requested', tone: 'attention' }
+    case 'unpublished':         return { label: 'Unpublished',       tone: 'stopped' }
     case 'published': {
       const s = startMs(e)
       if (!Number.isNaN(s) && s > now) return { label: 'Upcoming', tone: 'upcoming' }

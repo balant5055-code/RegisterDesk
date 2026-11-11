@@ -9,6 +9,8 @@
 // comms → 'wallet' perm).
 
 import { useCallback, useEffect, useState } from 'react'
+import { fetchDownload } from '@/lib/download/fetchDownload'
+import { ExportErrorNotice } from '@/components/shared/ExportErrorNotice'
 import Link from 'next/link'
 import { useAuth } from '@/components/auth/AuthProvider'
 import { ArrowLeft, Loader2 } from 'lucide-react'
@@ -36,6 +38,8 @@ export default function WalletLedgerPage() {
   const [walletTxns, setWalletTxns] = useState<WalletTransaction[]>([])
   const [usage, setUsage] = useState<CommunicationUsage[]>([])
   const [exportingComms, setExportingComms] = useState(false)
+  // PL-A8 · P3-3 — a failed export is shown, never swallowed
+  const [exportError, setExportError] = useState<string | null>(null)
 
   const { user, getToken } = useAuth()
 
@@ -87,16 +91,10 @@ export default function WalletLedgerPage() {
   const handleExportComms = useCallback(async () => {
     if (!token || exportingComms) return
     setExportingComms(true)
+    setExportError(null)
     try {
-      const res = await fetch('/api/organizer/reports/wallet-ledger?format=csv', { headers: { Authorization: `Bearer ${token}` } })
-      if (!res.ok) return
-      const blob = await res.blob()
-      const match = /filename="?([^"]+)"?/.exec(res.headers.get('Content-Disposition') ?? '')
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url; a.download = match?.[1] ?? 'wallet-ledger.csv'
-      document.body.appendChild(a); a.click(); a.remove()
-      URL.revokeObjectURL(url)
+      const out = await fetchDownload('/api/organizer/reports/wallet-ledger?format=csv', { token, fallbackFilename: 'wallet-ledger.csv' })
+      if (!out.ok) setExportError(out.error)
     } finally {
       setExportingComms(false)
     }
@@ -138,6 +136,7 @@ export default function WalletLedgerPage() {
                 onExport={() => void handleExportComms()}
                 exporting={exportingComms}
               />
+              {exportError && <ExportErrorNotice message={exportError} retrying={exportingComms} onRetry={() => void handleExportComms()} onDismiss={() => setExportError(null)} />}
             </section>
           )}
 

@@ -11,7 +11,7 @@ import { useMemo, useState } from 'react'
 import { Search, Send } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { EmptyState } from '@/components/ui'
-import { formatCompactINR, formatShortDate } from '@/lib/finance/format'
+import { formatExactINR, formatShortDate } from '@/lib/finance/format'
 import { SETTLEMENT_STATUSES } from '@/lib/settlements/statusMeta'
 import { SettlementStatusBadge } from './SettlementStatusBadge'
 import type { SettlementRequestSummary } from '@/lib/settlements/types'
@@ -46,7 +46,7 @@ export function SettlementHistoryTable({ settlements, loading, enableControls = 
       if (!q) return true
       const hay = [
         s.utrNumber ?? '', s.bankReference ?? '', s.adminNote ?? '', s.status,
-        formatCompactINR(s.amountPaise),
+        formatExactINR(s.amountPaise), formatExactINR(s.amountPaise).replace(/,/g, ''),
       ].join(' ').toLowerCase()
       return hay.includes(q)
     })
@@ -120,7 +120,7 @@ export function SettlementHistoryTable({ settlements, loading, enableControls = 
                     {formatShortDate(s.requestedAt)}
                     {s.paidAt && <span className="mt-0.5 block text-[12px]">Paid {formatShortDate(s.paidAt)}</span>}
                   </td>
-                  <td className="px-4 py-3.5 font-semibold tabular-nums text-foreground">{formatCompactINR(s.amountPaise)}</td>
+                  <td className="px-4 py-3.5 font-semibold tabular-nums text-foreground">{formatExactINR(s.amountPaise)}</td>
                   <td className="px-4 py-3.5">
                     <SettlementStatusBadge status={s.status} />
                     {/* M1 — held for review after a refund reduced the balance backing it */}

@@ -4,22 +4,23 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth }                          from '@/components/auth/AuthProvider'
 import { useEventContext }                  from '@/components/dashboard/EventContextProvider'
 import {
-  ArrowDownLeft, BarChart3,
-  Clock, CreditCard, DollarSign,
-  Loader2, RefreshCw, Send, TrendingUp,
+  ArrowDownLeft,
+  Clock,
+  Loader2, RefreshCw, Send,
 } from 'lucide-react'
 import { DashboardCard }        from '@/components/dashboard/DashboardCard'
-import { KpiCardSkeleton }      from '@/components/dashboard/Skeleton'
-import { EmptyState, ErrorState, Card } from '@/components/ui'
+import { EmptyState, ErrorState } from '@/components/ui'
 import { cn }                   from '@/lib/utils/cn'
 import Link                      from 'next/link'
 import { RequestSettlementModal } from '@/components/dashboard/finance/RequestSettlementModal'
 import { SettlementHistoryTable } from '@/components/dashboard/finance/SettlementHistoryTable'
 import { FinanceControlCenter }   from '@/components/dashboard/finance/FinanceControlCenter'
+// PL-A6 — the one balance strip (server figures) and the one fee cell (who bore the fees) shared with the other pages
+import { RevenueWalletSummary }   from '@/components/dashboard/finance/RevenueWalletSummary'
+import { FeeCell }                from '@/components/dashboard/finance/TransactionExplorer'
 import { financeViewScope, financeScopeParam, createLatestGate } from '@/lib/finance/viewScope'
 import { formatCompactINR, formatShortDate } from '@/lib/finance/format'
 import type { FinanceOverview } from '@/app/api/organizer/finance/route'
-import type { PayoutProfileGetResponse } from '@/lib/payout/types'
 import type {
   FinanceTransaction,
   FinanceTransactionsResponse,
@@ -119,7 +120,6 @@ export default function FinancePage() {
   const [token,            setToken]            = useState<string>('')
   const [retryKey,         setRetryKey]         = useState(0)
   const [showModal,        setShowModal]        = useState(false)
-  const [hasPayoutProfile, setHasPayoutProfile] = useState(false)
 
   const handleRetry = useCallback(() => setRetryKey(k => k + 1), [])
 
@@ -173,26 +173,23 @@ export default function FinancePage() {
         if (cancelled || !t) return
         setToken(t)
 
-        const [overviewRes, settlementsRes, payoutRes] = await Promise.all([
+        // PL-A6 · P2-12 — payout-profile readiness now arrives with the overview (the server's own rule); the profile
+        // itself is not needed here
+        const [overviewRes, settlementsRes] = await Promise.all([
           fetch('/api/organizer/finance',        { headers: { Authorization: `Bearer ${t}` } }),
           fetch('/api/organizer/settlements',    { headers: { Authorization: `Bearer ${t}` } }),
-          fetch('/api/organizer/payout-profile', { headers: { Authorization: `Bearer ${t}` } }),
         ])
         if (!overviewRes.ok) throw new Error(`Failed to load finance data. (${overviewRes.status})`)
 
-        const [overviewData, settlementsData, payoutData] = await Promise.all([
+        const [overviewData, settlementsData] = await Promise.all([
           overviewRes.json()    as Promise<FinanceOverview>,
           settlementsRes.ok
             ? settlementsRes.json() as Promise<SettlementsApiResponse>
             : Promise.resolve({ requests: [] } as SettlementsApiResponse),
-          payoutRes.ok
-            ? payoutRes.json() as Promise<PayoutProfileGetResponse>
-            : Promise.resolve({ profile: null } as PayoutProfileGetResponse),
         ])
         if (cancelled) return
         setOverview(overviewData)
         setSettlements(settlementsData.requests)
-        setHasPayoutProfile(payoutData.profile !== null)
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load finance data.')
       } finally {
@@ -279,55 +276,15 @@ export default function FinancePage() {
   }, [token, fetchSettlements])
 
   // ── KPI cards ────────────────────────────────────────────────────────────
-
-  const w = overview?.wallet
-
-  const kpiCards = [
-    {
-      label: 'Pending Balance',
-      value: formatCompactINR(w?.pendingPaise ?? 0),
-      sub:   'Awaiting T+2 release',
-      icon:  Clock,
-      color: 'text-amber-600',
-      bg:    'bg-amber-500/[0.09]',
-    },
-    {
-      label: 'Available Balance',
-      value: formatCompactINR(w?.availablePaise ?? 0),
-      sub:   'Ready for settlement',
-      icon:  DollarSign,
-      color: 'text-emerald-600',
-      bg:    'bg-emerald-500/[0.09]',
-    },
-    {
-      label: 'Lifetime Revenue',
-      value: formatCompactINR(w?.lifetimeGrossPaise ?? 0),
-      sub:   'Gross (all time)',
-      icon:  TrendingUp,
-      color: 'text-primary',
-      bg:    'bg-primary/[0.09]',
-    },
-    {
-      label: 'Platform Fees Paid',
-      value: formatCompactINR(w?.lifetimeFeesPaise ?? 0),
-      sub:   'Includes gateway fees',
-      icon:  CreditCard,
-      color: 'text-[var(--primary-from)]',
-      bg:    'bg-[var(--primary-from)]/[0.09]',
-    },
-    {
-      label: 'Net Earnings',
-      value: formatCompactINR(w?.lifetimeNetPaise ?? 0),
-      sub:   'After all fees',
-      icon:  BarChart3,
-      color: 'text-violet-600',
-      bg:    'bg-violet-500/[0.09]',
-    },
-  ]
+  // PL-A6 · P2-10 / P2-11 — the balance strip is RevenueWalletSummary (the server's balance: withdrawable after payouts in
+  // progress and held amounts). The old "Lifetime Revenue / Platform Fees Paid / Net Earnings" cards read the wallet's
+  // increment-only lifetime counters (refunds and disputes never reduced them; fees the ATTENDEE paid were counted as
+  // the organizer's). Authoritative lifetime figures — net after refunds and disputes, fees by company — are the
+  // ledger aggregates in the Finance Control Center below.
 
   // ── Derived ───────────────────────────────────────────────────────────────
-
-  const hasPendingRequest = settlements.some(s => s.status === 'pending')
+  // PL-A6 — the same rule as the Settlements page (and the server): a pending request, or one held for review, blocks a new one
+  const hasPendingRequest = settlements.some(s => s.status === 'pending' || s.underReview === true)
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -335,8 +292,9 @@ export default function FinancePage() {
     <div className="space-y-5 pb-12">
 
       {/* ── Page heading + Request Settlement CTA ── */}
-      <div className="flex items-start justify-between gap-4">
-        <div>
+      {/* PL-A8 · P3-4 — stacked on phones, side by side from sm; the actions wrap rather than overflow the viewport */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+        <div className="min-w-0">
           <h1 className="text-[22px] font-bold tracking-tight text-foreground">Finance</h1>
           <p className="mt-0.5 text-[14px] text-muted-foreground">
             Revenue balances and transaction history for your events.
@@ -348,7 +306,7 @@ export default function FinancePage() {
           )}
         </div>
         {!loadingPage && !error && (
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 sm:max-w-[60%] sm:justify-end">
             {/* Detail workspaces. Same border-button treatment as Reports & Exports, so the
                 header stays one visual group rather than acquiring a second style. */}
             {/* The event-wise Wallet has no sidebar row — it is a Finance surface (workspaceNav). */}
@@ -405,41 +363,14 @@ export default function FinancePage() {
         <p data-testid="finance-wallet-scope" className="text-[12.5px] text-muted-foreground">
           <strong className="font-semibold text-foreground">Workspace wallet · all events.</strong>{' '}
           {eventScoped
-            ? 'Balances and lifetime totals are held for your whole workspace — payouts draw from one balance, so they are not split by event. The selected event’s own figures are below.'
-            : 'Balances and lifetime totals across every event in this workspace.'}
+            ? 'Balances are held for your whole workspace — payouts draw from one balance, so they are not split by event. The selected event’s own figures are below.'
+            : 'Balances across every event in this workspace. “Available for withdrawal” already excludes payout requests in progress and amounts held back.'}
         </p>
       )}
       {error ? (
         <ErrorState message={error} onRetry={handleRetry} />
       ) : (
-        <div
-          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
-          aria-label="Finance KPIs"
-          aria-live="polite"
-          aria-busy={loadingPage}
-        >
-          {loadingPage
-            ? Array.from({ length: 5 }).map((_, i) => <KpiCardSkeleton key={i} />)
-            : kpiCards.map(({ label, value, sub, icon: Icon, color, bg }) => (
-                <Card
-                  key={label}
-                  padded={false}
-                  className="p-4"
-                  role="figure"
-                  aria-label={`${label}: ${value}`}
-                >
-                  <div className={cn('flex size-9 items-center justify-center rounded-lg', bg)}>
-                    <Icon className={cn('size-[17px]', color)} aria-hidden />
-                  </div>
-                  <p className="mt-3 text-[26px] font-bold leading-none tracking-tight text-foreground">
-                    {value}
-                  </p>
-                  <p className="mt-1.5 text-[13px] font-medium text-foreground">{label}</p>
-                  <p className="mt-0.5 text-[13px] text-muted-foreground">{sub}</p>
-                </Card>
-              ))
-          }
-        </div>
+        <RevenueWalletSummary overview={overview} loading={loadingPage} />
       )}
 
       {/* ── Pending request notice ── */}
@@ -527,7 +458,7 @@ export default function FinancePage() {
             >
               <thead>
                 <tr className="border-b border-border">
-                  {['Date', 'Event / Campaign', 'Type', 'Gross', 'Fees', 'Net', 'Status'].map(h => (
+                  {['Date', 'Event / Campaign', 'Type', 'Gross', 'Fees', 'Organizer net', 'Status'].map(h => (
                     <th
                       key={h}
                       className="px-4 py-2.5 text-[12px] font-semibold uppercase tracking-wide text-muted-foreground first:pl-5 last:pr-5"
@@ -586,11 +517,14 @@ export default function FinancePage() {
                         <td className="px-4 py-3.5 tabular-nums text-foreground">
                           {formatCompactINR(tx.grossAmountPaise)}
                         </td>
+                        {/* PL-A6 · P2-09 — the SAME fee cell as the Transaction Explorer: the server-attributed fee WITH who
+                            bore it; a minus sign only when the organizer actually lost it (customer_pays fees were paid on
+                            top by the attendee and are never deducted from the organizer's net a second time). */}
                         <td className="px-4 py-3.5 tabular-nums text-muted-foreground">
-                          − {formatCompactINR(tx.totalFeesPaise)}
+                          <FeeCell t={tx} />
                         </td>
                         <td className="px-4 py-3.5 tabular-nums font-semibold text-foreground">
-                          {formatCompactINR(tx.netSettlementPaise)}
+                          {formatCompactINR(tx.organizerNetPaise)}
                         </td>
                         <td className="px-4 py-3.5 pr-5">
                           <TxnStatusBadge status={tx.status} />
@@ -622,8 +556,8 @@ export default function FinancePage() {
       {/* ── Request Settlement modal ── */}
       {showModal && (
         <RequestSettlementModal
-          availablePaise={overview?.wallet.availablePaise ?? 0}
-          hasPayoutProfile={hasPayoutProfile}
+          balance={overview?.balance ?? null}
+          payoutProfile={overview?.payoutProfile ?? null}
           onClose={() => setShowModal(false)}
           onSubmit={handleSubmitSettlement}
         />

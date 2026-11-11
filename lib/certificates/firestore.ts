@@ -10,6 +10,7 @@ import { captureError } from '@/lib/monitoring/sentry'
 import { COLLECTIONS, REVOCATION_REASON_LABELS, BULK_PAGE_SIZE } from './constants'
 import { Timestamp } from 'firebase-admin/firestore'
 import { generateTemplateId, generateCertificateId, certificateClaimId, generateJobId } from './id'
+import { txnReadUsage, txnTrimUnits } from '@/lib/licensing/serviceAllowanceLedger'
 import {
   defaultCertificateSettings,
   mergeCertificateSettings,
@@ -812,6 +813,12 @@ export async function reserveCertificateId(
   eventId: string,
   registrationId: string,
   certificateType: CertificateType,
+  /**
+   * Financial remediation P2-5 — the allowance ledger this issuance takes its unit from. Stored on the
+   * claim (with `state: 'issuing'`) so the stale-claim sweep can find — and verify — the unit of an
+   * interrupted issuance. Optional: existing callers are unchanged.
+   */
+  opts: { allowanceDraftId?: string | null } = {},
 ): Promise<{ certificateId: string; owned: boolean }> {
   const claimRef = adminDb
     .collection(COLLECTIONS.CLAIMS)
@@ -828,6 +835,8 @@ export async function reserveCertificateId(
       registrationId,
       certificateType,
       certificateId,
+      state:            'issuing',
+      allowanceDraftId: opts.allowanceDraftId ?? null,
       createdAt: FieldValue.serverTimestamp(),
     })
     return { certificateId, owned: true }
@@ -865,7 +874,13 @@ export async function releaseCertificateClaim(
 /** Claims younger than this are treated as possibly-in-flight and never swept. */
 export const CLAIM_TTL_MS = 15 * 60_000  // 15 minutes ≫ any real generation
 
-export interface ClaimSweepResult { scanned: number; deleted: number; skipped: number }
+export interface ClaimSweepResult {
+  scanned: number; deleted: number; skipped: number
+  /** P2-5 — units released because the stale claim's issuance provably produced no certificate. */
+  unitsReleased: number
+  /** P2-5 — claims kept, with a review record, because their certificate / unit states contradict. */
+  reviewed: number
+}
 
 /**
  * Deletes certificateClaims older than `ttlMs`, in a bounded batch. Each delete
@@ -875,7 +890,11 @@ export interface ClaimSweepResult { scanned: number; deleted: number; skipped: n
  * and recreated (fresh timestamp) since the scan is skipped, never deleted.
  */
 export async function sweepStaleCertificateClaims(
-  opts: { ttlMs?: number; batchSize?: number } = {},
+  opts: {
+    ttlMs?: number; batchSize?: number
+    /** Isolation for tests / a scoped manual run: only this event's claims. The cron passes none. */
+    scopeEventId?: string
+  } = {},
 ): Promise<ClaimSweepResult> {
   const ttlMs     = opts.ttlMs ?? CLAIM_TTL_MS
   const batchSize = Math.min(Math.max(opts.batchSize ?? 200, 1), 500)
@@ -883,30 +902,176 @@ export async function sweepStaleCertificateClaims(
   const cutoff    = Timestamp.fromMillis(cutoffMs)
 
   // Range filter on createdAt — served by the automatic single-field index.
-  const snap = await adminDb
-    .collection(COLLECTIONS.CLAIMS)
+  const base = opts.scopeEventId
+    ? adminDb.collection(COLLECTIONS.CLAIMS).where('eventId', '==', opts.scopeEventId)
+    : adminDb.collection(COLLECTIONS.CLAIMS)
+  const snap = await base
     .where('createdAt', '<=', cutoff)
     .limit(batchSize)
     .get()
 
   let deleted = 0
   let skipped = 0
+  let unitsReleased = 0
+  let reviewed = 0
 
   for (const doc of snap.docs) {
-    const removed = await adminDb.runTransaction(async tx => {
+    // Financial remediation P2-5 — the claim is decided on EVERY record that could prove what happened:
+    // the certificate by its id, any certificate of the same tuple, the unit's usage record, and the
+    // claim's own state — all read in ONE transaction with the claim. Issuance writes its certificate
+    // only in a transaction that requires this claim (issueCertificateUnderClaim), so once this
+    // transaction deletes the claim, no certificate can appear for it later: releasing the unit is then
+    // proven safe, never inferred from a missing document or a timeout.
+    const outcome = await adminDb.runTransaction(async tx => {
       const fresh = await tx.get(doc.ref)
-      if (!fresh.exists) return false
-      const createdAt = (fresh.data() as { createdAt?: Timestamp }).createdAt
-      const createdMs = createdAt instanceof Timestamp ? createdAt.toMillis() : 0
-      if (createdMs > cutoffMs) return false   // recreated since the scan → active
+      if (!fresh.exists) return 'skipped' as const
+      const c = fresh.data() as ClaimDoc
+      const createdMs = c.createdAt instanceof Timestamp ? c.createdAt.toMillis() : 0
+      if (createdMs > cutoffMs) return 'skipped' as const     // recreated since the scan → active
+      if (c.reviewRequired === true) return 'review_pending' as const
+      const reads = await txnReadIssuance(tx, c)
+      const decision = decideStaleClaim(c, reads)
+      if (decision.kind === 'review') {
+        stageUnitReview(tx, c, reads, decision.reason, 'stale_claim_sweep')
+        tx.update(doc.ref, { reviewRequired: true, reviewReason: decision.reason })
+        return 'reviewed' as const
+      }
+      if (decision.kind === 'release') stageUnitRelease(tx, c, reads, 'stale_claim_sweep')
       tx.delete(doc.ref)
-      return true
+      return decision.kind === 'release' ? 'released' as const : 'deleted' as const
     })
-    if (removed) deleted++
+    if (outcome === 'released') { deleted++; unitsReleased++ }
+    else if (outcome === 'deleted') deleted++
+    else if (outcome === 'reviewed') { reviewed++; skipped++ }
     else skipped++
   }
 
-  return { scanned: snap.size, deleted, skipped }
+  return { scanned: snap.size, deleted, skipped, unitsReleased, reviewed }
+}
+
+// ═══ Financial remediation · Phase 5 (P2-5) — certificate unit integrity ═══════════════════════════
+//
+// A certificate unit (eventServiceAllowances/{draftId}/usage/cert_{certificateId}) is TAKEN when issuance
+// starts and must end in exactly one of:
+//   used      — the certificate record exists for this claim's certificateId (it stays consumed for good);
+//   released  — issuance provably produced no certificate: given back exactly once, with a release record;
+//   review    — the records contradict each other: nothing is released or consumed automatically, the
+//               claim is kept (so the tuple cannot mint a second unit), and a review record is written.
+// The proof of "no certificate" is the CLAIM GATE: the record can only be created inside a transaction
+// that requires this tuple's claim to still name this certificateId (issueCertificateUnderClaim). A
+// release deletes that claim in the same transaction, so the two can never both happen — a late or
+// delayed issuance (a stalled process, a timed-out commit) is refused instead of overwriting anything.
+
+export const CERTIFICATE_UNIT_RELEASES = 'certificateUnitReleases'
+export const CERTIFICATE_UNIT_REVIEWS  = 'certificateUnitReviews'
+
+interface ClaimDoc {
+  eventId: string; registrationId: string; certificateType: CertificateType; certificateId: string
+  state?: 'issuing' | 'issued'; allowanceDraftId?: string | null
+  createdAt?: Timestamp; reviewRequired?: boolean
+}
+
+interface IssuanceReads {
+  draftId: string | null
+  unitKey: string
+  recordSameTuple: boolean
+  recordOtherTuple: boolean
+  /** Another certificate of the SAME tuple under a different id (e.g. a record from before claims existed). */
+  tupleHasOtherCertificate: boolean
+  usage: { exists: boolean; quantity: number }
+}
+
+/** P2-5 — the certificate unit key for a certificateId (unchanged scheme). */
+export const certificateUnitKey = (certificateId: string) => `cert_${certificateId}`
+
+async function txnReadIssuance(tx: FirebaseFirestore.Transaction, c: ClaimDoc): Promise<IssuanceReads> {
+  // Legacy claims (written before the ledger id was stored) use their draft id — the ledger key.
+  const draftId = typeof c.allowanceDraftId === 'string' && c.allowanceDraftId ? c.allowanceDraftId : (c.eventId || null)
+  const unitKey = certificateUnitKey(c.certificateId)
+  const [rec, tuple] = await Promise.all([
+    tx.get(certificatesCol().doc(c.certificateId)),
+    tx.get(certificatesCol().where('eventId', '==', c.eventId).where('registrationId', '==', c.registrationId).where('certificateType', '==', c.certificateType).limit(2)),
+  ])
+  const r = rec.exists ? rec.data() as { eventId?: unknown; registrationId?: unknown; certificateType?: unknown } : null
+  const sameTuple = !!r && r.eventId === c.eventId && r.registrationId === c.registrationId && r.certificateType === c.certificateType
+  const usage = draftId ? await txnReadUsage(tx, draftId, unitKey) : { exists: false, quantity: 0 }
+  return {
+    draftId, unitKey, recordSameTuple: sameTuple, recordOtherTuple: !!r && !sameTuple,
+    tupleHasOtherCertificate: tuple.docs.some(d => d.id !== c.certificateId), usage,
+  }
+}
+
+export type IssuanceDecision =
+  | { kind: 'used' }                 // the certificate exists: the unit stays consumed
+  | { kind: 'release' }              // provably no certificate for this claim, and a unit was taken
+  | { kind: 'nothing' }              // provably no certificate, and no unit was taken
+  | { kind: 'review'; reason: string }
+
+/** Pure. A stale claim's outcome from its reads (see the header above). */
+export function decideStaleClaim(c: Pick<ClaimDoc, 'state'>, r: IssuanceReads): IssuanceDecision {
+  if (r.recordSameTuple) return r.usage.exists ? { kind: 'used' } : { kind: 'review', reason: 'certificate_without_unit' }
+  if (r.tupleHasOtherCertificate) return r.usage.exists ? { kind: 'review', reason: 'unit_with_certificate_under_other_id' } : { kind: 'nothing' }
+  if (c.state === 'issued') return { kind: 'review', reason: 'claim_issued_but_certificate_missing' }
+  if (r.draftId === null) return { kind: 'review', reason: 'unit_ledger_unknown' }
+  return r.usage.exists ? { kind: 'release' } : { kind: 'nothing' }
+}
+
+/** Gives the unit back (exactly once — the usage record is the guard) and records the release. */
+function stageUnitRelease(tx: FirebaseFirestore.Transaction, c: ClaimDoc, r: IssuanceReads, by: 'generation_failure' | 'stale_claim_sweep'): void {
+  if (!r.draftId || !r.usage.exists) return
+  txnTrimUnits(tx, r.draftId, 'certificates', r.unitKey, r.usage, 0)
+  tx.set(adminDb.collection(CERTIFICATE_UNIT_RELEASES).doc(c.certificateId), {
+    certificateId: c.certificateId, eventId: c.eventId, registrationId: c.registrationId, certificateType: c.certificateType,
+    draftId: r.draftId, unitKey: r.unitKey, quantity: r.usage.quantity, releasedBy: by,
+    proof: 'claim_deleted_with_release_no_certificate_for_claim', releasedAt: FieldValue.serverTimestamp(),
+  })
+}
+
+/** A contradiction: nothing is released or consumed; a review record (idempotent per certificateId). */
+function stageUnitReview(tx: FirebaseFirestore.Transaction, c: ClaimDoc, r: IssuanceReads, reason: string, by: 'generation_failure' | 'stale_claim_sweep'): void {
+  tx.set(adminDb.collection(CERTIFICATE_UNIT_REVIEWS).doc(c.certificateId), {
+    certificateId: c.certificateId, eventId: c.eventId, registrationId: c.registrationId, certificateType: c.certificateType,
+    draftId: r.draftId, unitKey: r.unitKey, reason, usageExists: r.usage.exists, recordSameTuple: r.recordSameTuple,
+    recordOtherTuple: r.recordOtherTuple, tupleHasOtherCertificate: r.tupleHasOtherCertificate,
+    state: 'open', detectedBy: by, detectedAt: FieldValue.serverTimestamp(),
+  }, { merge: true })
+}
+
+export class CertificateClaimLostError extends Error {
+  constructor() { super('CERTIFICATE_CLAIM_LOST'); this.name = 'CertificateClaimLostError' }
+}
+
+export type FailedIssuanceOutcome = 'issued' | 'released' | 'nothing' | 'not_owned' | 'review'
+
+/**
+ * P2-5 — after ANY failure of an owned issuance (render, upload, record write, a timed-out commit):
+ * decides, in ONE transaction with the claim, what really happened. A record that committed despite the
+ * error ⇒ 'issued' (the unit stays consumed; nothing is deleted). No certificate for this claim ⇒ the unit
+ * (if taken) is released and the claim removed — atomically, so no late write can follow. The claim
+ * already gone or naming another id ⇒ 'not_owned' (someone else decided; nothing is touched).
+ * Contradictions ⇒ 'review'. Throws on a Firestore failure: the caller then leaves everything as it is
+ * and the stale-claim sweep decides later, with the same rules.
+ */
+export async function settleFailedIssuance(args: {
+  eventId: string; registrationId: string; certificateType: CertificateType; certificateId: string
+}): Promise<FailedIssuanceOutcome> {
+  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(args.eventId, args.registrationId, args.certificateType))
+  return adminDb.runTransaction<FailedIssuanceOutcome>(async tx => {
+    const snap = await tx.get(claimRef)
+    const c = snap.exists ? snap.data() as ClaimDoc : null
+    if (!c || c.certificateId !== args.certificateId) return 'not_owned'
+    const reads = await txnReadIssuance(tx, c)
+    if (reads.recordSameTuple) return 'issued'
+    const decision = decideStaleClaim(c, reads)
+    if (decision.kind === 'review') {
+      stageUnitReview(tx, c, reads, decision.reason, 'generation_failure')
+      tx.update(claimRef, { reviewRequired: true, reviewReason: decision.reason })
+      return 'review'
+    }
+    if (decision.kind === 'release') stageUnitRelease(tx, c, reads, 'generation_failure')
+    tx.delete(claimRef)
+    return decision.kind === 'release' ? 'released' : 'nothing'
+  })
 }
 
 /**
@@ -924,7 +1089,13 @@ export async function sweepStaleCertificateClaims(
  */
 export async function createCertificate(input: CertificateInput): Promise<Certificate> {
   const ref = certificatesCol().doc(input.certificateId)
-  await ref.create({
+  await ref.create(newCertificateDoc(input))
+  return (await ref.get()).data() as Certificate
+}
+
+/** The stored document of a newly issued certificate (shared by createCertificate and the claim-gated issue). */
+function newCertificateDoc(input: CertificateInput): Record<string, unknown> {
+  return {
     ...input,
     status:           'generated',
     downloadCount:    0,
@@ -938,6 +1109,25 @@ export async function createCertificate(input: CertificateInput): Promise<Certif
     revokeReason:      null,
     revocationHistory: [],
     schemaVersion:     CERTIFICATE_SCHEMA_VERSION,
+  }
+}
+
+/**
+ * Financial remediation P2-5 — creates the certificate record ONLY while this tuple's claim still names
+ * `input.certificateId` and is issuing; marks the claim issued in the same transaction. A claim that was
+ * released (or swept, or replaced by a newer issuance) refuses the write with CertificateClaimLostError —
+ * a stalled or delayed issuance can never create a certificate whose unit was given back, or overwrite a
+ * newer result. `create` still fails loud on a certificateId collision.
+ */
+export async function issueCertificateUnderClaim(input: CertificateInput, certificateType: CertificateType): Promise<Certificate> {
+  const ref = certificatesCol().doc(input.certificateId)
+  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(input.eventId, input.registrationId, certificateType))
+  await adminDb.runTransaction(async tx => {
+    const snap = await tx.get(claimRef)
+    const c = snap.exists ? snap.data() as ClaimDoc : null
+    if (!c || c.certificateId !== input.certificateId || c.reviewRequired === true) throw new CertificateClaimLostError()
+    tx.create(ref, newCertificateDoc(input))
+    tx.update(claimRef, { state: 'issued', issuedAt: FieldValue.serverTimestamp() })
   })
   return (await ref.get()).data() as Certificate
 }

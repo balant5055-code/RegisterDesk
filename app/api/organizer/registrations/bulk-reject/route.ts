@@ -18,7 +18,7 @@ import { sendRejectionEmail }         from '@/lib/registrations/sendRejectionEma
 import {
   rejectRegistration,
   RegistrationNotFoundError, UnauthorizedCancellationError,
-  NotPendingError, AlreadyRejectedError,
+  NotPendingError, AlreadyRejectedError, PaymentNotRefundedError,
 } from '@/lib/firebase/firestore/registrations'
 import type { AuditAction } from '@/lib/registrations/types'
 
@@ -84,6 +84,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<BulkRejectRes
       else if (err instanceof UnauthorizedCancellationError) reason = 'Forbidden'
       else if (err instanceof AlreadyRejectedError)          reason = 'Already rejected'
       else if (err instanceof NotPendingError)               reason = 'Not pending'
+      else if (err instanceof PaymentNotRefundedError)       reason = err.reason === 'REFUND_IN_PROGRESS' ? 'Refund in progress' : 'Paid — refund first'
       else console.error('[bulk-reject] reject error:', { id, err })
       results.push({ id, success: false, reason })
     }

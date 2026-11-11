@@ -8,7 +8,8 @@ import { generateVerificationToken } from './id'
 import { renderCertificatePdf }     from './render'
 import {
   findCertificate,
-  createCertificate,
+  issueCertificateUnderClaim,
+  settleFailedIssuance,
   getCertificate,
   getActiveTemplate,
   getTemplateById,
@@ -20,7 +21,7 @@ import {
   assertRegistrationEligibleForCertificate,
 } from './firestore'
 
-import { reserveServiceUnits, releaseServiceUnits, draftIdForEventSlug } from '@/lib/licensing/serviceAllowanceLedger'
+import { reserveServiceUnits, draftIdForEventSlug } from '@/lib/licensing/serviceAllowanceLedger'
 import { sendCertificateWhatsApp } from './whatsapp'
 import { runAfterResponse } from '@/lib/server/afterResponse'
 import { uploadCertificateArtifact, deleteCertificateArtifact } from './artifact'
@@ -317,7 +318,10 @@ export async function generateCertificate(
 
   // 2. Deterministic claim — atomically reserve the certificateId for this tuple.
   //    Only the caller that creates the claim (`owned`) proceeds to generate.
-  const { certificateId, owned } = await reserveCertificateId(eventId, registrationId, certificateType)
+  //    Financial remediation P2-5 — the claim records the allowance ledger its unit comes from, so an
+  //    interrupted issuance can be verified and its unit released by the stale-claim sweep.
+  const allowanceDraftId = await draftIdForEventSlug(input.eventSlug)
+  const { certificateId, owned } = await reserveCertificateId(eventId, registrationId, certificateType, { allowanceDraftId })
 
   if (!owned) {
     // Another request owns generation; wait briefly for its record to appear.
@@ -333,7 +337,6 @@ export async function generateCertificate(
   //     RD-COMMS-P1 — a certificate REQUIRES certificate capacity: no allowance, an exhausted one
   //     (whatever its stored policy) or no resolvable ledger ⇒ issuance is refused. The wallet
   //     (pay-as-you-go) certificate charge is retired for new issuance.
-  const allowanceDraftId = await draftIdForEventSlug(input.eventSlug)
   const certUnitKey = `cert_${certificateId}`
   let fromAllowance = false
   if (allowanceDraftId) {
@@ -345,7 +348,10 @@ export async function generateCertificate(
     throw new CertificateAllowanceExhaustedError()
   }
 
-  // 3. We own generation. Any failure releases the claim so a retry can recover.
+  // 3. We own generation. Any failure is SETTLED (settleFailedIssuance): the unit is released only when
+  //    the claim proves no certificate was issued for it; a record that committed despite the error is
+  //    the success it is; a contradiction is held for review.
+  let uploadedFileKey: string | null = null
   try {
     const verificationToken = generateVerificationToken()
     const issueDate         = formatToday()
@@ -392,6 +398,7 @@ export async function generateCertificate(
     const { fileKey, fileSize } = await uploadCertificateArtifact(
       input.eventSlug, certificateId, pdfBytes,
     )
+    uploadedFileKey = fileKey
 
     // Persist the certificate record (new `certificates` collection).
     const certInput: CertificateInput = {
@@ -419,18 +426,10 @@ export async function generateCertificate(
       data:           { ...snapshotData(context), ...(input.attendeePhotoKey ? { attendeePhotoKey: input.attendeePhotoKey } : {}) },
       jobId:          params.jobId ?? null,
     }
-    // If the record cannot be written, the artifact we just uploaded is unreferenced —
-    // remove it rather than leave a paid-for object nothing points at. Best-effort by
-    // design: the deterministic key means a retry overwrites it even if this delete fails,
-    // so a failed cleanup costs storage, never correctness. Rethrown so the outer catch
-    // releases the claim.
-    let certificate: Certificate
-    try {
-      certificate = await createCertificate(certInput)
-    } catch (err) {
-      await deleteCertificateArtifact(fileKey)
-      throw err
-    }
+    // P2-5 — written ONLY while this tuple's claim still names this certificateId (a released, swept or
+    // replaced claim refuses it), and the claim is marked issued in the same transaction. If the write
+    // fails, the outer catch settles what happened before anything (the artifact included) is removed.
+    const certificate: Certificate = await issueCertificateUnderClaim(certInput, certificateType)
 
 
     // RD-COMMS-P1 — every NEW certificate is covered by the event's certificate capacity (issuance
@@ -492,11 +491,27 @@ export async function generateCertificate(
     // Render/upload/persist failure — alert (same helpers as payment/webhook paths).
     // Retry is unaffected: the claim is still released and the error still re-thrown.
     captureError(err, { scope: 'certificate_generation', area: 'certificate', eventId, registrationId, certificateType })
-    await releaseCertificateClaim(eventId, registrationId, certificateType)
-    // Not issued ⇒ the reserved allowance unit is handed back.
-    if (fromAllowance && allowanceDraftId) {
-      await releaseServiceUnits({ draftId: allowanceDraftId, service: 'certificates', unitKey: certUnitKey })
-        .catch(e => console.error('[certificates] allowance release failed', e))
+    // P2-5 — never release on the error alone (a timed-out commit may have issued the certificate):
+    // decide from the records, in one transaction with the claim.
+    let settled: Awaited<ReturnType<typeof settleFailedIssuance>> | 'unknown'
+    try {
+      settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId })
+    } catch (e) {
+      // Cannot decide now: leave the claim, the unit and the artifact exactly as they are. The stale-claim
+      // sweep settles it with the same rules once the claim is old enough (fail closed — never a guess).
+      captureError(e, { scope: 'certificate_generation.settle_failed', area: 'certificate', eventId, registrationId, certificateType })
+      settled = 'unknown'
+    }
+    if (settled === 'issued') {
+      // The record committed although the call reported an error: the certificate IS issued and its unit
+      // is used. Nothing is released or deleted; the caller gets the certificate.
+      const cert = await getCertificate(certificateId)
+      if (cert) return { certificate: cert, created: true, emailed: false, charged: false }
+    }
+    // No certificate references the artifact (released / nothing / not ours any more) ⇒ remove it.
+    // Best-effort: its key is deterministic, so a failed delete costs storage, never correctness.
+    if (uploadedFileKey && (settled === 'released' || settled === 'nothing' || settled === 'not_owned')) {
+      await deleteCertificateArtifact(uploadedFileKey)
     }
     throw err
   }

@@ -12,7 +12,7 @@ import { resolve } from 'node:path'
 
 vi.mock('@/lib/firebase/admin', () => ({ adminDb: {}, adminAuth: {} }))
 
-import { listingTabsForEvent, listingTabsForDoc, eventDocInListingTab, EVENT_LISTING_TAB_KEYS } from '@/lib/events/listingTabs'
+import { listingTabForEvent, listingTabForDoc, eventDocInListingTab, EVENT_LISTING_TAB_KEYS } from '@/lib/events/listingTabs'
 import { eventEditorPath } from '@/lib/events/editorPath'
 import { buildAttention, type EventSignalInput } from '@/lib/dashboard/insights'
 import type { EventLifecycleStatus } from '@/types/events'
@@ -21,29 +21,31 @@ const read = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8')
 const code = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
 
 describe('Action Required placement (the listing SSOT)', () => {
-  it('changes_requested is under Action Required only — never Drafts, never Active', () => {
-    expect(listingTabsForEvent('changes_requested')).toEqual(['action_required'])
+  it('changes_requested is under Action Required only — never Drafts', () => {
+    expect(listingTabForEvent('changes_requested')).toBe('action_required')
   })
   it('in either deadline window, and for a legacy event with no deadline', () => {
     const base = { lifecycleStatus: 'changes_requested', status: 'pending_review' }
     for (const reviewDeadline of [undefined, null, { phase: 'changes_requested' }, { phase: 'action_required' }]) {
       const d = { ...base, reviewDeadline }
-      expect(listingTabsForDoc(d), JSON.stringify(reviewDeadline)).toEqual(['action_required'])
+      expect(listingTabForDoc(d), JSON.stringify(reviewDeadline)).toBe('action_required')
       expect(eventDocInListingTab(d, 'drafts')).toBe(false)
       expect(eventDocInListingTab(d, 'action_required')).toBe(true)
     }
   })
+  // RD-EVENTS-TABS-02 — Action Required is the review workflow: in admin review OR returned for
+  // changes (owner decision 2026-11-11). Nothing else lands there.
   it('every other lifecycle keeps its tab (no event lands in Action Required by accident)', () => {
-    const expected: Record<EventLifecycleStatus, string[]> = {
-      draft: ['drafts'], pending_review: ['active'], changes_requested: ['action_required'], published: ['active', 'published'],
-      registration_closed: ['active'], completed: ['archived'], cancelled: ['archived'], archived: ['archived'], unpublished: ['archived'],
+    const expected: Record<EventLifecycleStatus, string> = {
+      draft: 'drafts', pending_review: 'action_required', changes_requested: 'action_required', published: 'published',
+      registration_closed: 'published', completed: 'completed', cancelled: 'cancelled', archived: 'archived', unpublished: 'drafts',
     }
-    for (const [ls, tabs] of Object.entries(expected)) expect(listingTabsForEvent(ls as EventLifecycleStatus), ls).toEqual(tabs)
+    for (const [ls, tab] of Object.entries(expected)) expect(listingTabForEvent(ls as EventLifecycleStatus), ls).toBe(tab)
     expect(EVENT_LISTING_TAB_KEYS).toContain('action_required')
   })
   it('placement does not depend on the event type (no type-specific rule exists)', () => {
     for (const eventType of ['sports', 'conference', 'exhibition', 'workshop', 'meetup', 'community', 'cultural', 'awards', 'fundraising', 'custom']) {
-      expect(listingTabsForDoc({ lifecycleStatus: 'changes_requested', status: 'pending_review', eventType }), eventType).toEqual(['action_required'])
+      expect(listingTabForDoc({ lifecycleStatus: 'changes_requested', status: 'pending_review', eventType }), eventType).toBe('action_required')
     }
   })
 })

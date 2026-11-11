@@ -1,13 +1,21 @@
 // POST /api/webhooks/razorpay
 //
-// Registration and wallet recovery handler. Handles three event types:
+// Registration, wallet and licence-order recovery handler. Event types:
 //
-//   payment.captured  — Creates the registration if verify-payment was never called
-//                       (crash, network failure, tab close). Idempotent.
+//   payment.captured  — Settles whatever the order belongs to, if the browser never did:
+//                       a wallet top-up (walletTopups), a registration (paymentIntents), or a
+//                       licence / capacity / add-on / badge order (licenseOrders, dispatched on
+//                       the stored purpose). Idempotent; refused outcomes are held for review.
 //   payment.failed    — Marks stale payment intents as failed so they don't accumulate.
-//   refund.processed  — Syncs dashboard/chargeback refunds back to Firestore. Updates
-//                       registration paymentStatus, reverses the platform ledger entry,
-//                       and debits the organizer revenue wallet. Idempotent.
+//   refund.processed  — Syncs dashboard/chargeback refunds of REGISTRATION payments back to
+//                       Firestore (paymentStatus, platform ledger reversal, revenue-wallet
+//                       debit). Idempotent. Refunds of non-registration payments made outside
+//                       RegisterDesk are alerted only (remediation blueprint P2-2).
+//   refund.failed     — Registration refunds: recorded for review; licence refunds:
+//                       recordLicenceRefundFailure.
+//   payment.dispute.* — F-09: chargebacks of registration payments, one durable record per dispute
+//                       (lib/disputes/paymentDisputes.ts): created ⇒ hold / reserve, lost ⇒ the existing
+//                       reversal + clawback, won ⇒ that dispute's protection removed, anything else ⇒ review.
 //
 // Security:
 //   - Raw request body is read as text; HMAC-SHA256 is computed over it using
@@ -17,7 +25,6 @@
 //     the webhook payload.
 
 import { NextRequest, NextResponse }  from 'next/server'
-import { scheduleServicePurchaseNotification } from '@/lib/notifications/servicePurchase'
 import { FieldValue }                 from 'firebase-admin/firestore'
 import { adminDb }                    from '@/lib/firebase/admin'
 import {
@@ -31,7 +38,6 @@ import { persistWalletTopupReconciliation, recordDuplicateTopupPayment, recordTo
 // duplicate/capacity errors, confirmation email, ledger + wallet credit) left with the
 // inline settlement — they now live in settleCapturedRegistration.
 import { writeAuditEntry }            from '@/lib/firebase/firestore/registrations'
-import { sendRefundEmail }            from '@/lib/registrations/sendRefundEmail'
 import { reversePlatformTransactionAndDebit } from '@/lib/firebase/firestore/platformTransactions'
 import {
   ensureRegistrationRefundRecord,
@@ -43,26 +49,34 @@ import {
   closeRefundHoldAfterFullRefund,
 } from '@/lib/refunds/registrationRefunds'
 import { registrationBlocksRefundSideEffects, parseRazorpayRefundEvent, type ParsedRefundEvent } from '@/lib/refunds/refundPolicy'
-import { finalizePendingRegistrationRefund, resolveQueuedRefundReversal } from '@/lib/refunds/registrationRefunds'
+import { finalizePendingRegistrationRefund, resolveQueuedRefundReversal, holdSettlementForGatewayRefundCreated } from '@/lib/refunds/registrationRefunds'
 import { extractActualGatewayFee, recordActualGatewayFee } from '@/lib/payments/actualGatewayFee'
-import { flagSuspiciousPayment }      from '@/lib/payments/flagSuspicious'
+import { flagSuspiciousPayment, recordSuspiciousPayment } from '@/lib/payments/flagSuspicious'
 // RD-PAY-P0-3 — the ONE settlement path, shared with the reconciliation sweep.
 import { settleCapturedRegistration, recordDuplicateRegistrationPayment } from '@/lib/payments/settleCapturedRegistration'
 import { resolvePaymentProvider } from '@/lib/payments/providers'
 import { captureFinancialError, captureWebhookError } from '@/lib/monitoring/sentry'
-import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter, isCapacityChangePurpose } from '@/lib/licensing/schema'
+import { LICENSE_ORDERS_COLLECTION } from '@/lib/licensing/schema'
 import { classifyLicenceRefundEvent, recordLicenceRefundFailure } from '@/lib/admin/licenseAdminService'
-import { holdSupersededPayment, isSupersededUnheld, recordManualRefundHold, recordDuplicateLicensePayment } from '@/lib/licensing/manualRefundHold'
-import { applyCapacityChange, holdStaleCapacityRemainder } from '@/lib/licensing/capacityChange'
-import { getEffectiveDefinitionForVersion } from '@/lib/licensing/resolveCatalog'
-import { CURRENT_LICENSE_VERSION } from '@/lib/licensing/eventLicense'
-import { activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded, PHOTO_CAPACITY_HELD_MESSAGE, orderListPricePaise } from '@/lib/licensing/finalizeLicensePurchase'
-import { activateAddonOrder, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE } from '@/lib/licensing/draftCommerce'
-import { settleBadgePayment } from '@/lib/licensing/printBadgePurchase/settle'
+import { recordLicencePaymentReversal } from '@/lib/licensing/licencePaymentReversal'
+import { gatewayStatusFor, recordGatewayRefund, resolveRefundLink, type RefundEventType } from '@/lib/payments/gatewayRefunds'
+import { recordGatewayPayoutFailure } from '@/lib/wallet/serviceRequests'
+import { matchServiceRefundEcho, applyServiceRefundGatewayEvent } from '@/lib/wallet/serviceRefundGateway'
+import { recordOrphanLicencePayment } from '@/lib/licensing/orphanLicencePayment'
+import { recordPreSettlementRefund } from '@/lib/payments/preSettlementRefund'
+import { reconcileCancellationLiabilityRefunds } from '@/lib/settlements/cancellationLiabilityReview'
+// F-05 — the licence-family capture recovery now lives in the shared module (also used by the service-order sweep).
+import { recoverLicensePaymentCapturedGuarded } from '@/lib/licensing/captureAfterRefund'   // OP-A3 · PAY-9 — guarded wrapper (the recovery itself is unchanged)
 import { releaseRegistrationSessions } from '@/lib/sessions/allocation'
-import { recordRefundLedgerReconciliation, recordRefundHoldClosureRetry } from '@/lib/payments/registrationReconciliation'
+import { recordRefundLedgerReconciliation, recordRefundHoldClosureRetry, escalateRefundReversalForMissingRegistration } from '@/lib/payments/registrationReconciliation'
 import { enqueueOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { refundAttentionAlert, type RefundAttention } from '@/lib/notifications/actionAlerts'
+import { syncRefundRequestsForGatewayRefund } from '@/lib/refunds/refundRequests'
+import { linkOperationFromGateway } from '@/lib/refunds/refundOperationStore'
+import { createHash } from 'node:crypto'
+import { isDisputeEvent, parseRazorpayDisputeEvent } from '@/lib/disputes/disputePolicy'
+import { handleDisputeEvent, recordUnkeyedDisputeEvent } from '@/lib/disputes/paymentDisputes'
+import { deliveryKeyFor, PROVIDER_EVENT_ID_HEADER } from '@/lib/disputes/disputeDelivery'
 
 /**
  * RD-NOTIFY-01 — a registration refund that needs a human also alerts the Super Admins (email + the
@@ -154,8 +168,59 @@ type RefundAttribution =
       intentPaymentUnknown: boolean
       currencyMismatch: boolean }
 
+/**
+ * Phase 4 — the Razorpay order of a NON-registration payment, from the record that names the payment
+ * (a paid licence / capacity / add-on / badge order, or a credited top-up). Exactly one, or null.
+ */
+async function nonRegistrationOrderIdForPayment(paymentId: string): Promise<string | null> {
+  const [lic, topup] = await Promise.all([
+    adminDb.collection(LICENSE_ORDERS_COLLECTION).where('razorpayPaymentId', '==', paymentId).limit(2).get(),
+    adminDb.collection('walletTopups').where('paymentId', '==', paymentId).limit(2).get(),
+  ])
+  if (lic.size === 1 && topup.empty) { const r = lic.docs[0].get('razorpayOrderId'); return typeof r === 'string' && r ? r : null }
+  if (topup.size === 1 && lic.empty) return topup.docs[0].id
+  return null
+}
+
+/**
+ * Phase 4 (P2-2) — the durable record of a refund that is not a registration refund RegisterDesk syncs
+ * (lib/payments/gatewayRefunds): recorded and flagged for Super Admin review, NEVER applied to an
+ * entitlement. Throws on a write failure (⇒ non-2xx ⇒ Razorpay redelivers; the record is idempotent).
+ */
+async function recordExternalRefund(ev: ParsedRefundEvent, eventType: RefundEventType, razorpayOrderId: string | null, opts: { internalEcho?: boolean } = {}): Promise<void> {
+  const obs = {
+    refundId: ev.refundId, paymentId: ev.paymentId, amountPaise: ev.amountPaise, currency: ev.currency,
+    status: gatewayStatusFor(eventType, ev.gatewayStatus ?? null), eventType,
+    razorpayOrderId: ev.paymentMismatch ? null : razorpayOrderId, paymentMismatch: ev.paymentMismatch,
+    gatewayCreatedAtMs: ev.gatewayCreatedAtMs ?? null, failureReason: ev.failureReason, source: 'webhook' as const,
+  }
+  const link = await resolveRefundLink(obs, opts)
+  const out = await recordGatewayRefund(obs, link)
+  if (out.created || out.statusChanged) {
+    console.warn('[webhook/razorpay] gateway refund recorded for review (no entitlement changed):', { razorpayRefundId: ev.refundId, eventType, status: out.status, link: link.kind, classification: link.classification, review: out.reviewState })
+  }
+}
+
+/**
+ * UCR-1 — a refund RegisterDesk ISSUED as a server-side unused-service payout (lib/wallet/serviceRefundGateway): an
+ * internal echo — recorded as such (never an external refund, never a LIC-1 reversal) and applied to its request.
+ * Licence-family payments only, the payload's own payment entity agreeing. Returns true when it was one.
+ */
+async function handleServiceRefundEcho(ev: ParsedRefundEvent, eventType: 'refund.created' | 'refund.processed' | 'refund.failed', orderId: string | null): Promise<boolean> {
+  if (ev.paymentMismatch) return false
+  const m = await matchServiceRefundEcho({ refundId: ev.refundId, paymentId: ev.paymentId, amountPaise: ev.amountPaise })
+  if (!m) return false
+  await recordExternalRefund(ev, eventType, orderId, { internalEcho: true })
+  if (eventType !== 'refund.created') {
+    await applyServiceRefundGatewayEvent(m, { refundId: ev.refundId, status: eventType === 'refund.processed' ? 'processed' : 'failed', failureReason: ev.failureReason })
+  }
+  console.log('[webhook/razorpay] service-refund payout echo:', { eventType, razorpayRefundId: ev.refundId, requestId: m.requestId })
+  return true
+}
+
 async function attributeRefund(ev: ParsedRefundEvent): Promise<RefundAttribution> {
-  const orderId = ev.paymentMismatch ? null : (ev.orderId ?? await orderIdForPayment(ev.paymentId))
+  const orderId = ev.paymentMismatch ? null
+    : (ev.orderId ?? await orderIdForPayment(ev.paymentId) ?? await nonRegistrationOrderIdForPayment(ev.paymentId))
   const intent = orderId ? await getPaymentIntent(orderId) : null
   if (orderId && !intent) {
     const purpose = await nonRegistrationPurpose(orderId)
@@ -203,13 +268,25 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
     // M3 — the EXPECTED echo of a licence refund RegisterDesk itself issued (activation order being
     // refunded, same payment, same amount, licence refunded / on hold) is not an anomaly: logged only.
     // Every other non-registration refund — and any licence refund that does not match — still alerts.
+    if (at.purpose === 'license' && await handleServiceRefundEcho(ev, 'refund.processed', at.orderId)) return
     const licenceEcho = at.purpose === 'license' ? await classifyLicenceRefundEvent(at.orderId, { paymentId: ev.paymentId, amountPaise: ev.amountPaise, currency: ev.currency }, { gateway: { refundId: razorpayRefundId } }) : null
     if (licenceEcho?.expected) {
       console.log('[webhook/razorpay] refund.processed — expected licence refund echo:', { orderId: at.orderId, licenseOrderId: licenceEcho.licenseOrderId, razorpayRefundId })
+      // Phase 4 — still a durable record (classification internal_echo: no review needed).
+      await recordExternalRefund(ev, 'refund.processed', at.orderId, { internalEcho: true })
       return
     }
     if (at.purpose !== 'donation') {
       captureFinancialError(new Error('non-registration refund observed at gateway'), { scope: 'razorpay.refund_processed.non_registration', purpose: at.purpose, orderId: at.orderId, razorpayRefundId, ...(licenceEcho && !licenceEcho.expected ? { licenceMismatch: licenceEcho.why } : {}) })
+      // Phase 4 (P2-2) — recorded durably and flagged for Super Admin review (was: alert + log only).
+      await recordExternalRefund(ev, 'refund.processed', at.orderId)
+      // OP-A3 · LIC-1 — and, for a licence-family payment, against the entitlement it bought: AFTER the gateway-refund
+      // record above (its processed total is the amount the reversal reads). Only the payment the paid order itself
+      // recorded can reverse it; a payload whose payment entity names another payment is never attributed. A failure
+      // throws ⇒ non-2xx ⇒ Razorpay redelivers (both writes are idempotent per refund).
+      if (at.purpose === 'license' && !ev.paymentMismatch) {
+        await recordLicencePaymentReversal({ paymentId: ev.paymentId, razorpayOrderId: ev.orderId, source: 'refund', refundId: razorpayRefundId })
+      }
     }
     console.log('[webhook/razorpay] refund.processed — not a registration payment, not recorded here:', { orderId: at.orderId, purpose: at.purpose, razorpayRefundId })
     return
@@ -247,6 +324,24 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
     throw err
   }
 
+  // Phase 4 — no RegisterDesk payment record at all (no intent — including a payload whose payment entity
+  // names another payment): also kept in the gateway-refund review queue, before any of the exits below.
+  if (!intent) await recordExternalRefund(ev, 'refund.processed', orderId)
+
+  // S-02 — a refund processed BEFORE its payment was settled (the intent records no payment yet). The record above
+  // is unlinked; the refund is also stamped on the INTENT (lib/payments/preSettlementRefund), whose transaction a
+  // later settlement reads and writes too — so that settlement parks the payment instead of confirming and crediting
+  // it. The intent was found from the signed payload's order (or the payment's own records) and the payload's
+  // payment entity names this refund's payment (paymentMismatch ⇒ no stamp). If a settlement committed in between,
+  // the redelivery (non-2xx below) takes the ordinary post-settlement refund path.
+  if (intent && orderId && !ev.paymentMismatch && !intent.paymentId) {
+    const stamped = await recordPreSettlementRefund({
+      orderId, refundId: razorpayRefundId, paymentId: gatewayPaymentId, amountPaise: refundAmount,
+      currency: ev.currency ?? null, status: 'processed',
+    })
+    if (stamped === 'settled_meanwhile') throw new Error('S02_PAYMENT_SETTLED_DURING_REFUND_RECORDING')
+  }
+
   // W1 — the reasons a recorded refund gets NO side effects, each flagged for a human, never guessed.
   const review = async (reason: Parameters<typeof flagRefundForReview>[1], detail: Record<string, unknown>) => {
     await flagRefundForReview(razorpayRefundId, reason, detail)
@@ -273,9 +368,16 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
   // F1 / F2 — a partial / exceeding / after-full refund gets its review reason AND the payment's settlement
   //     hold in the SAME transaction as the counting (so neither can be lost to a failed second write and a
   //     redelivery that then sees a duplicate). Only the alert below is outside it.
-  const acc = await accumulatePaymentRefund(orderId, razorpayRefundId, refundAmount)
+  const acc = await accumulatePaymentRefund(orderId, razorpayRefundId, refundAmount, { noteOperationId: ev.refundOperationId ?? null })
   if (acc.kind === 'refund_failed') return review('processed_after_failed', { gatewayPaymentId })
   if (acc.kind === 'no_intent') return
+  // P1-B — a partial refund RegisterDesk initiated (a refund operation) was counted and its share reversed with the
+  // counting: the planned outcome, not an anomaly — no review alert. Its cancellation liability (if any) is reconciled.
+  if ('planned' in acc && acc.planned) {
+    await reconcileCancellationLiabilityRefunds(registrationId, { uid: 'system:razorpay_webhook', role: 'system' })
+      .catch(err => captureFinancialError(err, { scope: 'razorpay.refund_processed.liability_reconcile_failed', registrationId }))
+    return
+  }
   // RD-REFUND-MANUAL-01 — 'manual_conflict': a manual refund of this payment exists; the gateway refund is held for review.
   if (acc.kind === 'partial' || acc.kind === 'exceeds' || acc.kind === 'already_full' || acc.kind === 'manual_conflict') {
     captureFinancialError(new Error(`registration refund needs review: ${acc.kind}`), {
@@ -284,6 +386,18 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
       settlementHeld: acc.settlementHeld === true, settlementAlreadyReleased: acc.settlementAlreadyReleased === true,
     })
     await alertRefundAttention('review', razorpayRefundId, acc.kind, { registrationId: registrationId ?? null, eventSlug: intent?.eventSlug ?? null, amountPaise: refundAmount })
+    // F-01 follow-up — a partial (or otherwise reviewed) refund of a registration that no longer exists joins the
+    // missing-registration refund history too: no refund id, amount or obligation is lost.
+    if (!(await adminDb.collection('registrations').doc(registrationId).get()).exists) {
+      await escalateRefundReversalForMissingRegistration({
+        registrationId, refundId: razorpayRefundId, orderId, kind: acc.kind,
+        organizerUid: typeof intent.organizerUid === 'string' ? intent.organizerUid : null,
+        eventSlug: typeof intent.eventSlug === 'string' ? intent.eventSlug : null, amountPaise: refundAmount,
+      })
+    }
+    // F-07 — a partial refund reduces the registration's cancellation liability (if any); never throws
+    await reconcileCancellationLiabilityRefunds(registrationId, { uid: 'system:razorpay_webhook', role: 'system' })
+      .catch(err => captureFinancialError(err, { scope: 'razorpay.refund_processed.liability_reconcile_failed', registrationId }))
     return
   }
   // `duplicate`: a redelivery. Only the refund that completed the full amount continues (a crash-retry of
@@ -295,7 +409,14 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
   const regRef  = adminDb.collection('registrations').doc(registrationId)
   const regSnap = await regRef.get()
   if (!regSnap.exists) {
-    console.warn('[webhook/razorpay] refund.processed — recorded, registration not found:', registrationId)
+    // F-01 follow-up — never a silent skip: the money has left, so the ledger reversal this refund owes is recorded
+    // for Super Admin review (durable, alerted, idempotent per refund). A failure throws so Razorpay redelivers.
+    console.warn('[webhook/razorpay] refund.processed — registration not found; ledger reversal escalated for review:', registrationId)
+    await escalateRefundReversalForMissingRegistration({
+      registrationId, refundId: razorpayRefundId, orderId, kind: 'full',
+      organizerUid: typeof intent.organizerUid === 'string' ? intent.organizerUid : null,
+      eventSlug: typeof intent.eventSlug === 'string' ? intent.eventSlug : null, amountPaise: refundAmount,
+    })
     return
   }
 
@@ -309,7 +430,7 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
   // transaction refuses a refund recorded FAILED: a concurrent refund.failed lands either before (no
   // transition, flagged here) or after (it finds the refund processed and is flagged, never overwriting).
   if (regData.paymentStatus === 'refund_pending') {
-    const fin = await finalizePendingRegistrationRefund(registrationId, { refundId: razorpayRefundId, amountPaise: refundAmount, gatewayPaymentId }, { claimRecord: true })
+    const fin = await finalizePendingRegistrationRefund(registrationId, { refundId: razorpayRefundId, amountPaise: refundAmount, gatewayPaymentId }, { claimRecord: true, orderId })
     if (fin === 'refund_failed') return review('processed_after_failed', { gatewayPaymentId, stage: 'finalize' })
     if (fin !== 'won') {
       console.log('[webhook/razorpay] refund.processed — pending refund not finalized:', { registrationId, fin })
@@ -323,6 +444,11 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
     // idempotent, evidence-gated, no money; every other side effect stays claimed and is not repeated.
     if (regData.paymentStatus === 'refunded' && !(await closeRefundHoldOrQueue(orderId, registrationId, razorpayRefundId))) {
       throw new Error('refund hold closure failed and could not be queued — redelivery required')
+    }
+    // F-07 — the echo of an in-app refund is the refund evidence for the registration's cancellation liability (if any)
+    if (regData.paymentStatus === 'refunded') {
+      await reconcileCancellationLiabilityRefunds(registrationId, { uid: 'system:razorpay_webhook', role: 'system' })
+        .catch(err => captureFinancialError(err, { scope: 'razorpay.refund_processed.liability_reconcile_failed', registrationId }))
     }
     return
   } else {
@@ -399,10 +525,13 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
   await writeAuditEntry(registrationId, 'refunded', 'system', 'system')
     .catch(err => captureWebhookError(err, { scope: 'razorpay.refund_processed.audit_failed', registrationId }))
 
-  // 8. Refund confirmation email (fire-and-forget).
-  // sendRefundEmail re-reads the registration doc, which is now updated with refundId/refundAmount.
-  void sendRefundEmail(registrationId)
-    .catch(err => captureWebhookError(err, { scope: 'razorpay.refund_processed.email_failed', registrationId }))
+  // 8. Refund confirmation email — PL-A8B: staged durably (refund_email_{refundId}) by the transition above
+  // (finalizePendingRegistrationRefund / claimRefundSideEffects) and delivered through the outbox; a redelivery of this
+  // event finds it staged and sends nothing again.
+
+  // F-07 — the refund is evidence for the registration's cancellation liability (if any); never throws
+  await reconcileCancellationLiabilityRefunds(registrationId, { uid: 'system:razorpay_webhook', role: 'system' })
+    .catch(err => captureFinancialError(err, { scope: 'razorpay.refund_processed.liability_reconcile_failed', registrationId }))
 
   console.log('[webhook/razorpay] refund.processed — registration synced:', {
     orderId, registrationId, refundId: razorpayRefundId, refundAmount: cumulativeRefund,
@@ -419,6 +548,65 @@ async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
  * already applied (a processed refund, a registration already marked refunded / ledger reversed, or a
  * refund_pending registration) is flagged for a human instead.
  */
+/**
+ * Phase 4 — refund.created (usually `pending`): recorded for a non-registration or unknown payment, so a
+ * refund started outside RegisterDesk is visible before it settles. A registration refund's pending event
+ * is ignored exactly as before (its ledger is written on processed / failed).
+ */
+async function handleRefundCreated(ev: ParsedRefundEvent): Promise<void> {
+  const at = await attributeRefund(ev)
+  if (at.kind === 'other_purpose') {
+    if (at.purpose === 'license' && await handleServiceRefundEcho(ev, 'refund.created', at.orderId)) return
+    if (at.purpose !== 'donation') await recordExternalRefund(ev, 'refund.created', at.orderId)
+    return
+  }
+  if (!at.intent) { await recordExternalRefund(ev, 'refund.created', at.orderId); return }
+  // P1-B review — the gateway's own evidence that a refund OPERATION RegisterDesk sent was created (its operation id is in
+  // the refund's notes): link it, so an operation whose response was lost — and that the refund list may not show yet —
+  // is resolved from this event instead of staying unknown. Verified identity only; never creates or re-sends anything.
+  if (ev.refundOperationId && at.registrationId && at.orderId && !ev.paymentMismatch && !at.currencyMismatch && at.intent.paymentId === ev.paymentId) {
+    await linkOperationFromGateway({ orderId: at.orderId, registrationId: at.registrationId, operationId: ev.refundOperationId, refundId: ev.refundId, amountPaise: ev.amountPaise })
+      .catch(err => captureFinancialError(err, { scope: 'razorpay.refund_created.operation_link_failed', razorpayRefundId: ev.refundId, operationId: ev.refundOperationId }))
+  }
+  // S-02b — a refund CREATED before its payment was settled (the intent records no payment yet): stamped on the intent
+  // with the refund's own status (usually pending) so a settlement in between DEFERS instead of confirming and
+  // crediting a payment that is being refunded. Same identity rules as S-02 (the signed payload's order, its payment
+  // entity naming this refund's payment). A duplicate changes nothing. After settlement the event changes nothing
+  // here (S-02c, separate).
+  if (at.orderId && !ev.paymentMismatch && !at.intent.paymentId) {
+    const st = ev.gatewayStatus === 'processed' || ev.gatewayStatus === 'failed' ? ev.gatewayStatus : 'pending'
+    await recordPreSettlementRefund({
+      orderId: at.orderId, refundId: ev.refundId, paymentId: ev.paymentId, amountPaise: ev.amountPaise,
+      currency: ev.currency ?? null, status: st,
+    })
+  }
+  // S-02c — a refund CREATED after the payment was settled, before the organizer's net was released: the settlement
+  // row is HELD (the existing refund-review hold) until the refund's outcome is known, so the release job cannot make
+  // money that is on its way back to the attendee available or withdrawable. Only a VERIFIED refund of THIS payment
+  // (attributeRefund gives a registration only when the intent's payment is this refund's payment and the currency
+  // matches); the hold's own transaction re-checks the identity, the organizer and the amount. refund.processed then
+  // reverses and closes it (unchanged); refund.failed leaves it for the Super Admin lift. A row already released is
+  // reported (the existing reversal / clawback applies when the refund completes) — never claimed protected.
+  if (at.registrationId && at.orderId && !ev.paymentMismatch && !at.currencyMismatch && at.intent.paymentId === ev.paymentId) {
+    const held = await holdSettlementForGatewayRefundCreated({
+      registrationId: at.registrationId, refundId: ev.refundId, orderId: at.orderId, paymentId: ev.paymentId,
+      amountPaise: ev.amountPaise, currency: ev.currency ?? null,
+    })
+    if (held === 'already_released' || held === 'unverified') {
+      captureFinancialError(new Error(`refund.created after settlement not held: ${held}`), {
+        scope: 'razorpay.refund_created.settlement_not_held', outcome: held, razorpayRefundId: ev.refundId,
+        orderId: at.orderId, registrationId: at.registrationId, amountPaise: ev.amountPaise,
+      })
+    } else if (held === 'held' && !ev.currency) {
+      // fail closed: the event carried no currency — the row is held (currencyVerified false) for review
+      captureFinancialError(new Error('refund.created after settlement held WITHOUT a currency'), {
+        scope: 'razorpay.refund_created.currency_missing', razorpayRefundId: ev.refundId,
+        orderId: at.orderId, registrationId: at.registrationId, amountPaise: ev.amountPaise,
+      })
+    }
+  }
+}
+
 async function handleRegistrationRefundFailed(ev: ParsedRefundEvent): Promise<void> {
   const { refundId: razorpayRefundId, amountPaise, paymentId: gatewayPaymentId } = ev
   const at = await attributeRefund(ev)
@@ -426,6 +614,13 @@ async function handleRegistrationRefundFailed(ev: ParsedRefundEvent): Promise<vo
     // M2 — a licence refund RegisterDesk issued, accepted by the gateway, now reported FAILED: recorded as a
     // durable manual-review state on the licence (nothing retried, reactivated or restored). A failure the
     // in-app refund does not explain still alerts as before. Both are genuine financial events: alerted.
+    // UCR-1 — a server-side service-refund payout that FAILED at the gateway: recorded on its request (payout_failed).
+    if (at.purpose === 'license' && await handleServiceRefundEcho(ev, 'refund.failed', at.orderId)) return
+    // Phase 4 — every non-registration refund failure is recorded too (never counted as money returned).
+    if (at.purpose !== 'donation') await recordExternalRefund(ev, 'refund.failed', at.orderId)
+    // Phase 6 — a service-refund payout made as THIS Razorpay refund is now payout_failed (idempotent;
+    // the units stay retired until a Super Admin reverses the approval or retries the payout).
+    if (at.purpose !== 'donation') await recordGatewayPayoutFailure({ gatewayRefundId: razorpayRefundId, failureReason: ev.failureReason })
     if (at.purpose === 'license') {
       const r = await recordLicenceRefundFailure({ razorpayOrderId: at.orderId, refundId: razorpayRefundId, paymentId: gatewayPaymentId, amountPaise, currency: ev.currency, failureReason: ev.failureReason })
       if (r.outcome === 'duplicate') return
@@ -444,10 +639,21 @@ async function handleRegistrationRefundFailed(ev: ParsedRefundEvent): Promise<vo
       razorpayRefundId, gatewayPaymentId, gatewayOrderId: orderId, amountPaise,
       origin: 'webhook', initiatedBy: 'webhook', reason: 'gateway_refund_failed',
       registrationId, eventSlug: intent?.eventSlug ?? null, organizerUid: intent?.organizerUid ?? null, failureReason: ev.failureReason,
+      noteOperationId: ev.refundOperationId ?? null,
     })
   } catch (err) {
     captureFinancialError(err, { scope: 'razorpay.refund_failed_record_failed', razorpayRefundId, orderId })
     throw err                                     // non-2xx: Razorpay redelivers
+  }
+  // Phase 4 — no RegisterDesk payment record at all: also kept in the gateway-refund review queue.
+  if (!intent) await recordExternalRefund(ev, 'refund.failed', orderId)
+  // S-02b — the refund FAILED before its payment was settled: the intent's stamp moves pending → failed (never a
+  // downgrade of processed — that is kept as a contradiction), and a payment with nothing else outstanding has its
+  // reconciliation case reopened so the next pass settles it. Before the duplicate exit, so a redelivery completes it.
+  if (intent && orderId && !ev.paymentMismatch && !intent.paymentId) {
+    await recordPreSettlementRefund({
+      orderId, refundId: razorpayRefundId, paymentId: gatewayPaymentId, amountPaise, currency: ev.currency ?? null, status: 'failed',
+    })
   }
   if (res.outcome === 'duplicate') return
   // F2 / F3 — every consequence (un-counting, side-effect / pending conflicts) was decided from that
@@ -458,330 +664,6 @@ async function handleRegistrationRefundFailed(ev: ParsedRefundEvent): Promise<vo
       reasons: res.outcome === 'conflict_processed' ? ['failed_after_processed'] : res.reasons,
     })
     await alertRefundAttention('failed', razorpayRefundId, res.outcome === 'conflict_processed' ? 'failed_after_processed' : (res.reasons[0] ?? 'failed'), { registrationId: registrationId ?? null, eventSlug: intent?.eventSlug ?? null, amountPaise })
-  }
-}
-
-/**
- * GA-8 P1-1 — recover a captured LICENSE payment whose client-driven
- * /checkout/confirm never ran. Looks up the licenseOrders doc by its Razorpay order
- * id; if it's still `created`, verifies the captured amount/currency against the
- * persisted Razorpay amount (the WHOLE price) and runs the SAME shared activation the confirm route uses
- * (idempotent — a replay short-circuits on `paid`). Returns 'handled' for a license order
- * that was settled, held or safely ignored; 'not_license' when it isn't one (caller ignores);
- * 'retry' when processing genuinely FAILED (RD-F3 — the caller answers non-2xx). Never throws.
- */
-/** RD-F3 — 'retry' ⇒ a genuine processing failure: answer non-2xx so Razorpay redelivers. */
-type LicenseRecovery = 'handled' | 'not_license' | 'retry'
-
-/**
- * RD-F3 / RD-L6 — a capacity order ALREADY made terminal by the apply transaction (F1: stale capacity;
- * L6 D3: event no longer live) whose hold is missing (the hold write failed on an earlier delivery):
- * complete THE deterministic hold, re-checked in its transaction (still terminal for the same reason,
- * same Razorpay order + amount, no other hold). Returns false when the order is not such an order.
- * A failed write throws (⇒ 'retry').
- */
-async function completeRefusedCapacityHold(
-  order: { orderId: string; eventId: string; organizerUid: string; purpose?: unknown; status?: unknown; razorpayAmountPaise?: number | null },
-  razorpayOrderId: string, paymentId: string, paymentAmount: number | undefined, paymentCurrency: string | undefined,
-): Promise<boolean> {
-  const failReason = (order as { failReason?: unknown }).failReason
-  if (!isCapacityChangePurpose(order.purpose) || order.status !== 'failed'
-      || (failReason !== 'capacity_stale' && failReason !== 'lifecycle_ineligible')
-      || (order as { manualRefundHoldId?: unknown }).manualRefundHoldId != null) return false
-  const amount = Math.max(0, order.razorpayAmountPaise ?? 0)
-  if (paymentCurrency === 'INR' && paymentAmount === amount && amount > 0) {
-    await recordManualRefundHold({
-      orderDocId: order.orderId, razorpayOrderId, paymentId, amountPaise: amount,
-      eventId: order.eventId, organizerUid: order.organizerUid,
-      reason: failReason, source: 'license_capacity', failReason,
-      onlyIfOrder: (o, holdId) => o?.status === 'failed' && o?.failReason === failReason
-        && (o?.manualRefundHoldId == null || o?.manualRefundHoldId === holdId)
-        && o?.razorpayOrderId === razorpayOrderId && o?.razorpayAmountPaise === amount,
-    })
-    console.warn('[webhook/razorpay] capacity recovery — refused order hold completed on retry:', { orderId: razorpayOrderId, eventId: order.eventId, reason: failReason })
-  }
-  return true
-}
-
-async function recoverLicensePaymentCaptured(
-  orderId:         string,
-  paymentId:       string,
-  paymentAmount:   number | undefined,
-  paymentCurrency: string | undefined,
-): Promise<LicenseRecovery> {
-  try {
-    const snap = await adminDb.collection(LICENSE_ORDERS_COLLECTION)
-      .withConverter(licenseOrderConverter)
-      .where('razorpayOrderId', '==', orderId)
-      .limit(1)
-      .get()
-    if (snap.empty) return 'not_license'    // not a license order — caller ignores
-    const persisted = snap.docs[0].data()
-
-    // RD-PRINT-BILL-P4 · an ID-badge purchase order is settled ONLY by its own shared settlement
-    // (activate once, or a durable hold — duplicates, superseded and expired orders included). Any
-    // throw lands in the catch below ⇒ 'retry' ⇒ non-2xx, so Razorpay redelivers.
-    if (persisted.purpose === 'print_badges') {
-      const settled = await settleBadgePayment({
-        orderId: persisted.orderId, razorpayOrderId: orderId, paymentId,
-        amountPaise: paymentAmount, currency: paymentCurrency, via: 'webhook',
-      })
-      console.log('[webhook/razorpay] badge purchase settled via recovery:', { orderId, paymentId, result: settled.kind })
-      return 'handled'
-    }
-
-    if (persisted.status === 'paid') {
-      // RD-CE-FIX M4 — the SAME payment again is a replay: idempotent ack. A DIFFERENT captured payment
-      // on an order that is already paid is real money that nothing would otherwise record: it is held
-      // for Super Admin review (no second entitlement, nothing revoked, no automatic refund).
-      const credited = (persisted as { razorpayPaymentId?: string | null }).razorpayPaymentId ?? null
-      // A PAID order keeps the final charged amount in amountPaise (licensing is Razorpay-only, full amount).
-      const expected = Math.max(0, persisted.razorpayAmountPaise ?? (persisted as { amountPaise?: number }).amountPaise ?? 0)
-      if (paymentId && paymentId !== credited && paymentCurrency === 'INR' && expected > 0 && paymentAmount === expected) {
-        const dup = await recordDuplicateLicensePayment({
-          orderDocId: persisted.orderId, razorpayOrderId: orderId, paymentId, creditedPaymentId: credited,
-          amountPaise: expected, eventId: persisted.eventId, organizerUid: persisted.organizerUid, detectedBy: 'webhook',
-        })
-        console.warn('[webhook/razorpay] SECOND payment on an already-paid licence order — HELD for review:', { orderId, paymentId, credited, created: dup.created })
-      }
-      return 'handled'   // already activated — never activated twice
-    }
-
-    // RD-F2 — a payment CAPTURED on an order that was already SUPERSEDED (e.g. a late UPI approval).
-    // Never applied (F1); the money is recorded as the same idempotent manual-refund hold the confirm
-    // routes use, so it is not lost if the organizer never comes back to confirm. Add-on and
-    // capacity-change orders keep their Razorpay order id when superseded, so they are found here.
-    if (isSupersededUnheld(persisted as never, `license_hold_${persisted.orderId}`)) {
-      const heldAmount = Math.max(0, persisted.razorpayAmountPaise ?? 0)
-      if (paymentCurrency !== 'INR' || paymentAmount !== heldAmount || heldAmount <= 0) {
-        captureFinancialError('superseded_amount_mismatch', { scope: 'razorpay.superseded_mismatch', orderId, expected: heldAmount, got: paymentAmount, currency: paymentCurrency })
-        await flagSuspiciousPayment({
-          source: 'license', reason: 'amount_mismatch', paymentId, orderId, entityId: persisted.eventId,
-          expectedAmountPaise: heldAmount, actualAmountPaise: paymentAmount, expectedCurrency: 'INR', actualCurrency: paymentCurrency,
-        })
-        return 'handled'
-      }
-      const held = await holdSupersededPayment({
-        orderDocId: persisted.orderId, razorpayOrderId: orderId, paymentId, amountPaise: heldAmount,
-        eventId: persisted.eventId, organizerUid: persisted.organizerUid,
-        source: isCapacityChangePurpose(persisted.purpose) ? 'license_capacity' : 'license',
-      })
-      console.warn('[webhook/razorpay] payment captured on a SUPERSEDED licence order — HELD for review:', { orderId, paymentId, eventId: persisted.eventId, created: held.created, skipped: held.skipped === true })
-      return 'handled'
-    }
-    // RD-F3 — a capacity order ALREADY made terminal as stale (F1 marks it inside the apply transaction)
-    // whose hold write failed on an earlier delivery: this retry completes the hold. Same deterministic
-    // hold, re-checked in its transaction (still stale, same Razorpay order + amount, no other hold).
-    // RD-L6 D3 — the same for an order made terminal because its event is no longer live.
-    if (await completeRefusedCapacityHold(persisted, orderId, paymentId, paymentAmount, paymentCurrency)) return 'handled'
-    // RD-SA-COMMERCE-P1 — an add-on refused for an inactive licence: complete THE same deterministic hold if
-    // an earlier delivery's write failed (re-checked in its transaction); a different payment on an order
-    // already held is recorded as a duplicate. Never granted.
-    if (persisted.purpose === 'addon' && persisted.status === 'failed'
-        && (persisted as { failReason?: unknown }).failReason === ADDON_LICENCE_INACTIVE) {
-      const amount = Math.max(0, persisted.razorpayAmountPaise ?? 0)
-      if (paymentCurrency === 'INR' && paymentAmount === amount && amount > 0) {
-        await holdLicenceInactiveAddon({ orderId: persisted.orderId, razorpayOrderId: orderId, paymentId, amountPaise: amount, eventId: persisted.eventId, organizerUid: persisted.organizerUid, detectedBy: 'webhook' })
-        console.warn('[webhook/razorpay] add-on licence-inactive hold completed on retry:', { orderId, eventId: persisted.eventId })
-      }
-      return 'handled'
-    }
-    if (persisted.status !== 'created') return 'handled' // failed/refunded — nothing to recover
-
-    const razorpayAmountPaise = Math.max(0, persisted.razorpayAmountPaise ?? 0)
-
-    // ══ RD-CAPACITY-01 · a CAPACITY CHANGE is settled by its own transaction ═══════
-    //
-    // This lookup is by Razorpay order id across the whole collection, so it also finds
-    // capacity-change orders. They must NOT go through activateLicenseOrder: that function
-    // settles the event's single activation order at `lic_<eventId>`, so a capacity payment
-    // routed into it would be written onto the WRONG document — and, because that document
-    // is already `paid`, silently swallowed as an idempotent replay. The organizer would be
-    // charged and get no capacity. Dispatching on the stored purpose is what prevents it.
-    if (isCapacityChangePurpose(persisted.purpose)) {
-      if (paymentCurrency !== 'INR' || paymentAmount !== razorpayAmountPaise) {
-        captureFinancialError('capacity_amount_mismatch', { scope: 'razorpay.capacity_mismatch', orderId, expected: razorpayAmountPaise, got: paymentAmount, currency: paymentCurrency })
-        await flagSuspiciousPayment({
-          source: 'license', reason: 'amount_mismatch',
-          paymentId, orderId, entityId: persisted.eventId,
-          expectedAmountPaise: razorpayAmountPaise, actualAmountPaise: paymentAmount,
-          expectedCurrency: 'INR', actualCurrency: paymentCurrency,
-        })
-        return 'handled'
-      }
-      const applied = await applyCapacityChange({
-        eventId:           persisted.eventId,
-        organizerUid:      persisted.organizerUid,
-        orderId:           persisted.orderId,
-        razorpayOrderId:   orderId,
-        razorpayPaymentId: paymentId,
-      })
-      if (applied.kind === 'stale' || applied.kind === 'lifecycle_ineligible') {
-        await holdStaleCapacityRemainder({
-          orderId: persisted.orderId, eventId: persisted.eventId, paymentId, remainderPaise: razorpayAmountPaise,
-          priorRefundId: (persisted as { staleRefundId?: string }).staleRefundId ?? null,
-          reason: applied.kind === 'stale' ? 'capacity_stale' : 'lifecycle_ineligible',
-        }, { rethrow: true })   // RD-F3 — a failed hold write ⇒ retry, never a silent 200
-        console.warn(`[webhook/razorpay] capacity recovery — ${applied.kind === 'stale' ? 'capacity moved' : 'event no longer live'}, payment HELD for a manual refund decision:`, { orderId, eventId: persisted.eventId })
-        return 'handled'
-      }
-      if (applied.kind === 'ineligible') {
-        // RD-L6 D2 — the order was `created` when it was looked up above but not by the time the apply
-        // transaction ran (superseded, held or made terminal in between). Decide on its LATEST state:
-        // a superseded, unheld order gets the F2 hold; a stale / not-live one without its hold gets
-        // that hold. Either write failing ⇒ throws ⇒ 'retry' (non-2xx), never a silent 200.
-        const latestSnap = await adminDb.collection(LICENSE_ORDERS_COLLECTION).withConverter(licenseOrderConverter).doc(persisted.orderId).get()
-        const latest = latestSnap.exists ? latestSnap.data() : undefined
-        if (latest && isSupersededUnheld(latest as never, `license_hold_${persisted.orderId}`)) {
-          const held = await holdSupersededPayment({
-            orderDocId: persisted.orderId, razorpayOrderId: orderId, paymentId, amountPaise: razorpayAmountPaise,
-            eventId: persisted.eventId, organizerUid: persisted.organizerUid, source: 'license_capacity',
-          })
-          console.warn('[webhook/razorpay] capacity order superseded during settlement — payment HELD for review:', { orderId, paymentId, eventId: persisted.eventId, created: held.created, skipped: held.skipped === true })
-          return 'handled'
-        }
-        if (latest) await completeRefusedCapacityHold(latest, orderId, paymentId, paymentAmount, paymentCurrency)
-        return 'handled'
-      }
-      if (applied.kind === 'not_found') {
-        // RD-L6 — the order exists but its event (or its snapshot) does not. There is no event to attach
-        // a hold to under the existing hold rules, so nothing is fabricated: surfaced for manual review.
-        captureFinancialError('capacity_event_missing', { scope: 'razorpay.capacity_event_missing', orderId, paymentId, eventId: persisted.eventId, amount: razorpayAmountPaise })
-        console.error('[webhook/razorpay] capacity recovery — order/event not found, payment left for MANUAL review:', { orderId, paymentId, eventId: persisted.eventId })
-        return 'handled'
-      }
-      if (applied.kind === 'underpaid') {
-        // RD-LICENSE-PAYMENT-01 · a pre-change order whose Razorpay amount was only part of its
-        // total. Never applied at a discount and never topped up from a wallet — flagged for review.
-        captureFinancialError('capacity_underpaid_order', { scope: 'razorpay.capacity_underpaid', orderId, paymentId, amount: razorpayAmountPaise })
-        console.warn('[webhook/razorpay] capacity recovery — order does not cover its full total, left for review:', { orderId, eventId: persisted.eventId })
-        return 'handled'
-      }
-      // Wallet-02 — purchase notifications, once per order (claim-deduplicated; never throws).
-      scheduleServicePurchaseNotification(persisted.orderId)
-      console.log('[webhook/razorpay] capacity change applied via recovery:', { orderId, paymentId, eventId: persisted.eventId, capacity: applied.newCapacity, result: applied.kind })
-      return 'handled'
-    }
-
-    // RD-EVENT-COMMERCE-02 · a pre-publish ADD-ON order is settled by its own shared
-    // transaction — never by activateLicenseOrder, which only settles `lic_<draftId>`.
-    if (persisted.purpose === 'addon') {
-      if (paymentCurrency !== 'INR' || paymentAmount !== razorpayAmountPaise) {
-        captureFinancialError('addon_amount_mismatch', { scope: 'razorpay.addon_mismatch', orderId, expected: razorpayAmountPaise, got: paymentAmount, currency: paymentCurrency })
-        await flagSuspiciousPayment({
-          source: 'license', reason: 'amount_mismatch', paymentId, orderId, entityId: persisted.eventId,
-          expectedAmountPaise: razorpayAmountPaise, actualAmountPaise: paymentAmount, expectedCurrency: 'INR', actualCurrency: paymentCurrency,
-        })
-        return 'handled'
-      }
-      const r = await activateAddonOrder({ orderId: persisted.orderId, razorpayOrderId: orderId, razorpayPaymentId: paymentId })
-      // RD-PHOTO-01 — would exceed the event's 3,000-photo maximum: nothing granted, order superseded
-      // in that transaction; hold the captured payment for a manual refund decision.
-      if (r === 'over_capacity') {
-        const held = await holdSupersededPayment({
-          orderDocId: persisted.orderId, razorpayOrderId: orderId, paymentId, amountPaise: razorpayAmountPaise,
-          eventId: persisted.eventId, organizerUid: persisted.organizerUid, source: 'license',
-        })
-        console.warn('[webhook/razorpay] add-on would exceed the 3,000-photo maximum — payment HELD for review:', { orderId, paymentId, eventId: persisted.eventId, created: held.created })
-        return 'handled'
-      }
-      // RD-SA-COMMERCE-P1 — the event's licence is inactive: nothing granted, order failed; hold the payment.
-      if (r === 'licence_inactive') {
-        const held = await holdLicenceInactiveAddon({
-          orderId: persisted.orderId, razorpayOrderId: orderId, paymentId, amountPaise: razorpayAmountPaise,
-          eventId: persisted.eventId, organizerUid: persisted.organizerUid, detectedBy: 'webhook',
-        })
-        console.warn('[webhook/razorpay] add-on refused (licence inactive) — payment HELD for review:', { orderId, paymentId, eventId: persisted.eventId, created: held.created })
-        return 'handled'
-      }
-      if (r === 'inconsistent') {
-        captureFinancialError('addon_inconsistent', { scope: 'razorpay.addon_inconsistent', orderId, paymentId })
-        await flagSuspiciousPayment({
-          source: 'license', reason: 'addon_inconsistent', paymentId, orderId, entityId: persisted.eventId,
-          expectedAmountPaise: razorpayAmountPaise, actualAmountPaise: paymentAmount, expectedCurrency: 'INR', actualCurrency: paymentCurrency,
-        })
-      }
-      if (r === 'ok' || r === 'already') scheduleServicePurchaseNotification(persisted.orderId)   // Wallet-02 — purchase notifications, once per order (claim-deduplicated; never throws).
-      console.log('[webhook/razorpay] add-on settled via recovery:', { orderId, paymentId, eventId: persisted.eventId, result: r })
-      return 'handled'
-    }
-
-    // Defense-in-depth: the captured amount/currency must match the persisted order
-    // Razorpay amount (same guard as the confirm route). On mismatch, flag + ack (never activate).
-    if (paymentCurrency !== 'INR' || paymentAmount !== razorpayAmountPaise) {
-      captureFinancialError('license_amount_mismatch', { scope: 'razorpay.license_mismatch', orderId, expected: razorpayAmountPaise, got: paymentAmount, currency: paymentCurrency })
-      await flagSuspiciousPayment({
-        source: 'license', reason: 'amount_mismatch',
-        paymentId, orderId, entityId: persisted.eventId,
-        expectedAmountPaise: razorpayAmountPaise, actualAmountPaise: paymentAmount,
-        expectedCurrency: 'INR', actualCurrency: paymentCurrency,
-      })
-      return 'handled'
-    }
-
-    // `persisted` is a stored license ORDER (no version field, current-version artifact) →
-    // resolve its tier against CURRENT_LICENSE_VERSION. Identical at version 1.
-    const def = await getEffectiveDefinitionForVersion(persisted.tier, CURRENT_LICENSE_VERSION)
-    if (!def) {
-      // A permanent configuration problem, not a transient one: alert and acknowledge (a retry cannot fix it).
-      captureFinancialError('license_unresolved_tier', { scope: 'razorpay.license_unresolved_tier', orderId, paymentId })
-      console.error(`[webhook] license activation: unresolved tier ${String(persisted.tier)}`)
-      return 'handled'
-    }
-
-    // RD-CAPACITY-01 · a capacity-priced order is priced by its OWN immutable snapshot, not
-    // by a tier. Without this the backstop would settle a captured capacity payment against
-    // the free tier's zero price and record a zero activation for real money. The snapshot
-    // travels on the order precisely so this recovery path needs no quote, no configuration
-    // read, and no second pricing implementation.
-    const capacityCharge = persisted.commercialModel === 'capacity' ? persisted.capacityChange ?? null : null
-    const activation = await activateLicenseOrder({
-      eventId:           persisted.eventId,
-      uid:               persisted.organizerUid,
-      tier:              persisted.tier,
-      licenseName:       capacityCharge ? 'Event activation' : def.name,
-      basePricePaise:    orderListPricePaise(persisted, def.licensePricePaise),
-      persisted,
-      razorpayOrderId:   orderId,
-      razorpayPaymentId: paymentId,
-      ...(capacityCharge ? { capacitySnapshot: capacityCharge } : {}),
-    })
-    if (activation.kind === 'superseded') {
-      // RD-M4 D1 — the activation order was replaced between the lookup above and the activation
-      // transaction. Nothing was written. Retry (F3): the redelivery's lookup by Razorpay order id finds
-      // only the F2A archive now, and the superseded-payment hold runs there.
-      console.warn('[webhook/razorpay] license recovery raced an order replacement — retrying:', { orderId, eventId: persisted.eventId })
-      return 'retry'
-    }
-    if (activation.kind === 'photo_capacity_exceeded') {
-      await holdPhotoCapacityExceeded({ eventId: persisted.eventId, orderId, paymentId, amountPaise: razorpayAmountPaise }, { rethrow: true })
-      console.warn('[webhook/razorpay] license recovery — would exceed the 3,000-photo maximum, payment HELD for review:', { orderId, eventId: persisted.eventId })
-      return 'handled'
-    }
-    if (activation.kind === 'coupon_exhausted') {
-      await holdExhaustedCouponRemainder({ eventId: persisted.eventId, orderId, paymentId, remainderPaise: razorpayAmountPaise, persisted }, { rethrow: true })   // RD-F3
-      console.warn('[webhook/razorpay] license recovery — coupon exhausted, payment HELD for a manual refund decision:', { orderId, eventId: persisted.eventId })
-      return 'handled'
-    }
-    if (activation.kind === 'underpaid') {
-      // RD-LICENSE-PAYMENT-01 · a pre-change order whose Razorpay amount was only part of the
-      // price (the rest was planned from the communication wallet). It is never activated at
-      // a discount and never topped up from a wallet — left `created` for manual review.
-      captureFinancialError('license_underpaid_order', { scope: 'razorpay.license_underpaid', orderId, paymentId, amount: razorpayAmountPaise })
-      console.warn('[webhook/razorpay] license recovery — order does not cover its full price, left for review:', { orderId, eventId: persisted.eventId })
-      return 'handled'
-    }
-    // Wallet-02 — purchase notifications, once per order (claim-deduplicated; never throws).
-    scheduleServicePurchaseNotification(persisted.orderId)
-    console.log('[webhook/razorpay] license activated via recovery:', { orderId, paymentId, eventId: persisted.eventId, result: activation.kind })
-    return 'handled'
-  } catch (err) {
-    // RD-F3 — a GENUINE processing failure (Firestore / transaction error, a hold write that failed…).
-    // It used to be returned as "not a licence order" and acknowledged with 200, so Razorpay never
-    // retried and the captured payment stayed unsettled (no licensing sweep exists). The caller now
-    // answers non-2xx; every step above is idempotent, so the retry completes the work exactly once.
-    captureFinancialError(err, { scope: 'razorpay.license_recovery', orderId, paymentId })
-    return 'retry'
   }
 }
 
@@ -841,7 +723,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // ── 3b. refund.processed / refund.failed — sync gateway refunds to Firestore (W1) ───────
   // The documented payload: payload.refund.entity (no order_id) + payload.payment.entity (order_id).
   // Records and reconciles only — nothing here (or in the handlers) ever initiates a refund.
-  if (eventType === 'refund.processed' || eventType === 'refund.failed') {
+  if (eventType === 'refund.processed' || eventType === 'refund.failed' || eventType === 'refund.created') {
     const parsed = parseRazorpayRefundEvent(event.payload)
     if (!parsed.ok) {
       // Permanently unusable (no refund id / amount / payment id): a redelivery cannot fix it, so it is
@@ -852,9 +734,41 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
     try {
       if (eventType === 'refund.processed') await handleRegistrationRefund(parsed.event)
-      else await handleRegistrationRefundFailed(parsed.event)
+      else if (eventType === 'refund.failed') await handleRegistrationRefundFailed(parsed.event)
+      else await handleRefundCreated(parsed.event)
+      // P1 — reflect the applied outcome onto an organizer refund request (best-effort; reads reconcile it too)
+      if (eventType !== 'refund.created') await syncRefundRequestsForGatewayRefund({ orderId: parsed.event.orderId, refundId: parsed.event.refundId })
     } catch (err) {
       captureWebhookError(err, { scope: 'razorpay.refund_event_failed', eventType, razorpayRefundId: parsed.event.refundId })
+      return NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
+    }
+    return NextResponse.json({ received: true })
+  }
+
+  // ── 3c. F-09 · payment.dispute.* — signature already verified above. Records and protects only; never moves money
+  //     at the gateway. An unusable payload is recorded for review (durable); a transient failure answers non-2xx.
+  if (isDisputeEvent(eventType)) {
+    const parsed = parseRazorpayDisputeEvent(eventType, event.payload)
+    if (!parsed.ok) {
+      const recorded = await recordUnkeyedDisputeEvent({ eventType, reason: parsed.reason, disputeId: parsed.disputeId, bodyHash: createHash('sha256').update(rawBody).digest('hex') })
+      captureFinancialError(new Error(`dispute webhook payload unusable: ${parsed.reason}`), { scope: 'razorpay.dispute_payload_unusable', eventType, reason: parsed.reason })
+      return recorded ? NextResponse.json({ received: true }) : NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
+    }
+    try {
+      // P2.3 · WS4-D2 / D2.1 — the delivery: keyed by Razorpay's x-razorpay-event-id when usable (documented as unique per
+      // event, for duplicate detection), else by the SHA-256 of the EXACT raw body the signature was verified on; the
+      // top-level created_at is kept as evidence only
+      await handleDisputeEvent(parsed.event, { key: deliveryKeyFor(rawBody, req.headers.get(PROVIDER_EVENT_ID_HEADER)), providerCreatedAt: event.created_at })
+      // OP-A3 · LIC-1 — a dispute on a licence-family payment also reaches the entitlement it bought (opened / won /
+      // lost as distinct transitions; a registration payment finds no licence order and changes nothing here).
+      // Idempotent per dispute event; a redelivered body (a replay above) is a no-op here too. Throws ⇒ 500 ⇒ redelivery.
+      await recordLicencePaymentReversal({
+        paymentId: parsed.event.paymentId, razorpayOrderId: parsed.event.payment?.orderId ?? null, source: 'dispute',
+        disputeId: parsed.event.disputeId, disputeAction: parsed.event.action, disputeEntityStatus: parsed.event.entityStatus,
+        disputeProblems: parsed.event.problems,
+      })
+    } catch (err) {
+      captureWebhookError(err, { scope: 'razorpay.dispute_event_failed', eventType, disputeId: parsed.event.disputeId })
       return NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
     }
     return NextResponse.json({ received: true })
@@ -977,13 +891,25 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // client-driven /checkout/confirm never ran (crash / tab close) — recover it here
     // using the SAME activation the confirm route uses. If it isn't a license order
     // either, ignore safely.
-    const recovered = await recoverLicensePaymentCaptured(orderId, paymentId, paymentAmount, paymentCurrency)
+    const recovered = await recoverLicensePaymentCapturedGuarded(orderId, paymentId, paymentAmount, paymentCurrency)   // OP-A3 · PAY-9
     // RD-F3 — a failed licence settlement is NOT acknowledged: 500 makes Razorpay redeliver, and the
     // redelivery is idempotent (paid ⇒ already; one deterministic hold per order).
     if (recovered === 'retry') {
       return NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
     }
     if (recovered === 'handled') return NextResponse.json({ received: true })
+    // Orphaned-payment backstop — no registration intent and no licence order: if the Razorpay order is one of the
+    // licence family's (fetched, proven to be this payment's order, then classified), the captured payment is recorded
+    // as a payment-keyed review BEFORE it is acknowledged. Lookup / identity / recording failure ⇒ 500 (redelivered).
+    // Any other order keeps the behaviour below.
+    const orphan = await recordOrphanLicencePayment({ orderId, paymentId, amountPaise: paymentAmount, currency: paymentCurrency })
+    if (orphan.kind === 'retry') {
+      return NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
+    }
+    if (orphan.kind === 'recorded') {
+      console.warn('[webhook/razorpay] captured payment on a Razorpay order no licence order references — HELD for review:', { orderId, paymentId, holdId: orphan.holdId, reason: orphan.reason, created: orphan.created })
+      return NextResponse.json({ received: true })
+    }
     console.warn('[webhook/razorpay] No payment intent for orderId:', orderId)
     return NextResponse.json({ received: true })
   }
@@ -1022,9 +948,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // auto-refunded). A mismatched amount/currency is flagged only — a PAID intent is never failed.
     if (paymentId && intent.paymentId && intent.paymentId !== paymentId) {
       if (paymentCurrency !== 'INR' || paymentAmount !== intent.amount) {
-        await flagSuspiciousPayment({ source: 'registration', reason: 'amount_mismatch', paymentId, orderId,
+        // OP-A2 · PAY-5 — acknowledged ONLY once the review record durably exists (idempotent per payment); otherwise
+        // non-2xx so Razorpay redelivers and this same path records it. Nothing else is written here either way.
+        const flagged = await recordSuspiciousPayment({ source: 'registration', reason: 'amount_mismatch', paymentId, orderId,
           expectedAmountPaise: intent.amount, actualAmountPaise: paymentAmount, expectedCurrency: 'INR', actualCurrency: paymentCurrency })
-        return NextResponse.json({ received: true })
+        return flagged
+          ? NextResponse.json({ received: true })
+          : NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
       }
       const recorded = await recordDuplicateRegistrationPayment({ orderId, paymentId, settledPaymentId: intent.paymentId,
         settledRegistrationId: intent.registrationId, amountPaise: intent.amount, eventSlug: intent.eventSlug,
@@ -1078,13 +1008,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // and do NOT create a registration or credit any wallet.
   if (paymentCurrency !== 'INR' || paymentAmount !== intent.amount) {
     captureFinancialError('payment_amount_mismatch', { scope: 'razorpay.payment_mismatch', orderId, expected: intent.amount, got: paymentAmount, currency: paymentCurrency })
-    await markPaymentIntentFailed(orderId, `amount_mismatch:expected=${intent.amount}:got=${paymentAmount ?? 'na'}:cur=${paymentCurrency ?? 'na'}`)
-    await flagSuspiciousPayment({
+    // OP-A2 · PAY-5 — the durable review record FIRST (idempotent per payment). A captured payment is never
+    // acknowledged with only an alert behind it: if the record cannot be written, answer non-2xx — Razorpay
+    // redelivers, the intent (failed, no registration) re-enters this same check, and the record is retried. No
+    // registration and no wallet credit are ever created on this path, so a redelivery cannot double-process.
+    const flagged = await recordSuspiciousPayment({
       source: 'registration', reason: 'amount_mismatch',
       paymentId, orderId,
       expectedAmountPaise: intent.amount, actualAmountPaise: paymentAmount,
       expectedCurrency: 'INR', actualCurrency: paymentCurrency,
     })
+    await markPaymentIntentFailed(orderId, `amount_mismatch:expected=${intent.amount}:got=${paymentAmount ?? 'na'}:cur=${paymentCurrency ?? 'na'}`)
+    if (!flagged) return NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
     return NextResponse.json({ received: true })  // ack to stop retries; do not process
   }
 

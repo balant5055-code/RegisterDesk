@@ -1,13 +1,24 @@
-// GET /api/admin/settlements
-// Returns all settlement requests across all organizers, enriched with
-// organizer name/email, plus aggregate stats for the overview tab.
+// GET /api/admin/settlements?scope=open|all&cursor=&limit=
+// Payout requests across all organizers, enriched with organizer name/email, plus platform-wide totals.
 //
-// Composite index required: settlementRequests (requestedAt DESC)
+// P2.1A — the totals and the list are SEPARATE reads:
+//   stats  — server-side aggregates over EVERY request (lib/settlements/payoutTotals.ts), never summed from a page;
+//            statsState 'exact' | 'incomplete' (some requests carry no usable amount) | 'failed' (stats null — never 0)
+//   list   — scope=open (default): every pending / approved request (the actionable queue), whole up to
+//            OPEN_QUEUE_CAP (truncated flag beyond it) · scope=all: the full history, newest first, cursor-paged.
+// Before, one read of the newest 500 requests fed both — the totals were wrong past 500 requests.
+//
+// Indexes: settlementRequests (requestedAt) single-field · (status, amountPaise) for the sums (declared).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
-import { resolveAdminUid }           from '@/lib/admin/auth'
+import { requireSuperAdmin }         from '@/lib/admin/financialGuard'
 import type { SettlementRequestDoc, SettlementStatus } from '@/lib/settlements/types'
+import { readPayoutExposure } from '@/lib/settlements/payoutExposure'
+import { readPayoutTotals, readPayoutListPage, type FigureState, type PayoutListScope, type PayoutTotalsStats } from '@/lib/settlements/payoutTotals'
+
+/** F-09 — the organizers with an open request whose debt / reservations are read for the review screen (bounded). */
+const EXPOSURE_ORGANIZER_CAP = 50
 
 // ─── Response types (exported for the admin page to import) ───────────────────
 
@@ -33,24 +44,27 @@ export interface AdminSettlement {
   review?:          { trigger: string; availableAtReviewPaise: number; keptAheadPaise: number; openedAt: string | null }
   /** M1.2 — the destination this request was made against (masked; no identifiers) */
   destination?:     { verifiedVersion: number; label: string | null }
-  /** M1.2 — a changed-destination transfer exception awaiting a second Super Admin */
+  /** M1.2 — a changed-destination transfer exception awaiting Super Admin approval */
   transferException?: { status: 'pending_approval'; amountPaise: number; utrNumber: string; reason: string; initiatedBy: string; fingerprint: string; evidenceSource: string; evidenceReference: string }
+  /** F-09 — open requests only: what the organizer owes (clawbacks) and what is reserved (cancellation liabilities, disputes);
+   *  mark-paid refuses a payout that would leave less than totalPaise in the wallet. `unavailable` = not read / capped. */
+  organizerExposure?: { clawbackOutstandingPaise: number; liabilityReservedPaise: number; disputeReservedPaise: number; totalPaise: number } | { unavailable: true }
 }
 
-export interface AdminSettlementsStats {
-  pendingCount:    number
-  pendingPaise:    number
-  approvedCount:   number
-  approvedPaise:   number
-  paidCount:       number
-  paidPaise:       number
-  rejectedCount:   number
-  outstandingPaise: number  // pending + approved
-}
+/** platform-wide payout totals (lib/settlements/payoutTotals.ts) — over every request, not one list page */
+export type AdminSettlementsStats = PayoutTotalsStats
 
 export interface AdminSettlementsResponse {
   settlements: AdminSettlement[]
-  stats:       AdminSettlementsStats
+  /** platform-wide totals over ALL requests; null when they could not be read (statsState 'failed') — never zeros */
+  stats:       AdminSettlementsStats | null
+  statsState:  FigureState
+  statsIssues: string[]
+  scope:       PayoutListScope
+  /** scope=all: the cursor of the next page (null = last page) */
+  nextCursor:  string | null
+  /** scope=open: more open requests exist than this list holds */
+  truncated:   boolean
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -69,27 +83,35 @@ function tsToISOFallback(ts: unknown): string {
 // ─── GET ──────────────────────────────────────────────────────────────────────
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const adminUid = await resolveAdminUid(req.headers.get('authorization'))
-  if (!adminUid) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  // P2.2 · G9 — the financial guard: ADMIN_UIDS only, exactly as before (resolveAdminUid was ADMIN_UIDS-only too); a
+  // non-admin still gets 403 Forbidden, a legacy-claim-only caller the clearer 403 SUPER_ADMIN_REQUIRED.
+  const superGate = await requireSuperAdmin(req)
+  if (superGate.response) return superGate.response
 
-  // Fetch all settlement requests newest-first (limit 500 for Phase 1)
-  const snap = await adminDb
-    .collection('settlementRequests')
-    .orderBy('requestedAt', 'desc')
-    .limit(500)
-    .get()
+  const sp = req.nextUrl.searchParams
+  const scope: PayoutListScope = sp.get('scope') === 'all' ? 'all' : 'open'
+  const cursor = sp.get('cursor')
+  if (cursor !== null && !/^[A-Za-z0-9_-]{1,128}$/.test(cursor)) return NextResponse.json({ error: 'Invalid cursor.' }, { status: 400 })
+  const limit = parseInt(sp.get('limit') ?? '', 10) || 100
 
-  if (snap.empty) {
-    const empty: AdminSettlementsResponse = {
-      settlements: [],
-      stats: { pendingCount: 0, pendingPaise: 0, approvedCount: 0, approvedPaise: 0,
-               paidCount: 0, paidPaise: 0, rejectedCount: 0, outstandingPaise: 0 },
-    }
-    return NextResponse.json(empty)
+  // the totals (aggregates over every request) and the list page are independent reads
+  const [totals, page] = await Promise.all([
+    readPayoutTotals(),
+    readPayoutListPage({ scope, cursor, limit }).catch((err: unknown) => err instanceof Error ? err : new Error(String(err))),
+  ])
+  if (page instanceof Error) {
+    if (page.message === 'INVALID_CURSOR') return NextResponse.json({ error: 'Unknown cursor.' }, { status: 400 })
+    console.error('[admin/settlements] list read failed:', page)
+    return NextResponse.json({ error: 'Payout requests could not be loaded.' }, { status: 503 })
+  }
+  const head = { stats: totals.stats, statsState: totals.state, statsIssues: totals.issues, scope, nextCursor: page.nextCursor, truncated: page.truncated }
+
+  if (page.rows.length === 0) {
+    return NextResponse.json({ settlements: [], ...head } satisfies AdminSettlementsResponse)
   }
 
   // Collect unique organizer UIDs
-  const rawDocs = snap.docs.map(d => ({ id: d.id, ...(d.data() as SettlementRequestDoc) }))
+  const rawDocs = page.rows.map(d => ({ id: d.id, ...(d.data() as SettlementRequestDoc) }))
   const uniqueUids = [...new Set(rawDocs.map(d => d.organizerUid))]
 
   // Batch-fetch organizer profiles from users collection
@@ -106,23 +128,14 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     })
   })
 
-  // Build enriched list + compute stats
-  const stats: AdminSettlementsStats = {
-    pendingCount: 0, pendingPaise: 0,
-    approvedCount: 0, approvedPaise: 0,
-    paidCount: 0, paidPaise: 0,
-    rejectedCount: 0, outstandingPaise: 0,
-  }
+  // Build the enriched list (display only — the totals come from readPayoutTotals above, never from this page)
+  // F-09 — debt and reservations of every organizer with an OPEN request (bounded; a failed / capped read is shown as unavailable)
+  const isOpen = (s: SettlementStatus) => s === 'pending' || s === 'approved'
+  const openUids = [...new Set(rawDocs.filter(d => isOpen(d.status)).map(d => d.organizerUid))].slice(0, EXPOSURE_ORGANIZER_CAP)
+  const exposureMap = new Map(await Promise.all(openUids.map(async u => [u, await readPayoutExposure(u)] as const)))
 
   const settlements: AdminSettlement[] = rawDocs.map(d => {
     const profile = profileMap.get(d.organizerUid) ?? { name: '', email: '', organizationName: '' }
-
-    switch (d.status) {
-      case 'pending':  stats.pendingCount++;  stats.pendingPaise  += d.amountPaise; break
-      case 'approved': stats.approvedCount++; stats.approvedPaise += d.amountPaise; break
-      case 'paid':     stats.paidCount++;     stats.paidPaise     += d.amountPaise; break
-      case 'rejected': stats.rejectedCount++; break
-    }
 
     return {
       id:               d.id,
@@ -146,6 +159,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         keptAheadPaise: d.payoutReview.keptAheadPaise, openedAt: tsToISO(d.payoutReview.openedAt),
       } } : {}),
       ...(d.payoutDestination && typeof d.payoutDestination.verifiedVersion === 'number' ? { destination: { verifiedVersion: d.payoutDestination.verifiedVersion, label: d.payoutDestination.label ?? null } } : {}),
+      ...(isOpen(d.status) ? { organizerExposure: (() => {
+        const r = exposureMap.get(d.organizerUid)
+        if (!r || !r.ok) return { unavailable: true as const }
+        const e = r.exposure
+        return { clawbackOutstandingPaise: e.clawbackOutstandingPaise, liabilityReservedPaise: e.liabilityReservedPaise, disputeReservedPaise: e.disputeReservedPaise, totalPaise: e.totalPaise }
+      })() } : {}),
       ...(d.transferException?.status === 'pending_approval' ? { transferException: {
         status: 'pending_approval' as const, amountPaise: d.transferException.amountPaise, utrNumber: d.transferException.utrNumber,
         reason: d.transferException.reason, initiatedBy: d.transferException.initiatedBy, fingerprint: d.transferException.fingerprint,
@@ -154,7 +173,5 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
   })
 
-  stats.outstandingPaise = stats.pendingPaise + stats.approvedPaise
-
-  return NextResponse.json({ settlements, stats } satisfies AdminSettlementsResponse)
+  return NextResponse.json({ settlements, ...head } satisfies AdminSettlementsResponse)
 }

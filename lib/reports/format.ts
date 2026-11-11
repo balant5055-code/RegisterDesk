@@ -2,6 +2,7 @@
 // money/date rendering through here so there is one source of truth.
 
 import type { ReportCell, ReportColumnType } from '@/lib/reports/types'
+import { IST_OFFSET_MS } from '@/lib/finance/dateRange'
 
 /** Firestore Timestamp | ISO string | {seconds} | null → epoch millis (0 if unknown). */
 export function toMillis(v: unknown): number {
@@ -19,10 +20,17 @@ export function toISO(v: unknown): string | null {
   return ms > 0 ? new Date(ms).toISOString() : null
 }
 
-/** Inclusive UTC day bounds from 'YYYY-MM-DD' filters. */
+/**
+ * Inclusive IST (UTC+05:30, no DST) day bounds from 'YYYY-MM-DD' filters: `from` 00:00:00.000 IST through
+ * `to` 23:59:59.999 IST.
+ *
+ * PL-A7 · P2-18 — these were UTC day bounds, so a 1–30 Nov report actually covered 1 Nov 05:30 IST → 1 Dec 05:29 IST:
+ * a payment or refund made between 00:00 and 05:30 IST landed in the previous day's (or month's) report. The report
+ * filters are India calendar days (the date pickers default to today in IST), so the bounds now are too.
+ */
 export function rangeBounds(from?: string, to?: string): { fromMs: number; toMs: number } {
-  const fromMs = from ? Date.parse(`${from}T00:00:00.000Z`) : 0
-  const toMs   = to   ? Date.parse(`${to}T23:59:59.999Z`)   : Number.MAX_SAFE_INTEGER
+  const fromMs = from ? Date.parse(`${from}T00:00:00.000Z`) - IST_OFFSET_MS : 0
+  const toMs   = to   ? Date.parse(`${to}T23:59:59.999Z`) - IST_OFFSET_MS   : Number.MAX_SAFE_INTEGER
   return {
     fromMs: Number.isNaN(fromMs) ? 0 : fromMs,
     toMs:   Number.isNaN(toMs)   ? Number.MAX_SAFE_INTEGER : toMs,
@@ -37,7 +45,7 @@ export function rangeBounds(from?: string, to?: string): { fromMs: number; toMs:
  * caller must then omit the `where` clause entirely rather than passing a sentinel, because
  * `new Date(Number.MAX_SAFE_INTEGER)` is not a valid Firestore timestamp.
  *
- * Day semantics are unchanged by this phase: inclusive UTC day start and end.
+ * Day semantics: inclusive IST day start and end (PL-A7 · P2-18; were UTC).
  */
 export function dayBoundDates(from?: string, to?: string): { fromDate: Date | null; toDate: Date | null } {
   const { fromMs, toMs } = rangeBounds(from, to)
@@ -60,7 +68,9 @@ export function fmtDate(iso: string | null): string {
   if (!iso) return '—'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+  // PL-A7 · P2-18 — rendered in IST (the server runs in UTC), so a row's printed date is the same day the IST
+  // range filter put it in.
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' })
 }
 
 /** Display rendering of a cell for PDF/CSV/UI (human readable). */

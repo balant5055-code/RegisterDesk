@@ -60,12 +60,15 @@ describeEmu('Financial Integrity Phase 1 · refund reversal debits the bucket ho
   /** A credited registration payment (ledger + wallet via the real, atomic credit path). */
   async function payment(uid: string, net = NET, kind: 'registration' | 'donation' = 'registration') {
     const id = `wbr-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `wbr-ev-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed',
       organizerUid: uid, entityId: `wbr-ev-${P}`, entityType: kind === 'donation' ? 'campaign' : 'event',
       sourceId: id, sourceType: kind, payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net, platformFeeBasePaise: 0, platformFeeGstPaise: 0,
       platformFeeTotalPaise: 0, gatewayFeeEstimatePaise: 0, netSettlementPaise: net, feeModel: 'organizer_pays', planTier: 'starter', feeConfigId: 'x',
-      currency: 'INR', gateway: 'razorpay', gatewayPaymentId: `p_${id}`, gatewayOrderId: `o_${id}`,
+      currency: 'INR', gateway: 'razorpay', gatewayPaymentId: `pay_${id}`, gatewayOrderId: `o_${id}`,
     } as never, { organizerUid: uid, grossAmountPaise: net, feesTotalPaise: 0, netSettlementPaise: net } as never)
     return { id, ptxId: `ptx_${id}` }
   }
@@ -184,12 +187,12 @@ describeEmu('Financial Integrity Phase 1 · refund reversal debits the bucket ho
   async function donation(uid: string, gross: number) {
     const p = await payment(uid, gross, 'donation')
     const slug = `wbr-camp-${P}-${n}`
-    await db.doc(`donations/${p.id}`).set({ amountPaise: gross, campaignSlug: slug, donorEmail: `d${n}@x.test`, donorName: 'D', isAnonymous: false, status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${p.id}`, organizerUid: uid })
+    await db.doc(`donations/${p.id}`).set({ amountPaise: gross, campaignSlug: slug, donorEmail: `d${n}@x.test`, donorName: 'D', isAnonymous: false, status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${p.id}`, razorpayPaymentId: `pay_${p.id}`, organizerUid: uid })
     return { ...p, slug }
   }
   async function donationRefund(d: { id: string; slug: string }, uid: string, amount: number) {
     const refundId = `rfnd_wbr_${P}_${++n}`
-    await db.doc(`donationRefunds/${refundId}`).set({ id: refundId, donationId: d.id, campaignId: d.slug, campaignSlug: d.slug, organizerUid: uid, razorpayRefundId: refundId, razorpayPaymentId: `p_${d.id}`, amountPaise: amount, reason: 'test', status: 'pending', initiatedBy: 'webhook', createdAt: new Date() })
+    await db.doc(`donationRefunds/${refundId}`).set({ id: refundId, donationId: d.id, campaignId: d.slug, campaignSlug: d.slug, organizerUid: uid, razorpayRefundId: refundId, razorpayPaymentId: `pay_${d.id}`, amountPaise: amount, reason: 'test', status: 'pending', initiatedBy: 'webhook', createdAt: new Date() })
     return refundId
   }
 

@@ -116,6 +116,14 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
     for (let i = 0; i < 20; i++) cleanup.push(`mediaAssets/${P}_m${i}`)
     const batch = adminDb.batch()
     for (let i = 0; i < 20; i++) batch.set(adminDb.doc(`mediaAssets/${P}_m${i}`), { organizerUid: U, eventId: PH, status: 'ready' })
+    // Financial remediation Phase 8 — a complete delivered-photo history: the counter started with the
+    // event's first photo, and each stored photo has its delivery record (nothing delivered was deleted).
+    for (let i = 0; i < 20; i++) {
+      cleanup.push(`photoDeliveries/${P}_m${i}`)
+      batch.set(adminDb.doc(`photoDeliveries/${P}_m${i}`), { assetId: `${P}_m${i}`, organizerUid: U, draftId: PH, recordedOn: 'delivery', releasedAt: null })
+    }
+    cleanup.push(`eventPhotoUsage/${PH}`)
+    batch.set(adminDb.doc(`eventPhotoUsage/${PH}`), { draftId: PH, organizerUid: U, held: 20, delivery: { origin: 'genesis', releasedDelivered: 0, anomalies: 0 } })
     await batch.commit()
     // PHOLD — photos bought before the base limit was recorded.
     await put(`users/${U}/eventDrafts/${PHOLD}`, draft('Old Photos', 'completed', { completedAt: closedAgo(3) }))

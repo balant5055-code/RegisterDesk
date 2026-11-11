@@ -22,6 +22,8 @@ const TONE_DOT: Record<EventStatusPresentation['tone'], string> = {
   live:     'bg-emerald-500',
   upcoming: 'bg-sky-500',
   draft:    'bg-slate-400',
+  review:   'bg-amber-400',
+  attention:'bg-rose-500',
   closed:   'bg-amber-500',
   done:     'bg-slate-400',
   stopped:  'bg-rose-400',
@@ -70,7 +72,9 @@ function EventRow({ event, selected, onSelect, now }: {
 }
 
 export function EventSelector({ className }: { className?: string }) {
-  const { events, selectedEvent, selectedEventId, isAllEvents, selectEvent, loading, now } = useEventContext()
+  // `selectorEvents`, not `events`: drafts, pending and changes-requested events are not offered
+  // here (they live on the Events page); cancelled / archived / unpublished come last.
+  const { events, selectorEvents, selectedEvent, selectedEventId, isAllEvents, selectEvent, loading, now } = useEventContext()
   const [open, setOpen]   = useState(false)
   const [query, setQuery] = useState('')
   const ref      = useRef<HTMLDivElement>(null)
@@ -91,13 +95,13 @@ export function EventSelector({ className }: { className?: string }) {
     }
   }, [open])
 
-  // Client-side filtering over an at-most-100 in-memory list. Not a server search,
+  // Client-side filtering over the bounded in-memory list. Not a server search,
   // and deliberately so — a keystroke here must never become a Firestore query.
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return events
-    return events.filter(e => e.name.toLowerCase().includes(q))
-  }, [events, query])
+    if (!q) return selectorEvents
+    return selectorEvents.filter(e => e.name.toLowerCase().includes(q))
+  }, [selectorEvents, query])
 
   // "All events" is a SCOPE, not an event, so it is searchable by its own words rather
   // than living in the event list. Hidden while a search excludes it, so the filtered
@@ -128,7 +132,9 @@ export function EventSelector({ className }: { className?: string }) {
           // bell, profile) need ~15.75rem; a fixed 45vw pushed the bell and the profile menu off a
           // 320–412px screen. The selector now takes what is left (it still truncates the name and
           // opens the full list). Unchanged from sm up.
-          'w-[min(15rem,calc(100vw-15.75rem))] sm:w-64',
+          // PL-A9B · P2-3 — 16.25rem: the top bar also holds the Request-a-feature icon; at 390px the old 15.75rem pushed
+          // the profile menu 22px off-screen
+          'w-[min(15rem,calc(100vw-16.25rem))] sm:w-64',
         )}
       >
         {/* The glyph distinguishes the two kinds of scope at a glance: a workspace icon
@@ -143,7 +149,7 @@ export function EventSelector({ className }: { className?: string }) {
             ? 'Loading events…'
             : isAllEvents
               ? 'All events'
-              : selectedEvent?.name ?? (events.length === 0 ? 'No events yet' : 'Select an event')}
+              : selectedEvent?.name ?? (events.length === 0 ? 'No events yet' : selectorEvents.length === 0 ? 'No published events yet' : 'Select an event')}
         </span>
         <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
       </button>
@@ -205,7 +211,12 @@ export function EventSelector({ className }: { className?: string }) {
               // Still rendered when "All events" matched the query — otherwise a search for
               // "all" would leave the event list silently absent rather than explained.
               <p className={cn('px-2.5 text-center text-fs-xs text-muted-foreground', showAllOption ? 'py-3' : 'py-6')}>
-                {events.length === 0 ? 'You have not created an event yet.' : 'No events match that search.'}
+                {events.length === 0
+                  ? 'You have not created an event yet.'
+                  : selectorEvents.length === 0
+                    // Only drafts / events in review exist: they are on the Events page, not here.
+                    ? 'No published events yet. Drafts and events in review are on the Events page.'
+                    : 'No events match that search.'}
               </p>
             ) : (
               <div className="space-y-0.5">

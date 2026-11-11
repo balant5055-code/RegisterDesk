@@ -160,7 +160,8 @@ describe('FeeCollectionCard renders only when the event is paid', () => {
 describe('TEST 5 — the Final Cost Summary still states the free-event position', () => {
   it('Fee Model reads "Free Event" and Settlement reads "N/A" for a free event', () => {
     expect(code).toContain("isFreeEvent ? 'Free Event' : FEE_MODEL_LABELS[feeModel]")
-    expect(code).toContain("isFreeEvent ? 'N/A' : 'T+3 Business Days'")
+    // RD-B7 Task 9 — the paid-event wording now states the implemented settlement, not "T+3 Business Days".
+    expect(code).toContain("isFreeEvent ? 'N/A' : 'On request · 48h after payment'")
   })
 
   it('so a free event states its fee position WITHOUT offering a fee choice', () => {

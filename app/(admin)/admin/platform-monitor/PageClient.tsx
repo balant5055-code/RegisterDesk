@@ -181,7 +181,7 @@ function OverviewWorkspace({ o, onGoto }: { o: PlatformOverview; onGoto: (t: Tab
         <Kpi icon={CheckCircle2} label="Registrations today" value={orUnavailable(k.registrationsToday, num)} />
         <Kpi icon={CreditCard} label="Payments today" value={orUnavailable(k.paymentsToday, num)} />
         <Kpi icon={Zap} label="Revenue today" value={orUnavailable(k.revenueTodayPaise, rupees)} />
-        <Kpi icon={KeyRound} label="Lifetime revenue" value={rupees(k.lifetimeRevenuePaise)} />
+        <Kpi icon={KeyRound} label="Organizer gross (lifetime, before refunds)" value={rupees(k.lifetimeRevenuePaise)} />
         <Kpi icon={Gauge} label="Running jobs" value={num(k.runningJobs)} />
         <Kpi icon={AlertTriangle} label="Failed jobs" value={num(k.failedJobs)} />
       </div>

@@ -53,6 +53,9 @@ describeEmu('Phase 3 · release-time clawback recovery (Option C)', () => {
 
   async function payment(uid: string, net: number) {
     const id = `cbr-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `cbr-ev-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: 'event_registration', category: 'ticketed', organizerUid: uid, entityId: `cbr-ev-${P}`, entityType: 'event',
       sourceId: id, sourceType: 'registration', payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net, platformFeeBasePaise: 0,

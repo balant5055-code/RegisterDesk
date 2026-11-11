@@ -4,12 +4,14 @@
 // (organizerWallets/{uid}). Communication capacity is now bought ONLY on the event's License &
 // Services step, as an event-scoped allowance — so no NEW money can be added to the balance.
 //
-// What still works, deliberately (existing customer money is never stranded):
+// What still works, deliberately:
 //   • POST /api/organizer/wallet/topup/verify, GET …/topup/status, the Razorpay payment.captured
 //     webhook, the wallet-reconciliation cron and the Super Admin top-up review all keep settling
 //     top-up orders that were CREATED BEFORE retirement (they credit exactly once, as before);
-//   • the existing balance keeps funding WhatsApp messages an event's capacity does not cover,
-//     until it reaches ₹0 (controlled drain — lib/communications/capacity).
+//   • what the balance ALREADY funded keeps settling (holds, charge-backs, broadcast refunds).
+//     Since RD-WA-BLOCK-01 (2026-10-24) the balance NO LONGER funds a new WhatsApp message
+//     (LEGACY_BALANCE_FUNDS_NEW_WHATSAPP = false, lib/communications/capacity), and there is no
+//     refund or transfer path for it yet — remediation blueprint P2-7, owner decision D-2.
 //
 // Same auth gates as before (a non-member learns nothing); then 410 before any read or write.
 

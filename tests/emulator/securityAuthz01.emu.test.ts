@@ -14,6 +14,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { FULL_PUBLISH_AGREEMENT } from '../helpers/publishAgreement'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST && process.env.FIREBASE_AUTH_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -142,7 +143,7 @@ describeEmu('RD-SEC-01 · security & authorization regressions', () => {
     const draft = { status: 'draft', campaignType: 'donation_only', campaignDetails: campaignDetails(title), donationSettings: null, publishedCampaignId: null, publishedSlug: null }
     await adminDb.doc(`users/${uid.a}/campaignDrafts/${draftId}`).set(draft)
     const { POST: publish } = await import('@/app/api/campaigns/publish/route')
-    const ok = await publish(req('/api/campaigns/publish', 'POST', tok.a, { draftId }))
+    const ok = await publish(req('/api/campaigns/publish', 'POST', tok.a, { draftId, agreement: FULL_PUBLISH_AGREEMENT }))
     expect(ok.status).toBe(200)
     const slug = (await ok.json() as { slug: string }).slug
     const live = (await adminDb.doc(`donationCampaigns/${slug}`).get()).data()!
@@ -150,7 +151,7 @@ describeEmu('RD-SEC-01 · security & authorization regressions', () => {
 
     // B creates a draft under its OWN path with A's id and A's title → same slug.
     await adminDb.doc(`users/${uid.b}/campaignDrafts/${draftId}`).set(draft)
-    const res = await publish(req('/api/campaigns/publish', 'POST', tok.b, { draftId }))
+    const res = await publish(req('/api/campaigns/publish', 'POST', tok.b, { draftId, agreement: FULL_PUBLISH_AGREEMENT }))
     expect(res.status).toBe(409)
     expect((await res.json() as { reason?: string }).reason).toBe('SLUG_CONFLICT')
     const after = (await adminDb.doc(`donationCampaigns/${slug}`).get()).data()!

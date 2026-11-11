@@ -12,6 +12,14 @@
 import type { EventEditPayload } from '@/types/events'
 import { IMPACTFUL_EDIT_KEYS } from './fieldClassification'
 import { buildFeeCollection } from '@/lib/fees/explicitFeeModel'
+import { sponsorSourceList } from '@/lib/events/eventPeople'
+import { mergeEditedRecords, applySponsorListEdit } from './recordListMerge'
+
+/** The stored sponsor list readers show — canonical, else legacy — for the edit-history snapshot. */
+const sponsorSnapshot = (details: Record<string, unknown>): EventEditPayload['sponsors'] => {
+  const { stored, source } = sponsorSourceList(details)
+  return source === 'none' ? undefined : stored as EventEditPayload['sponsors']
+}
 
 const s = (v: unknown): string | null => (typeof v === 'string' && v ? v : null)
 
@@ -118,11 +126,36 @@ export function buildEventEditUpdate(
   if (payload.organizerPhone   !== undefined) set('organizerPhone',   'eventDetails.organizer.phone',   payload.organizerPhone.trim())
   if (payload.organizerWebsite !== undefined) set('organizerWebsite', 'eventDetails.organizer.website', payload.organizerWebsite.trim())
 
-  // Content arrays (full replacement)
-  if (payload.speakers !== undefined) set('speakers', 'eventDetails.typeDetails.speakers', payload.speakers)
-  if (payload.sponsors !== undefined) set('sponsors', 'eventDetails.typeDetails.sponsors', payload.sponsors)
+  // Content arrays — merged over what is stored (lib/events/editing/recordListMerge.ts): submitted
+  // entries are validated, entries the editor never showed are preserved, removed ones are deleted.
+  //
+  // RD-PEOPLE-01 Phase 3 · SPEAKERS keep their role path (typeDetails.speakers). The organizer UI no
+  // longer edits people (the event editor does); the key stays accepted for rollback and API callers.
+  if (payload.speakers !== undefined) {
+    set('speakers', 'eventDetails.typeDetails.speakers',
+      mergeEditedRecords((details.typeDetails as Record<string, unknown> | undefined)?.speakers, payload.speakers, 'speaker').merged)
+  }
+  // RD-PEOPLE-01 Phase 3 · SPONSORS are written ONLY to the canonical eventDetails.sponsors — never
+  // to the legacy typeDetails.sponsors, which is left exactly as stored. The ONE shared sponsor edit
+  // (applySponsorListEdit — the event editor uses it too) merges over the list readers show and
+  // takes canonical OWNERSHIP, so an emptied list stays empty and legacy sponsors never resurface.
+  // The marker is not a user-facing field: it is written, but not listed in `changedFields`.
+  if (payload.sponsors !== undefined) {
+    const edit = applySponsorListEdit(details, payload.sponsors)
+    set('sponsors', 'eventDetails.sponsors', edit.sponsors)
+    updates['eventDetails.sponsorOwnership'] = edit.sponsorOwnership
+  }
   if (payload.galleryImages !== undefined) {
-    const assets = payload.galleryImages.map(url => ({ source: 'url', value: url, originalFileName: '' }))
+    // RD-SETTINGS-06 · the payload is a list of URLs. An image that is ALREADY stored keeps its stored
+    // asset unchanged — an uploaded image's `origin: 'upload'` marker and `originalFileName` used to be
+    // replaced by a plain URL entry on every Settings / rollback save. Only a new URL gets the URL shape.
+    const media = (details.media as Record<string, unknown> | undefined) ?? {}
+    const stored = new Map<string, unknown>()
+    for (const a of Array.isArray(media.galleryImages) ? media.galleryImages : []) {
+      const v = typeof (a as Record<string, unknown> | null)?.value === 'string' ? ((a as Record<string, unknown>).value as string) : null
+      if (v && !stored.has(v)) stored.set(v, a)
+    }
+    const assets = payload.galleryImages.map(url => stored.get(url) ?? { source: 'url', value: url, originalFileName: '' })
     set('galleryImages', 'eventDetails.media.galleryImages', assets)
   }
 
@@ -223,7 +256,8 @@ export function extractEditableSnapshot(draftData: Record<string, unknown>): Eve
     onlinePlatform: str(online.platform), onlineMeetingUrl: str(online.meetingUrl),
     organizerName: str(org.name), organizerEmail: str(org.email), organizerPhone: str(org.phone), organizerWebsite: str(org.website),
     speakers: Array.isArray(typeDet.speakers) ? typeDet.speakers as EventEditPayload['speakers'] : undefined,
-    sponsors: Array.isArray(typeDet.sponsors) ? typeDet.sponsors as EventEditPayload['sponsors'] : undefined,
+    // RD-PEOPLE-01 Phase 3 · the sponsor list readers show (canonical, else legacy), as stored.
+    sponsors: sponsorSnapshot(details),
     galleryImages: gallery,
     metaTitle: str(seo.metaTitle), metaDescription: str(seo.metaDescription),
     keywords: Array.isArray(seo.keywords) ? (seo.keywords as unknown[]).map(str).filter(Boolean) : [],

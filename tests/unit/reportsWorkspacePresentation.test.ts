@@ -219,9 +219,17 @@ describe('RD-ANALYTICS-12-10 · execution, filters and dates are preserved', () 
     expect(UI).toContain('!isStatement(def) && <>')
   })
 
-  it('27 · date handling is unchanged — no presets, no timezone conversion', () => {
+  /**
+   * SUPERSEDED BY PL-A7 · P2-18 — deliberately rewritten rather than deleted. 12-10 guarded that it
+   * introduced no date presets or timezone conversion. P2-18 then made the default range India
+   * calendar days (the server bounds are IST), via the shared `istDay` helper. Still defended: no
+   * presets were added, and the default stays 30 days back to today.
+   */
+  it('27 · date defaults are IST days via the shared helper — still no presets', () => {
     expect(UI).toContain('daysAgo(30)')
-    expect(UI).not.toMatch(/PRESET_DAYS|presetRange|dateRange|IST|Asia\/Kolkata/)
+    expect(UI).toContain("import { istDay } from '@/lib/finance/dateRange'")
+    expect(UI).not.toMatch(/toISOString\(\)\.slice\(0, 10\)/)
+    expect(UI).not.toMatch(/PRESET_DAYS|presetRange/)
   })
 
   it('28 · no event SCOPE was introduced', () => {

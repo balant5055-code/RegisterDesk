@@ -26,6 +26,7 @@ import { ROUTES } from '@/config/navigation'
 import type { PillTone } from '@/components/admin'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
 import { HBars } from '@/components/analytics/Charts'
+import { formatExactINR } from '@/lib/finance/format'
 import type {
   Organizer360Overview, Organizer360Response, Organizer360Operations,
   Organizer360Business, Organizer360Governance, Organizer360Timeline,
@@ -54,7 +55,8 @@ async function authedGet<T>(url: string): Promise<T> {
 }
 
 // RD-CLOSE — a withheld (null) amount — financial fields are Super Admin only — reads '—', never ₹0.
-const rupees = (p: number | null | undefined): string => (typeof p === 'number' ? `₹${(p / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '—')
+// PL-A8 · P3-1 — exact to the paisa: a Super Admin approves payouts from these figures (they were rounded to whole rupees)
+const rupees = (p: number | null | undefined): string => (typeof p === 'number' ? formatExactINR(p) : '—')
 const num = (n: number): string => n.toLocaleString('en-IN')
 // absent or unparseable timestamps read '—' (never "Invalid Date")
 const fmtDate = (iso: string | null): string => fmtSafeDate(iso, true)
@@ -308,9 +310,10 @@ function OverviewWorkspace({ o, uid, onGoto, onChanged }: {
 
         <Card title="Revenue summary" icon={Wallet}>
           <dl className="space-y-2 p-4 text-[13.5px]">
-            <Row label="Available" value={rupees(o.revenue?.availablePaise)} />
-            <Row label="Pending" value={rupees(o.revenue?.pendingPaise)} />
-            <Row label="In transit" value={rupees(o.revenue?.inTransitPaise)} />
+            {/* PL-A8 · P3-8 — "in transit" is the part of AVAILABLE already in payout requests, not a separate balance */}
+            <Row label="Available (released)" value={rupees(o.revenue?.availablePaise)} />
+            <Row label="↳ of which in payout requests" value={rupees(o.revenue?.inTransitPaise)} />
+            <Row label="Pending (not yet released)" value={rupees(o.revenue?.pendingPaise)} />
             <Row label="Settled" value={rupees(o.revenue?.settledPaise)} />
             <Row label="License revenue" value={rupees(o.licenses.revenuePaise)} />
           </dl>
@@ -464,7 +467,8 @@ function BusinessWorkspace({ uid }: { uid: string }) {
         <Kpi icon={KeyRound} label="Licenses" value={num(data.licenses.length)} />
         <Kpi icon={IndianRupee} label="License rev." value={rupees(data.revenue.licenseRevenuePaise)} />
         <Kpi icon={IndianRupee} label="Event rev." value={rupees(data.revenue.eventRevenuePaise)} />
-        <Kpi icon={Wallet} label="Available" value={rupees(data.wallet.availablePaise)} />
+        {/* PL-A7 — the server's withdrawable figure (available − in transit − held back), not the raw available balance */}
+        <Kpi icon={Wallet} label="Withdrawable" value={data.balance.exposureVerifiable ? rupees(data.balance.withdrawablePaise) : '—'} />
         <Kpi icon={Wallet} label="Pending" value={rupees(data.wallet.pendingPaise)} />
         <Kpi icon={Wallet} label="Settled" value={rupees(data.wallet.settledPaise)} />
       </div>
@@ -500,9 +504,12 @@ function BusinessWorkspace({ uid }: { uid: string }) {
         <Card title="Wallet & settlements" icon={Wallet}>
           <div className="space-y-3 p-4">
             <dl className="space-y-2 text-[13.5px]">
-              <Row label="Payout" value={data.payout.exists ? (data.payout.verified ? `Verified (${data.payout.method ?? '—'})` : 'Unverified') : 'None'} />
-              <Row label="Available" value={rupees(data.wallet.availablePaise)} />
-              <Row label="In transit" value={rupees(data.wallet.inTransitPaise)} />
+              <Row label="Payout" value={data.payout.state === 'verified' ? `Verified (${data.payout.method ?? '—'})` : data.payout.state === 'rejected' ? 'Rejected — needs changes' : data.payout.state === 'pending_verification' ? 'Awaiting verification' : 'None'} />
+              {/* PL-A8 · P3-8 — withdrawable = available − in payout requests − held back (lib/finance/organizerBalance) */}
+              <Row label="Available (released)" value={rupees(data.wallet.availablePaise)} />
+              <Row label="↳ − in payout requests" value={rupees(data.wallet.inTransitPaise)} />
+              <Row label="↳ − held back (refunds, disputes, debts)" value={data.balance.heldBackPaise === null ? '—' : rupees(data.balance.heldBackPaise)} />
+              <Row label="= Withdrawable" value={data.balance.exposureVerifiable ? rupees(data.balance.withdrawablePaise) : '— (cannot be verified)'} />
             </dl>
             {data.settlements.length > 0 && (
               <div>

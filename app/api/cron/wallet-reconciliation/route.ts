@@ -45,7 +45,10 @@ async function handle(req: NextRequest): Promise<NextResponse> {
     captureFinancialError(err, { scope: 'cron.wallet_reconciliation', stage })
     return NextResponse.json({ error: 'cron_failed', stage, ...(retry ? { retry } : {}), ...(staleSweep ? { staleSweep } : {}) }, { status: 500 })
   } finally {
-    await recordCronExecution('wallet-reconciliation', { ok, detail }).catch(() => {})
+    // F-08 E — the effective mode and whether this run's sweeps reached the end of their populations
+    await recordCronExecution('wallet-reconciliation', { ok, detail, info: {
+      walletTopups: staleSweep?.mode ?? null, staleSweepComplete: staleSweep ? staleSweep.complete : null, staleSweepCircuitOpen: staleSweep?.circuitOpen ?? null,
+    } }).catch(() => {})
     await flushMonitoring()
   }
 }

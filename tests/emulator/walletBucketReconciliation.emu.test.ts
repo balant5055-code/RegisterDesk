@@ -34,6 +34,9 @@ describeEmu('Phase 3.1 · per-bucket wallet reconciliation', () => {
   const age = (ptxId: string, d: number) => db.doc(`platformTransactions/${ptxId}`).update({ paidAt: new Date(Date.now() - d * DAY) })
   async function payment(uid: string, net: number, kind: 'registration' | 'donation' = 'registration') {
     const id = `wbr2-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: 'e', status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed', organizerUid: uid,
       entityId: 'e', entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind, payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net,
@@ -124,9 +127,10 @@ describeEmu('Phase 3.1 · per-bucket wallet reconciliation', () => {
   it('4 · a partially refunded, HELD donation: its reversal came out of pending — no false mismatch', async () => {
     const uid = org()
     const d = await payment(uid, 2_000, 'donation')
-    await db.doc(`donations/${d.id}`).set({ amountPaise: 2_000, campaignSlug: 'c', campaignId: 'c', donorEmail: 'd@x.test', donorName: 'D', isAnonymous: false, status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${d.id}`, organizerUid: uid })
+    await db.doc(`donations/${d.id}`).set({ amountPaise: 2_000, campaignSlug: 'c', campaignId: 'c', donorEmail: 'd@x.test', donorName: 'D', isAnonymous: false, status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${d.id}`, razorpayPaymentId: `pay_${d.id}`, organizerUid: uid })
     const refundId = `rfnd_wbr2_${P}_${++n}`
-    await db.doc(`donationRefunds/${refundId}`).set({ id: refundId, donationId: d.id, campaignId: 'c', campaignSlug: 'c', organizerUid: uid, razorpayRefundId: refundId, razorpayPaymentId: `p_${d.id}`, amountPaise: 800, reason: 'test', status: 'pending', initiatedBy: 'webhook', createdAt: new Date() })
+    // OP-A2 · PAY-4 — a refund binds only to the donation's OWN stored Razorpay payment id (pay_…).
+    await db.doc(`donationRefunds/${refundId}`).set({ id: refundId, donationId: d.id, campaignId: 'c', campaignSlug: 'c', organizerUid: uid, razorpayRefundId: refundId, razorpayPaymentId: `pay_${d.id}`, amountPaise: 800, reason: 'test', status: 'pending', initiatedBy: 'webhook', createdAt: new Date() })
     await applyDonation(refundId)
     expect((await db.doc(`platformTransactions/${d.ptxId}`).get()).get('releaseStatus')).toBe('held')
     expect(await walletDoc(uid)).toMatchObject({ pendingPaise: 1_200 })

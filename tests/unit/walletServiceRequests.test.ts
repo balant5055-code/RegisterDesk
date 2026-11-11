@@ -279,10 +279,12 @@ describe('Increase Limit hand-off (existing purchase flow, never a parallel chec
     expect(step).toContain('if (lastGrantKey !== null && walletIntent) setReturnAfterPurchase(walletIntent.returnTo)')
   })
   it('a DRAFT’s purchase is paid with its submission: the success screen offers the return to the same event’s Wallet', () => {
+    // RD-B2 Task 10 — the success screen is SubmissionSuccess, rendered by the wizard for this draft.
     const wizard = code('app/(dashboard)/dashboard/events/new/page.tsx')
-    const success = wizard.slice(wizard.indexOf("if (publishState === 'published' && !isAlreadyPublished) {"))
+    expect(wizard).toContain('draftId={submission.draftId}')
+    const success = code('components/event-builder/SubmissionSuccess.tsx')
     expect(success).toContain('const walletIntent = readIntent(draftId)')
-    expect(success).toContain('<Link href={walletIntent.returnTo} onClick={() => clearIntent()}')
+    expect(success).toContain('<Link href={walletIntent.returnTo} onClick={() => { clearIntent(); leave() }}')
   })
 })
 
@@ -302,7 +304,7 @@ describe('purchase notifications', () => {
     expect(code('app/api/licensing/checkout/confirm/route.ts')).toContain('scheduleServicePurchaseNotification(addonOrderId)')
     expect(code('app/api/licensing/checkout/confirm/route.ts')).toContain('scheduleServicePurchaseNotification(`lic_${eventId}`)')
     expect(code('app/api/licensing/capacity/confirm/route.ts')).toContain('scheduleServicePurchaseNotification(orderId)')
-    expect(code('app/api/webhooks/razorpay/route.ts').match(/scheduleServicePurchaseNotification\(persisted\.orderId\)/g)).toHaveLength(3)
+    expect(code('lib/licensing/licencePaymentRecovery.ts').match(/scheduleServicePurchaseNotification\(persisted\.orderId\)/g)).toHaveLength(3)   // F-05 — the webhook's recovery moved to the shared module
     expect(code('app/api/licensing/purchase/route.ts')).toContain('scheduleServicePurchaseNotification(`lic_${eventId}`)')
     const n = code('lib/notifications/servicePurchase.ts')
     // Super Admin email = the support inbox + every ADMIN_UIDS account (never the legacy admin:true claim).
@@ -361,7 +363,10 @@ describe('structural wiring', () => {
     // The ONE permitted mention: the stored payment id, read (never called) as review evidence.
     const paymentIdRead = 'paymentId: typeof o.razorpayPaymentId === \'string\' ? o.razorpayPaymentId : null'
     expect(svc).toContain(paymentIdRead)
-    expect(svc.replace(paymentIdRead, '')).not.toMatch(/razorpay|cashfree|resolvePaymentProvider|organizerWallets|walletTransactions|mediaCreditWallets/i)
+    // Financial remediation Phase 6 — the module names the 'razorpay_refund' PAYOUT METHOD and reads the
+    // Phase 4 gateway-refund records as evidence, but it never imports or calls a payment provider.
+    expect(svc.replace(paymentIdRead, '')).not.toMatch(/@\/lib\/razorpay|razorpay\.\w+\(|cashfree|resolvePaymentProvider|organizerWallets|walletTransactions|mediaCreditWallets/i)
+    expect(svc).toContain("import type { RefundLink } from '@/lib/payments/gatewayRefunds'")
     expect(svc).not.toMatch(/purchased:\s*FieldValue\.increment|consumed:\s*FieldValue\.increment/)
     expect(svc).toContain('{ refunded: FieldValue.increment(r.quantity) }')
     expect(svc).toContain('{ carriedOut: FieldValue.increment(r.quantity) }')
@@ -391,7 +396,8 @@ describe('refund history S1 / S2 — pure rules', () => {
   it('S2 · the refunded amount: whole paise, ≥ 0, ≤ approved; approved must exist', () => {
     expect(refundedAmountProblem(180_000, 200_000)).toBeNull()
     expect(refundedAmountProblem(200_000, 200_000)).toBeNull()
-    expect(refundedAmountProblem(0, 200_000)).toBeNull()
+    // Financial remediation Phase 6 (S-D5) — ₹0 is never a completed payout (record it as failed instead).
+    expect(refundedAmountProblem(0, 200_000)).toMatch(/more than ₹0/)
     expect(refundedAmountProblem(200_001, 200_000)).toMatch(/cannot exceed/)
     expect(refundedAmountProblem(-1, 200_000)).toMatch(/negative/)
     expect(refundedAmountProblem(1.5, 200_000)).toMatch(/whole paise/)

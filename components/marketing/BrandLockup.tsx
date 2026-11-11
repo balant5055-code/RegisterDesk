@@ -115,22 +115,22 @@ const SIZES: Record<BrandLockupSize, { icon: string; name: string; tag: string; 
   // Marketing navbar, marketing footer, mobile drawer.
   sm: {
     icon: 'h-[26px] sm:h-[30px]',
-    name: 'text-[16px] sm:text-[18px]',
-    tag:  'text-[6.5px] sm:text-[7px] tracking-[0.085em]',
+    name: 'text-[16px] sm:text-[17px]',
+    tag:  'text-[6.5px] sm:text-[7px] tracking-[0.1em]',
     gap:  'gap-2 sm:gap-2.5',
   },
   // Homepage footer.
   md: {
     icon: 'h-[30px] md:h-[34px]',
-    name: 'text-[18px] md:text-[20px]',
-    tag:  'text-[7px] md:text-[7.5px] tracking-[0.085em]',
+    name: 'text-[17px] md:text-[19px]',
+    tag:  'text-[7px] md:text-[7.5px] tracking-[0.08em]',
     gap:  'gap-2.5',
   },
   // Homepage navbar — the largest the brand is ever drawn.
   lg: {
     icon: 'h-[32px] md:h-[38px]',
-    name: 'text-[19px] md:text-[22px]',
-    tag:  'text-[7px] md:text-[8px] tracking-[0.08em]',
+    name: 'text-[18px] md:text-[20px]',
+    tag:  'text-[7px] md:text-[7.5px] tracking-[0.08em]',
     gap:  'gap-2.5 md:gap-3',
   },
 }
@@ -182,6 +182,10 @@ export function BrandLockup({
         className={cn('w-auto shrink-0', s.icon, tone === 'media' && 'scale-[0.84]')}
       />
 
+      {/* 2026-11-10 (owner's reference artwork): a fine vertical rule between the mark and the
+          name, in the ink of the wordmark. Drawn BESIDE the artwork, never on it. */}
+      <span aria-hidden className={cn('h-6 w-px shrink-0 self-center sm:h-7 md:h-8', tone === 'media' ? 'bg-ink-on-media/50' : 'bg-foreground/60')} />
+
       {/* The name and the tagline are ONE block, left-aligned to each other, so the tagline
           reads as the line beneath the name rather than as a separate caption floating near
           it. `leading-none` on both keeps that pair tight enough to be one object; the
@@ -190,15 +194,22 @@ export function BrandLockup({
         {/* `leading-none` comes AFTER the font-size class in both spans, deliberately:
             tailwind-merge drops a `leading-*` that precedes a `text-[…]` size, and a lockup
             whose two lines silently inherited normal line-height would sit apart. */}
+        {/* 2026-11-10 (owner's reference artwork): a clean semibold sans (owner: "too bold" — was extrabold) — "Register" in the
+            ink, "Desk" in the brand's indigo→violet. The two halves are adjacent inline spans
+            with no space between them, so the accessible name is still "RegisterDesk". */}
         <span className={cn(s.name, 'font-semibold tracking-[-0.02em] transition-colors duration-300', tone === 'media' ? 'text-ink-on-media' : 'text-foreground', 'leading-none')}>
-          {BRAND_NAME}
+          {BRAND_NAME.slice(0, 8)}<span className="bg-clip-text text-transparent" style={{ backgroundImage: 'linear-gradient(90deg, var(--action), var(--action-end))' }}>{BRAND_NAME.slice(8)}</span>
         </span>
         <span
           aria-hidden
-          className={cn(s.tag, 'font-medium uppercase whitespace-nowrap transition-colors duration-300', tone === 'media' ? 'text-ink-on-media-muted' : 'text-muted-foreground', 'leading-none')}
+          className={cn(s.tag, 'mt-[3px] font-medium uppercase whitespace-nowrap transition-colors duration-300', tone === 'media' ? 'text-ink-on-media-muted' : 'text-muted-foreground', 'leading-none')}
         >
           {BRAND_TAGLINE}
         </span>
+        {/* The swoosh under the tagline: a thin tapered brand-violet stroke. */}
+        <svg aria-hidden viewBox="0 0 200 10" preserveAspectRatio="none" className="ml-[14%] mt-[1px] h-[3px] w-[72%] text-action-end md:h-[4px]">
+          <path d="M0 9.5 C 55 2.5, 130 0.5, 200 2.2 C 130 1.8, 55 4.5, 0 9.5 Z" fill="currentColor" />
+        </svg>
       </span>
     </Link>
   )

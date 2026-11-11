@@ -249,7 +249,7 @@ describeEmu('RD-SETTLE-PAY-01 · Mark as Paid on real Firestore', () => {
     expect(paid).toHaveLength(1)
     expect(paid[0]).toMatchObject({
       adminUid: SUPER, actorRole: 'super_admin', reason: 'bank transfer sent',
-      metadata: { approvedBy: SUPER, recordedBy: SUPER, makerChecker: 'same_admin', transferConfirmed: true, utrNumber: u },
+      metadata: { approvedBy: SUPER, recordedBy: SUPER, makerChecker: 'same_admin', authorizationModel: 'single_super_admin', transferConfirmed: true, utrNumber: u },
     })
     expect((paid[0].metadata as Record<string, unknown>).approvedAt).toBeTruthy()
     expect(paid[0].createdAt ?? paid[0].timestamp ?? paid[0].at).toBeTruthy()

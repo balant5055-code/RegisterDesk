@@ -13,6 +13,25 @@ export interface PaymentDisplayInput {
   paymentStatus?: string | null
   paymentId?:     string | null
   refundId?:      string | null
+  /** the CUMULATIVE amount refunded, written when the registration is refunded (gateway or manual) */
+  refundAmount?:  number | null
+  /** P1-B review — mirror of the payment's cumulative COUNTED gateway refunds (registrationRefunds.accumulatePaymentRefund) */
+  gatewayRefundedPaise?: number | null
+  /** completed manual refunds (lib/refunds/manualRefunds.ts) */
+  manualRefunds?: { refundedPaise?: unknown } | null
+}
+
+const posInt = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0)
+
+/**
+ * P1-B review · the TOTAL refunded to the attendee so far, in paise — every "Refund Amount" display reads this, never a
+ * single installment. A refunded registration: its cumulative refundAmount (the whole charge for a gateway refund; the
+ * manual total for a manual one). Otherwise (partially refunded, still paid): the counted gateway refunds + completed
+ * manual refunds. In-flight refunds are never included (only counted / completed ones are). 0 when nothing was refunded.
+ */
+export function totalRefundedPaise(reg: PaymentDisplayInput): number {
+  if (reg.paymentStatus === 'refunded' && posInt(reg.refundAmount) > 0) return posInt(reg.refundAmount)
+  return posInt(reg.gatewayRefundedPaise) + posInt(reg.manualRefunds?.refundedPaise)
 }
 
 /**
@@ -39,6 +58,8 @@ export function hasPaymentRecord(reg: PaymentDisplayInput): boolean {
 export function refundLabel(reg: PaymentDisplayInput): string | null {
   if (reg.paymentStatus === 'refunded')       return 'Refunded'
   if (reg.paymentStatus === 'refund_pending') return 'Refund pending'
+  // P1-B review — part of the payment was refunded; the registration itself stays paid
+  if (reg.paymentStatus === 'paid' && totalRefundedPaise(reg) > 0) return 'Partially refunded'
   if (reg.refundId)                           return 'Refund issued'
   return null
 }

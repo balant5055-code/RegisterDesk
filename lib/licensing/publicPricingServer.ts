@@ -14,6 +14,7 @@
 // shows "unavailable", never the code defaults. A service not on sale carries no price.
 
 import { resolveGlobalCommercialTerms } from './resolveCommercialTerms'
+import { businessConfig } from '@/lib/config/businessConfigService'
 import { getServiceCatalog } from './serviceAllowanceConfig'
 import { SERVICE_KINDS, type ServiceKind } from './serviceAllowances'
 import { getFeePlanForOrganizer } from '@/lib/billing/feeEngine'
@@ -49,6 +50,17 @@ export async function getPublicPricing(): Promise<PublicPricingConfig | null> {
       gstRatePercent: fee.gstRatePercent,
     }
 
+    // Presentation extras. Best-effort: an unreadable section only hides the offer / the email
+    // note — it never withholds the prices themselves.
+    let regularActivationRatePaise: number | null = null
+    let emailFree = false
+    try {
+      const [licensing, communication] = await Promise.all([businessConfig.getSection('licensing'), businessConfig.getSection('communication')])
+      const regular = licensing.regularActivationRatePaise
+      regularActivationRatePaise = typeof regular === 'number' && regular > commercial.terms.activationRatePaise ? regular : null
+      emailFree = communication.email.enabled === true && communication.email.freeForAllLicenses === true
+    } catch { /* keep the defaults above */ }
+
     const t = commercial.terms
     return {
       // Explicit field copy: only the six commercial terms, never whatever else the group may hold.
@@ -62,6 +74,8 @@ export async function getPublicPricing(): Promise<PublicPricingConfig | null> {
       },
       services,
       ticketFee,
+      regularActivationRatePaise,
+      emailFree,
     }
   } catch {
     return null

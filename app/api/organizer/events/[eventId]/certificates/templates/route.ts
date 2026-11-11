@@ -22,6 +22,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import { listTemplates, createTemplate } from '@/lib/certificates/firestore'
 import { validateTemplateCreate }    from '@/lib/certificates/validation'
 import { inspectTemplate }           from '@/lib/certificates/metadata'
@@ -73,6 +74,9 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const { eventId } = await params
   const auth = await resolveOwner(req, eventId)
   if (auth.error) return auth.error
+  // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). A template uploaded through an earlier URL is never registered.
+  const uploadsOff = await uploadsRefusal()
+  if (uploadsOff) return uploadsOff
 
   let body: unknown
   try {

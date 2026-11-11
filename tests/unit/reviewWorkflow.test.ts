@@ -223,8 +223,9 @@ describe('wiring', () => {
       .toContain('applyLifecycleTransition(uid, draftId, action, undefined, review, adminUid, {')
     expect(code(read('app/api/organizer/events/[eventId]/resubmit/route.ts')))
       .toContain("applyLifecycleTransition(uid, eventId, 'resubmit', undefined, undefined, authz.callerUid, {")
+    // RD-B7 Task 9 — republish now also carries the organizer's re-accepted Publish Agreement.
     expect(code(read('app/api/organizer/events/[eventId]/republish/route.ts')))
-      .toContain("applyLifecycleTransition(uid, eventId, 'republish', undefined, undefined, authz.callerUid)")
+      .toContain("applyLifecycleTransition(uid, eventId, 'republish', undefined, undefined, authz.callerUid, { agreement })")
   })
 
   it('notifies only after a successful transition, keyed to its history entry', () => {

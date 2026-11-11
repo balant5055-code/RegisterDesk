@@ -72,7 +72,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   if (!isRefundHoldOutcome(body.outcome)) {
     return NextResponse.json({
-      error: `Unsupported outcome. Offered: ${REFUND_HOLD_OUTCOMES.join(', ')}. Releasing a partially refunded settlement (debiting the organizer, absorbing the loss or releasing anyway) needs a business decision and is not offered.`,
+      error: `Unsupported outcome. Offered: ${REFUND_HOLD_OUTCOMES.join(', ')}. Absorbing a partial refund as a platform loss or releasing anyway is not offered.`,
       code: 'UNSUPPORTED_OUTCOME',
     }, { status: 400 })
   }

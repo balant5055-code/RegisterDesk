@@ -62,9 +62,12 @@ describe('a live event’s Review: Save Changes stays; License & Services is one
 describe('Save Changes feedback', () => {
   const save = STEP7.slice(STEP7.indexOf('const handleSaveChanges'), STEP7.indexOf('const scoreGrade'))
   it('success toast ONLY after the server confirmed (success === true), then the baseline re-aligns', () => {
-    const ok = save.indexOf("showToast('Changes saved successfully', 'success')")
+    // RD-EDIT-04 — the success toast now also carries the attendee-notification signal, and the
+    // baseline re-aligns to the version the server returned; the ORDER guarantees are unchanged.
+    const ok = save.indexOf("'Changes saved successfully'")
     expect(ok).toBeGreaterThan(save.indexOf('if (!res.ok || json.success !== true) {'))
-    expect(save.indexOf('onServerSaved?.()')).toBeLessThan(ok)
+    expect(save.indexOf('onServerSaved?.(')).toBeGreaterThan(save.indexOf('if (!res.ok || json.success !== true) {'))
+    expect(save.indexOf('onServerSaved?.(')).toBeLessThan(ok)
     expect(PAGE).toContain('onServerSaved={markPublished}')
   })
   it('failure: an error toast, no success toast, values untouched', () => {

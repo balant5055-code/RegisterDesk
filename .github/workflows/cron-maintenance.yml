@@ -1,7 +1,7 @@
 # RD-OPS-GA-02B — Group D: heavy reconciliation + settlement + maintenance (daily).
 #
 # Runs once daily at an off-peak hour, STRICTLY SEQUENTIAL:
-#   global-reconciliation -> session-reconciliation -> release-funds -> storage-cleanup
+#   global-reconciliation -> session-reconciliation -> storage-cleanup
 #   -> print-runs-reconcile (RD-PRINT-P4: expires abandoned print runs; metadata only)
 # The two reconcilers are single-instance (RD-OPS-GA-01 F6: their counter repairs use
 # absolute overwrites that must not race live traffic) — the concurrency group +
@@ -12,6 +12,8 @@
 # fire a SECOND invocation while the first is still executing server-side — a
 # forbidden concurrent reconciliation. So those two use --max-time 320 (> the 300s
 # budget) to wait for completion; the 60s endpoints keep --max-time 65.
+#
+# F-10 — release-funds is no longer here: it runs HOURLY in cron-cleanup.yml (Group C), its only scheduled path.
 name: Cron - Group D (maintenance, daily)
 
 on:
@@ -51,13 +53,6 @@ jobs:
           curl -sS -X POST "$CRON_BASE_URL/api/cron/session-reconciliation" \
             -H "Authorization: Bearer $CRON_SECRET" \
             --retry 2 --retry-delay 5 --max-time 320 --fail-with-body
-
-      - name: release-funds
-        continue-on-error: true
-        run: |
-          curl -sS -X POST "$CRON_BASE_URL/api/cron/release-funds" \
-            -H "Authorization: Bearer $CRON_SECRET" \
-            --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
 
       - name: storage-cleanup
         continue-on-error: true

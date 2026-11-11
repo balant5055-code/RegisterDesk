@@ -36,7 +36,7 @@ export type ManualRefundMethod = typeof MANUAL_REFUND_METHODS[number]
  *   pending   — requested (maker). The registration is claimed `refund_pending` (so no gateway refund can
  *               start) and the payment intent records it (so a gateway refund that arrives anyway is held
  *               for review, never applied). An unreleased settlement is held.
- *   completed — a different Super Admin recorded the transfer reference (checker). Accounting applied
+ *   completed — a Super Admin (PL-A5B: the requester may record it) recorded the transfer reference. Accounting applied
  *               in the same transaction. Terminal.
  *   cancelled — withdrawn before completion: every claim and hold is lifted. Terminal.
  */
@@ -140,13 +140,20 @@ export type RequestRefusal =
   | 'GATEWAY_REFUND_EXISTS'     // a gateway refund of this payment is counted / recorded / known to the gateway
   | 'INVALID_AMOUNT'
   | 'EXCEEDS_REFUNDABLE'
+  | 'DISPUTE_CHARGEBACK_UNDER_REVIEW'   // WS4-G — verified LOST evidence of this payment is ambiguous: no refund until resolved
 
-/** Integer-paise amount, positive, within what is still refundable. Pure. */
-export function checkRefundAmount(amountPaise: unknown, chargedPaise: number, alreadyRefundedPaise: number):
-  { ok: true; amountPaise: number; fullRefund: boolean } | { ok: false; code: 'INVALID_AMOUNT' | 'EXCEEDS_REFUNDABLE' } {
+/** Integer-paise amount, positive, within what is still refundable. Pure.
+ *  WS4-F (F2) — `disputeRecoveredPaise`: the gross a dispute already took back (refundOperations.disputeRecoveredGross of the
+ *  settlement row); it is not refundable again. Omitted ⇒ 0 (unchanged).
+ *  WS4-G — the caller passes CONFIRMED + PENDING held-back gross (refundOperations.disputeChargebackGross), and
+ *  `disputeBlocked` when verified LOST evidence is ambiguous (no refund at all until it is resolved). */
+export function checkRefundAmount(amountPaise: unknown, chargedPaise: number, alreadyRefundedPaise: number, disputeRecoveredPaise = 0, disputeBlocked = false):
+  { ok: true; amountPaise: number; fullRefund: boolean } | { ok: false; code: 'INVALID_AMOUNT' | 'EXCEEDS_REFUNDABLE' | 'DISPUTE_CHARGEBACK_UNDER_REVIEW' } {
   if (typeof amountPaise !== 'number' || !Number.isInteger(amountPaise) || amountPaise <= 0) return { ok: false, code: 'INVALID_AMOUNT' }
+  if (disputeBlocked) return { ok: false, code: 'DISPUTE_CHARGEBACK_UNDER_REVIEW' }
   if (!Number.isInteger(chargedPaise) || chargedPaise <= 0) return { ok: false, code: 'INVALID_AMOUNT' }
-  const remaining = chargedPaise - Math.max(0, alreadyRefundedPaise)
+  const recovered = Number.isSafeInteger(disputeRecoveredPaise) && disputeRecoveredPaise > 0 ? disputeRecoveredPaise : 0
+  const remaining = Math.max(0, chargedPaise - Math.max(0, alreadyRefundedPaise) - recovered)
   if (amountPaise > remaining) return { ok: false, code: 'EXCEEDS_REFUNDABLE' }
   return { ok: true, amountPaise, fullRefund: amountPaise === remaining }
 }

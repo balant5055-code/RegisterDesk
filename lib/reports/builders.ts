@@ -84,8 +84,8 @@ function scopedQuery(
   let q: Query = adminDb.collection(collection).where('organizerUid', '==', uid)
   for (const [field, value] of equalities) q = q.where(field, '==', value)
 
-  // Same UTC day bounds as before — dayBoundDates derives them from rangeBounds itself, so
-  // this phase cannot have changed what a day means.
+  // IST day bounds (PL-A7 · P2-18) — dayBoundDates derives them from rangeBounds itself, so the
+  // query boundary and any in-memory boundary cannot drift apart.
   const { fromDate, toDate } = dayBoundDates(f.from, f.to)
   if (fromDate) q = q.where(timeField, '>=', fromDate)
   if (toDate)   q = q.where(timeField, '<=', toDate)
@@ -574,7 +574,8 @@ export async function buildPayoutStatement(uid: string, f: ReportFilters): Promi
       // RD-REFUND-MANUAL-01 — a manual registration refund's reversal row is a REFUND (listed in refundsPaise via
       // the canonical refund read), not a sale: it reduces the payable, never gross — exactly as a gateway refund
       // leaves gross untouched.
-      if (typeof d.parentTransactionId === 'string' && d.parentTransactionId && d.refundMethod === 'manual') { net += fig.netSettlementPaise; return }
+      // F-09 — a partial gateway refund's reversal row (gateway_partial) is the same: it reduces the payable only.
+      if (typeof d.parentTransactionId === 'string' && d.parentTransactionId && (d.refundMethod === 'manual' || d.refundMethod === 'gateway_partial')) { net += fig.netSettlementPaise; return }
       gross    += fig.grossAmountPaise
       feesBase += fig.platformFeeBasePaise
       gst      += fig.platformFeeGstPaise

@@ -699,13 +699,28 @@ export const BLANK_REGISTRATION_RULES: RegistrationRules = {
   confirmationMessage:       '',
 }
 
+/**
+ * RD-B3 Task 5 — the defaults for a NEW form: duplicates are reported (Warn Only) rather than
+ * refused, and one email may register more than once (families, colleagues, a coordinator
+ * registering others). Applied ONLY where a form is created (`makeBlankFormDraft`).
+ *
+ * `BLANK_REGISTRATION_RULES` is deliberately unchanged: it is the fallback the builder spreads
+ * under a SAVED form's rules, so changing it would silently rewrite legacy forms that simply lack
+ * a field the next time they are saved.
+ */
+export const NEW_FORM_RULE_DEFAULTS: Pick<RegistrationRules, 'duplicatePolicy' | 'limitPerEmail'> = {
+  duplicatePolicy: 'warn',
+  limitPerEmail:   false,
+}
+
 export function makeBlankFormDraft(): RegistrationFormDraft {
   return {
     template:          '',
     sections:          [],
     fields:            [],
-    settings:          { ...BLANK_FORM_SETTINGS },
-    registrationRules: { ...BLANK_REGISTRATION_RULES, teamSettings: { ...BLANK_TEAM_SETTINGS } },
+    // The legacy mirror of limitPerEmail (kept in sync by the builder) starts in agreement with it.
+    settings:          { ...BLANK_FORM_SETTINGS, oneRegistrationPerEmail: NEW_FORM_RULE_DEFAULTS.limitPerEmail },
+    registrationRules: { ...BLANK_REGISTRATION_RULES, ...NEW_FORM_RULE_DEFAULTS, teamSettings: { ...BLANK_TEAM_SETTINGS } },
     conditionalRules:  [],
   }
 }

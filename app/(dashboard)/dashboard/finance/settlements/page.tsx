@@ -10,17 +10,19 @@
 // finance overview.
 
 import { useCallback, useEffect, useState } from 'react'
+import { fetchDownload } from '@/lib/download/fetchDownload'
+import { ExportErrorNotice } from '@/components/shared/ExportErrorNotice'
 import Link from 'next/link'
 import { useAuth } from '@/components/auth/AuthProvider'
-import { ArrowLeft, Clock, DollarSign, Download, Loader2, Send, Truck, Wallet } from 'lucide-react'
+import { ArrowLeft, Download, Loader2, Send } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
-import { Card, ErrorState } from '@/components/ui'
+import { ErrorState } from '@/components/ui'
 import { DashboardCard } from '@/components/dashboard/DashboardCard'
-import { KpiCardSkeleton } from '@/components/dashboard/Skeleton'
+// PL-A6 — the one balance strip shared with the Finance and Ledger pages (the server's balance)
+import { RevenueWalletSummary } from '@/components/dashboard/finance/RevenueWalletSummary'
 import { SettlementHistoryTable } from '@/components/dashboard/finance/SettlementHistoryTable'
 import { BankSummaryCard } from '@/components/dashboard/finance/BankSummaryCard'
 import { RequestSettlementModal } from '@/components/dashboard/finance/RequestSettlementModal'
-import { formatCompactINR } from '@/lib/finance/format'
 import type { FinanceOverview } from '@/app/api/organizer/finance/route'
 import type { PayoutProfileGetResponse, PayoutProfileSummary } from '@/lib/payout/types'
 import type { SettlementRequestSummary, SettlementsApiResponse } from '@/lib/settlements/types'
@@ -37,13 +39,37 @@ export default function SettlementCenterPage() {
   const [retryKey,  setRetryKey]  = useState(0)
   const [showModal, setShowModal] = useState(false)
   const [exporting, setExporting] = useState(false)
+  // PL-A8 · P3-3 — a failed export is shown, never swallowed
+  const [exportError, setExportError] = useState<string | null>(null)
+  // P2.2 · G8 — older payout requests are loaded page by page (the list used to stop at the newest 100)
+  const [nextCursor,  setNextCursor]  = useState<string | null>(null)
+  const [moreLoading, setMoreLoading] = useState(false)
+  const [moreError,   setMoreError]   = useState<string | null>(null)
+  // PL-A8 · P3-6 — a failed history load is SAID: it used to become an empty history ("no payouts")
+  const [historyError, setHistoryError] = useState<string | null>(null)
 
   const fetchSettlements = useCallback(async (tok: string) => {
-    const res = await fetch('/api/organizer/settlements', { headers: { Authorization: `Bearer ${tok}` } })
-    if (!res.ok) return
+    const res = await fetch('/api/organizer/settlements', { headers: { Authorization: `Bearer ${tok}` } }).catch(() => null)
+    if (!res || !res.ok) { setHistoryError(res ? `HTTP ${res.status}` : 'network error'); return }
     const data = await res.json() as SettlementsApiResponse
     setSettlements(data.requests)
+    setNextCursor(data.nextCursor ?? null)
+    setHistoryError(null)
   }, [])
+
+  const loadOlder = useCallback(async () => {
+    if (!nextCursor || !token) return
+    setMoreLoading(true); setMoreError(null)
+    try {
+      const res = await fetch(`/api/organizer/settlements?cursor=${encodeURIComponent(nextCursor)}`, { headers: { Authorization: `Bearer ${token}` } })
+      if (!res.ok) throw new Error(`(${res.status})`)
+      const data = await res.json() as SettlementsApiResponse
+      setSettlements(prev => [...prev, ...data.requests])
+      setNextCursor(data.nextCursor ?? null)
+    } catch (e) {
+      setMoreError(`Older requests could not be loaded ${e instanceof Error ? e.message : ''}. The list above is unchanged.`)
+    } finally { setMoreLoading(false) }
+  }, [nextCursor, token])
 
   useEffect(() => {
     if (user === undefined) return
@@ -70,8 +96,10 @@ export default function SettlementCenterPage() {
           payRes.ok ? payRes.json() as Promise<PayoutProfileGetResponse> : Promise.resolve({ profile: null } as PayoutProfileGetResponse),
         ])
         if (cancelled) return
+        setHistoryError(setRes.ok ? null : `HTTP ${setRes.status}`)
         setOverview(finData)
         setSettlements(setData.requests)
+        setNextCursor(setData.nextCursor ?? null)
         setProfile(payData.profile)
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load settlement data.')
@@ -100,36 +128,19 @@ export default function SettlementCenterPage() {
   const handleExport = useCallback(async () => {
     if (!token || exporting) return
     setExporting(true)
+    setExportError(null)
     try {
-      const res = await fetch('/api/organizer/reports/settlements?format=csv', { headers: { Authorization: `Bearer ${token}` } })
-      if (!res.ok) return
-      const blob = await res.blob()
-      const disposition = res.headers.get('Content-Disposition') ?? ''
-      const match = /filename="?([^"]+)"?/.exec(disposition)
-      const url  = URL.createObjectURL(blob)
-      const a    = document.createElement('a')
-      a.href = url
-      a.download = match?.[1] ?? 'settlements.csv'
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
+      const out = await fetchDownload('/api/organizer/reports/settlements?format=csv', { token, fallbackFilename: 'settlements.csv' })
+      if (!out.ok) setExportError(out.error)
     } finally {
       setExporting(false)
     }
   }, [token, exporting])
 
-  const w = overview?.wallet
   // M1 — a request held for review also blocks a new one (the server refuses it too)
   const hasPendingRequest = settlements.some(s => s.status === 'pending' || s.underReview === true)
   const hasReviewHold     = settlements.some(s => s.underReview === true)
 
-  const kpis = [
-    { label: 'Available',   value: formatCompactINR(w?.availablePaise ?? 0), sub: 'Ready to settle',    icon: DollarSign, color: 'text-emerald-600', bg: 'bg-emerald-500/[0.09]' },
-    { label: 'Pending',     value: formatCompactINR(w?.pendingPaise   ?? 0), sub: 'Awaiting T+2',       icon: Clock,      color: 'text-amber-600',   bg: 'bg-amber-500/[0.09]'   },
-    { label: 'Processing',  value: formatCompactINR(w?.inTransitPaise ?? 0), sub: 'Payout in progress', icon: Truck,      color: 'text-blue-600',    bg: 'bg-blue-500/[0.09]'    },
-    { label: 'Settled',     value: formatCompactINR(w?.settledPaise   ?? 0), sub: 'Paid to bank',       icon: Wallet,     color: 'text-violet-600',  bg: 'bg-violet-500/[0.09]'  },
-  ]
 
   return (
     <div className="space-y-5 pb-12">
@@ -168,42 +179,47 @@ export default function SettlementCenterPage() {
           </div>
         )}
       </div>
+      {exportError && <ExportErrorNotice message={exportError} retrying={exporting} onRetry={() => void handleExport()} onDismiss={() => setExportError(null)} />}
 
       {error ? (
         <ErrorState message={error} onRetry={() => setRetryKey(k => k + 1)} />
       ) : (
         <>
-          {/* Balance buckets */}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" aria-label="Settlement balances" aria-busy={loading}>
-            {loading
-              ? Array.from({ length: 4 }).map((_, i) => <KpiCardSkeleton key={i} />)
-              : kpis.map(({ label, value, sub, icon: Icon, color, bg }) => (
-                  <Card key={label} padded={false} className="p-4" role="figure" aria-label={`${label}: ${value}`}>
-                    <div className={cn('flex size-9 items-center justify-center rounded-lg', bg)}>
-                      <Icon className={cn('size-[17px]', color)} aria-hidden />
-                    </div>
-                    <p className="mt-3 text-[26px] font-bold leading-none tracking-tight text-foreground">{value}</p>
-                    <p className="mt-1.5 text-[13px] font-medium text-foreground">{label}</p>
-                    <p className="mt-0.5 text-[13px] text-muted-foreground">{sub}</p>
-                  </Card>
-                ))
-            }
-          </div>
+          {/* Balance buckets — PL-A6: the shared strip (server figures; "Available for withdrawal" excludes
+              payout requests in progress and held amounts, exactly as the payout request does) */}
+          <RevenueWalletSummary overview={overview} loading={loading} />
 
           {/* Bank summary */}
           {!loading && <BankSummaryCard profile={profile} />}
 
           {/* History with filters + search */}
           <DashboardCard title="Settlement history">
-            <SettlementHistoryTable settlements={settlements} loading={loading} enableControls />
+            {historyError ? (
+              <div role="alert" data-testid="settlement-history-error" className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/[0.05] px-3 py-2 text-[13px] text-destructive">
+                <span>Your payout requests could not be loaded ({historyError}). This is an error — not an empty history.</span>
+                <button type="button" onClick={() => setRetryKey(k => k + 1)} className="rounded-md border border-border bg-card px-2.5 py-1 font-medium text-foreground hover:bg-muted">Retry</button>
+              </div>
+            ) : (
+              <SettlementHistoryTable settlements={settlements} loading={loading} enableControls />
+            )}
+            {!loading && nextCursor && (
+              <div className="mt-3 flex flex-col items-center gap-1.5">
+                <button type="button" onClick={() => void loadOlder()} disabled={moreLoading}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border bg-card px-4 text-[13px] font-medium text-foreground hover:bg-muted disabled:opacity-60">
+                  {moreLoading && <Loader2 className="size-3.5 animate-spin" aria-hidden />} Load older requests
+                </button>
+                <p className="text-[12px] text-muted-foreground">Status filter and search apply to the requests loaded so far.</p>
+              </div>
+            )}
+            {moreError && <p role="alert" className="mt-2 text-center text-[12.5px] text-rose-700 dark:text-rose-300">{moreError}</p>}
           </DashboardCard>
         </>
       )}
 
       {showModal && (
         <RequestSettlementModal
-          availablePaise={overview?.wallet.availablePaise ?? 0}
-          hasPayoutProfile={profile !== null}
+          balance={overview?.balance ?? null}
+          payoutProfile={overview?.payoutProfile ?? null}
           onClose={() => setShowModal(false)}
           onSubmit={handleSubmit}
         />

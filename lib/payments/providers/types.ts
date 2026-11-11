@@ -133,6 +133,12 @@ export interface NormalizedPayment {
   currency:          string
   /** Epoch ms when the provider says it was captured, when the provider reports one. */
   capturedAtMs:      number | null
+  /**
+   * S-02b — the provider's own "this payment was captured" flag, present ONLY when the provider reports one (Razorpay
+   * `captured`). Absent ⇒ unknown. A `refunded` status alone does NOT prove capture: Razorpay also refunds payments
+   * that were authorized but never captured (late authorization), and those read `refunded` with `captured: false`.
+   */
+  captured?:         boolean
 }
 
 /** The outcome of a refund request. Authorization happens ABOVE the adapter — see below. */

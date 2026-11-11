@@ -213,6 +213,10 @@ service cloud.firestore {
     match /walletTransactions/{docId}                   { allow read, write: if false; }
     match /walletTopups/{docId}                         { allow read, write: if false; }
     match /walletClawbacks/{docId}                      { allow read, write: if false; }
+    // P2.3 · WS2 — administrative financial exception cases: written and read ONLY by the Super Admin API (Admin SDK)
+    match /financialExceptionCases/{docId}              { allow read, write: if false; }
+    // P2.3 · WS3 — refund recovery EVIDENCE (read-only gateway checks): server-only, Super Admin via the API
+    match /refundRecoveryChecks/{docId}                 { allow read, write: if false; }
     match /communicationUsage/{docId}                   { allow read, write: if false; }
     match /organizerLimits/{docId}                      { allow read, write: if false; }
     match /registrationFinancialReconciliation/{docId}  { allow read, write: if false; }
@@ -486,8 +490,9 @@ service cloud.firestore {
 
       // ── Campaign drafts ───────────────────────────────────────────────────────
       // Donation-only campaign wizard writes directly from the client SDK.
-      // Server-controlled fields (status, publishedCampaignId, publishedSlug)
-      // are write-protected — only POST /api/campaigns/publish (Admin SDK) sets them.
+      // Server-controlled fields (status, publishedCampaignId, publishedSlug, and — RD-B11 D11 —
+      // publishAgreement, the server-built acceptance record) are write-protected — only
+      // POST /api/campaigns/publish (Admin SDK) sets them.
       match /campaignDrafts/{draftId} {
         allow read: if request.auth != null && request.auth.uid == userId;
 
@@ -496,14 +501,15 @@ service cloud.firestore {
           && request.auth.uid == userId
           && request.resource.data.status == 'draft'
           && request.resource.data.publishedCampaignId == null
-          && request.resource.data.publishedSlug == null;
+          && request.resource.data.publishedSlug == null
+          && !('publishAgreement' in request.resource.data);
 
         // Allow updating wizard fields, but block server-controlled publish fields
         allow update: if request.auth != null
           && request.auth.uid == userId
           && !request.resource.data.diff(resource.data)
               .affectedKeys()
-              .hasAny(['status', 'publishedCampaignId', 'publishedSlug']);
+              .hasAny(['status', 'publishedCampaignId', 'publishedSlug', 'publishAgreement']);
       }
 
       // ── Notification Center inbox (Phase H.4.3) ───────────────────────────────

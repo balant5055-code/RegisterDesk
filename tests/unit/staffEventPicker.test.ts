@@ -3,7 +3,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { listingTabsForEvent } from '@/lib/events/listingTabs'
+import { eventInListingTab, parseListingFilter, parseListingTab } from '@/lib/events/listingTabs'
 
 const PAGE = readFileSync('app/(dashboard)/dashboard/settings/team/page.tsx', 'utf8')
 
@@ -15,12 +15,16 @@ describe('staff event picker', () => {
     expect(PAGE).toContain('for (let page = 0; page < EVENT_PICKER_MAX_PAGES; page++)')
   })
 
-  it('the active tab includes registration-closed events (event day), unlike published', () => {
-    expect(listingTabsForEvent('registration_closed')).toContain('active')
-    expect(listingTabsForEvent('registration_closed')).not.toContain('published')
-    expect(listingTabsForEvent('published')).toContain('active')
-    for (const s of ['draft', 'cancelled', 'archived', 'unpublished'] as const) {
-      expect(listingTabsForEvent(s)).not.toContain('active')
+  // RD-EVENTS-TABS-02 — Active is no longer an organizer TAB, but `?tab=active` survives as an
+  // API-only filter for this picker, with exactly its old membership.
+  it('the active filter includes registration-closed and in-review events (event day), and nothing inactive', () => {
+    expect(parseListingFilter('active')).toBe('active')
+    expect(parseListingTab('active')).toBeNull()
+    for (const s of ['published', 'registration_closed', 'pending_review'] as const) {
+      expect(eventInListingTab(s, 'active'), s).toBe(true)
+    }
+    for (const s of ['draft', 'changes_requested', 'completed', 'cancelled', 'archived', 'unpublished'] as const) {
+      expect(eventInListingTab(s, 'active'), s).toBe(false)
     }
   })
 

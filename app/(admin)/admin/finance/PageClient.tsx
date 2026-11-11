@@ -15,11 +15,20 @@ import type { AdminSettlement, AdminSettlementsStats, AdminSettlementsResponse }
 import type { AdminTransaction, AdminTransactionsResponse }
   from '@/app/api/admin/transactions/route'
 import type { ReleasePreviewResponse } from '@/app/api/admin/finance/release-preview/route'
+import type { ReleaseHistoryResponse, ReleaseRunHistoryRow } from '@/app/api/admin/finance/release-history/route'
 import type { ReleaseFundsResponse }   from '@/app/api/admin/finance/release-funds/route'
 import { releaseRunNotice }            from '@/lib/settlements/releaseRunSummary'
+import { reviewPageQuery, mergeReviewPage, type ReviewListKind } from '@/lib/admin/reviewPagination'
 import { checkMarkPaidForm } from '@/lib/settlements/markPaidForm'
 import { GatewayVarianceCard } from '@/components/admin/GatewayVarianceCard'
 import { RefundHoldsPanel } from '@/components/admin/RefundHoldsPanel'
+import { ExternalRefundsPanel } from '@/components/admin/ExternalRefundsPanel'
+import { RefundRequestsPanel } from '@/components/admin/RefundRequestsPanel'
+// PL-A7 · P2-16 — UI for the existing manual-refund and cancellation-liability APIs
+import { ManualRefundsPanel } from '@/components/admin/ManualRefundsPanel'
+import { CancellationLiabilitiesPanel } from '@/components/admin/CancellationLiabilitiesPanel'
+import { ledgerRowMeaning } from '@/lib/finance/ledgerRowKind'
+import { formatExactINR } from '@/lib/finance/format'
 import type {
   AdminPayoutProfileSummary,
   AdminPayoutProfilesResponse,
@@ -32,8 +41,9 @@ import type {
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
+// PL-A9B · P3-5 — the shared exact formatter: identical for positives, '−₹121.51' (not '₹-121.51') for reversals
 function paise(n: number) {
-  return `₹${(n / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return formatExactINR(n)
 }
 
 function fmtDate(iso: string | null) {
@@ -64,7 +74,7 @@ async function getToken() {
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
-type TabId = 'overview' | 'settlements' | 'transactions' | 'release' | 'payout-profiles' | 'failed-refunds' | 'refund-holds'
+type TabId = 'overview' | 'settlements' | 'transactions' | 'release' | 'payout-profiles' | 'failed-refunds' | 'refund-holds' | 'external-refunds' | 'refund-requests' | 'manual-refunds' | 'cancellation-liabilities'
 type SettlementFilter = 'all' | 'pending' | 'approved' | 'paid' | 'rejected'
 
 function StatusBadge({ status }: { status: string }) {
@@ -78,6 +88,8 @@ function StatusBadge({ status }: { status: string }) {
     disputed: 'bg-red-100    text-red-800    dark:bg-red-900/30    dark:text-red-300',
     open:     'bg-red-100    text-red-800    dark:bg-red-900/30    dark:text-red-300',
     retried:  'bg-blue-100   text-blue-800   dark:bg-blue-900/30   dark:text-blue-300',
+    // PL-A8 · P3-7 — a retry sent to the gateway whose outcome is not yet recorded (amber: waiting, not failed)
+    retrying: 'bg-amber-100  text-amber-800  dark:bg-amber-900/30  dark:text-amber-300',
     resolved: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300',
     ignored:  'bg-muted      text-muted-foreground',
     // RD-PAY-DUP-HOLD — a captured payment held for a human decision, NOT a failed refund.
@@ -113,7 +125,7 @@ function KpiCard({ label, value, sub, icon: Icon, accent }: {
 
 // ─── M1.2 · changed-destination transfer exception (request step) ─────────────
 // Records a bank transfer that ALREADY completed to the request's ORIGINAL destination after the organizer's
-// payout details changed. It never sends money; a second Super Admin must approve it. The server validates
+// payout details changed. It never sends money; a Super Admin approves it (PL-A5B: may be the same one). The server validates
 // everything — this form only collects the evidence.
 
 function TransferExceptionModal({ settlement, onClose, onSubmit }: {
@@ -244,8 +256,7 @@ function MarkPaidModal({ settlement, onClose, onConfirm, mode = 'paid' }: MarkPa
     }
   }
 
-  const paise = (n: number) =>
-    `₹${(n / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  const paise = (n: number) => formatExactINR(n)
 
   return (
     <div
@@ -454,8 +465,7 @@ function ReleaseFundsModal({ preview, onClose, onConfirm }: ReleaseFundsModalPro
     }
   }
 
-  const fmt = (n: number) =>
-    `₹${(n / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  const fmt = (n: number) => formatExactINR(n)
 
   return (
     <div
@@ -735,8 +745,7 @@ function RetryRefundModal({ refund, onClose, onConfirm }: RetryRefundModalProps)
   const [running, setRunning] = useState(false)
   const [error,   setError]   = useState<string | null>(null)
   const trapRef = useFocusTrap<HTMLDivElement>(true)   // GA-8 P1-5: focus trap + restore
-  const fmt = (n: number) =>
-    `₹${(n / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  const fmt = (n: number) => formatExactINR(n)
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
@@ -822,12 +831,24 @@ export default function AdminFinancePage() {
   const [stats,        setStats]        = useState<AdminSettlementsStats | null>(null)
   const [loading,      setLoading]      = useState(true)
   const [error,        setError]        = useState<string | null>(null)
+  // P2.1A — the totals are server aggregates over EVERY payout request (statsState says whether they are exact); the
+  // list is a separate read: the open queue (pending + approved) here, the full history paged in `history`.
+  const [statsState,     setStatsState]     = useState<AdminSettlementsResponse['statsState'] | null>(null)
+  const [statsIssues,    setStatsIssues]    = useState<string[]>([])
+  const [openTruncated,  setOpenTruncated]  = useState(false)
+  const [history,        setHistory]        = useState<AdminSettlement[]>([])
+  const [historyCursor,  setHistoryCursor]  = useState<string | null>(null)
+  const [historyLoaded,  setHistoryLoaded]  = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError,   setHistoryError]   = useState<string | null>(null)
   const { showToast } = useToast()
 
   // Transactions (lazy — loaded on first activation)
   const [transactions,  setTransactions]  = useState<AdminTransaction[]>([])
   const [txnsLoaded,    setTxnsLoaded]    = useState(false)
   const [txnsLoading,   setTxnsLoading]   = useState(false)
+  // PL-A7 · P2-17 — a failed load is an ERROR, never an empty list
+  const [txnsError,     setTxnsError]     = useState<string | null>(null)
   const [txnsCursor,    setTxnsCursor]    = useState<string | null>(null)
   const [txnsHasMore,   setTxnsHasMore]   = useState(false)
 
@@ -837,14 +858,24 @@ export default function AdminFinancePage() {
   const [releaseModal,          setReleaseModal]          = useState(false)
   const [releaseResult,         setReleaseResult]         = useState<ReleaseFundsResponse | null>(null)
   const [releaseError,          setReleaseError]          = useState<string | null>(null)
+  // P2.1A — a failed preview / history read is shown as failed, never as an empty or zero preview
+  const [releasePreviewError,   setReleasePreviewError]   = useState<string | null>(null)
+  const [releaseRuns,           setReleaseRuns]           = useState<ReleaseRunHistoryRow[]>([])
+  const [releaseRunsCursor,     setReleaseRunsCursor]     = useState<string | null>(null)
+  const [releaseRunsLoading,    setReleaseRunsLoading]    = useState(false)
+  const [releaseRunsError,      setReleaseRunsError]      = useState<string | null>(null)
 
   // Payout profiles state
   const [payoutProfiles,        setPayoutProfiles]        = useState<AdminPayoutProfileSummary[]>([])
   const [payoutProfilesLoaded,  setPayoutProfilesLoaded]  = useState(false)
   const [payoutProfilesLoading, setPayoutProfilesLoading] = useState(false)
+  const [payoutProfilesError,   setPayoutProfilesError]   = useState<string | null>(null)
   const [payoutProfilesTotal,   setPayoutProfilesTotal]   = useState(0)
   const [payoutProfilesPage,    setPayoutProfilesPage]    = useState(1)
   const [payoutProfilesFilter,  setPayoutProfilesFilter]  = useState<'all' | 'pending' | 'verified'>('pending')
+  // P2.2 · G7 — cursor pagination: the cursor that STARTS each page (page 1 has none), from the previous page's nextCursor
+  const payoutProfileCursors = useRef<Record<number, string | null>>({})
+  const [payoutProfilesHasNext, setPayoutProfilesHasNext] = useState(false)
   const [verifyModal,           setVerifyModal]           = useState<AdminPayoutProfileSummary | null>(null)
   const [rejectModal,           setRejectModal]           = useState<AdminPayoutProfileSummary | null>(null)
 
@@ -852,11 +883,25 @@ export default function AdminFinancePage() {
   const [failedRefunds,        setFailedRefunds]        = useState<FailedRefundSummary[]>([])
   const [failedRefundsLoaded,  setFailedRefundsLoaded]  = useState(false)
   const [failedRefundsLoading, setFailedRefundsLoading] = useState(false)
+  const [failedRefundsError,   setFailedRefundsError]   = useState<string | null>(null)
   const [failedRefundsTotal,   setFailedRefundsTotal]   = useState(0)
   const [failedRefundsPage,    setFailedRefundsPage]    = useState(1)
-  const [failedRefundsFilter,  setFailedRefundsFilter]  = useState<'open' | 'review' | 'retried' | 'resolved' | 'ignored' | 'all'>('open')
+  const [failedRefundsFilter,  setFailedRefundsFilter]  = useState<'open' | 'review' | 'retrying' | 'retried' | 'resolved' | 'ignored' | 'all'>('open')
   const [failedRefundsStats,   setFailedRefundsStats]   = useState<FailedRefundsStats | null>(null)
+  // PL-A7 · P2-17 — a failed stats load must not read as "nothing needs attention"
+  const [failedRefundsStatsError, setFailedRefundsStatsError] = useState<string | null>(null)
   const [retryModal,           setRetryModal]           = useState<FailedRefundSummary | null>(null)
+  // F-01 follow-up — every outstanding settlement hold, delivered with each failed-refunds response (any filter).
+  const [settlementHolds,      setSettlementHolds]      = useState<FailedRefundSummary[]>([])
+  // F-01 follow-up — stranded captures the late recovery pass handed to a Super Admin (read-only).
+  const [strandedReviews,      setStrandedReviews]      = useState<NonNullable<FailedRefundsResponse['strandedCaptureReviews']>>([])
+  const [strandedCursor,       setStrandedCursor]       = useState<string | null>(null)
+  // F-01 follow-up — refused credits awaiting a Super Admin (read-only), paginated likewise
+  const [refusedReviews,       setRefusedReviews]       = useState<NonNullable<FailedRefundsResponse['refusedCreditReviews']>>([])
+  const [refusedCursor,        setRefusedCursor]        = useState<string | null>(null)
+  // one request in flight per list: a repeated click while a page loads fetches nothing twice
+  const [reviewLoading,        setReviewLoading]        = useState<ReviewListKind | null>(null)
+  const reviewInFlight = useRef<Record<ReviewListKind, boolean>>({ stranded: false, refused: false })
   const [frProcessing,         setFrProcessing]         = useState<string | null>(null)
 
   // Settlements UI state
@@ -870,8 +915,13 @@ export default function AdminFinancePage() {
 
   // ── Fetch settlements ────────────────────────────────────────────────────────
 
-  const fetchSettlements = useCallback(async () => {
-    setLoading(true); setError(null)
+  // `quiet`: a resync after an action — no skeleton, the history already loaded is kept.
+  const fetchSettlements = useCallback(async (opts: { quiet?: boolean } = {}) => {
+    if (!opts.quiet) {
+      setLoading(true)
+      setHistory([]); setHistoryCursor(null); setHistoryLoaded(false); setHistoryError(null)
+    }
+    setError(null)
     try {
       const token = await getToken()
       const res   = await fetch('/api/admin/settlements', {
@@ -882,12 +932,47 @@ export default function AdminFinancePage() {
       const data = await res.json() as AdminSettlementsResponse
       setSettlements(data.settlements)
       setStats(data.stats)
+      setStatsState(data.statsState ?? null)
+      setStatsIssues(data.statsIssues ?? [])
+      setOpenTruncated(data.truncated === true)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load settlements')
     } finally {
-      setLoading(false)
+      if (!opts.quiet) setLoading(false)
     }
   }, [])
+
+  /** P2.1A — one page of the FULL payout history (newest first). Totals ride along and stay current. */
+  const fetchHistory = useCallback(async (cursor?: string | null) => {
+    setHistoryLoading(true); setHistoryError(null)
+    try {
+      const token  = await getToken()
+      const params = new URLSearchParams({ scope: 'all', limit: '100' })
+      if (cursor) params.set('cursor', cursor)
+      const res = await fetch(`/api/admin/settlements?${params}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json() as AdminSettlementsResponse
+      setHistory(prev => cursor ? [...prev, ...data.settlements.filter(x => !prev.some(q => q.id === x.id))] : data.settlements)
+      setHistoryCursor(data.nextCursor)
+      setHistoryLoaded(true)
+      setStats(data.stats); setStatsState(data.statsState ?? null); setStatsIssues(data.statsIssues ?? [])
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : 'Failed to load payout history')
+    } finally {
+      setHistoryLoading(false)
+    }
+  }, [])
+
+  const historyFilter = (f: SettlementFilter) => f === 'all' || f === 'paid' || f === 'rejected'
+  /** Opening a tab (and choosing a filter) loads what it shows — from the handler, not an effect. */
+  const openTab = (id: TabId) => {
+    setActiveTab(id)
+    if (id === 'settlements' && historyFilter(filter) && !historyLoaded && !historyLoading) void fetchHistory()
+  }
+  const chooseFilter = (f: SettlementFilter) => {
+    setFilter(f)
+    if (historyFilter(f) && !historyLoaded && !historyLoading) void fetchHistory()
+  }
 
   useEffect(() => { void fetchSettlements() }, [fetchSettlements])
 
@@ -895,6 +980,7 @@ export default function AdminFinancePage() {
 
   const fetchTransactions = useCallback(async (cursor?: string) => {
     setTxnsLoading(true)
+    setTxnsError(null)
     try {
       const token  = await getToken()
       const params = new URLSearchParams({ limit: '50' })
@@ -909,8 +995,9 @@ export default function AdminFinancePage() {
       setTxnsCursor(data.nextCursor)
       setTxnsHasMore(data.hasMore)
       setTxnsLoaded(true)
-    } catch {
-      // non-fatal; leave existing list
+    } catch (e) {
+      // PL-A7 · P2-17 — said, not swallowed: the list stays as it was AND the error is shown with a retry
+      setTxnsError(e instanceof Error ? e.message : 'request failed')
     } finally {
       setTxnsLoading(false)
     }
@@ -918,8 +1005,28 @@ export default function AdminFinancePage() {
 
   // ── Release engine ────────────────────────────────────────────────────────────
 
+  /** P2.1A — the manual release runs, newest first, cursor-paged (replaces the preview's read of every run). */
+  const fetchReleaseRuns = useCallback(async (cursor?: string | null) => {
+    setReleaseRunsLoading(true); setReleaseRunsError(null)
+    try {
+      const token  = await getToken()
+      const params = new URLSearchParams({ limit: '10' })
+      if (cursor) params.set('cursor', cursor)
+      const res = await fetch(`/api/admin/finance/release-history?${params}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json() as ReleaseHistoryResponse
+      setReleaseRuns(prev => cursor ? [...prev, ...data.runs.filter(x => !prev.some(q => q.id === x.id))] : data.runs)
+      setReleaseRunsCursor(data.nextCursor)
+    } catch (e) {
+      setReleaseRunsError(e instanceof Error ? e.message : 'Failed to load release history')
+    } finally {
+      setReleaseRunsLoading(false)
+    }
+  }, [])
+
   const fetchReleasePreview = useCallback(async () => {
-    setReleasePreviewLoading(true)
+    setReleasePreviewLoading(true); setReleasePreviewError(null)
+    void fetchReleaseRuns()
     try {
       const token = await getToken()
       const res   = await fetch('/api/admin/finance/release-preview', {
@@ -928,21 +1035,27 @@ export default function AdminFinancePage() {
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       setReleasePreview(await res.json() as ReleasePreviewResponse)
-    } catch {
-      // non-fatal — leave existing preview data visible
+    } catch (e) {
+      // P2.1A — shown, never silent: the eligible figures are unknown (an older preview is cleared, not kept as current)
+      setReleasePreview(null)
+      setReleasePreviewError(e instanceof Error ? e.message : 'Failed to load the release preview')
     } finally {
       setReleasePreviewLoading(false)
     }
-  }, [])
+  }, [fetchReleaseRuns])
 
   const fetchPayoutProfiles = useCallback(async (
     page    = payoutProfilesPage,
     status  = payoutProfilesFilter,
   ) => {
     setPayoutProfilesLoading(true)
+    setPayoutProfilesError(null)
     try {
       const token  = await getToken()
       const params = new URLSearchParams({ page: String(page), pageSize: '20', status })
+      const cursor = page > 1 ? payoutProfileCursors.current[page] : null
+      if (page > 1 && !cursor) throw new Error('No cursor for this page')   // never asks for an unpositioned page
+      if (cursor) params.set('cursor', cursor)
       const res    = await fetch(`/api/admin/payout-profiles?${params}`, {
         headers: { authorization: `Bearer ${token}` },
         cache:   'no-store',
@@ -951,9 +1064,11 @@ export default function AdminFinancePage() {
       const data = await res.json() as AdminPayoutProfilesResponse
       setPayoutProfiles(data.profiles)
       setPayoutProfilesTotal(data.total)
+      payoutProfileCursors.current[page + 1] = data.nextCursor ?? null
+      setPayoutProfilesHasNext(!!data.nextCursor)
       setPayoutProfilesLoaded(true)
-    } catch {
-      // non-fatal
+    } catch (e) {
+      setPayoutProfilesError(e instanceof Error ? e.message : 'request failed')
     } finally {
       setPayoutProfilesLoading(false)
     }
@@ -961,17 +1076,23 @@ export default function AdminFinancePage() {
 
   // Light stats fetch — runs on page load to populate the overview alert card.
   const fetchFailedRefundsStats = useCallback(async () => {
+    setFailedRefundsStatsError(null)
     try {
       const token = await getToken()
       const res   = await fetch('/api/admin/failed-refunds?status=open&pageSize=1', {
         headers: { authorization: `Bearer ${token}` },
         cache:   'no-store',
       })
-      if (!res.ok) return
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json() as FailedRefundsResponse
       setFailedRefundsStats(data.stats)
-    } catch {
-      // non-fatal
+      setSettlementHolds(data.settlementHoldsAwaitingReview ?? [])
+      setStrandedReviews(data.strandedCaptureReviews ?? [])
+      setStrandedCursor(data.strandedCaptureReviewsNextCursor ?? null)
+      setRefusedReviews(data.refusedCreditReviews ?? [])
+      setRefusedCursor(data.refusedCreditReviewsNextCursor ?? null)
+    } catch (e) {
+      setFailedRefundsStatsError(e instanceof Error ? e.message : 'request failed')
     }
   }, [])
 
@@ -980,6 +1101,7 @@ export default function AdminFinancePage() {
     status = failedRefundsFilter,
   ) => {
     setFailedRefundsLoading(true)
+    setFailedRefundsError(null)
     try {
       const token  = await getToken()
       const params = new URLSearchParams({ page: String(page), pageSize: '20', status })
@@ -992,9 +1114,14 @@ export default function AdminFinancePage() {
       setFailedRefunds(data.refunds)
       setFailedRefundsTotal(data.total)
       setFailedRefundsStats(data.stats)
+      setSettlementHolds(data.settlementHoldsAwaitingReview ?? [])
+      setStrandedReviews(data.strandedCaptureReviews ?? [])
+      setStrandedCursor(data.strandedCaptureReviewsNextCursor ?? null)
+      setRefusedReviews(data.refusedCreditReviews ?? [])
+      setRefusedCursor(data.refusedCreditReviewsNextCursor ?? null)
       setFailedRefundsLoaded(true)
-    } catch {
-      // non-fatal
+    } catch (e) {
+      setFailedRefundsError(e instanceof Error ? e.message : 'request failed')
     } finally {
       setFailedRefundsLoading(false)
     }
@@ -1002,6 +1129,34 @@ export default function AdminFinancePage() {
 
   // Load stats on page mount so the overview alert card is populated immediately.
   useEffect(() => { void fetchFailedRefundsStats() }, [fetchFailedRefundsStats])
+
+  // F-01 follow-up — the next page of a review list (every review case reachable; read-only).
+  // 100 records per page (lib/admin/reviewPagination.ts), each list with its OWN cursor; a page is appended without
+  // duplicates, the cursor advances to the server's next cursor, and the final page (no next cursor) removes the button.
+  async function loadMoreReviews(kind: ReviewListKind) {
+    const cursor = kind === 'stranded' ? strandedCursor : refusedCursor
+    if (!cursor || reviewInFlight.current[kind]) return
+    reviewInFlight.current[kind] = true
+    setReviewLoading(kind)
+    try {
+      const token = await getToken()
+      const res = await fetch(`/api/admin/failed-refunds?${reviewPageQuery(kind, cursor)}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json() as FailedRefundsResponse
+      if (kind === 'stranded') {
+        setStrandedReviews(prev => mergeReviewPage(prev, data.strandedCaptureReviews ?? [], r => r.orderId))
+        setStrandedCursor(data.strandedCaptureReviewsNextCursor ?? null)
+      } else {
+        setRefusedReviews(prev => mergeReviewPage(prev, data.refusedCreditReviews ?? [], r => r.registrationId))
+        setRefusedCursor(data.refusedCreditReviewsNextCursor ?? null)
+      }
+    } catch {
+      showToast('Could not load more review cases — please try again.', 'error')
+    } finally {
+      reviewInFlight.current[kind] = false
+      setReviewLoading(null)
+    }
+  }
 
   async function runRetry(fr: FailedRefundSummary) {
     // RD-PHASE4-S4 · D3 — a refund retry carries a reason.
@@ -1018,6 +1173,7 @@ export default function AdminFinancePage() {
       throw new Error(body.error ?? `HTTP ${res.status}`)
     }
     setFailedRefunds(prev => prev.map(r => r.id !== fr.id ? r : { ...r, status: 'retried' as const }))
+    if (fr.kind === 'settlement_hold') { void fetchFailedRefundsStats(); return }   // counted under settlementHolds, not openCount
     setFailedRefundsStats(prev => prev
       ? { ...prev, openCount: Math.max(0, prev.openCount - 1), openAmountPaise: Math.max(0, prev.openAmountPaise - fr.amountPaise) }
       : prev,
@@ -1047,6 +1203,8 @@ export default function AdminFinancePage() {
         return
       }
       setFailedRefunds(prev => prev.map(r => r.id !== id ? r : { ...r, status: body.status ?? r.status }))
+      setSettlementHolds(prev => prev.filter(r => r.id !== id))
+      void fetchFailedRefundsStats()
       showToast(action === 'approve_refund' ? 'Approved for refund — retry it to issue the refund.' : 'Hold closed.', 'success')
     } catch {
       showToast('Network error — please try again.', 'error')
@@ -1243,8 +1401,8 @@ export default function AdminFinancePage() {
         if (!inline) showToast(message, 'error')
         return message
       }
-      // Optimistic update
-      setSettlements(prev => prev.map(s => {
+      // Optimistic row update (both lists)
+      const patchRow = (s: AdminSettlement): AdminSettlement => {
         if (s.id !== id) return s
         const now = new Date().toISOString()
         return {
@@ -1255,25 +1413,11 @@ export default function AdminFinancePage() {
           adminNote:     action === 'approve' ? s.adminNote : (note ?? s.adminNote),
           ...(action === 'paid' && proof ? proof : {}),
         } satisfies AdminSettlement
-      }))
-      setStats(prev => {
-        if (!prev) return prev
-        const settlement = settlements.find(s => s.id === id)
-        if (!settlement) return prev
-        const next = { ...prev }
-        // Remove from old bucket
-        if (settlement.status === 'pending') {
-          next.pendingCount--; next.pendingPaise -= settlement.amountPaise
-        } else if (settlement.status === 'approved') {
-          next.approvedCount--; next.approvedPaise -= settlement.amountPaise
-        }
-        // Add to new bucket
-        if (action === 'approve') { next.approvedCount++; next.approvedPaise += settlement.amountPaise }
-        if (action === 'paid')    { next.paidCount++;     next.paidPaise     += settlement.amountPaise }
-        if (action === 'reject')  { next.rejectedCount++ }
-        next.outstandingPaise = next.pendingPaise + next.approvedPaise
-        return next
-      })
+      }
+      setSettlements(prev => prev.map(patchRow))
+      setHistory(prev => prev.map(patchRow))
+      // P2.1A — the totals are never recomputed in the browser: the exact server aggregates are re-read
+      void fetchSettlements({ quiet: true })
       setExpanded(null); setNoteText('')
       return null
     } catch {
@@ -1287,7 +1431,10 @@ export default function AdminFinancePage() {
 
   // ─── Derived data ─────────────────────────────────────────────────────────────
 
-  const filtered = settlements.filter(s => filter === 'all' || s.status === filter)
+  // P2.1A — pending / approved come from the complete open queue; all / paid / rejected from the paged history
+  const usesHistory = historyFilter(filter)
+  const filtered = (usesHistory ? history : settlements).filter(s => filter === 'all' || s.status === filter)
+  const totalRequests = stats ? stats.pendingCount + stats.approvedCount + stats.paidCount + stats.rejectedCount : null
 
   // ─── Render ───────────────────────────────────────────────────────────────────
 
@@ -1299,12 +1446,23 @@ export default function AdminFinancePage() {
     { id: 'payout-profiles', label: 'Payout Profiles' },
     {
       id:    'failed-refunds',
-      label: failedRefundsStats && failedRefundsStats.openCount > 0
+      label: (failedRefundsStats && failedRefundsStats.openCount > 0
         ? `Failed Refunds (${failedRefundsStats.openCount})`
-        : 'Failed Refunds',
+        : 'Failed Refunds')
+        // F-01 follow-up — captured payments awaiting settlement review are named separately, never as failed refunds.
+        + ((failedRefundsStats?.settlementHolds?.awaitingReview.count ?? 0) > 0
+          ? ` · ${failedRefundsStats?.settlementHolds?.awaitingReview.count} held`
+          : ''),
     },
     // F1 follow-up — settlements held because a refund could not be applied in full.
     { id: 'refund-holds', label: 'Refund Holds' },
+    // Financial remediation Phase 4 — Razorpay refunds made outside RegisterDesk (recorded, never applied).
+    { id: 'external-refunds', label: 'External Refunds' },
+    // P1 — organizer refund requests awaiting Super Admin review (approve → the protected gateway refund).
+    { id: 'refund-requests', label: 'Refund Requests' },
+    // PL-A7 · P2-16 — refunds paid outside the gateway, and paid-cancellation liabilities
+    { id: 'manual-refunds', label: 'Manual Refunds' },
+    { id: 'cancellation-liabilities', label: 'Cancellation Liabilities' },
   ]
 
   return (
@@ -1335,7 +1493,7 @@ export default function AdminFinancePage() {
           {TABS.map(t => (
             <button
               key={t.id}
-              onClick={() => setActiveTab(t.id)}
+              onClick={() => openTab(t.id)}
               className={cn(
                 'shrink-0 whitespace-nowrap px-4 py-2.5 text-[13.5px] font-medium transition-colors border-b-2',
                 activeTab === t.id
@@ -1358,12 +1516,22 @@ export default function AdminFinancePage() {
       )}
 
       {activeTab === 'refund-holds' && <RefundHoldsPanel />}
+      {activeTab === 'external-refunds' && <ExternalRefundsPanel />}
+      {activeTab === 'refund-requests' && <RefundRequestsPanel />}
+      {activeTab === 'manual-refunds' && <ManualRefundsPanel />}
+      {activeTab === 'cancellation-liabilities' && <CancellationLiabilitiesPanel />}
 
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {/* OVERVIEW TAB                                                          */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {failedRefundsStatsError && (
+            <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-5 py-3 text-[13px] text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+              <span>Failed-refund and settlement-hold alerts could not be loaded ({failedRefundsStatsError}). Open items may exist.</span>
+              <button type="button" onClick={() => void fetchFailedRefundsStats()} className="rounded-md border border-border px-3 py-1 text-[12.5px] font-medium hover:bg-muted">Retry</button>
+            </div>
+          )}
           {/* Failed refunds alert — always visible when there are open records */}
           {failedRefundsStats && failedRefundsStats.openCount > 0 && (
             <div className="flex items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-5 py-4 dark:border-red-800 dark:bg-red-900/20">
@@ -1390,6 +1558,32 @@ export default function AdminFinancePage() {
             </div>
           )}
 
+          {/* F-01 follow-up — captured payments awaiting settlement review: money taken, no registration, not refunded */}
+          {(failedRefundsStats?.settlementHolds?.awaitingReview.count ?? 0) > 0 && (
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-5 py-4 dark:border-amber-800 dark:bg-amber-900/20">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="mt-0.5 size-5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />
+                <div>
+                  <p className="text-[14px] font-semibold text-amber-900 dark:text-amber-200">
+                    {failedRefundsStats?.settlementHolds?.awaitingReview.count} Captured Payment{failedRefundsStats?.settlementHolds?.awaitingReview.count !== 1 ? 's' : ''} Awaiting Settlement Review
+                  </p>
+                  <p className="mt-0.5 text-[13px] text-amber-800 dark:text-amber-300">
+                    {paise(failedRefundsStats?.settlementHolds?.awaitingReview.amountPaise ?? 0)} captured with no registration · not refunded
+                    {failedRefundsStats?.settlementHolds?.awaitingReview.oldestCreatedAt && (
+                      <> · Oldest: {relativeAge(failedRefundsStats.settlementHolds.awaitingReview.oldestCreatedAt)}</>
+                    )}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setActiveTab('failed-refunds')}
+                className="shrink-0 rounded-lg border border-amber-300 bg-amber-100 px-3 py-1.5 text-[12.5px] font-semibold text-amber-900 transition-colors hover:bg-amber-200 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200 dark:hover:bg-amber-900/50"
+              >
+                Review →
+              </button>
+            </div>
+          )}
+
           {loading ? (
             <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
               {[...Array(4)].map((_, i) => (
@@ -1398,6 +1592,12 @@ export default function AdminFinancePage() {
             </div>
           ) : stats ? (
             <>
+              {statsState === 'incomplete' && (
+                <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
+                  <p className="font-semibold">These totals are incomplete — the amounts are lower bounds.</p>
+                  <ul className="mt-1 list-disc pl-5">{statsIssues.map(i => <li key={i}>{i}</li>)}</ul>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
                 <KpiCard
                   label="Pending Requests"
@@ -1435,7 +1635,7 @@ export default function AdminFinancePage() {
                   <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
                     <p className="text-[13.5px] font-semibold text-foreground">Needs Attention</p>
                     <button
-                      onClick={() => setActiveTab('settlements')}
+                      onClick={() => openTab('settlements')}
                       className="text-[12.5px] font-medium text-primary hover:underline"
                     >
                       View all →
@@ -1478,6 +1678,14 @@ export default function AdminFinancePage() {
                 </div>
               )}
             </>
+          ) : statsState === 'failed' ? (
+            <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[13.5px] text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <div>
+                <p className="font-semibold">Payout totals could not be loaded.</p>
+                <p className="mt-0.5">The figures are unknown — they are not zero. Refresh to try again.</p>
+              </div>
+            </div>
           ) : null}
 
           {/* RD-FEE-04 — gateway cost reconciliation (reporting only; Super Admin API). Independent
@@ -1497,7 +1705,7 @@ export default function AdminFinancePage() {
             {(['all', 'pending', 'approved', 'paid', 'rejected'] as SettlementFilter[]).map(f => (
               <button
                 key={f}
-                onClick={() => setFilter(f)}
+                onClick={() => chooseFilter(f)}
                 className={cn(
                   'rounded-full px-3.5 py-1 text-[12.5px] font-medium capitalize transition-colors',
                   filter === f
@@ -1505,30 +1713,42 @@ export default function AdminFinancePage() {
                     : 'border border-border bg-card text-muted-foreground hover:text-foreground',
                 )}
               >
-                {f === 'all' ? `All (${settlements.length})` : (
-                  f === 'pending'  ? `Pending (${stats?.pendingCount ?? 0})` :
-                  f === 'approved' ? `Approved (${stats?.approvedCount ?? 0})` :
-                  f === 'paid'     ? `Paid (${stats?.paidCount ?? 0})` :
-                                     `Rejected (${stats?.rejectedCount ?? 0})`
+                {/* P2.1A — counts are the platform-wide totals; '—' when they could not be read (never 0) */}
+                {f === 'all' ? `All (${totalRequests ?? '—'})` : (
+                  f === 'pending'  ? `Pending (${stats?.pendingCount ?? '—'})` :
+                  f === 'approved' ? `Approved (${stats?.approvedCount ?? '—'})` :
+                  f === 'paid'     ? `Paid (${stats?.paidCount ?? '—'})` :
+                                     `Rejected (${stats?.rejectedCount ?? '—'})`
                 )}
               </button>
             ))}
           </div>
 
-          {loading ? (
+          {!usesHistory && openTruncated && (
+            <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-[12.5px] text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
+              More open requests exist than this list shows (it holds the first {settlements.length}). The counts above are the full totals.
+            </p>
+          )}
+          {usesHistory && historyError && (
+            <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-[12.5px] text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+              Payout history could not be loaded ({historyError}). <button type="button" className="font-semibold underline" onClick={() => void fetchHistory()}>Try again</button>
+            </p>
+          )}
+
+          {loading || (usesHistory && !historyLoaded && (historyLoading || !historyError)) ? (
             <div className="space-y-2">
               {[...Array(5)].map((_, i) => (
                 <div key={i} className="h-[72px] animate-pulse rounded-xl bg-muted" />
               ))}
             </div>
-          ) : filtered.length === 0 ? (
+          ) : usesHistory && !historyLoaded ? null : filtered.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-14 text-center">
               <DollarSign className="mb-3 size-8 text-muted-foreground/40" aria-hidden />
               <p className="text-[13.5px] text-muted-foreground">No {filter !== 'all' ? filter : ''} settlements found.</p>
             </div>
           ) : (
-            <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-              <table className="w-full text-left text-[13.5px]">
+            <div className="overflow-x-auto rounded-xl border border-border bg-card shadow-sm">
+              <table className="w-full min-w-[720px] text-left text-[13.5px]">
                 <thead className="border-b border-border bg-muted/40">
                   <tr>
                     <th className="px-4 py-3 font-semibold text-muted-foreground">Organizer</th>
@@ -1564,6 +1784,17 @@ export default function AdminFinancePage() {
                                 <StatusBadge status="review" />
                               </span>
                             )}
+                            {/* F-09 — the organizer's debt and reserved liabilities (mark-paid keeps this much in the wallet) */}
+                            {s.organizerExposure && ('unavailable' in s.organizerExposure
+                              ? <p className="mt-1 text-[11.5px] text-amber-800 dark:text-amber-300">Debt / reservations could not be read</p>
+                              : s.organizerExposure.totalPaise > 0 && (
+                                <p className="mt-1 text-[11.5px] text-amber-800 dark:text-amber-300" title="Kept in the organizer's wallet: mark-paid refuses a payout that would release it.">
+                                  Held back {paise(s.organizerExposure.totalPaise)}
+                                  {s.organizerExposure.clawbackOutstandingPaise > 0 && <> · owes {paise(s.organizerExposure.clawbackOutstandingPaise)}</>}
+                                  {s.organizerExposure.liabilityReservedPaise > 0 && <> · cancellations {paise(s.organizerExposure.liabilityReservedPaise)}</>}
+                                  {s.organizerExposure.disputeReservedPaise > 0 && <> · disputes {paise(s.organizerExposure.disputeReservedPaise)}</>}
+                                </p>
+                              ))}
                           </td>
                           <td className="px-4 py-3.5">
                             <div className="flex items-center gap-2">
@@ -1805,6 +2036,18 @@ export default function AdminFinancePage() {
         </div>
       )}
 
+      {activeTab === 'settlements' && usesHistory && historyLoaded && (
+        <div className="-mt-2 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-muted-foreground">
+          <span>Showing the {history.length} most recent request{history.length === 1 ? '' : 's'}{totalRequests !== null ? ` of ${totalRequests}` : ''} · totals above cover every request.</span>
+          {historyCursor && (
+            <button type="button" disabled={historyLoading} onClick={() => void fetchHistory(historyCursor)}
+              className="rounded-lg border border-border bg-card px-3 py-1.5 font-medium text-foreground hover:bg-muted disabled:opacity-50">
+              {historyLoading ? 'Loading…' : 'Load more'}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {/* TRANSACTIONS TAB                                                      */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
@@ -1816,6 +2059,11 @@ export default function AdminFinancePage() {
                 <div key={i} className="h-[64px] animate-pulse rounded-xl bg-muted" />
               ))}
             </div>
+          ) : txnsError && transactions.length === 0 ? (
+            <div role="alert" className="flex flex-col items-center justify-center gap-2 rounded-xl border border-destructive/30 bg-destructive/[0.04] py-10 text-center">
+              <p className="text-[13.5px] font-medium text-destructive">Transactions could not be loaded ({txnsError}). This is an error, not an empty ledger.</p>
+              <button type="button" onClick={() => void fetchTransactions()} className="rounded-md border border-border px-3 py-1.5 text-[12.5px] font-medium hover:bg-muted">Retry</button>
+            </div>
           ) : transactions.length === 0 && !txnsLoading ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-14 text-center">
               <DollarSign className="mb-3 size-8 text-muted-foreground/40" aria-hidden />
@@ -1823,8 +2071,8 @@ export default function AdminFinancePage() {
             </div>
           ) : (
             <>
-              <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-                <table className="w-full text-left text-[13.5px]">
+              <div className="overflow-x-auto rounded-xl border border-border bg-card shadow-sm">
+                <table className="w-full min-w-[720px] text-left text-[13.5px]">
                   <thead className="border-b border-border bg-muted/40">
                     <tr>
                       <th className="px-4 py-3 font-semibold text-muted-foreground">Date</th>
@@ -1837,25 +2085,39 @@ export default function AdminFinancePage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
-                    {transactions.map(t => (
-                      <tr key={t.id} className="transition-colors hover:bg-muted/30">
+                    {transactions.map(t => { const m = ledgerRowMeaning(t); const rev = m.kind !== 'sale'; return (
+                      <tr key={t.id} className={`transition-colors hover:bg-muted/30 ${rev ? 'bg-rose-50/40 dark:bg-rose-500/[0.04]' : ''}`} data-row-kind={m.kind}>
                         <td className="px-4 py-3 text-muted-foreground">{fmtDateTime(t.paidAt)}</td>
                         <td className="px-4 py-3">
                           <span className="font-mono text-[12px] text-muted-foreground">{t.organizerUid.slice(0, 8)}…</span>
                         </td>
                         <td className="hidden px-4 py-3 text-foreground md:table-cell">{t.payerName}</td>
-                        <td className="px-4 py-3 font-semibold text-foreground">{paise(t.grossAmountPaise)}</td>
+                        {/* PL-A7 · P2-17 — a reversal row says what it is, the amount returned, and the sale it reverses */}
+                        <td className="px-4 py-3 font-semibold text-foreground">
+                          {rev ? (
+                            <span title={m.netMeaning}>
+                              <span className="block text-[11.5px] font-semibold uppercase tracking-wide text-rose-700">{m.label}</span>
+                              <span className="font-medium">{m.returnedPaise !== null ? `${paise(m.returnedPaise)} returned` : '—'}</span>
+                              <span className="block font-mono text-[11px] font-normal text-muted-foreground">of {m.parentId}</span>
+                            </span>
+                          ) : (
+                            <>
+                              {paise(t.grossAmountPaise)}
+                              {m.label !== 'Sale' && <span className="block text-[11px] font-normal text-muted-foreground">{m.label.replace('Sale — ', '')}</span>}
+                            </>
+                          )}
+                        </td>
                         <td className="hidden px-4 py-3 text-muted-foreground lg:table-cell">
                           {paise(t.platformFeeTotalPaise)}
                         </td>
-                        <td className="hidden px-4 py-3 font-medium text-emerald-700 dark:text-emerald-400 lg:table-cell">
+                        <td className={`hidden px-4 py-3 font-medium lg:table-cell ${t.netSettlementPaise < 0 ? 'text-rose-700' : 'text-emerald-700 dark:text-emerald-400'}`} title={m.netMeaning}>
                           {paise(t.netSettlementPaise)}
                         </td>
                         <td className="px-4 py-3">
                           <StatusBadge status={t.status} />
                         </td>
                       </tr>
-                    ))}
+                    )})}
                   </tbody>
                 </table>
               </div>
@@ -1946,6 +2208,12 @@ export default function AdminFinancePage() {
 
             {/* Card body */}
             <div className="px-5 py-5">
+              {releasePreviewError && !releasePreviewLoading && (
+                <div role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+                  <p className="font-semibold">The release preview could not be loaded.</p>
+                  <p className="mt-0.5">Eligible figures are unknown — not zero. ({releasePreviewError})</p>
+                </div>
+              )}
               {releasePreviewLoading && !releasePreview ? (
                 <div className="grid grid-cols-3 gap-4">
                   {[...Array(3)].map((_, i) => (
@@ -1961,6 +2229,7 @@ export default function AdminFinancePage() {
                         Eligible Transactions
                       </p>
                       <p className="mt-1.5 text-[24px] font-bold leading-none text-foreground">
+                        {releasePreview.eligibleState === 'incomplete' && <span className="mr-1 text-[13px] font-medium text-amber-700 dark:text-amber-300">at least</span>}
                         {releasePreview.eligibleTransactions}
                       </p>
                     </div>
@@ -1969,6 +2238,7 @@ export default function AdminFinancePage() {
                         Eligible Amount
                       </p>
                       <p className="mt-1.5 text-[24px] font-bold leading-none text-foreground">
+                        {releasePreview.eligibleState === 'incomplete' && <span className="mr-1 text-[13px] font-medium text-amber-700 dark:text-amber-300">at least</span>}
                         {paise(releasePreview.eligibleAmountPaise)}
                       </p>
                     </div>
@@ -1980,15 +2250,20 @@ export default function AdminFinancePage() {
                         'mt-1.5 text-[13.5px] font-medium leading-snug',
                         releasePreview.latestReleaseAt ? 'text-foreground' : 'text-muted-foreground',
                       )}>
-                        {fmtDateTime(releasePreview.latestReleaseAt)}
+                        {releasePreview.latestReleaseState === 'failed' ? 'Unavailable — the read failed' : fmtDateTime(releasePreview.latestReleaseAt)}
                       </p>
                     </div>
                   </div>
+                  {releasePreview.eligibleState === 'incomplete' && (
+                    <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-[12.5px] text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
+                      {releasePreview.matchedTransactions ?? 'More'} transactions match the release criteria; this preview evaluated the oldest {releasePreview.scannedTransactions} (its limit is {releasePreview.scanCap}). The figures above are lower bounds — a release run processes rows in the same order.
+                    </p>
+                  )}
 
                   {/* Action row */}
                   <div className="flex items-center justify-end">
                     <button
-                      disabled={releasePreview.eligibleTransactions === 0}
+                      disabled={releasePreview.eligibleTransactions === 0 && releasePreview.eligibleState !== 'incomplete'}
                       onClick={() => setReleaseModal(true)}
                       className="flex items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-[13.5px] font-semibold text-primary-foreground transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                     >
@@ -1998,6 +2273,48 @@ export default function AdminFinancePage() {
                   </div>
                 </div>
               ) : null}
+            </div>
+          </div>
+
+          {/* P2.1A — the manual release runs, newest first (paged; the hourly runs report through scheduledRun) */}
+          <div className="rounded-xl border border-border bg-card shadow-sm">
+            <div className="border-b border-border px-5 py-3.5">
+              <p className="text-[13.5px] font-semibold text-foreground">Manual release runs</p>
+            </div>
+            <div className="px-5 py-4 text-[13px]">
+              {releaseRunsError ? (
+                <p role="alert" className="text-red-700 dark:text-red-300">Release history could not be loaded ({releaseRunsError}). <button type="button" className="font-semibold underline" onClick={() => void fetchReleaseRuns()}>Try again</button></p>
+              ) : releaseRuns.length === 0 ? (
+                <p className="text-muted-foreground">{releaseRunsLoading ? 'Loading…' : 'No manual release runs recorded.'}</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[12.5px]">
+                    <thead className="text-muted-foreground"><tr>
+                      <th className="py-1.5 pr-4 font-semibold">When</th><th className="py-1.5 pr-4 font-semibold">By</th>
+                      <th className="py-1.5 pr-4 font-semibold">Released</th><th className="py-1.5 pr-4 font-semibold">Amount</th>
+                      <th className="py-1.5 pr-4 font-semibold">Skipped</th><th className="py-1.5 font-semibold">Reason</th>
+                    </tr></thead>
+                    <tbody>
+                      {releaseRuns.map(r => (
+                        <tr key={r.id} className="border-t border-border/60">
+                          <td className="py-1.5 pr-4 whitespace-nowrap">{fmtDateTime(r.at)}</td>
+                          <td className="py-1.5 pr-4 font-mono text-[11.5px]">{r.adminUid ?? '—'}</td>
+                          <td className="py-1.5 pr-4 tabular-nums">{r.releasedTransactions ?? '—'}{r.stoppedByBudget || r.stoppedByRowCap ? ' (stopped early)' : ''}</td>
+                          <td className="py-1.5 pr-4 tabular-nums">{r.releasedAmountPaise === null ? '—' : paise(r.releasedAmountPaise)}</td>
+                          <td className="py-1.5 pr-4 tabular-nums">{r.skippedTransactions ?? '—'}</td>
+                          <td className="py-1.5">{r.reason ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {releaseRunsCursor && !releaseRunsError && (
+                <button type="button" disabled={releaseRunsLoading} onClick={() => void fetchReleaseRuns(releaseRunsCursor)}
+                  className="mt-3 rounded-lg border border-border bg-card px-3 py-1.5 text-[12.5px] font-medium hover:bg-muted disabled:opacity-50">
+                  {releaseRunsLoading ? 'Loading…' : 'Load more'}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2018,6 +2335,7 @@ export default function AdminFinancePage() {
                   onClick={() => {
                     setPayoutProfilesFilter(f)
                     setPayoutProfilesPage(1)
+                    payoutProfileCursors.current = {}
                     setPayoutProfilesLoaded(false)
                     void fetchPayoutProfiles(1, f)
                   }}
@@ -2048,6 +2366,11 @@ export default function AdminFinancePage() {
                 <div key={i} className="h-[72px] animate-pulse rounded-xl bg-muted" />
               ))}
             </div>
+          ) : payoutProfilesError ? (
+            <div role="alert" className="flex flex-col items-center justify-center gap-2 rounded-xl border border-destructive/30 bg-destructive/[0.04] py-10 text-center">
+              <p className="text-[13.5px] font-medium text-destructive">Payout profiles could not be loaded ({payoutProfilesError}). This is an error, not an empty list.</p>
+              <button type="button" onClick={() => void fetchPayoutProfiles()} className="rounded-md border border-border px-3 py-1.5 text-[12.5px] font-medium hover:bg-muted">Retry</button>
+            </div>
           ) : payoutProfiles.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-14 text-center">
               <ShieldCheck className="mb-3 size-8 text-muted-foreground/40" aria-hidden />
@@ -2057,8 +2380,8 @@ export default function AdminFinancePage() {
             </div>
           ) : (
             <>
-              <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-                <table className="w-full text-left text-[13.5px]">
+              <div className="overflow-x-auto rounded-xl border border-border bg-card shadow-sm">
+                <table className="w-full min-w-[720px] text-left text-[13.5px]">
                   <thead className="border-b border-border bg-muted/40">
                     <tr>
                       <th className="px-4 py-3 font-semibold text-muted-foreground">Organizer</th>
@@ -2169,7 +2492,7 @@ export default function AdminFinancePage() {
                       Previous
                     </button>
                     <button
-                      disabled={payoutProfilesPage * 20 >= payoutProfilesTotal || payoutProfilesLoading}
+                      disabled={!payoutProfilesHasNext || payoutProfilesLoading}
                       onClick={() => {
                         const p = payoutProfilesPage + 1
                         setPayoutProfilesPage(p)
@@ -2193,10 +2516,181 @@ export default function AdminFinancePage() {
       {activeTab === 'failed-refunds' && (
         <div className="space-y-4">
 
+          {/* F-01 follow-up — every outstanding settlement hold, whatever the filter below. */}
+          {settlementHolds.length > 0 && (
+            <section aria-labelledby="settlement-holds-heading" className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/60 p-4 dark:border-amber-800 dark:bg-amber-900/10">
+              <div>
+                <h3 id="settlement-holds-heading" className="text-[14px] font-semibold text-amber-900 dark:text-amber-200">
+                  Captured payments awaiting settlement review ({failedRefundsStats?.settlementHolds?.awaitingReview.count ?? settlementHolds.length})
+                </h3>
+                <p className="mt-0.5 text-[12.5px] text-amber-800 dark:text-amber-300">
+                  The payment was captured, but its registration was refused, so no registration exists. Nothing was refunded.
+                  Approve a refund, or resolve the hold once its outcome is verified.
+                </p>
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-border bg-card">
+                <table className="w-full min-w-[820px] text-left text-[13px]">
+                  <thead className="border-b border-border bg-muted/40">
+                    <tr>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Created</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Order ID</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Payment ID</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Event</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Attendee</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Amount</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Reason</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {settlementHolds.map(h => {
+                      const busy = frProcessing === h.id
+                      return (
+                        <tr key={h.id}>
+                          <td className="px-3 py-3 text-[12px] text-muted-foreground">{fmtDate(h.createdAt)}</td>
+                          <td className="px-3 py-3 font-mono text-[11.5px] text-foreground">{h.orderId}</td>
+                          <td className="px-3 py-3 font-mono text-[11.5px] text-foreground">{h.paymentId}</td>
+                          <td className="px-3 py-3 text-[12.5px] text-muted-foreground">{h.eventSlug}</td>
+                          <td className="px-3 py-3 text-[12.5px] text-foreground">{h.attendeeEmail}</td>
+                          <td className="px-3 py-3 font-semibold tabular-nums text-foreground">{paise(h.amountPaise)}</td>
+                          <td className="px-3 py-3 text-[12px] text-muted-foreground"><span className="line-clamp-2" title={h.reason}>{h.reason}</span></td>
+                          <td className="px-3 py-3">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                disabled={busy}
+                                onClick={() => void runReview(h.id, 'approve_refund')}
+                                className="flex items-center gap-1 rounded-md bg-primary px-2.5 py-1.5 text-[12px] font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                              >
+                                <RotateCcw className="size-3" aria-hidden /> Approve refund
+                              </button>
+                              <button
+                                disabled={busy}
+                                onClick={() => void runReview(h.id, 'resolve')}
+                                className="flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1.5 text-[12px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="size-3" aria-hidden /> Resolve
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {(failedRefundsStats?.settlementHolds?.awaitingReview.count ?? 0) > settlementHolds.length && (
+                <p className="text-[12px] text-amber-800 dark:text-amber-300">
+                  Showing the oldest {settlementHolds.length}. The Review filter below lists every one.
+                </p>
+              )}
+            </section>
+          )}
+
+          {/* F-01 follow-up — captured payments with no registration and no hold, handed to a Super Admin by the late
+              recovery pass. Read-only: nothing here settles, holds or refunds (no resolution workflow exists yet). */}
+          {strandedReviews.length > 0 && (
+            <section aria-labelledby="stranded-reviews-heading" className="space-y-3 rounded-xl border border-red-200 bg-red-50/60 p-4 dark:border-red-800 dark:bg-red-900/10">
+              <div>
+                <h3 id="stranded-reviews-heading" className="text-[14px] font-semibold text-red-900 dark:text-red-200">
+                  Captured payments needing review ({strandedReviews.length}{strandedCursor ? '+' : ''})
+                </h3>
+                <p className="mt-0.5 text-[12.5px] text-red-800 dark:text-red-300">
+                  The payment was captured, but no registration exists and no hold was created. Automatic recovery stopped:
+                  the event or its lifecycle blocks it, the gateway no longer shows the capture, or the payment record is missing.
+                  Nothing was settled or refunded.
+                </p>
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-border bg-card">
+                <table className="w-full min-w-[760px] text-left text-[13px]">
+                  <thead className="border-b border-border bg-muted/40">
+                    <tr>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Detected</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Order ID</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Payment ID</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Event</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Organizer</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Amount</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Why</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {strandedReviews.map(r => (
+                      <tr key={r.orderId}>
+                        <td className="px-3 py-3 text-[12px] text-muted-foreground">{fmtDate(r.detectedAt)}</td>
+                        <td className="px-3 py-3 font-mono text-[11.5px] text-foreground">{r.orderId}</td>
+                        <td className="px-3 py-3 font-mono text-[11.5px] text-foreground">{r.paymentId ?? '—'}</td>
+                        <td className="px-3 py-3 text-[12.5px] text-muted-foreground">{r.eventName || r.eventSlug}</td>
+                        <td className="px-3 py-3 font-mono text-[11.5px] text-muted-foreground">{r.organizerUid}</td>
+                        <td className="px-3 py-3 font-semibold tabular-nums text-foreground">{paise(r.amountPaise)}</td>
+                        <td className="px-3 py-3 text-[12px] text-muted-foreground">{r.reviewReason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {strandedCursor && (
+                <button disabled={reviewLoading === 'stranded'} onClick={() => void loadMoreReviews('stranded')} className="rounded-lg border border-border bg-card px-3 py-1.5 text-[12.5px] font-medium text-foreground hover:bg-muted disabled:opacity-50">
+                  {reviewLoading === 'stranded' ? 'Loading…' : 'Load more'}
+                </button>
+              )}
+            </section>
+          )}
+
+          {/* F-01 follow-up — deferred credits refused because the registration was deleted with its event, and the payment
+              is not conclusively refunded. Read-only: nothing is credited, released or refunded from here. */}
+          {refusedReviews.length > 0 && (
+            <section aria-labelledby="refused-reviews-heading" className="space-y-3 rounded-xl border border-red-200 bg-red-50/60 p-4 dark:border-red-800 dark:bg-red-900/10">
+              <div>
+                <h3 id="refused-reviews-heading" className="text-[14px] font-semibold text-red-900 dark:text-red-200">
+                  Credits refused after event deletion ({refusedReviews.length}{refusedCursor ? '+' : ''})
+                </h3>
+                <p className="mt-0.5 text-[12.5px] text-red-800 dark:text-red-300">
+                  The organizer was never credited because the registration was deleted with its event, and the payment is not
+                  conclusively refunded. Nothing was credited, released or refunded.
+                </p>
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-border bg-card">
+                <table className="w-full min-w-[760px] text-left text-[13px]">
+                  <thead className="border-b border-border bg-muted/40">
+                    <tr>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Escalated</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Registration ID</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Order ID</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Event</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Organizer</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Amount</th>
+                      <th className="px-3 py-2.5 font-semibold text-muted-foreground">Why</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {refusedReviews.map(r => (
+                      <tr key={r.registrationId}>
+                        <td className="px-3 py-3 text-[12px] text-muted-foreground">{fmtDate(r.escalatedAt)}</td>
+                        <td className="px-3 py-3 font-mono text-[11.5px] text-foreground">{r.registrationId}</td>
+                        <td className="px-3 py-3 font-mono text-[11.5px] text-foreground">{r.orderId}</td>
+                        <td className="px-3 py-3 text-[12.5px] text-muted-foreground">{r.eventSlug}</td>
+                        <td className="px-3 py-3 font-mono text-[11.5px] text-muted-foreground">{r.organizerUid}</td>
+                        <td className="px-3 py-3 font-semibold tabular-nums text-foreground">{paise(r.amountPaise)}</td>
+                        <td className="px-3 py-3 text-[12px] text-muted-foreground">{r.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {refusedCursor && (
+                <button disabled={reviewLoading === 'refused'} onClick={() => void loadMoreReviews('refused')} className="rounded-lg border border-border bg-card px-3 py-1.5 text-[12.5px] font-medium text-foreground hover:bg-muted disabled:opacity-50">
+                  {reviewLoading === 'refused' ? 'Loading…' : 'Load more'}
+                </button>
+              )}
+            </section>
+          )}
+
           {/* Filter pills + refresh */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2">
-              {(['open', 'review', 'retried', 'resolved', 'ignored', 'all'] as const).map(f => (
+              {/* PL-A8 · P3-7 — 'retrying': a retry whose gateway outcome is not yet known (the server refuses a second retry);
+                  it was reachable only under All */}
+              {(['open', 'review', 'retrying', 'retried', 'resolved', 'ignored', 'all'] as const).map(f => (
                 <button
                   key={f}
                   onClick={() => {
@@ -2232,6 +2726,11 @@ export default function AdminFinancePage() {
                 <div key={i} className="h-[72px] animate-pulse rounded-xl bg-muted" />
               ))}
             </div>
+          ) : failedRefundsError ? (
+            <div role="alert" className="flex flex-col items-center justify-center gap-2 rounded-xl border border-destructive/30 bg-destructive/[0.04] py-10 text-center">
+              <p className="text-[13.5px] font-medium text-destructive">Failed refunds could not be loaded ({failedRefundsError}). This is an error — not &ldquo;no open failed refunds&rdquo;.</p>
+              <button type="button" onClick={() => void fetchFailedRefunds()} className="rounded-md border border-border px-3 py-1.5 text-[12.5px] font-medium hover:bg-muted">Retry</button>
+            </div>
           ) : failedRefunds.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-14 text-center">
               <CheckCircle2 className="mb-3 size-8 text-emerald-500" aria-hidden />
@@ -2244,8 +2743,8 @@ export default function AdminFinancePage() {
             </div>
           ) : (
             <>
-              <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-                <table className="w-full text-left text-[13.5px]">
+              <div className="overflow-x-auto rounded-xl border border-border bg-card shadow-sm">
+                <table className="w-full min-w-[720px] text-left text-[13.5px]">
                   <thead className="border-b border-border bg-muted/40">
                     <tr>
                       <th className="px-4 py-3 font-semibold text-muted-foreground">Created</th>
@@ -2268,6 +2767,7 @@ export default function AdminFinancePage() {
                           <td className="px-4 py-3.5">
                             <p className="text-[13px] text-foreground">{fr.attendeeEmail}</p>
                             <p className="font-mono text-[11px] text-muted-foreground">{fr.paymentId}</p>
+                            {fr.orderId && <p className="font-mono text-[11px] text-muted-foreground" title="Order ID">{fr.orderId}</p>}
                           </td>
                           <td className="hidden px-4 py-3.5 text-[13px] text-muted-foreground md:table-cell">
                             {fr.eventSlug}
@@ -2283,6 +2783,12 @@ export default function AdminFinancePage() {
                             {fr.kind === 'duplicate_hold' && (
                               <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
                                 Duplicate hold · not refunded
+                              </p>
+                            )}
+                            {/* F-01 follow-up — a refused settlement: captured, no registration, never a failed refund */}
+                            {fr.kind === 'settlement_hold' && (
+                              <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                                Settlement hold · {fr.status === 'review' ? 'not refunded' : 'approved for refund'}
                               </p>
                             )}
                           </td>

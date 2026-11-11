@@ -90,20 +90,26 @@ const EASE: [number, number, number, number] = [0.16, 1, 0.3, 1]
 /**
  * WHICH registry entries this header shows, and in what order.
  *
- * PRIMARY_NAV carries six: home, events, causes, solutions, pricing, contact. This bar
- * shows four. Two are deliberately not here:
+ * PRIMARY_NAV carries seven: home, events, causes, solutions, product (Platform), pricing,
+ * contact. The DESKTOP bar shows four (events, causes, pricing, contact); the MOBILE drawer shows
+ * six. `home` is in neither — the wordmark already goes to `/`, and a nav item pointing at the page
+ * you are standing on is furniture.
  *
- *   home       the wordmark already goes to `/`; a nav item pointing at the page you
- *              are standing on is furniture.
- *   solutions  its entry point is the footer, which reads the same registry.
+ * SEO-2 (2026-11-10, owner choice) — Solutions and Platform are in the header registry so the
+ * commercial pages are reachable from every public page; the footer is unchanged (17 links).
+ * Owner, 2026-11-10 (later): the DESKTOP bar was crowded, so those two are flagged `desktop: false` —
+ * the mobile drawer still lists them (with their pages); desktop visitors reach them from the footer
+ * (Solutions) and the pages' own related links. The pages, URLs, metadata and sitemap are unchanged.
  *
  * An ordered ALLOW-LIST of registry ids, so no destination is duplicated and restoring
  * an item is one line. The Platform entry was removed with its section; nothing here
  * points at a route that 404s.
  */
-const NAV_ITEMS: readonly { id: string }[] = [
+const NAV_ITEMS: readonly { id: string; desktop?: false }[] = [
   { id: 'events' },
   { id: 'causes' },
+  { id: 'solutions', desktop: false },
+  { id: 'product',   desktop: false },
   { id: 'pricing' },
   { id: 'contact' },
 ]
@@ -129,6 +135,9 @@ const ORGANIZERS_LABEL = 'For Organizers'
 const NAV_ENTRIES: NavMenu[] = NAV_ITEMS
   .map(({ id }) => PRIMARY_NAV.find(m => m.id === id))
   .filter((m): m is NavMenu => Boolean(m))
+/** The desktop bar: the same entries, minus those flagged `desktop: false` (the mobile drawer lists all). */
+const DESKTOP_IDS = new Set(NAV_ITEMS.filter(i => i.desktop !== false).map(i => i.id))
+const DESKTOP_ENTRIES: NavMenu[] = NAV_ENTRIES.filter(m => DESKTOP_IDS.has(m.id))
 
 const labelOf = (menu: NavMenu) => NAV_LABEL[menu.id] ?? menu.title
 /** A dropdown entry has no href of its own; its overview page is the featured item. */
@@ -384,6 +393,39 @@ function MobilePanel({ open, onClose, organizersHref, reduce }: {
             </p>
             {NAV_ENTRIES.map((menu, i) => {
               const href = hrefOf(menu)
+              const subItems = (menu.groups ?? []).flatMap(g => g.items)
+              // SEO-2 — Solutions / Platform: the heading, then its destinations, in the same rhythm.
+              if (!href && subItems.length) {
+                return (
+                  <motion.div
+                    key={menu.id}
+                    initial={reduce ? { opacity: 0 } : { opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.28, ease: EASE, delay: reduce ? 0 : 0.04 * i }}
+                    className="border-b border-border/60 py-3.5"
+                  >
+                    <p className="flex items-center gap-3.5 font-display text-fs-xl font-light tracking-[-0.01em] text-hero-ink">
+                      <span aria-hidden className="w-6 shrink-0 font-sans text-fs-2xs font-semibold tabular-nums tracking-[0.16em] text-hero-accent-rule">
+                        {String(i + 1).padStart(2, '0')}
+                      </span>
+                      {labelOf(menu)}
+                    </p>
+                    <ul className="mt-2 grid gap-0.5 pl-[2.375rem]">
+                      {subItems.map(item => (
+                        <li key={item.id}>
+                          <Link
+                            href={item.href}
+                            onClick={onClose}
+                            className="block py-1.5 text-fs-sm text-hero-ink-soft transition-colors duration-200 hover:text-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action"
+                          >
+                            {item.title}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </motion.div>
+                )
+              }
               if (!href) return null
               return (
                 <motion.div
@@ -492,7 +534,7 @@ export function HomeNavbar() {
             onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) clearHover() }}
             className="hidden items-center gap-1 lg:flex"
           >
-            {NAV_ENTRIES.map(menu => {
+            {DESKTOP_ENTRIES.map(menu => {
               const href = hrefOf(menu)
               const active = menu.href
                 ? pathname === menu.href

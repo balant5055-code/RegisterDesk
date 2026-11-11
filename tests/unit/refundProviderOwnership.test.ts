@@ -57,10 +57,11 @@ describe('Phase A · refund provider ownership', () => {
   it('RAZORPAY REGRESSION · the existing refund path is otherwise untouched', () => {
     // Every element of the pre-existing flow still present, in order: the duplicate-refund
     // lookup that prevents a second gateway refund, then the refund call itself.
-    expect(code).toMatch(/findExistingRefund\(paymentId, refundAmount\)/)
+    // P1-B — the lookup also takes the refund operation (matched by its id in the refund notes)
+    expect(code).toMatch(/findExistingRefund\(paymentId, refundAmount[,)]/)
     expect(code).toMatch(/razorpay\.payments\.refund\(paymentId, \{/)
     expect(code).toMatch(/speed:\s*'optimum'/)
-    expect(code.indexOf('findExistingRefund(paymentId, refundAmount)'))
+    expect(code.indexOf('findExistingRefund(paymentId, refundAmount'))
       .toBeLessThan(code.indexOf('razorpay.payments.refund('))
   })
 

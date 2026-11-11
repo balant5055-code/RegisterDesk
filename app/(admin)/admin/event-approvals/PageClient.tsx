@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { useConfirm } from '@/components/ui'
 import { EventTypeAvailabilityPanel } from '@/components/admin/EventTypeAvailabilityPanel'
+import { UploadControlPanel, PARTICIPANT_UPLOADS_SWITCH } from '@/components/admin/UploadControlPanel'
 import { Dialog } from '@/components/ui/Dialog'
 import Link from 'next/link'
 import { auth } from '@/lib/firebase/auth'
@@ -279,6 +280,12 @@ export default function AdminEventApprovalsPage() {
 
       {/* RD-EVENT-TYPES-01 — which event types organizers may choose (runtime, audited). */}
       <EventTypeAvailabilityPanel />
+
+      {/* RD-B5 Task 7 — the platform-wide File Uploads switch (runtime, audited, fails closed). */}
+      <UploadControlPanel />
+
+      {/* RD-REG-DOCS-01 — participant registration documents, platform-wide (independent of the switch above). */}
+      <UploadControlPanel copy={PARTICIPANT_UPLOADS_SWITCH} />
 
       {/* Settings: publishing mode + SLA */}
       <div className="rounded-lg border border-border bg-card px-4 py-3">

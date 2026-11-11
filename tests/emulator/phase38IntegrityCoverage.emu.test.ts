@@ -29,6 +29,9 @@ describeEmu('Phase 3.8 · read-only integrity coverage', () => {
   let n = 0
 
   async function payment(uid: string, net: number, kind: 'registration' | 'donation', id = `p38-${P}-${++n}`) {
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: 'e', status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed', organizerUid: uid,
       entityId: 'e', entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind, payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net,
@@ -130,11 +133,15 @@ describeEmu('Phase 3.8 · read-only integrity coverage', () => {
     const p1 = await payment(uid, 10_000, 'registration')
     expect(await regRefund(p1, `rf_p38_p1_${P}`, 3_000)).toMatchObject({ kind: 'partial', settlementHeld: true })
     expect(await regVerdict(p1.orderId)).toEqual({ mismatches: [], unverifiable: [] })
-    // partial on RELEASED money: the marker is there, and the known M4 gap is reported
+    // partial on RELEASED money: since F-09 the real engine ACCOUNTS it — the organizer's proportional share is reversed
+    // on the row (gatewayPartialRefund) — so it is no longer the M4 gap (P2.1G correction: this used to be reported as
+    // m4PartialRefundOnReleasedFunds, a false positive). An UNACCOUNTED partial on released money is still M4
+    // (tests/unit/phase38IntegrityCoverage.test.ts and tests/unit/p21gNightlyReconcilerFixes.test.ts).
     const p2 = await payment(uid, 10_000, 'registration')
     await age(p2.ptxId, 40); await release({ limit: 500 })
-    expect(await regRefund(p2, `rf_p38_p2_${P}`, 2_500)).toMatchObject({ kind: 'partial', settlementAlreadyReleased: true })
-    expect((await regVerdict(p2.orderId)).mismatches).toEqual([expect.objectContaining({ entityId: p2.id, field: 'm4PartialRefundOnReleasedFunds', actual: 2_500 })])
+    expect(await regRefund(p2, `rf_p38_p2_${P}`, 2_500)).toMatchObject({ kind: 'partial', settlementAlreadyReleased: true, partialReversal: expect.objectContaining({ reversalRowId: expect.any(String) }) })
+    expect((await db.doc(`platformTransactions/${p2.ptxId}`).get()).get('gatewayPartialRefund')).toMatchObject({ refundIds: [`rf_p38_p2_${P}`], refundedGrossPaise: 2_500 })
+    expect(await regVerdict(p2.orderId)).toEqual({ mismatches: [], unverifiable: [] })
     // full refund counted but the ledger reversal never happened (and the registration still 'paid')
     const p3 = await payment(uid, 6_000, 'registration')
     expect(await regRefund(p3, `rf_p38_p3_${P}`, 6_000)).toMatchObject({ kind: 'full' })
@@ -149,7 +156,7 @@ describeEmu('Phase 3.8 · read-only integrity coverage', () => {
     // the paged pass reaches them from both drivers
     const g = await regRecon.reconcileRegistrationRefunds({ limit: 5_000 })
     const gf = g.mismatches.map(m => `${m.entityId}|${m.field}`)
-    expect(gf).toEqual(expect.arrayContaining([`${p2.id}|m4PartialRefundOnReleasedFunds`, `${p4.id}|reversalWithoutRefund`]))
-    expect(gf.filter(x => x.startsWith(`${p1.id}|`) || x.startsWith(`${p3.id}|`))).toEqual([])
+    expect(gf).toEqual(expect.arrayContaining([`${p4.id}|reversalWithoutRefund`]))
+    expect(gf.filter(x => x.startsWith(`${p1.id}|`) || x.startsWith(`${p2.id}|`) || x.startsWith(`${p3.id}|`))).toEqual([])
   }, T)
 })

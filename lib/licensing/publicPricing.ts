@@ -52,6 +52,21 @@ export interface PublicPricingConfig {
   terms:     CommercialTerms
   services:  Record<ServiceKind, PublicServicePricing>
   ticketFee: PublicTicketFee
+  /**
+   * The REGULAR per-registration rate (paise) shown struck through — present only while it is
+   * HIGHER than terms.activationRatePaise (a launch offer). Display only; never charged.
+   */
+  regularActivationRatePaise?: number | null
+  /** True when email is enabled and free for every event (communication.email). */
+  emailFree?: boolean
+}
+
+/** The regular rate to strike through, or null when there is no genuine offer. */
+export function registrationOffer(p: Pick<PublicPricingConfig, 'terms' | 'regularActivationRatePaise'>): { regularPaise: number; savePercent: number } | null {
+  const regular = p.regularActivationRatePaise
+  const rate = p.terms.activationRatePaise
+  if (typeof regular !== 'number' || !(regular > rate) || rate < 0) return null
+  return { regularPaise: regular, savePercent: Math.round((1 - rate / regular) * 100) }
 }
 
 /** A percentage for display: 2.5 → "2.5", 18 → "18" (no trailing ".0"). */
@@ -203,5 +218,11 @@ export function parsePublicPricingConfig(raw: unknown): PublicPricingConfig | nu
     percent: f.percent as number, fixedPaise: f.fixedPaise as number, minPaise: f.minPaise as number,
     maxPaise: f.maxPaise as number, gstRatePercent: f.gstRatePercent as number,
   }
-  return { terms: raw.terms as unknown as CommercialTerms, services, ticketFee }
+  // The display-only offer and email policy: kept when well-formed, dropped otherwise (never a reason to reject).
+  const regular = raw.regularActivationRatePaise
+  return {
+    terms: raw.terms as unknown as CommercialTerms, services, ticketFee,
+    regularActivationRatePaise: typeof regular === 'number' && Number.isInteger(regular) && regular >= 0 ? regular : null,
+    emailFree: raw.emailFree === true,
+  }
 }

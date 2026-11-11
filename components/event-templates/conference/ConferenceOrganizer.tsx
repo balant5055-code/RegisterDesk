@@ -1,16 +1,21 @@
 'use client'
 
+// 2026-10-31 · the summit's HOST card: a dark stage-coloured card on the paper band — the
+// logo, name, verified mark and social links on the left, the contact routes on the right.
+// Data unchanged.
+
 import type React from 'react'
 import { motion } from 'framer-motion'
 import { Globe, Mail, Phone, ShieldCheck, ExternalLink } from 'lucide-react'
 import { FaFacebookF, FaLinkedinIn, FaTwitter, FaYoutube, FaInstagram } from 'react-icons/fa'
+import { cn } from '@/lib/utils/cn'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
-
-// ─── Component ─────────────────────────────────────────────────────────────────
+import { ConfSection, SectionHead, ON_INK_FIELD, initialsOf, type Tone } from './editorial/primitives'
 
 export function ConferenceOrganizer({
-  organizer, showSocial,
-}: { organizer: OrganizerInfo; showSocial: boolean }) {
+  organizer, showSocial, index,
+  tone = 'paper',
+}: { organizer: OrganizerInfo; showSocial: boolean; index?: number; tone?: Tone }) {
   if (!organizer.name?.trim()) return null
 
   const socialLinks = showSocial ? [
@@ -21,123 +26,82 @@ export function ConferenceOrganizer({
     organizer.social?.youtube   && { Icon: FaYoutube,   href: organizer.social.youtube,   label: 'YouTube'   },
   ].filter(Boolean) as { Icon: React.ElementType; href: string; label: string }[] : []
 
-  const hasContact = !!(organizer.email || organizer.phone || organizer.website)
+  const contacts = [
+    organizer.email   && { Icon: Mail,  href: `mailto:${organizer.email}`, text: organizer.email, external: false },
+    organizer.phone   && { Icon: Phone, href: `tel:${organizer.phone}`,    text: organizer.phone, external: false },
+    organizer.website && { Icon: Globe, href: organizer.website,           text: organizer.website.replace(/^https?:\/\//, ''), external: true },
+  ].filter(Boolean) as { Icon: React.ElementType; href: string; text: string; external: boolean }[]
 
   return (
-    <section className="bg-gray-50 py-16 sm:py-20">
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+    <ConfSection id="organizer" tone={tone}>
+      <SectionHead index={index} kicker="Hosted by" title="The organiser" />
 
-        {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, amount: 0.1 }}
-          transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
-          className="mb-10"
-        >
-          <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.22em] text-action">Hosted by</p>
-          <h2 className="text-2xl font-black tracking-tight text-gray-950 sm:text-[2rem]">Organiser</h2>
-        </motion.div>
+      <motion.div
+        initial={{ opacity: 0, y: 14 }}
+        whileInView={{ opacity: 1, y: 0 }}
+        viewport={{ once: true, amount: 0.1 }}
+        transition={{ duration: 0.45, ease: [0.25, 0, 0, 1] }}
+        className="relative mt-8 grid overflow-hidden sm:mt-10 rounded-panel bg-hero-ink text-ink-on-media md:grid-cols-[minmax(0,1fr)_22rem]"
+      >
+        <div aria-hidden className="pointer-events-none absolute inset-0 bg-[radial-gradient(60%_90%_at_0%_0%,rgb(var(--action-rgb)_/_0.30),transparent_70%)]" />
 
-        <motion.div
-          initial={{ opacity: 0, y: 14 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true }}
-          transition={{ duration: 0.45, ease: [0.25, 0, 0, 1] }}
-          className="overflow-hidden rounded-2xl border border-gray-100 bg-white shadow-[0_2px_12px_-4px_rgba(0,0,0,0.06)]"
-        >
-
-          {/* Verified banner */}
-          <div className="flex items-center gap-2 border-b border-gray-100 bg-emerald-50 px-6 py-2.5">
-            <ShieldCheck className="size-3.5 shrink-0 text-emerald-600" aria-hidden />
-            <p className="text-[11.5px] font-semibold text-emerald-700">
-              Verified Organiser on RegisterDesk
-            </p>
+        <div className="relative flex items-start gap-5 p-6 sm:p-9">
+          <div className="flex size-20 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-control)] bg-white p-2.5">
+            {organizer.logoUrl?.trim() ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={organizer.logoUrl} alt={organizer.name} className="size-full object-contain" />
+            ) : (
+              <span aria-hidden className="text-fs-2xl font-semibold text-hero-ink">{initialsOf(organizer.name)}</span>
+            )}
           </div>
-
-          <div className="grid gap-0 sm:grid-cols-[minmax(0,1fr)_auto]">
-
-            {/* Left: profile */}
-            <div className="flex flex-wrap items-start gap-5 p-6 sm:p-8">
-              {organizer.logoUrl?.trim() && (
-                <div className="size-16 shrink-0 overflow-hidden rounded-xl border border-gray-100 bg-gray-50 p-2">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={organizer.logoUrl}
-                    alt={organizer.name}
-                    className="h-full w-full object-contain"
-                  />
-                </div>
-              )}
-
-              <div className="flex-1 min-w-0">
-                <h3 className="text-[1.0625rem] font-bold text-gray-950">{organizer.name}</h3>
-
-                {/* Social links */}
-                {socialLinks.length > 0 && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {socialLinks.map(({ Icon, href, label }) => (
-                      <a
-                        key={label}
-                        href={href}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={label}
-                        className="flex size-8 items-center justify-center rounded-lg border border-gray-100 bg-gray-50 text-gray-400 transition-all hover:border-action/20 hover:bg-action/[0.06] hover:text-action"
-                      >
-                        <Icon className="size-3.5" aria-hidden />
-                      </a>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Right: contact */}
-            {hasContact && (
-              <div className="border-t border-gray-100 p-6 sm:border-l sm:border-t-0 sm:p-8 sm:min-w-[220px]">
-                <p className="mb-3 text-[10.5px] font-bold uppercase tracking-[0.18em] text-gray-400">
-                  Contact
-                </p>
-                <div className="flex flex-col gap-2.5">
-                  {organizer.email && (
-                    <a
-                      href={`mailto:${organizer.email}`}
-                      className="group flex items-center gap-2 text-[0.8125rem] text-gray-600 transition-colors hover:text-action"
-                    >
-                      <Mail className="size-3.5 shrink-0 text-gray-400 group-hover:text-action" aria-hidden />
-                      <span className="break-all">{organizer.email}</span>
-                    </a>
-                  )}
-                  {organizer.phone && (
-                    <a
-                      href={`tel:${organizer.phone}`}
-                      className="group flex items-center gap-2 text-[0.8125rem] text-gray-600 transition-colors hover:text-action"
-                    >
-                      <Phone className="size-3.5 shrink-0 text-gray-400 group-hover:text-action" aria-hidden />
-                      {organizer.phone}
-                    </a>
-                  )}
-                  {organizer.website && (
-                    <a
-                      href={organizer.website}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="group flex items-center gap-2 text-[0.8125rem] text-gray-600 transition-colors hover:text-action"
-                    >
-                      <Globe className="size-3.5 shrink-0 text-gray-400 group-hover:text-action" aria-hidden />
-                      <span className="truncate">{organizer.website.replace(/^https?:\/\//, '')}</span>
-                      <ExternalLink className="size-3 shrink-0 opacity-50" aria-hidden />
-                    </a>
-                  )}
-                </div>
+          <div className="min-w-0">
+            <p className="inline-flex items-center gap-1.5 text-fs-2xs font-semibold uppercase tracking-[0.16em] text-ink-on-media/70">
+              <ShieldCheck className="size-3.5 text-success" aria-hidden />
+              Verified organiser
+            </p>
+            <h3 className="mt-2 text-fs-2xl font-semibold leading-snug tracking-[-0.02em]">{organizer.name}</h3>
+            {socialLinks.length > 0 && (
+              <div className="mt-5 flex flex-wrap items-center gap-2">
+                {socialLinks.map(({ Icon, href, label }) => (
+                  <a
+                    key={label}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={label}
+                    className="flex size-9 items-center justify-center rounded-[var(--radius-control)] border border-white/15 text-ink-on-media/75 transition-colors hover:border-white/40 hover:text-ink-on-media focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <Icon className="size-3.5" aria-hidden />
+                  </a>
+                ))}
               </div>
             )}
-
           </div>
-        </motion.div>
+        </div>
 
-      </div>
-    </section>
+        {contacts.length > 0 && (
+          <div className="relative border-t border-white/10 bg-white/[0.03] p-6 sm:p-9 md:border-l md:border-t-0">
+            <p className={ON_INK_FIELD}>Contact the organiser</p>
+            <ul className="mt-4 space-y-3">
+              {contacts.map(({ Icon, href, text, external }) => (
+                <li key={href}>
+                  <a
+                    href={href}
+                    {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+                    className={cn('group flex items-center gap-3 text-fs-sm text-ink-on-media/85 transition-colors hover:text-ink-on-media')}
+                  >
+                    <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-white/[0.08]">
+                      <Icon className="size-3.5" />
+                    </span>
+                    <span className="min-w-0 break-all">{text}</span>
+                    {external && <ExternalLink className="size-3 shrink-0 opacity-50" aria-hidden />}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </motion.div>
+    </ConfSection>
   )
 }

@@ -194,7 +194,11 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     const id = await submit(title)
     const nid = `feature-request_${id}`
     h.outcome.set(mail(ADMIN_B), 'fail')
-    const t0 = Date.now()
+    // RD-B11 · isolation — the drain is GLOBAL (every due row in the shared emulator, bounded by its
+    // limit), and other suites leave undelivered rows behind. This case runs on its own pinned clock
+    // (2000-01-01): only rows due before it qualify, which is exactly this test's. Nothing is deleted.
+    const t0 = Date.UTC(2000, 0, 1)
+    await db.doc(`notificationOutbox/${nid}`).update({ nextAttemptAt: new Date(t0) })
     expect(await ob.deliverOutboxMessage(nid, t0)).toBe('retry')
     let o = await outbox(nid)
     expect(o).toMatchObject({ status: 'pending', attempts: 1 })

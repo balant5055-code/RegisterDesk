@@ -53,17 +53,20 @@ export function CustomTemplate(props: EventDetailProps) {
     // The framework's floating CTA is off: its desktop pill would duplicate the sticky
     // aside, and on mobile CustomMobileBar is pinned permanently instead.
     <EventDetailsFramework props={props} registrationTargetId="tickets" showStickyCta={false}>
-      <CustomHero props={props} kicker={kicker} />
+      <CustomHero props={props} kicker={kicker} admission={admission} />
 
-      <div className="bg-background">
-        <div className={cn(EVENT_CONTAINER, 'grid gap-8 py-8 sm:py-10 lg:grid-cols-12 lg:gap-12 lg:py-12')}>
-          <aside className="min-w-0 lg:order-2 lg:col-span-4">
+      {/* 2026-10-31 polish: a faint tint under the body so the white cards lift off it; one even
+          rhythm (28 / 36 / 44px) with the hero above. */}
+      <div className="bg-surface-3/35">
+        <div className={cn(EVENT_CONTAINER, 'grid gap-7 py-7 sm:py-9 lg:grid-cols-12 lg:gap-10 lg:py-11')}>
+          {/* 1024–1279px: 7/5 so the card is not squeezed (its status pill and ticket line wrapped); 8/4 from xl. */}
+          <aside className="min-w-0 lg:order-2 lg:col-span-5 xl:col-span-4">
             <div className="lg:sticky lg:top-24">
               <CustomRegisterCard props={props} admission={admission} />
             </div>
           </aside>
 
-          <div className="min-w-0 lg:order-1 lg:col-span-8">
+          <div className="min-w-0 lg:order-1 lg:col-span-7 xl:col-span-8">
             <AboutBlock description={story} />
 
             <CustomAdmission

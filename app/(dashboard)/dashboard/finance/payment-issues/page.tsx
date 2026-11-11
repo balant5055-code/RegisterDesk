@@ -19,7 +19,6 @@
 // that cannot succeed should not look available.
 
 import { useCallback, useEffect, useState } from 'react'
-import Link from 'next/link'
 import { AlertCircle, CheckCircle2, Loader2, RefreshCw, ShieldAlert, Wallet } from 'lucide-react'
 import { useAuth } from '@/components/auth/AuthProvider'
 import { Card, EmptyState, ErrorState, PageHeader } from '@/components/ui'
@@ -198,14 +197,12 @@ export default function PaymentIssuesPage() {
                   </div>
                 </div>
 
+                {/* PL-A8 · P3-12 — this linked to /dashboard/attendees, a route that does not exist. A case carries only its
+                    event SLUG while the event workspace is addressed by draft id, so no correct deep link can be built
+                    here; the registration id is shown instead (searchable in the event's registrations). */}
                 {issue.status === 'resolved' && issue.registrationId && (
-                  <div className="mt-3 border-t border-border pt-3">
-                    <Link
-                      href={`/dashboard/attendees?registrationId=${encodeURIComponent(issue.registrationId)}`}
-                      className="text-[13px] font-semibold text-primary hover:underline"
-                    >
-                      View Registration
-                    </Link>
+                  <div className="mt-3 border-t border-border pt-3 text-[12.5px] text-muted-foreground" data-testid="issue-registration-id">
+                    Registration <span className="font-mono text-foreground">{issue.registrationId}</span> · {issue.eventName}
                   </div>
                 )}
               </Card>

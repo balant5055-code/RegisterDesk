@@ -10,6 +10,8 @@
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { FULL_PUBLISH_AGREEMENT } from '../helpers/publishAgreement'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 vi.mock('next/server', async orig => ({ ...(await orig<typeof import('next/server')>()), after: () => undefined }))
 vi.mock('@/lib/events/reviewNotifications', () => ({ sendEventReviewEmail: async () => undefined }))
@@ -91,6 +93,8 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
       slug, uid: ORG, draftId, eventType: content.eventType, eventSubtype: null, campaignType: null, visibility: 'public',
       pricing: content.pricing, eventDetails: ed, registrationForm: content.registrationForm, accessControl: null,
       planType: 'free_event', totalCapacity: 100, lifecycleStatus: 'pending_review', publishedAt: new Date(), updatedAt: new Date(),
+      // RD-B7 Task 9 — what /api/events/publish leaves: the organizer's recorded acceptance (approval requires it).
+      publishAgreement: { items: { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }, acceptedBy: ORG },
     })
     created.push({ uid: ORG, draftId, slug })
     return { draftId, slug }
@@ -123,6 +127,7 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
     ;({ POST: review } = await import('@/app/api/admin/events/[slug]/review/route') as never)
     ;({ GET: preview } = await import('@/app/api/admin/events/[slug]/preview/route') as never)
     ;({ PATCH: saveDraft } = await import('@/app/api/organizer/drafts/[draftId]/route') as never)
+    saveDraft = withDraftVersion(saveDraft as never) as never
     ;({ POST: resubmit } = await import('@/app/api/organizer/events/[eventId]/resubmit/route') as never)
     ;({ POST: republish } = await import('@/app/api/organizer/events/[eventId]/republish/route') as never)
     ;({ POST: status } = await import('@/app/api/organizer/events/[eventId]/status/route') as never)
@@ -226,6 +231,8 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
         inviteCode: { code: 'TOPSECRET99' },
         approvedContacts: [{ id: '1', name: 'Hidden Person', email: 'hidden.person@rd.test', mobileNumber: '+919111111111', memberId: 'X', addedAt: '' }] },
       planType: 'paid_event', totalCapacity: 500, lifecycleStatus: 'pending_review', publishedAt: new Date(), updatedAt: new Date(),
+      // RD-B7 Task 9 — what /api/events/publish leaves: the organizer's recorded acceptance (approval requires it).
+      publishAgreement: { items: { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }, acceptedBy: ORG },
     })
     // the draft approval transitions through (as /api/events/publish leaves it)
     await adminDb.doc(`users/${ORG}/eventDrafts/${P}-d-p4`).set({
@@ -287,7 +294,7 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
     await editDraft(draftId, 'Version two — corrected', { faq: [{ question: 'Parking?', answer: 'Yes, free' }] })
     expect(await liveDesc(slug)).toBe('Version one')          // a draft edit alone touches nothing live
 
-    const rs = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[ORG], 'POST', {}), ctxEvent(draftId))
+    const rs = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[ORG], 'POST', { agreement: FULL_PUBLISH_AGREEMENT }), ctxEvent(draftId))
     expect(rs.status, await rs.clone().text()).toBe(200)
     const live = (await adminDb.doc(`events/${slug}`).get()).data()!
     expect(live.lifecycleStatus).toBe('pending_review')
@@ -313,7 +320,7 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
     const { draftId, slug } = await seedSubmitted('l2', 'Rejected original')
     expect((await doReview(slug, { action: 'reject', reason: 'Misleading description' })).status).toBe(200)
     await editDraft(draftId, 'Honest rewrite')
-    const rs = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[ORG], 'POST', {}), ctxEvent(draftId))
+    const rs = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[ORG], 'POST', { agreement: FULL_PUBLISH_AGREEMENT }), ctxEvent(draftId))
     expect(rs.status, await rs.clone().text()).toBe(200)
     expect(await liveDesc(slug)).toBe('Honest rewrite')
     const ev = (await adminDb.doc(`events/${slug}`).get()).data()!
@@ -331,7 +338,7 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
     expect(await findPublicEvent(slug)).toBeNull()
 
     await editDraft(draftId, 'Relaunch copy')
-    const rp = await republish(req(`http://localhost/api/organizer/events/${draftId}/republish`, tokens[ORG], 'POST', {}), ctxEvent(draftId))
+    const rp = await republish(req(`http://localhost/api/organizer/events/${draftId}/republish`, tokens[ORG], 'POST', { agreement: FULL_PUBLISH_AGREEMENT }), ctxEvent(draftId))
     expect(rp.status, await rp.clone().text()).toBe(200)
     expect((await adminDb.doc(`events/${slug}`).get()).data()!.lifecycleStatus).toBe('pending_review')
     expect(await liveDesc(slug)).toBe('Relaunch copy')
@@ -351,7 +358,7 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
       pricing: { ...pricing, eventType: 'paid', passes: [{ ...(pricing.passes as Json[])[0], price: 500 }] },
       'eventDetails.info.fullDesc': 'Sneaky price change',
     })
-    const rs = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[ORG], 'POST', {}), ctxEvent(draftId))
+    const rs = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[ORG], 'POST', { agreement: FULL_PUBLISH_AGREEMENT }), ctxEvent(draftId))
     expect(rs.status).toBe(409)
     const ev = (await adminDb.doc(`events/${slug}`).get()).data()!
     expect(ev.lifecycleStatus).toBe('changes_requested')      // not back in review

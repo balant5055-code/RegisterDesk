@@ -76,6 +76,13 @@ vi.mock('@/lib/registrations/sendConfirmationEmail', () => ({
     if (h.emailThrows) throw new Error('SES down')
     h.emails.push(String(r?.registrationId ?? r?.id ?? 'x'))
   },
+  // PL-A8B — a paid confirmation is delivered through the durable outbox, which calls these (same counter)
+  sendConfirmationEmailOutcome: async (r: { registrationId?: string; id?: string }) => {
+    if (h.emailThrows) throw new Error('SES down')
+    h.emails.push(String(r?.registrationId ?? r?.id ?? 'x'))
+    return { kind: 'sent' }
+  },
+  sendConfirmationWhatsApp: async () => undefined,
 }))
 vi.mock('@/lib/notifications/inbox/notify', async orig => ({
   ...(await orig<typeof import('@/lib/notifications/inbox/notify')>()),
@@ -296,7 +303,7 @@ describeEmu('RD-FIN-01 · registration + dashboard + finance integrity (real rou
   }, T)
 
   // ═══ B1 · double charge after a failed attempt ═══════════════════════════════════════════
-  it('B1 · payment.failed, then a retry on the SAME order is captured → verify does not claim "refunded", create-order mints NO second order; the webhook recovers ONE registration', async () => {
+  it('B1 · payment.failed, then a retry on the SAME order is captured → PL-A2 · P1-02: verify RECOVERS it (gateway-proven capture); create-order mints NO second order; the webhook finds it settled — ONE registration', async () => {
     await seedEvent(100)
     const key = 'finintKeyB1AAAAAA'
     const orderId = (await order(key, 'b1@finint.test')).body.orderId as string
@@ -304,16 +311,18 @@ describeEmu('RD-FIN-01 · registration + dashboard + finance integrity (real rou
     const pay = capture(orderId, `pay_b1b_${P}`)                                    // the retry succeeds at the gateway
 
     const v = await json(await verify(verifyReq(orderId, pay.id)))
-    expect(v.status).toBe(409)
-    expect(String(v.body.error)).not.toMatch(/refund will appear|was refunded/i)      // B3 · it was NOT refunded
+    expect(v.status).toBe(200)                                                      // P1-02 · recovered by the browser path
+    expect(v.body.success).toBe(true)
+    expect(typeof v.body.registrationId).toBe('string')
 
     const ordersBefore = h.ordersCreated.length
     const retry = await json(await createOrder(orderReq(key, 'b1@finint.test')))
-    expect(retry.status).toBe(409)                                                  // B1 · "do not pay again"
-    expect(retry.body.reason).toBe('PAYMENT_IN_PROGRESS')
+    expect(retry.status).toBe(200)                                                  // B1 · the attempt is finished:
+    expect(retry.body.alreadyRegistered).toBe(true)                                 //      already registered, nothing to pay
+    expect(retry.body.registrationId).toBe(v.body.registrationId)
     expect(h.ordersCreated.length).toBe(ordersBefore)                               // NO second payable order
 
-    expect((await hook('payment.captured', pay)).status).toBe(200)                  // recovery
+    expect((await hook('payment.captured', pay)).status).toBe(200)                  // the webhook: already settled, nothing new
     expectReconciled(await sources(), 1, 100)
   }, T)
 

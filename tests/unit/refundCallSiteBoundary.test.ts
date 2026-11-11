@@ -87,6 +87,13 @@ const APPROVED: ReadonlyArray<{ file: string; authority: string }> = [
     file: 'lib/admin/licenseAdminService.ts',
     authority: 'admin licensing service — organizer→RegisterDesk licence money, not attendee money',
   },
+  {
+    // UCR-1 (2026-11-10) — the server-side payout of an APPROVED unused-service refund. Reached ONLY from the Super Admin
+    // route app/api/admin/wallet-service-requests/[id] (requireSuperAdmin), as a separate action after approval; it refunds
+    // at most the approved net to each ORIGINAL captured payment, adopting any refund already issued for its key.
+    file: 'lib/wallet/serviceRefundGateway.ts',
+    authority: 'requireSuperAdmin (admin wallet-service-requests route) — organizer→RegisterDesk service money, not attendee money',
+  },
   // RD-EVENT-COMMERCE-04B — lib/licensing/capacityChange.ts and finalizeLicensePurchase.ts were
   // listed here as automatic "organizer overcharge corrections". The confirmed business rule is
   // NO AUTOMATIC REFUNDS, so both now record a manual-refund HOLD instead and no longer call the

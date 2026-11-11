@@ -154,7 +154,7 @@ describe('the recovery authorization reaches terminal intents only', () => {
     const guard = SETTLE.indexOf('if (!(isRecovery && gate.reason && TIMING_ONLY.has(gate.reason)))')
     // The branch inside that guard used to refund in full. It now records a hold, so the
     // captured payment survives a gate-blocked settlement for a human to decide on.
-    const hold  = SETTLE.indexOf('await recordCapturedHold(orderId, paymentId, intent.amount, `gate_blocked:')
+    const hold  = SETTLE.indexOf('await parkOrDefer(orderId, paymentId, intent.amount, `gate_blocked:')
     expect(guard).toBeGreaterThan(-1)
     expect(hold).toBeGreaterThan(guard)     // the hold branch sits INSIDE the non-recovery guard
     expect(SETTLE).not.toMatch(/refundInFull/)

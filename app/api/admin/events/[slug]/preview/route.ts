@@ -174,11 +174,14 @@ function registrationRules(form: unknown, confirmationMode: string | null): Admi
     { label: 'One registration per email',    value: yes(r.limitPerEmail),                      enforcement: 'enforced' },
     { label: 'One registration per mobile',   value: yes(r.limitPerMobile),                     enforcement: 'enforced' },
     { label: 'Waitlist',                      value: yes(r.waitlistEnabled) + (num(r.waitlistCapacity) !== null ? ` (cap ${num(r.waitlistCapacity)})` : ''), enforcement: 'platform_disabled' },
-    { label: 'Registration mode',             value: str(r.registrationMode) ?? 'individual',   enforcement: 'configured_only' },
+    // RD-B3 Task 5 — /submit and /create-order now enforce the mode (lib/registrations/teamRegistration).
+    { label: 'Registration mode',             value: str(r.registrationMode) ?? 'individual',   enforcement: 'enforced' },
     { label: 'Require email verification',    value: yes(r.requireEmailVerification),           enforcement: 'configured_only' },
     { label: 'Require mobile verification',   value: yes(r.requireMobileVerification),          enforcement: 'configured_only' },
     { label: 'Allow guest registration',      value: yes(r.allowGuestRegistration),             enforcement: 'configured_only' },
-    { label: 'Duplicate policy',              value: str(r.duplicatePolicy) ?? '—',             enforcement: 'configured_only' },
+    // RD-B3 Task 5 — only Warn Only acts (a recorded, non-blocking match); a duplicate is otherwise
+    // refused only by the per-email / per-mobile limits above.
+    { label: 'Duplicate policy',              value: str(r.duplicatePolicy) ?? '—',             enforcement: str(r.duplicatePolicy) === 'warn' ? 'enforced' : 'configured_only' },
   ]
 }
 

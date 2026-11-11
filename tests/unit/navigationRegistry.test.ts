@@ -57,7 +57,12 @@ function routeExists(href: string): boolean {
 describe('the public Platform section is gone', () => {
   it('carries no platform menu, at any level of the registry', () => {
     expect(PRIMARY_NAV.map(m => m.id)).not.toContain('platform')
-    expect(PRIMARY_NAV.map(m => m.title)).not.toContain('Platform')
+    // SEO-2 (2026-11-10, owner-approved) — a NEW menu titled "Platform" lists the live root-level
+    // commercial pages. It is not the retired section: its id is 'product' and none of its links is
+    // under /platform (asserted below). Only that one menu may carry the title.
+    const titled = PRIMARY_NAV.filter(m => m.title === 'Platform')
+    expect(titled.map(m => m.id)).toEqual(titled.length ? ['product'] : [])
+    for (const m of titled) for (const i of (m.groups ?? []).flatMap(g => g.items)) expect(i.href).toMatch(/^\/(event-|qr-code-|marathon-)/)
   })
 
   it('produces no destination under /platform, including the old overview', () => {

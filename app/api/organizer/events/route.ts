@@ -4,7 +4,10 @@
 // with canonical registration/revenue data. Query params:
 //   cursor  — last draftId of the previous page (forward cursor pagination)
 //   limit   — page size (1..100, default 25)
-//   tab     — active | published | drafts | archived (server-authoritative lifecycle filter)
+//   tab     — all | published | drafts | action_required | completed | cancelled | archived
+//             (server-authoritative lifecycle filter, lib/events/listingTabs.ts; each event is in
+//             exactly ONE tab). `active` is also accepted as an API-only filter for the Team
+//             settings staff picker. Totals per tab come from ./counts, not from this list.
 //   search  — substring over title/slug/organization/location (server-authoritative)
 // tab/search are applied server-side over the WHOLE dataset (RD-EVENTS-01 Phase 2 / H2),
 // so results are authoritative regardless of how many events the organizer owns.
@@ -14,7 +17,9 @@ import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeAnyWorkspace }     from '@/lib/team/workspace'
 
 import { getEventStats, sumConfirmedRevenueFromLedgerChecked } from '@/lib/firebase/firestore/registrationCounters'
-import { parseListingTab, eventDocInListingTab, effectiveLifecycleStatus } from '@/lib/events/listingTabs'
+import {
+  parseListingFilter, eventDocInListingTab, effectiveLifecycleStatus, draftMatchesSearch, normalizeListingSearch,
+} from '@/lib/events/listingTabs'
 import { readReviewDeadline, toMillis } from '@/lib/events/reviewDeadline'
 import { isReviewClosed } from '@/lib/events/lifecycleStateMachine'
 
@@ -41,6 +46,7 @@ import { revenueStateFrom, toConfirmedRevenueFields } from '@/lib/finance/revenu
 import type { EventLifecycleStatus } from '@/types/events'
 import { resolveOwnedEvents } from '@/lib/events/liveEventRef'
 import { resolveEventCapacitySummary } from '@/lib/registrations/capacity'
+import { feePolicyApplies } from '@/lib/legal/organizerAgreement'
 
 // ─── Shared types ─────────────────────────────────────────────────────────────
 
@@ -68,6 +74,8 @@ export interface EventListItem {
   eventSubtype:       string | null
   campaignType:       string | null
   isFreeEvent:        boolean
+  /** RD-B11 D3 — the Publish Agreement's settlement & fee-policy item applies (paid tickets or a linked donation campaign). */
+  feePolicyApplies:   boolean
   totalCapacity:      number | null
   totalRegistrations: number
   /**
@@ -143,24 +151,9 @@ function toIso(val: unknown): string | null {
   return null
 }
 
-// RD-EVENTS-01 Phase 2 (H2): the server-authoritative search predicate. Builds a lowercase
-// haystack from the searchable fields that ALREADY exist on an event draft — title (name),
-// slug, organization and location — and tests substring containment. No full-text infra; this
-// is the ONE search implementation (the client no longer filters its loaded pages).
-function draftMatchesSearch(d: Record<string, unknown>, term: string): boolean {
-  if (!term) return true
-  const details = (d.eventDetails as Record<string, unknown>) ?? {}
-  const info    = (details.info      as Record<string, unknown>) ?? {}
-  const seo     = (details.seo       as Record<string, unknown>) ?? {}
-  const org     = (details.organizer as Record<string, unknown>) ?? {}
-  const venue   = (details.venue     as Record<string, unknown>) ?? {}
-  const phys    = (venue.physical    as Record<string, unknown>) ?? {}
-  const hay = [info.name, seo.urlSlug, org.name, phys.name, phys.city, phys.addressLine1]
-    .filter((v): v is string => typeof v === 'string')
-    .join(' ')
-    .toLowerCase()
-  return hay.includes(term)
-}
+// RD-EVENTS-01 Phase 2 (H2): the server-authoritative search predicate (`draftMatchesSearch`)
+// now lives in lib/events/listingTabs.ts — still the ONE search implementation, now shared with
+// the counts route so a search total can never disagree with the results it totals.
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
@@ -234,9 +227,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     : DEFAULT_PAGE_SIZE
 
   // ── Server-authoritative tab + search (RD-EVENTS-01 Phase 2 / H2) ──────────
-  const tab        = parseListingTab(url.searchParams.get('tab'))
-  const searchTerm = (url.searchParams.get('search') ?? '').trim().toLowerCase()
-  const hasFilter  = tab !== null || searchTerm.length > 0
+  // RD-EVENTS-TABS-02 · 'all' is the union, so it takes the unfiltered fast path like no tab.
+  const tab        = parseListingFilter(url.searchParams.get('tab'))
+  const searchTerm = normalizeListingSearch(url.searchParams.get('search'))
+  const hasFilter  = (tab !== null && tab !== 'all') || searchTerm.length > 0
 
   const draftsCol = adminDb.collection(`users/${uid}/eventDrafts`)
 
@@ -486,6 +480,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       eventSubtype:       typeof d.eventSubtype === 'string' ? d.eventSubtype : null,
       campaignType:       typeof d.campaignType === 'string' ? d.campaignType : null,
       isFreeEvent:        isFree,
+      feePolicyApplies:   feePolicyApplies(d),
       // RD-FIN-02 · the ENFORCED capacity of the live event (the gate's own value) — never the
       // client-writable draft pass sums. An unpublished draft shows its intended capacity.
       totalCapacity:      resolveEventCapacitySummary({

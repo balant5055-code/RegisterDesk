@@ -42,7 +42,7 @@ import { buildEventSlug }              from '@/lib/events/slug'
 import { readDraftCoverage }           from '@/lib/licensing/draftCoverage'
 import { parseServiceSelection, serviceShortfall, SERVICE_KINDS, SERVICE_LABELS } from '@/lib/licensing/serviceAllowances'
 import {
-  checkPublishAgreement, isPaidEventPricing, AGREEMENT_REQUIRED_MESSAGE, PUBLISH_AGREEMENT_DOCUMENTS,
+  checkPublishAgreement, feePolicyApplies, agreementRefusal, buildAgreementRecord, AGREEMENT_ACCEPTANCES_COLLECTION,
 } from '@/lib/legal/organizerAgreement'
 import { checkDraftCommerceOwnership, DRAFT_COMMERCE_FORBIDDEN_MESSAGE } from '@/lib/licensing/draftOwnership'
 import { ledgerRef } from '@/lib/licensing/serviceAllowanceLedger'
@@ -50,6 +50,8 @@ import { normalizeTypeDetails, passesForType } from '@/lib/events/builder/typeTr
 import { supersededActivationOrderId, RAZORPAY_ORDER_ID_RE } from '@/lib/licensing/manualRefundHold'
 import { settleCapturedActivation } from '@/lib/licensing/activationSelfHeal'
 import { resolveLegacyTier } from '@/lib/licensing/legacyEntitlement'
+import { publishedPaymentReversals } from '@/lib/licensing/paymentReversalRules'
+import { legacyTierOrderNeedsReview, flagLegacyTierReview, LEGACY_TIER_REVIEW_MESSAGE } from '@/lib/licensing/legacyTierReview'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
@@ -159,22 +161,22 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
   // event still answers EVENT_ALREADY_PUBLISHED, and before anything is written.
   const agreement = checkPublishAgreement(
     (body as Record<string, unknown> | null)?.agreement,
-    { paidEvent: isPaidEventPricing(draft.pricing) },
+    { paidEvent: feePolicyApplies(draft) },   // RD-B11 D3 — paid tickets OR a linked donation campaign
   )
   if (!agreement.ok) {
-    console.warn(`[publish] agreement missing · draftId=${draftId} missing=${agreement.missing.join(',')}`)
+    console.warn(`[publish] agreement refused · draftId=${draftId} missing=${agreement.missing.join(',')} stale=${agreement.stale}`)
+    const refusal = agreementRefusal(agreement)
     return NextResponse.json(
-      { canPublish: false, reason: 'AGREEMENT_REQUIRED', error: AGREEMENT_REQUIRED_MESSAGE },
-      { status: 422 },
+      { canPublish: false, reason: refusal.reason, error: refusal.error },
+      { status: refusal.status },
     )
   }
-  // Recorded atomically with the submission (event + draft), inside the transaction below. No
-  // terms version exists for organizers, so none is recorded.
-  const publishAgreementRecord = {
-    items:      agreement.items,
-    documents:  PUBLISH_AGREEMENT_DOCUMENTS,
-    acceptedBy: authz.callerUid,
-  }
+  // Recorded atomically with the submission (event + draft + the append-only acceptance log), inside
+  // the transaction below. RD-B7 Task 9 — versioned; every identity is the server's, the time is the
+  // server's (acceptedAt is added at the write).
+  const publishAgreementRecord = buildAgreementRecord({
+    check: agreement, organizerUid: uid, acceptedBy: authz.callerUid, eventId: draftId, action: 'publish',
+  })
 
   // ══ RD-HIGH-1 · A DRAFT PUBLISHES EXACTLY ONE EVENT ═══════════════════════════════
   // Everything this draft paid for (the activation order lic_{draftId}, pre-publish add-ons,
@@ -265,9 +267,22 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
   // can only ever honour money paid before retirement. It reads the ORDER, never the draft, and
   // never a catalog price. RD-CAPACITY-DEFAULT — the rule lives in lib/licensing/legacyEntitlement
   // so the License & Services quote reports the SAME verdict to the wizard.
+  // OP-A3 · LIC-5 — a PAID historical TIER order (non-capacity, a real tier) cannot be mapped to the catalog it was
+  // bought from: orders carry no licence version and tier ids repeat across V1/V2 with different entitlements. FAIL
+  // CLOSED — nothing is published, consumed or charged; an open review is recorded on the order for a Super Admin
+  // (lib/licensing/legacyTierReview.ts). Only this organizer's own order is flagged; a foreign one is refused below.
+  if (legacyTierOrderNeedsReview(order as never) && (order as { organizerUid?: unknown } | null)?.organizerUid === uid) {
+    await flagLegacyTierReview(`lic_${draftId}`, 'publish')
+    console.warn(`[publish] refused · draftId=${draftId} reason=LEGACY_TIER_REVIEW_REQUIRED tier=${String(order?.tier)}`)
+    return NextResponse.json({ canPublish: false, reason: 'LEGACY_TIER_REVIEW_REQUIRED', error: LEGACY_TIER_REVIEW_MESSAGE }, { status: 409 })
+  }
   const legacyTier: AnyEventLicenseTier | null = resolveLegacyTier(order, currentVersion)
   const resolvedTier: AnyEventLicenseTier = legacyTier ?? freeStamp
-  const hasPaidOrder = !!order && order.status === 'paid' && order.tier === resolvedTier
+  // OP-A3 · LIC-5 — a PAID CAPACITY order is linked to the licence by its commercial model, never by its tier stamp
+  // (the stamp is the then-current free tier; on a future version change it would stop matching and leave the licence
+  // without its order — no gateway leg for a later licence refund).
+  const hasPaidOrder = !!order && order.status === 'paid'
+    && (order.tier === resolvedTier || (order.commercialModel === 'capacity' && legacyTier === null))
 
   // ══ RD-LICENSE-E2E-03 · A MISSING CAPACITY FAILS CLOSED ═══════════════════════
   //
@@ -604,6 +619,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
       const pendingArchiveSnap = pendingArchiveRef ? await txn.get(pendingArchiveRef) : null
       // RD-HIGH-2 — the services ledger this event will draw on, re-read in the transaction.
       const ledgerNowSnap = await txn.get(ledgerRef(draftId))
+      // F-03 — the draft's add-on orders, re-read in the transaction: a capacity add-on PAID after the coverage
+      // pre-read above must be counted (publish again), never published past.
+      const addonOrdersNow = await txn.get(adminDb.collection(LICENSE_ORDERS_COLLECTION).where('eventId', '==', draftId).where('purpose', '==', 'addon'))
 
       // ── VALIDATION (no writes yet) ─────────────────────────────────────────
 
@@ -651,6 +669,19 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
         err.name  = 'ENTITLEMENT_INVALID'
         throw err
       }
+      // F-03 — a capacity add-on settled between the coverage pre-read and this transaction: the event would go
+      // live below what was paid for. Refused like the activation case above; the next publish counts it.
+      const paidAddonCapacityNow = addonOrdersNow.docs.reduce((max, d) => {
+        const a = d.data() as { status?: unknown; organizerUid?: unknown; capacityChange?: { capacity?: unknown } | null }
+        const c = a.capacityChange?.capacity
+        return a.status === 'paid' && a.organizerUid === uid && typeof c === 'number' ? Math.max(max, c) : max
+      }, 0)
+      if (typeof totalCapacity === 'number' && paidAddonCapacityNow > totalCapacity) {
+        console.warn(`[publish] refused · draftId=${draftId} reason=PAYMENT_JUST_COMPLETED addon capacity=${paidAddonCapacityNow} publishing=${totalCapacity}`)
+        const err = new Error('A payment for this event just completed. Please publish again — nothing was charged twice.')
+        err.name  = 'PAYMENT_JUST_COMPLETED'
+        throw err
+      }
       if (entitlementSnap) {
         const ent = entitlementSnap.exists ? entitlementSnap.data() as Record<string, unknown> : null
         // Paid, for THIS draft, owned by THIS organizer — from server-written fields only. A record
@@ -668,6 +699,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
           err.name  = 'ENTITLEMENT_ALREADY_USED'
           throw err
         }
+      }
+      // OP-A3 · LIC-5 — the same fail-closed rule on the order AS RE-READ HERE (a Super Admin decision or a settlement
+      // between the pre-read and this transaction): a historical tier order without a decision never publishes.
+      if (legacyTierOrderNeedsReview(orderNow as never)) {
+        const err = new Error(LEGACY_TIER_REVIEW_MESSAGE)
+        err.name  = 'LEGACY_TIER_REVIEW_REQUIRED'
+        throw err
       }
 
       // The Event License is created atomically with the event below, so one must
@@ -766,6 +804,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
           activation:      activationCharge,
           capacityOpSeq:   0,
         } : {}),
+        // OP-A3 · LIC-1 — an external refund / chargeback recorded against this draft's seat-bearing orders BEFORE
+        // publish (on the orders, re-read in this transaction) travels onto the licence it creates, so the new event
+        // cannot sell the seats whose money went back (licenceRegistrationBlock reads it).
+        ...publishedPaymentReversals([orderNow, ...addonOrdersNow.docs.map(d => d.data() as Record<string, unknown>)], slug),
       })
 
       // Reconcile the paid order onto the published event (traceability), so it is
@@ -799,6 +841,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
         }, { merge: true })
       }
 
+      // RD-B7 Task 9 — the append-only acceptance log (server-only collection), with this submission.
+      txn.set(adminDb.collection(AGREEMENT_ACCEPTANCES_COLLECTION).doc(), { ...publishAgreementRecord, eventSlug: slug, acceptedAt: FieldValue.serverTimestamp() })
+      // F-03 — WRITE the ledger the add-on settlement reads and writes (draftCommerce activateAddonOrder), so a
+      // concurrent settlement and this publish always conflict on one document: whichever commits second
+      // re-runs — the settlement then finds the live event and holds a capacity add-on; this publish then sees
+      // the paid add-on above. A same-value field: nothing about the ledger changes.
+      if (ledgerNowSnap.exists) txn.set(ledgerRef(draftId), { draftId }, { merge: true })
       txn.update(draftRef, {
         status:                     terminalStatus,
         // Stamp the canonical lifecycle field on the DRAFT too (the event doc
@@ -828,6 +877,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
         { canPublish: false, reason: err.name as 'ENTITLEMENT_ALREADY_USED' | 'ENTITLEMENT_INVALID', error: err.message },
         { status: err.name === 'ENTITLEMENT_INVALID' ? 403 : 409 },
       )
+    }
+    if (err instanceof Error && err.name === 'LEGACY_TIER_REVIEW_REQUIRED') {
+      await flagLegacyTierReview(`lic_${draftId}`, 'publish')
+      return NextResponse.json({ canPublish: false, reason: 'LEGACY_TIER_REVIEW_REQUIRED' as const, error: err.message }, { status: 409 })
     }
     if (err instanceof Error && err.name === 'SLUG_CONFLICT') {
       return NextResponse.json(

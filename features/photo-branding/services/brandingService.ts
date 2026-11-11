@@ -21,6 +21,8 @@ import { countEventAssets } from '@/features/media-studio/repositories/assetRepo
 // RD-MS-CLOSURE-01 · the platform branding switch. The EXISTING business-config service —
 // no new configuration system, and the same reader every other module uses.
 import { businessConfig } from '@/lib/config/businessConfigService'
+import { readObjectHead } from '@/lib/uploads/readObjectHead'
+import { contentMatchesDeclared, IMAGE_SNIFF_BYTES } from '@/lib/uploads/contentCheck'
 import { DEFAULT_STYLE, isBrandingStyle, specFor } from '@/features/photo-branding/utils/artworkSpec'
 import { describeBrandingLock, type BrandingLock } from '@/features/photo-branding/utils/brandingLock'
 import {
@@ -263,6 +265,16 @@ export async function saveOverlay(params: {
   const spec = specFor(DEFAULT_STYLE)
   if (meta.size > spec.maxBytes) {
     return { ok: false, status: 413, error: 'That artwork is larger than the limit allows.' }
+  }
+
+  // RD-B5 Task 7 — the stored bytes must really be a PNG (the only type this asset allows). The
+  // signed PUT bound the declared type, not the content. Nothing is recorded otherwise.
+  const head = await readObjectHead(params.path, IMAGE_SNIFF_BYTES)
+  if (head === null) {
+    return { ok: false, status: 503, error: 'We couldn’t verify the artwork. Please try the upload again.' }
+  }
+  if (meta.mimeType !== 'image/png' || !contentMatchesDeclared(head, 'image/png')) {
+    return { ok: false, status: 415, error: 'That file is not a valid PNG image.' }
   }
 
   const previous = await getOverlayDoc(params.organizerUid, params.eventId)

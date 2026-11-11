@@ -10,6 +10,8 @@
 import crypto from 'crypto'
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+// PL-A4 · P1-04 — paymentEvents are keyed by the hashed x-razorpay-event-id (lib/donations/donationWebhookIdentity)
+import { providerEventKey } from '@/lib/disputes/disputeDelivery'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -81,12 +83,12 @@ describeEmu('Phase 3.1 · refund outcome interruption safety', () => {
     return { uid, id, ptxId: `ptx_${id}`, paymentId: `pay_${id}`, orderId: `order_${id}` }
   }
   function refundEvent(event: 'refund.processed' | 'refund.failed', eventId: string, d: { id: string; paymentId: string; orderId: string }, r: { id: string; amount: number; notes?: Record<string, string> }) {
-    const body = JSON.stringify({ id: eventId, event, payload: {
+    const body = JSON.stringify({ entity: 'event', event, payload: {
       refund:  { entity: { id: r.id, payment_id: d.paymentId, amount: r.amount, status: event === 'refund.failed' ? 'failed' : 'processed', notes: r.notes ?? {} } },
       payment: { entity: { id: d.paymentId, order_id: d.orderId, amount: r.amount, currency: 'INR', status: 'captured', notes: { donationId: d.id } } },
     } })
     const sig = crypto.createHmac('sha256', WHSEC).update(body).digest('hex')
-    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig }, body }))
+    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId }, body }))
   }
   const organizerRefund = (donationId: string, amountPaise: number) => orgRefund(
     new NextRequest(`http://x/api/organizer/donations/${donationId}/refund`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer super' }, body: JSON.stringify({ amountPaise, reason: 'donor asked for a refund' }) }),
@@ -164,16 +166,16 @@ describeEmu('Phase 3.1 · refund outcome interruption safety', () => {
     const d = await donation()
     const r = { id: `rfnd_oro_stale_${P}`, amount: 250 }
     const ev = `evt_oro_stale_${P}`
-    await db.doc(`paymentEvents/${ev}`).set({ id: ev, eventType: 'refund.processed', donationId: d.id, paymentId: d.paymentId, orderId: d.orderId, rawPayload: {}, receivedAt: FS.Timestamp.fromMillis(Date.now() - 20 * MIN), result: 'processing', resultDetail: '' })
+    await db.doc(`paymentEvents/${providerEventKey(ev)}`).set({ id: ev, eventType: 'refund.processed', donationId: d.id, paymentId: d.paymentId, orderId: d.orderId, rawPayload: {}, receivedAt: FS.Timestamp.fromMillis(Date.now() - 20 * MIN), result: 'processing', resultDetail: '' })
     const fresh = `evt_oro_fresh_${P}`
-    await db.doc(`paymentEvents/${fresh}`).set({ id: fresh, eventType: 'refund.processed', donationId: d.id, paymentId: d.paymentId, orderId: d.orderId, rawPayload: {}, receivedAt: FS.Timestamp.now(), result: 'processing', resultDetail: '' })
+    await db.doc(`paymentEvents/${providerEventKey(fresh)}`).set({ id: fresh, eventType: 'refund.processed', donationId: d.id, paymentId: d.paymentId, orderId: d.orderId, rawPayload: {}, receivedAt: FS.Timestamp.now(), result: 'processing', resultDetail: '' })
     expect((await refundEvent('refund.processed', fresh, d, r)).status).toBe(200)               // in flight elsewhere: a duplicate
     expect((await db.doc(`donationRefunds/${r.id}`).get()).exists).toBe(false)
     const deliveries = await Promise.all([0, 1].map(() => refundEvent('refund.processed', ev, d, r)))   // Razorpay redelivers (twice, concurrently)
     expect(deliveries.every(x => x.status === 200)).toBe(true)
     expect(await rec(r.id)).toMatchObject({ status: 'processed', ledgerReversedPaise: 250 })
     expect(await reversalRows(d.id)).toBe(1)
-    expect((await db.doc(`paymentEvents/${ev}`).get()).data()).toMatchObject({ result: 'processed' })
+    expect((await db.doc(`paymentEvents/${providerEventKey(ev)}`).get()).data()).toMatchObject({ result: 'processed' })
   }, T)
 
   it('4 · duplicate + concurrent recovery: webhook redeliveries, the drain and the sweep together account it ONCE', async () => {

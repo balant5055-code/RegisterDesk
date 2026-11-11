@@ -1,7 +1,9 @@
 import {
   getStorage, ref,
-  uploadBytes, uploadBytesResumable, getDownloadURL, connectStorageEmulator,
+  uploadBytes as sdkUploadBytes, uploadBytesResumable, getDownloadURL, connectStorageEmulator,
+  type StorageReference, type UploadMetadata,
 } from 'firebase/storage'
+import { UPLOADS_DISABLED_MESSAGE } from '@/lib/uploads/uploadControl'
 import { firebaseApp } from '@/lib/firebase/config'
 import { connectOnce, EMULATOR_HOST, EMULATOR_PORTS } from '@/lib/firebase/emulator'
 
@@ -9,7 +11,28 @@ export type AssetType = 'logo' | 'banner' | 'gallery'
 // GA-6 S4 adds brand-kit slots (one per type, overwrite-in-place) — additive.
 export type OrganizerAssetType =
   | 'logo' | 'cert-signature' | 'email-header'
+  // RBC release prep (2026-11-10) — the browser-tab icon has its OWN object. It used to be uploaded as 'logo', so a
+  // favicon upload overwrote organizer-assets/{uid}/logo.{ext} (and, with it, the logo URL's download token).
+  | 'favicon'
   | 'brand-logo' | 'brand-secondary-logo' | 'brand-seal' | 'brand-signature'
+
+// RD-B5 Task 7 — the platform File Uploads switch is enforced by storage.rules, which can only answer
+// "unauthorized". When that happens, ask the server whether uploads are off and, if so, say so in
+// words — every upload screen already shows the thrown error's message. Any other failure is
+// rethrown unchanged.
+async function explainUploadRefusal(err: unknown): Promise<never> {
+  if ((err as { code?: unknown } | null)?.code === 'storage/unauthorized') {
+    const status = await fetch('/api/uploads/status', { cache: 'no-store' })
+      .then(r => r.json() as Promise<{ enabled?: boolean; message?: string | null }>)
+      .catch(() => null)
+    if (status && status.enabled === false) throw new Error(status.message ?? UPLOADS_DISABLED_MESSAGE)
+  }
+  throw err
+}
+
+function uploadBytes(r: StorageReference, data: Blob | Uint8Array | ArrayBuffer, metadata?: UploadMetadata) {
+  return sdkUploadBytes(r, data, metadata).catch(explainUploadRefusal)
+}
 
 let _storage: ReturnType<typeof getStorage> | null = null
 function store() {
@@ -65,7 +88,7 @@ export async function uploadEventAsset(
       task.on(
         'state_changed',
         snap => onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
-        reject,
+        err => { void explainUploadRefusal(err).catch(reject) },
         () => getDownloadURL(task.snapshot.ref).then(resolve, reject),
       )
     })
@@ -109,7 +132,7 @@ export async function uploadCertificateTemplate(
       task.on(
         'state_changed',
         snap => onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
-        reject,
+        err => { void explainUploadRefusal(err).catch(reject) },
         () => getDownloadURL(task.snapshot.ref).then(resolve, reject),
       )
     })
@@ -143,7 +166,7 @@ export async function uploadCertificateAsset(
       task.on(
         'state_changed',
         snap => onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
-        reject,
+        err => { void explainUploadRefusal(err).catch(reject) },
         () => getDownloadURL(task.snapshot.ref).then(resolve, reject),
       )
     })

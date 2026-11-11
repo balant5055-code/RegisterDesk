@@ -141,8 +141,13 @@ describeEmu('RD-NOTIFY-01 · notification outbox (real Firestore)', () => {
   it('the cron drain delivers what is due and leaves what is not', async () => {
     const due = msg(); const later = msg(); track(due.id); track(later.id)
     await ob.enqueueOutboxMessage(due); await ob.enqueueOutboxMessage(later)
-    await db.doc(`notificationOutbox/${later.id}`).update({ nextAttemptAt: new Date(Date.now() + 3_600_000) })
-    await ob.drainOutbox(200)
+    // The drain is GLOBAL (every due row in the collection, bounded by `limit`), and the shared
+    // emulator accumulates other suites' undelivered rows — so this case runs on its own pinned clock
+    // (2000-01-01): only rows due before it qualify, which are exactly this test's. Nothing is deleted.
+    const T0 = Date.UTC(2000, 0, 1)
+    await db.doc(`notificationOutbox/${due.id}`).update({ nextAttemptAt: new Date(T0) })
+    await db.doc(`notificationOutbox/${later.id}`).update({ nextAttemptAt: new Date(T0 + 3_600_000) })
+    await ob.drainOutbox(200, T0 + 1_000)
     expect(await outbox(due.id)).toMatchObject({ status: 'sent' })
     expect(await outbox(later.id)).toMatchObject({ status: 'pending' })
   }, T)

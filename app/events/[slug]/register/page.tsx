@@ -35,6 +35,7 @@ import type {
   RegistrationFormDraft,
 } from '@/components/wizard/registrationFormConfig'
 import { passAgeLimits } from '@/lib/passes/passRaceRules'
+import { resolveRegistrationMode } from '@/lib/registrations/teamRegistration'
 
 // RD-LAUNCH-07 — registration links are shared constantly (WhatsApp, Slack, DMs) and
 // previously produced a preview with no title, description or image at all. Built from
@@ -510,6 +511,9 @@ export default async function RegisterPage({
         // (`explicitFeeModel`) and behind the SAME flag — so the summary's wording and the
         // amount the attendee is actually charged can never come from different rules. A
         // legacy event has no explicit record and resolves to false, exactly as it is charged.
+        // RD-B3 Task 5 — Individual / Team Only / Both and the team rules, from the published form.
+        registrationMode={resolveRegistrationMode(regRules)}
+        teamSettings={regRules?.teamSettings ?? null}
         attendeePaysFees={
           (await resolvePlatformPricing()).features.pricingEngineEnabled
           && explicitFeeModel(rawPricing) === 'customer_pays'

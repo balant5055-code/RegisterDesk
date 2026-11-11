@@ -310,6 +310,8 @@ export type LicenseHistoryAction =
   | 'refund_outcome_unknown' | 'refund_completed'
   // M2 — a licence refund the gateway accepted then reported failed; and its Super Admin acknowledgement.
   | 'refund_failed_at_gateway' | 'refund_failure_acknowledged'
+  // Financial remediation Phase 7 — another paid order of the event resolved for a licence refund (no entitlement change)
+  | 'other_order_resolved'
 export type LicenseHistorySource = 'self_serve' | 'admin' | 'system'
 
 export interface LicenseHistoryDoc {

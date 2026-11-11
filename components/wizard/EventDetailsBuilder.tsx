@@ -21,6 +21,8 @@ import { type EventDetailsDraft, type EventInfo, type MediaConfig, type VenueCon
 import { BrandingMediaSection } from '@/components/wizard/BrandingMediaSection'
 import { ImageAssetInput } from '@/components/wizard/ImageAssetInput'
 import { normalizeTypeDetails } from '@/lib/events/builder/typeTransition'
+import { resolveSponsors } from '@/lib/events/eventPeople'
+import { applySponsorListEdit } from '@/lib/events/editing/recordListMerge'
 import { isFieldRequired } from '@/lib/events/builder/stepHealth'
 import { RequiredMark, InlineIssue, useFieldFocusRequest } from '@/components/event-builder/StepHealth'
 
@@ -713,7 +715,7 @@ type SpeakerCtx = 'conference' | 'workshop' | 'cultural' | 'awards'
 
 function Tab6Dynamic({
   form, update, tab6Config,
-  onAddSpeaker, onEditSpeaker, onAddSponsor, onEditSponsor,
+  onAddSpeaker, onEditSpeaker, onAddSponsor, onEditSponsor, onDeleteSponsor, sponsorError,
 }: {
   form:          EventDetailsDraft
   update:        (p: Partial<EventDetailsDraft>) => void
@@ -722,6 +724,8 @@ function Tab6Dynamic({
   onEditSpeaker: (s: Speaker, ctx: SpeakerCtx) => void
   onAddSponsor:  () => void
   onEditSponsor: (s: Sponsor) => void
+  onDeleteSponsor: (id: string) => void
+  sponsorError:  string | null
 }) {
   const utd = (d: typeof form.typeDetails) => update({ typeDetails: d })
   const t   = tab6Config.sectionType
@@ -756,11 +760,16 @@ function Tab6Dynamic({
     </div>
   )
 
-  // ── Shared Sponsors section — reads from form.sponsors (top-level) ──────────
-  const sponsorList = form.sponsors ?? []
+  // ── Shared Sponsors section — the sponsors the public page shows (RD-PEOPLE-01) ───────────────
+  // resolveSponsors: canonical, else legacy before ownership; malformed / unnamed records are not
+  // listed (they are preserved on save, never rendered — a null entry used to crash this list).
+  const sponsorList = resolveSponsors(form).sponsors
   const SponsorListSection = () => (
     <SectionCard title="Sponsors">
       <div>
+        {sponsorError && (
+          <p role="alert" data-testid="sponsor-edit-error" className="mb-3 text-[13px] text-red-600">{sponsorError}</p>
+        )}
         {sponsorList.length === 0 ? (
           <div className="mb-3 flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-muted/[0.03] py-8 text-center">
             <Star className="size-6 text-muted-foreground/30" aria-hidden />
@@ -776,7 +785,7 @@ function Tab6Dynamic({
                 </div>
                 <div className="flex items-center gap-0.5">
                   <button type="button" onClick={() => onEditSponsor(s)} className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-primary/10 hover:text-primary"><Pencil className="size-3" aria-hidden /></button>
-                  <button type="button" onClick={() => update({ sponsors: sponsorList.filter(sp => sp.id !== s.id) })} className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-red-50 hover:text-red-500"><Trash2 className="size-3" aria-hidden /></button>
+                  <button type="button" onClick={() => onDeleteSponsor(s.id)} className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-red-50 hover:text-red-500"><Trash2 className="size-3" aria-hidden /></button>
                 </div>
               </div>
             ))}
@@ -1436,11 +1445,16 @@ export interface EventDetailsBuilderProps {
    * unreachable and "Live event document not found." reached an organizer.
    */
   slugLocked?:    boolean
+  /**
+   * RD-EDIT-04 — the tab to open first (a deep link: lib/events/editorPath). The event-specific tab
+   * opens only when this event type has one; anything else opens the first tab, as before.
+   */
+  initialTab?:    Tab
 }
 
 export function EventDetailsBuilder({
   form: rawForm, onChange, eventTypeId, eventSubtype, pricingPasses = [], uploadContext, focusHint,
-  slugLocked = false, healthCounts,
+  slugLocked = false, healthCounts, initialTab,
 }: EventDetailsBuilderProps) {
   const blank = makeBlankEventDetailsDraft()
   const raw   = rawForm ?? blank
@@ -1464,7 +1478,10 @@ export function EventDetailsBuilder({
     typeDetails:  raw.typeDetails ?? null,
   }
 
-  const [activeTab,       setActiveTab]       = useState<Tab>('details')
+  const [activeTab,       setActiveTab]       = useState<Tab>(() =>
+    initialTab && BASE_TABS.some(t => t.id === initialTab) ? initialTab
+      : initialTab === 'type' && getTab6Config(eventTypeId, eventSubtype) ? 'type'
+      : 'details')
   const [editingSession,  setEditingSession]  = useState<AgendaSession | null>(null)
   const [isNewSession,    setIsNewSession]    = useState(false)
   const [editingSpeaker,  setEditingSpeaker]  = useState<{ speaker: Speaker; ctx: SpeakerCtx } | null>(null)
@@ -1558,11 +1575,29 @@ export function EventDetailsBuilder({
     setEditingSpeaker(null)
   }
 
-  // Sponsor handlers — write to top-level sponsors (not typeDetails)
+  // Sponsor handlers — RD-PEOPLE-01 Phase 3 follow-up. The editor shows the sponsors the PUBLIC PAGE
+  // shows (resolveSponsors: canonical, else legacy before ownership — a legacy event used to look
+  // empty here), and every change goes through the ONE shared sponsor edit Settings also uses
+  // (applySponsorListEdit): merged over what is stored, so fields this editor does not show and
+  // records it never lists survive; written to the canonical list with the ownership marker, so an
+  // emptied list stays empty. Refused edits (invalid data) leave the form unchanged and say why.
+  const [sponsorError, setSponsorError] = useState<string | null>(null)
+  const commitSponsors = (next: Sponsor[]): boolean => {
+    try {
+      update(applySponsorListEdit(effectiveForm, next) as Partial<EventDetailsDraft>)
+      setSponsorError(null)
+      return true
+    } catch (err) {
+      setSponsorError(err instanceof RangeError ? err.message : 'These sponsors could not be saved.')
+      return false
+    }
+  }
   const saveSponsorToForm = (s: Sponsor) => {
-    const current = effectiveForm.sponsors ?? []
-    update({ sponsors: isNewSponsor ? [...current, s] : current.map(x => x.id === s.id ? s : x) })
-    setEditingSponsor(null)
+    const current = resolveSponsors(effectiveForm).sponsors
+    if (commitSponsors(isNewSponsor ? [...current, s] : current.map(x => x.id === s.id ? s : x))) setEditingSponsor(null)
+  }
+  const deleteSponsor = (id: string) => {
+    commitSponsors(resolveSponsors(effectiveForm).sponsors.filter(x => x.id !== id))
   }
 
   const speakerLabel = editingSpeaker?.ctx === 'workshop' ? 'Trainer'
@@ -1597,6 +1632,8 @@ export function EventDetailsBuilder({
                 onEditSpeaker={(s, ctx) => { setEditingSpeaker({ speaker: s, ctx }); setIsNewSpeaker(false) }}
                 onAddSponsor={() => { setEditingSponsor({ ...makeBlankSponsor(), order: 0 }); setIsNewSponsor(true) }}
                 onEditSponsor={s => { setEditingSponsor(s); setIsNewSponsor(false) }}
+                onDeleteSponsor={deleteSponsor}
+                sponsorError={sponsorError}
               />
             )}
           </div>

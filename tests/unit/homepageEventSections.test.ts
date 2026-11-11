@@ -103,24 +103,39 @@ const renderCompleted = (events: PublicEventCard[]) =>
 const renderUpcoming = (events: PublicEventCard[]) =>
   renderToStaticMarkup(createElement(UpcomingEvents, { events }))
 
-// ═══ 1 · No CTA may send the reader to /events and straight back ═════════════
+// ═══ 1 · ONE link to the event index — and only because it is a real page now ═══
+//
+// RD-SEO-EVENTS. These assertions used to forbid any /events link here, because /events was a
+// 307 straight back to `/` (a round trip). /events is now the complete public event index, so
+// Upcoming Events carries exactly ONE "View all events" link to it — and the guard that made the
+// old rule necessary is kept as a precondition: the link is allowed only while the target page
+// renders the index rather than redirecting.
 
-describe('the homepage event sections carry no /events round trip', () => {
-  it('Upcoming Events renders no /events link when it HAS events', () => {
+const codeOf = (f: string) => read(f).split('\n').filter(l => !l.trim().startsWith('//') && !l.trim().startsWith('*')).join('\n')
+const countLinks = (html: string) => (html.match(/href="\/events"/g) ?? []).length
+
+describe('the homepage links the event index once — never as a round trip', () => {
+  it('the target is a real page, not a redirect (the precondition for any link at all)', () => {
+    const page = codeOf('app/events/page.tsx')
+    expect(page).toContain('listPublicEventIndex')
+    expect(page).not.toMatch(/\bredirect\(/)
+  })
+
+  it('Upcoming Events renders exactly one "View all events" link when it HAS events', () => {
     const html = renderUpcoming([card({ slug: 'a', startDate: day(5), name: 'Ahead' })])
     expect(html).toContain('Ahead')            // it really did render something
-    expect(html).not.toContain('href="/events"')
+    expect(countLinks(html)).toBe(1)
+    expect(html).toMatch(/href="\/events"[^>]*>View all events/)
   })
 
-  it('Upcoming Events renders no /events link in its EMPTY state', () => {
+  it('…and in its EMPTY state, where past events are still worth browsing', () => {
     const html = renderUpcoming([])
     expect(html).toContain('No upcoming events just yet')
-    expect(html).not.toContain('href="/events"')
+    expect(countLinks(html)).toBe(1)
   })
 
-  it('the old CTA wording is gone entirely, not merely repointed', () => {
+  it('the retired "Browse all events" wording does not come back', () => {
     const html = renderUpcoming([]) + renderUpcoming([card({ slug: 'a', startDate: day(5) })])
-    expect(html).not.toContain('View all events')
     expect(html).not.toContain('Browse all events')
   })
 
@@ -131,17 +146,11 @@ describe('the homepage event sections carry no /events round trip', () => {
     expect(html).not.toContain('/completed')
   })
 
-  it('neither section file mentions the /events listing route at all', () => {
-    // A source contract as well as a render one: a link added behind a condition these
-    // fixtures do not hit would still be a dead CTA in production.
-    for (const f of [
-      'components/discovery/home/UpcomingEvents.tsx',
-      'components/discovery/home/RecentlyCompleted.tsx',
-    ]) {
-      const code = read(f).split('\n').filter(l => !l.trim().startsWith('//') && !l.trim().startsWith('*'))
-      expect(code.join('\n'), f).not.toContain("'/events'")
-      expect(code.join('\n'), f).not.toContain('"/events"')
-    }
+  it('Recently Completed mentions no listing route; Upcoming names /events exactly once', () => {
+    const completed = codeOf('components/discovery/home/RecentlyCompleted.tsx')
+    expect(completed).not.toContain("'/events'")
+    expect(completed).not.toContain('"/events"')
+    expect((codeOf('components/discovery/home/UpcomingEvents.tsx').match(/'\/events'/g) ?? []).length).toBe(1)
   })
 })
 

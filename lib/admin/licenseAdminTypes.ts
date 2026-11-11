@@ -129,6 +129,8 @@ export type LicenseAdminActionType =
   | 'releaseRefundHold'
   | 'completeRefund'
   | 'acknowledgeRefundFailure'
+  // Financial remediation Phase 7
+  | 'resolveOtherOrder'
 
 export const LICENSE_ACTIONS_REQUIRING_REASON: LicenseAdminActionType[] = [
   'grant', 'suspend', 'reactivate', 'cancel', 'upgrade', 'downgrade',
@@ -141,6 +143,7 @@ export const LICENSE_ACTIONS_REQUIRING_REASON: LicenseAdminActionType[] = [
   'releaseRefundHold',
   'completeRefund',
   'acknowledgeRefundFailure',
+  'resolveOtherOrder',
 ]
 
 export interface LicenseAdminActionRequest {
@@ -161,6 +164,9 @@ export interface LicenseAdminActionRequest {
   // RD-SA-COMMERCE-P1
   dryRun?:                   boolean  // refund — preview the refund assessment; changes nothing
   restoreRefundedEntitlement?: boolean // reactivate / reissue — explicitly restore a REFUNDED licence
+  // Financial remediation Phase 7 — resolveOtherOrder: which separate paid order, and the recorded outcome
+  otherOrderId?:      string
+  otherOrderOutcome?: 'refunded_outside_registerdesk' | 'no_refund_due'
 }
 
 /** RD-SA-COMMERCE-P1 — the refund preview / refusal payload (mirrors lib/licensing/licenceRefundAssessment). */

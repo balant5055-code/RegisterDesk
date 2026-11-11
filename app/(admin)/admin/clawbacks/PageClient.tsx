@@ -6,10 +6,11 @@ import { Loader2, X, Search, AlertTriangle } from 'lucide-react'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
 import { useToast } from '@/components/ui/Toast'
 import {
-  AdminToolbar, StatusPill, TableFrame, THead, Th, TBody, Tr, Td, TableStateRow, ErrorBanner,
+  AdminToolbar, StatusPill, TableFrame, THead, Th, TBody, Tr, Td, TableStateRow, ErrorBanner, LoadMoreButton,
 } from '@/components/admin'
 import type { PillTone } from '@/components/admin'
 import { CLAWBACK_STATUS_LABELS, type ClawbackStatus, type ClawbackView } from '@/lib/clawbacks/types'
+import type { DebtTotals } from '@/lib/settlements/debtTotals'
 
 async function getToken(): Promise<string> {
   const u = auth.currentUser
@@ -36,6 +37,15 @@ function StatusBadge({ status }: { status: ClawbackStatus }) {
 
 interface HistoryEntry { action: string; actorUid: string; metadata: unknown; createdAt: string | null }
 
+// F-09 — a payment dispute row (GET /api/admin/disputes)
+interface DisputeRow {
+  disputeId: string; status: string | null; organizerUid: string | null; registrationId: string | null; amountPaise: number | null
+  exposurePaise: number | null; protection: string | null; holdActive: boolean; reviewOpen: boolean; reviewReasons: string[]; updatedAt: string | null
+}
+// -1 = the aggregate could not be read
+const inrOrUnknown = (p: number | undefined) => (typeof p !== 'number' || p < 0 ? 'unknown' : inr(p))
+const countOrUnknown = (n: number | undefined) => (typeof n !== 'number' || n < 0 ? 'unknown' : String(n))
+
 export default function AdminClawbacksPage() {
   const [items,   setItems]   = useState<ClawbackView[]>([])
   const [loading, setLoading] = useState(true)
@@ -43,7 +53,16 @@ export default function AdminClawbacksPage() {
   const [statusF, setStatusF] = useState('')
   const [orgF,    setOrgF]     = useState('')
   const [applied, setApplied] = useState({ status: '', organizer: '' })
+  // P2.2 · G6 — the cursor of the next page (null = every clawback matching the filters is loaded)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [moreLoading, setMoreLoading] = useState(false)
 
+  const [totals,   setTotals]   = useState<DebtTotals | null>(null)
+  const [disputes, setDisputes] = useState<DisputeRow[] | null>(null)
+  // P2.3 · WS1 — disputes are paged through the server cursor (this list used to stop at the first 50 records)
+  const [disputesCursor, setDisputesCursor] = useState<string | null>(null)
+  const [disputesMore, setDisputesMore] = useState(false)
+  const [pendingByOrg, setPendingByOrg] = useState<Record<string, number | null>>({})
   const [selected, setSelected] = useState<ClawbackView | null>(null)
   const [history,  setHistory]  = useState<HistoryEntry[]>([])
   const [busy,     setBusy]     = useState(false)
@@ -59,12 +78,57 @@ export default function AdminClawbacksPage() {
       if (f.organizer) qs.set('organizer', f.organizer.trim())
       const res = await fetch(`/api/admin/clawbacks?${qs.toString()}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
       if (!res.ok) throw new Error(`Request failed (${res.status})`)
-      return (await res.json() as { clawbacks: ClawbackView[] }).clawbacks
+      const body = await res.json() as { clawbacks: ClawbackView[]; nextCursor?: string | null; totals?: DebtTotals; organizerPendingPaise?: Record<string, number | null> }
+      setTotals(body.totals ?? null)
+      setNextCursor(body.nextCursor ?? null)
+      setPendingByOrg(body.organizerPendingPaise ?? {})
+      // F-09 — payment disputes holding funds or needing review (first page; totals above are platform-wide)
+      const dres = await fetch('/api/admin/disputes?limit=50', { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      const dbody = dres.ok ? await dres.json() as { items: DisputeRow[]; nextCursor?: string | null } : null
+      setDisputes(dbody ? dbody.items.filter(d => d.holdActive || d.reviewOpen) : null)
+      setDisputesCursor(dbody?.nextCursor ?? null)
+      return body.clawbacks
     })()
       .then(setItems)
       .catch(e => setError(e instanceof Error ? e.message : 'Failed to load clawbacks'))
       .finally(() => setLoading(false))
   }, [])
+
+  // P2.2 · G6 — the next page, appended (same filters); a failure leaves the loaded rows untouched
+  const loadMore = useCallback(async () => {
+    if (!nextCursor) return
+    setMoreLoading(true)
+    try {
+      const token = await getToken()
+      const qs = new URLSearchParams({ cursor: nextCursor })
+      if (applied.status)    qs.set('status', applied.status)
+      if (applied.organizer) qs.set('organizer', applied.organizer.trim())
+      const res = await fetch(`/api/admin/clawbacks?${qs.toString()}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      if (!res.ok) throw new Error(`Request failed (${res.status})`)
+      const body = await res.json() as { clawbacks: ClawbackView[]; nextCursor?: string | null; organizerPendingPaise?: Record<string, number | null> }
+      setItems(prev => [...prev, ...body.clawbacks])
+      setPendingByOrg(prev => ({ ...prev, ...(body.organizerPendingPaise ?? {}) }))
+      setNextCursor(body.nextCursor ?? null)
+    } catch (e) {
+      setError(e instanceof Error ? `More clawbacks could not be loaded (${e.message}). The rows below are unchanged.` : 'More clawbacks could not be loaded.')
+    } finally { setMoreLoading(false) }
+  }, [nextCursor, applied])
+
+  // the next page of disputes (same server order); only those holding funds or under review are shown
+  const loadMoreDisputes = useCallback(async () => {
+    if (!disputesCursor) return
+    setDisputesMore(true)
+    try {
+      const token = await getToken()
+      const res = await fetch(`/api/admin/disputes?limit=50&cursor=${encodeURIComponent(disputesCursor)}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      if (!res.ok) throw new Error(`Request failed (${res.status})`)
+      const body = await res.json() as { items: DisputeRow[]; nextCursor?: string | null }
+      setDisputes(prev => [...(prev ?? []), ...body.items.filter(d => d.holdActive || d.reviewOpen)])
+      setDisputesCursor(body.nextCursor ?? null)
+    } catch (e) {
+      setError(e instanceof Error ? `More disputes could not be loaded (${e.message}). The rows below are unchanged.` : 'More disputes could not be loaded.')
+    } finally { setDisputesMore(false) }
+  }, [disputesCursor])
 
   useEffect(() => {
     const t = setTimeout(() => load(applied), 0)
@@ -130,8 +194,29 @@ export default function AdminClawbacksPage() {
           <Search className="size-4" /> Search
         </button>
         <button onClick={() => { setStatusF(''); setOrgF(''); setApplied({ status: '', organizer: '' }) }} className="rounded-lg border border-border px-4 py-2 text-[13.5px] font-medium text-foreground hover:bg-muted">Clear</button>
-        <span className="ml-auto text-[13px] text-muted-foreground">Outstanding (page): <strong className="text-foreground">{inr(totalOutstanding)}</strong></span>
+        <span className="ml-auto text-[13px] text-muted-foreground">Outstanding (rows loaded): <strong className="text-foreground">{inr(totalOutstanding)}</strong></span>
       </div>
+
+      {/* F-09 — totals across EVERY record (scoped to the organizer filter), counts and amounts kept apart */}
+      {totals && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="rounded-xl border border-border bg-card p-4">
+            <p className="text-[12px] font-medium text-muted-foreground">Clawback debt outstanding (all pages)</p>
+            <p className="mt-1 text-[18px] font-semibold text-rose-700 tabular-nums">{inrOrUnknown(totals.clawbackOutstandingPaise)}</p>
+            <p className="text-[12px] text-muted-foreground">{countOrUnknown(totals.clawbackOutstandingCount)} open or partially recovered</p>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-4">
+            <p className="text-[12px] font-medium text-muted-foreground">Cancellations over released funds</p>
+            <p className="mt-1 text-[18px] font-semibold text-amber-700 tabular-nums">{inrOrUnknown(totals.cancellationExposurePaise)}</p>
+            <p className="text-[12px] text-muted-foreground">{countOrUnknown(totals.cancellationExposureCount)} open liabilities · reserved against payouts</p>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-4">
+            <p className="text-[12px] font-medium text-muted-foreground">Payment disputes holding funds</p>
+            <p className="mt-1 text-[18px] font-semibold text-amber-700 tabular-nums">{inrOrUnknown(totals.disputeExposurePaise)}</p>
+            <p className="text-[12px] text-muted-foreground">{countOrUnknown(totals.disputesProtectedCount)} protected · {countOrUnknown(totals.disputesNeedingReview)} need review</p>
+          </div>
+        </div>
+      )}
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
 
@@ -157,13 +242,51 @@ export default function AdminClawbacksPage() {
               <Td className="capitalize text-muted-foreground">{c.sourceType} · <span className="text-[11px]">{c.reason}</span></Td>
               <Td align="right" className="font-semibold text-foreground">{inr(c.reversalAmountPaise)}</Td>
               <Td align="right" className="text-emerald-700">{inr(c.recoveredAmountPaise)}</Td>
-              <Td align="right" className="font-semibold text-rose-700">{inr(c.outstandingAmountPaise)}</Td>
+              <Td align="right" className="font-semibold text-rose-700">
+                {inr(c.outstandingAmountPaise)}
+                {/* F-09 — nothing unreleased to recover from: the debt stays open until new revenue or a Super Admin decision */}
+                {c.outstandingAmountPaise > 0 && (c.status === 'open' || c.status === 'partially_recovered') && (pendingByOrg[c.organizerUid] ?? 0) <= 0 && (
+                  <span className="block text-[11px] font-normal text-amber-700" title="This organizer has no unreleased revenue: future releases cannot recover this debt yet.">no future revenue</span>
+                )}
+              </Td>
               <Td><StatusBadge status={c.status} /></Td>
               <Td className="whitespace-nowrap text-muted-foreground">{fmt(c.createdAt)}</Td>
             </Tr>
           ))}
         </TBody>
       </TableFrame>
+      {nextCursor && !loading && <LoadMoreButton onClick={() => void loadMore()} loading={moreLoading} />}
+
+      {/* F-09 — payment disputes still holding / reserving funds, or waiting for a Super Admin */}
+      {disputes && (disputes.length > 0 || disputesCursor) && (
+        <div className="space-y-2">
+          <h2 className="text-[14px] font-semibold text-foreground">Payment disputes needing attention</h2>
+          <p className="text-[12px] text-muted-foreground">Every dispute, filtered on the server (under review, holding funds, lost), is also listed in <a href="/admin/finance/reconciliation" className="text-primary hover:underline">Reconciliation › Domain queues</a>.</p>
+          <TableFrame minWidth="min-w-[920px]">
+            <THead>
+              <Th>Dispute</Th>
+              <Th>Organizer</Th>
+              <Th align="right">Disputed</Th>
+              <Th align="right">Organizer share held</Th>
+              <Th>State</Th>
+              <Th>Review</Th>
+            </THead>
+            <TBody>
+              {disputes.map(d => (
+                <Tr key={d.disputeId}>
+                  <Td className="font-mono text-[12px] text-muted-foreground">{d.disputeId}<span className="block text-[11px]">{d.registrationId ?? '—'}</span></Td>
+                  <Td className="font-mono text-[12px] text-muted-foreground">{d.organizerUid ?? '—'}</Td>
+                  <Td align="right" className="font-semibold text-foreground">{typeof d.amountPaise === 'number' ? inr(d.amountPaise) : '—'}</Td>
+                  <Td align="right" className="text-amber-700">{d.holdActive && typeof d.exposurePaise === 'number' ? inr(d.exposurePaise) : '—'}</Td>
+                  <Td className="text-muted-foreground">{d.status ?? '—'}{d.protection && d.protection !== 'none' ? ` · ${d.protection}` : ''}</Td>
+                  <Td className="text-[12px] text-rose-700">{d.reviewOpen ? d.reviewReasons.join(', ') || 'open' : '—'}</Td>
+                </Tr>
+              ))}
+            </TBody>
+          </TableFrame>
+          {disputesCursor && <LoadMoreButton onClick={() => void loadMoreDisputes()} loading={disputesMore} />}
+        </div>
+      )}
 
       {/* Detail drawer */}
       {selected && (

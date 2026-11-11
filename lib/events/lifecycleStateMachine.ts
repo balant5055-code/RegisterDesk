@@ -16,7 +16,9 @@ export const VALID_TRANSITIONS: Partial<Record<EventLifecycleStatus, EventLifecy
   // Unpublish now takes a live event to 'unpublished' (NOT 'draft'). The event
   // doc + paid Event License are preserved for a payment-free republish.
   published:            ['registration_closed', 'completed', 'cancelled', 'archived', 'unpublished'],
-  registration_closed:  ['published', 'cancelled'],
+  // UCR-1C (approved 2026-11-10) — an event whose registrations were closed can be marked COMPLETED (the normal end of a
+  // finished event); before, its only closing action was 'cancelled', which wrongly treats a successful event as cancelled.
+  registration_closed:  ['published', 'cancelled', 'completed'],
   completed:            ['archived'],
   cancelled:            ['archived'],
   // Republish: an unpublished event goes back through admin review (never straight

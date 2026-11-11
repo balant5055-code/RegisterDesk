@@ -9,15 +9,17 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminAuth }                from '@/lib/firebase/admin'
-import { checkDuplicateRegistration } from '@/lib/registrations/duplicateCheck'
+import { checkDuplicateRegistration, findDuplicateWarning, resolveDuplicatePolicy } from '@/lib/registrations/duplicateCheck'
 import { checkRegistrationGate }    from '@/lib/registrations/gate'
 import { getEventBySlug }           from '@/lib/firebase/firestore/events'
+import { EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import {
   createRegistration,
   CapacityExceededError,
   DuplicateRegistrationError,
   CouponExhaustedError,
   IdempotencyHitError,
+  findIdempotentRegistration,
   WaiverNotAcceptedError,
 } from '@/lib/firebase/firestore/registrations'
 import { setRegistrationSessions } from '@/lib/sessions/service'
@@ -26,13 +28,16 @@ import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import { validateInviteCode }       from '@/app/api/registrations/validate-invite-code/route'
 import { validateTermsConsent }     from '@/lib/legal/platformTerms'
 import { resolveEventWaiver, checkWaiverAcceptance } from '@/lib/registrations/waiver'
-import { sendConfirmationEmail }    from '@/lib/registrations/sendConfirmationEmail'
+import { confirmationOutboxId, deliverAttendeeNow } from '@/lib/notifications/attendeeOutbox'
+import { captureError }             from '@/lib/monitoring/sentry'
 import { validateCoupon }           from '@/lib/coupons/validate'
 import { resolveEffectivePassPricePaise, eventTimezone } from '@/lib/pricing/earlyBird'
 import { validateFormResponses, sanitizeFormResponses } from '@/lib/registrations/validateFormResponses'
+import { resolveSubmittedDocuments, DocumentAttachError } from '@/lib/registrations/participantUploadsServer'
 import { resolveServerEligibility }  from '@/lib/registrations/ageEligibility'
 import { resolveAttendeeIdentity }   from '@/lib/registrations/attendeeIdentity'
 import { checkApprovedContactAccess, verifiedRegistrationEmails } from '@/lib/registrations/approvedContactAccess'
+import { validateTeamSubmission } from '@/lib/registrations/teamRegistration'
 import type { DecodedIdToken } from 'firebase-admin/auth'
 import type { IdentityField }        from '@/lib/registrations/attendeeIdentity'
 import type { RegistrationRules } from '@/components/wizard/registrationFormConfig'
@@ -61,6 +66,10 @@ interface SubmitBody {
   // RD-WAIVER-01 — required on a waiver event: a literal `true` plus the hash of the wording shown.
   waiverAccepted?: unknown
   waiverTextHash?: unknown
+  // RD-B3 Task 5 — 'individual' | 'team' and the team's details. Untrusted: validated against the
+  // event's registration mode below (lib/registrations/teamRegistration).
+  registrationType?: unknown
+  team?:             unknown
 }
 
 export interface SubmitResponse {
@@ -143,6 +152,16 @@ export async function POST(
     )
   }
 
+  // RD-B4 Task 6 — a RETRY of an attempt that already registered (a lost response, a double submit)
+  // returns that registration BEFORE anything is re-validated. Otherwise the retry was judged afresh
+  // against a world the first attempt changed — the coupon's last use consumed, the email now
+  // "already registered", the last seat taken — and told the attendee their registration failed
+  // although it exists. Nothing is written here; a new attempt (a new key) is validated in full.
+  const priorAttempt = await findIdempotentRegistration(slug, idempotencyKey)
+  if (priorAttempt) {
+    return NextResponse.json({ success: true, registrationId: priorAttempt.registrationId, ticketCode: priorAttempt.ticketCode })
+  }
+
   // Mandatory Terms & Conditions consent — enforced HERE, before createRegistration().
   // Same reasoning as create-order: the checkbox is a UI affordance, this is the control.
   // A rejected request creates no registration, no ticket, and therefore no confirmation
@@ -221,12 +240,21 @@ export async function POST(
   // document because the validator only ever iterates configured fields.
   const safeResponses = sanitizeFormResponses(registrationForm?.sections ?? [], formResponses)
 
+  // RD-REG-DOCS-01 — participant documents: all three upload controls read fresh; each File Upload
+  // value must reference a verified upload of THIS event and field, with its token. Uploads off ⇒
+  // File Upload fields are left out of validation and storage, so the rest of the form still works.
+  const docs = await resolveSubmittedDocuments({
+    slug, eventData: event as unknown as Record<string, unknown>, sections: registrationForm?.sections ?? [],
+    conditionalRules: registrationForm?.conditionalRules, passId, responses: safeResponses, uid,
+  })
+  if (!docs.ok) return NextResponse.json({ success: false, reason: docs.code, error: docs.error }, { status: docs.status })
+
   if (registrationForm?.sections?.length) {
     // RD-RT4.0 — age eligibility is now enforced HERE, not just in the browser. The
     // limits come from the server-loaded pass and the event's own start date, through
     // the same `ageEligibilityError` the client calls — one implementation, two callers.
     const eligibility = resolveServerEligibility(event.eventDetails as Record<string, unknown>, pass)
-    const validationError = validateFormResponses(registrationForm, passId, safeResponses, eligibility)
+    const validationError = validateFormResponses({ ...registrationForm, sections: docs.sections }, passId, docs.validationResponses, eligibility)
     if (validationError) {
       return NextResponse.json(
         { success: false, error: validationError.message },
@@ -340,6 +368,20 @@ export async function POST(
       : NextResponse.json({ success: false, reason: 'DUPLICATE_EMAIL', error: 'A registration with this email address already exists.' }, { status: 409 })
   }
 
+  // ── 7d. RD-B3 Task 5 · registration mode (Individual / Team Only / Both) ───────
+  // The SAME validator as create-order and the register page; a crafted request cannot register
+  // a kind of entry this event does not take.
+  const teamCheck = validateTeamSubmission(regRules, { registrationType: body.registrationType, team: body.team })
+  if (!teamCheck.ok) {
+    return NextResponse.json({ success: false, reason: teamCheck.code, error: teamCheck.error }, { status: 400 })
+  }
+
+  // ── 7e. RD-B3 Task 5 · Warn Only — a same-email / same-phone match is RECORDED, never refused ──
+  const duplicateWarning = await findDuplicateWarning({
+    slug, email: attendee.email, phone: attendee.phone, policy: resolveDuplicatePolicy(regRules),
+    limitPerEmail: regRules?.limitPerEmail ?? false, limitPerMobile: regRules?.limitPerMobile ?? false,
+  })
+
   // Canonical source: accessControl.confirmationMode (set in Step 3, always written).
   // registrationRules.approvalMode can be stale when the organizer changes Step 3
   // after Step 5 was already saved — the wizard sync is UI-only and not guaranteed.
@@ -410,8 +452,10 @@ export async function POST(
         email:         attendee.email.trim().toLowerCase(),
         phone:         attendee.phone?.trim() || undefined,
         // RD-RT4.0: sanitised — unknown keys can never reach the registration document.
-        formResponses: safeResponses as Record<string, unknown>,
+        // RD-REG-DOCS-01: an attached document's value is its file name; the reference is in documents[].
+        formResponses: docs.responses as Record<string, unknown>,
       },
+      ...(docs.documents.length ? { documents: docs.documents } : {}),
       uid,
       // H2: pass rule flags so claim docs are written inside the transaction,
       //     closing the race condition between concurrent free-registration submits.
@@ -431,6 +475,11 @@ export async function POST(
       // RD-WAIVER-01 · validated above; re-checked inside the transaction against the read event.
       enforceWaiver:    true,
       waiverAcceptance,
+      // RD-B3 Task 5 · a team entry (one registration, one seat) and a Warn Only match.
+      ...(teamCheck.team ? { team: teamCheck.team } : {}),
+      ...(duplicateWarning ? { duplicateWarning } : {}),
+      // PL-A8C — the confirmation is staged durably in the registration transaction (confirmed registrations only)
+      stageConfirmationEmail: true,
     })
 
     // ── 8b. Optional conference session selection (G.3) ───────────────────────
@@ -453,18 +502,20 @@ export async function POST(
     // ── 9. Send confirmation email only for auto-confirmed registrations ──────
     // Manual approval registrations stay pending; email is sent from the
     // approve endpoint once the organizer reviews and approves the registration.
+    //
+    // RD-B4 Task 6 — the registration is ALREADY committed here. A notification failure must never be
+    // reported as "Registration failed" (the attendee would retry, or give up, on a registration that
+    // exists). Guarded exactly as settlement guards the paid path: logged, and the registration keeps
+    // its emailStatus ('pending' unless the send recorded otherwise) for the organizer's Resend Email.
+    //
+    // PL-A8C — delivered NOW (awaited, as the inline send was) through the outbox message the registration transaction
+    // staged: the same REGISTRATION_CONFIRMATION template and WhatsApp hand-off, re-read from the records. A crash or
+    // a provider failure here no longer loses it — the ops-alerts cron re-delivers it. Never throws.
     if (approvalMode !== 'manual') {
-      await sendConfirmationEmail({
-        registrationId: result.registrationId,
-        ticketCode:     result.ticketCode,
-        attendeeName:   attendee.name.trim(),
-        attendeeEmail:  attendee.email.trim().toLowerCase(),
-        eventName,
-        passName,
-        rawDetails:     rawDetails as Record<string, unknown>,
-        organizerUid:   event.uid,
-        eventSlug:      slug,
-      })
+      const delivery = await deliverAttendeeNow(confirmationOutboxId(result.registrationId))
+      if (delivery === 'retry' || delivery === 'failed') {
+        captureError(new Error(`confirmation email ${delivery}`), { scope: 'submit.email_deferred', detail: 'non-fatal — registration committed; the outbox retries it', registrationId: result.registrationId })
+      }
     }
 
     return NextResponse.json({
@@ -511,6 +562,13 @@ export async function POST(
         { status: 409 },
       )
     }
+    if (err instanceof EventDeletionInProgressError) {
+      // F-01 follow-up — the event is being permanently deleted (lib/events/eventDeletionGate.ts).
+      return NextResponse.json(
+        { success: false, reason: err.reason, error: 'This event is no longer accepting registrations.' },
+        { status: 409 },
+      )
+    }
     if (err instanceof CapacityExceededError) {
       return NextResponse.json(
         {
@@ -531,6 +589,20 @@ export async function POST(
       return NextResponse.json(
         { success: false, reason: 'COUPON_EXHAUSTED', error: 'This coupon has reached its usage limit.' },
         { status: 409 },
+      )
+    }
+    if (err instanceof DocumentAttachError) {
+      // A switch went off, or a document was used by another submission, after the checks above.
+      return NextResponse.json(
+        {
+          success: false, reason: err.code,
+          error: err.code === 'UPLOADS_UNAVAILABLE'
+            ? 'Document uploads are no longer available for this event. Please reload the page and register again.'
+            : err.code === 'DOCUMENT_ALREADY_USED'
+              ? 'A document you attached was already used for another registration. Please upload it again.'
+              : 'Please upload your documents again.',
+        },
+        { status: err.code === 'UPLOADS_UNAVAILABLE' ? 423 : 409 },
       )
     }
     console.error('[submit] Unexpected error:', err)

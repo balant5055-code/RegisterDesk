@@ -237,9 +237,28 @@ describe('public copy describes pay-as-you-go only', () => {
     'content/marketing/pricing.ts', 'content/marketing/faq.ts', 'content/marketing/final-cta.ts',
     'content/marketing/support.ts', 'content/marketing/security.ts',
   ]
+  // RD-SEO-P1 · ONE fenced exception: /pricing's owner-approved notice that the old plans were RETIRED
+  // (search results and AI summaries still quote them). The fence is removed before the ban applies,
+  // and the fenced text itself must say "retired on" — so it can never become a plan offer.
+  const RETIRED_NOTICE = /\/\/ RETIRED-PLANS-NOTICE:start[\s\S]*?\/\/ RETIRED-PLANS-NOTICE:end/
+  // The fence is cut from the RAW source (code() would drop the marker comments first), then the
+  // same comment stripping as code() is applied to what remains.
+  const stripRetiredNotice = (f: string) => readFileSync(f, 'utf8').replace(RETIRED_NOTICE, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !l.trim().startsWith('//') && !l.trim().startsWith('*') && !l.trim().startsWith('{/*')).join('\n')
+  it('the retired-plans notice exists once, in pricing content only, and says the plans were retired', () => {
+    const raw = readFileSync('content/marketing/pricing.ts', 'utf8')
+    const notice = raw.match(RETIRED_NOTICE)?.[0] ?? ''
+    expect(notice).toMatch(/were retired on \$\{PLANS_RETIRED_ON\}/)
+    expect(notice).toMatch(/no longer apply/)
+    expect(raw).toContain("export const PLANS_RETIRED_ON = '7 October 2026'")
+    for (const f of PUBLIC.filter(p => p !== 'content/marketing/pricing.ts')) {
+      expect(readFileSync(f, 'utf8'), f).not.toContain('RETIRED-PLANS-NOTICE')
+    }
+  })
   it('no Starter / Professional / Business / Enterprise plan, no paid plans, no plan upgrade, no Media Credits', () => {
     for (const f of PUBLIC) {
-      const src = code(f)
+      const src = f === 'content/marketing/pricing.ts' ? stripRetiredNotice(f) : code(f)
       expect(src, f).not.toMatch(/\b(starter|professional|business|enterprise|growth)\s+(plan|tier|licen[cs]e)s?\b/i)
       expect(src, f).not.toMatch(/\bpaid plans?\b|\beligible plans?\b|\benterprise plans?\b|\bupgrade as you grow\b/i)
       expect(src, f).not.toMatch(/media credits?/i)

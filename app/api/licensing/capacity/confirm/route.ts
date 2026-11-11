@@ -11,12 +11,14 @@
 //   • the captured payment is re-fetched and its amount/currency/order re-asserted
 //   • a mismatch is flagged as suspicious and refused, never activated
 //   • a replay is idempotent — the apply transaction short-circuits on `paid`
+//   • OP-A3 LIC-3: a DIFFERENT verified capture on a paid order is held as a duplicate, never acknowledged
 //
 // ═══ THE ONE GUARD THAT IS NEW ═══════════════════════════════════════════════
 // A capacity change is priced as a DELTA, so it is only valid against the capacity it was
 // quoted from. If the event's capacity moved in between, the apply transaction returns
-// `stale` and the captured payment is refunded. Applying it anyway would either hand over
-// capacity nobody paid for or silently discard capacity somebody did.
+// `stale` and the captured payment is HELD for a manual refund decision
+// (holdStaleCapacityRemainder → failedRefunds) — it is never refunded automatically. Applying it
+// anyway would either hand over capacity nobody paid for or silently discard capacity somebody did.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { scheduleServicePurchaseNotification } from '@/lib/notifications/servicePurchase'
@@ -28,7 +30,8 @@ import { RazorpayDonationGateway } from '@/lib/razorpay/donationGateway'
 import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter, isCapacityChangePurpose } from '@/lib/licensing/schema'
 import { applyCapacityChange, holdStaleCapacityRemainder, resolveCapacityEventSlug } from '@/lib/licensing/capacityChange'
 import { sumServiceItems, isConsistentServiceItem } from '@/lib/licensing/serviceAllowances'
-import { holdSupersededPayment, isSupersededUnheld } from '@/lib/licensing/manualRefundHold'
+import { holdSupersededPayment, isSupersededUnheld, recordSkippedSupersededPayment, recordDuplicateLicensePayment } from '@/lib/licensing/manualRefundHold'
+import { CAPTURE_AFTER_REFUND_MESSAGE, guardConfirmCapture, settleRefundsAfterActivation } from '@/lib/licensing/captureAfterRefund'
 
 export const dynamic = 'force-dynamic'
 
@@ -120,6 +123,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       console.error('[capacity] payment fetch failed', err)
       return NextResponse.json({ error: 'Could not verify payment. Please try again.' }, { status: 502 })
     }
+    // OP-A3 · PAY-9 — this order's payment, already (or about to be) fully refunded: never applied; recorded for review
+    if (!(await guardConfirmCapture(orderId, paymentId, { razorpayOrderId: expectedOrderId, amountPaise: razorpayAmountPaise }, payment)).proceed) {
+      return NextResponse.json({ error: CAPTURE_AFTER_REFUND_MESSAGE, code: 'PAYMENT_REFUNDED' }, { status: 400, headers: { 'Cache-Control': 'no-store' } })   // 400: the confirm's existing "payment not usable" status
+    }
     // RD-F1 — capacity is granted ONLY for a CAPTURED payment. Nothing in RegisterDesk captures
     // payments itself (the account auto-captures; the webhook settles on payment.captured), so an
     // `authorized` payment is not money yet: nothing is applied and the webhook applies it on capture.
@@ -187,17 +194,44 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const latestSnap = await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId).get()
     const latest = latestSnap.exists ? latestSnap.data() as Record<string, unknown> : undefined
     if (paymentId && rzpOrderId && razorpayAmountPaise > 0 && isSupersededUnheld(latest as never, `license_hold_${orderId}`)) {
-      const held = await holdSupersededPayment({
+      const holdIn = {
         orderDocId: orderId, razorpayOrderId: rzpOrderId, paymentId, amountPaise: razorpayAmountPaise,
+        eventId, organizerUid: uid, source: 'license_capacity' as const,
+      }
+      const held = await holdSupersededPayment(holdIn)
+      // F-05b follow-up — PAYMENT_HELD only with a durable record: a SKIPPED hold (the order changed under its transaction)
+      // is re-classified on the order's current state; when even that cannot establish it, the answer is retryable.
+      if (held.skipped && 'retry' in await recordSkippedSupersededPayment({ ...holdIn, currency: 'INR' })) {
+        return NextResponse.json({
+          error: 'We could not record this payment just now because the checkout changed at the same moment. Nothing was applied and you will not be charged again — please try again in a moment.',
+          code: 'PAYMENT_STATUS_UNCONFIRMED',
+        }, { status: 503, headers: { 'Cache-Control': 'no-store' } })
+      }
+      console.warn(`[capacity] payment captured on a SUPERSEDED order — HELD for review · orderId=${orderId} paymentId=${paymentId} created=${held.created} skipped=${held.skipped === true}`)
+      return NextResponse.json({
+        error: 'This checkout was replaced before your payment completed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
+    // F-05b follow-up — HELD (under another hold id, or under its own hold for another reason, e.g. capacity_stale): the
+    // verified payment is THIS hold's payment, or gets its own payment-keyed duplicate. The hold is only read, never overwritten.
+    if (paymentId && rzpOrderId && razorpayAmountPaise > 0 && latest?.status === 'failed'
+        && typeof latest.manualRefundHoldId === 'string' && latest.manualRefundHoldId) {
+      const recorded = await recordSkippedSupersededPayment({
+        orderDocId: orderId, razorpayOrderId: rzpOrderId, paymentId, amountPaise: razorpayAmountPaise, currency: 'INR',
         eventId, organizerUid: uid, source: 'license_capacity',
       })
-      if (!held.skipped) {
-        console.warn(`[capacity] payment captured on a SUPERSEDED order — HELD for review · orderId=${orderId} paymentId=${paymentId} created=${held.created}`)
+      if ('retry' in recorded) {
         return NextResponse.json({
-          error: 'This checkout was replaced before your payment completed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
-          code: 'PAYMENT_HELD',
-        }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+          error: 'We could not record this payment just now because the checkout changed at the same moment. Nothing was applied and you will not be charged again — please try again in a moment.',
+          code: 'PAYMENT_STATUS_UNCONFIRMED',
+        }, { status: 503, headers: { 'Cache-Control': 'no-store' } })
       }
+      console.warn(`[capacity] payment captured on a HELD order — recorded for review · orderId=${orderId} paymentId=${paymentId} record=${recorded.holdId} created=${recorded.created}`)
+      return NextResponse.json({
+        error: 'This checkout was already closed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
     }
     // RD-F1 — failed / held / refunded: never applied, and never held a second time here.
     console.warn(`[capacity] apply refused — order not in a grantable state · orderId=${orderId}`)
@@ -213,6 +247,32 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: 'Order or event not found.' }, { status: 404 })
   }
 
+  // OP-A3 · LIC-3 — the order is ALREADY paid. This request's payment was verified above (signature; fetched: captured,
+  // this Razorpay order, the order's amount, INR). If it is NOT the payment the order credited, it is a SECOND capture:
+  // real money nothing was granted for. It was answered as a success and recorded only if its webhook arrived (the sweep
+  // never walks paid orders). Now held — the SAME payment-keyed duplicate hold the webhook, the sweep and the licence
+  // confirm write (license_dup_{paymentId}, idempotent across all of them) — and refused. Never granted, never refunded.
+  // The order is re-read so a concurrent settlement that credited THIS payment is never mistaken for a duplicate.
+  // A legacy paid order with no credited payment id keeps the previous answer (nothing to compare against).
+  if (applied.kind === 'already' && paymentId && rzpOrderId && razorpayAmountPaise > 0) {
+    const nowOrder = (await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId).get()).data() as
+      { razorpayPaymentId?: string | null; razorpayOrderId?: string | null } | undefined
+    const credited = nowOrder?.razorpayPaymentId ?? null
+    if (credited && credited !== paymentId && nowOrder?.razorpayOrderId === rzpOrderId) {
+      const dup = await recordDuplicateLicensePayment({
+        orderDocId: orderId, razorpayOrderId: rzpOrderId, paymentId, creditedPaymentId: credited,
+        amountPaise: razorpayAmountPaise, eventId, organizerUid: uid, detectedBy: 'confirm',
+      })
+      console.warn(`[capacity] SECOND payment on an already-paid capacity order — HELD for review · orderId=${orderId} payment=${paymentId} credited=${credited} created=${dup.created}`)
+      return NextResponse.json({
+        error: 'This capacity change was already paid for, so this second payment was not applied. It is on hold for review by the RegisterDesk team — nothing further will be charged.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
+  }
+
+  // OP-A3 · PAY-9 — a refund recorded while the order was still unpaid reaches the applied capacity (LIC-1)
+  if (paymentId) await settleRefundsAfterActivation(paymentId, rzpOrderId)
   // Wallet-02 — organizer + support-inbox email + Super Admin inbox, once per order (claim-deduplicated).
   scheduleServicePurchaseNotification(orderId)
   console.info(`[capacity] applied · orderId=${orderId} capacity=${applied.newCapacity} ${applied.kind === 'already' ? '(idempotent replay)' : `razorpay=${applied.razorpayAmountPaise}`}`)

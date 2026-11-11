@@ -13,6 +13,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAttendee } from '@/lib/attendee/auth'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import type { AttendeeSession } from '@/lib/attendee/auth'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 import { storage } from '@/features/platform-storage'
@@ -70,6 +71,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const ctx = await context(req.nextUrl.searchParams.get('registrationId'))
   if (ctx.error) return ctx.error
+  // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). Viewing (GET) and removing (DELETE) are unaffected.
+  const uploadsOff = await uploadsRefusal()
+  if (uploadsOff) return uploadsOff
 
   const declared = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
 

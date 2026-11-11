@@ -26,6 +26,9 @@ describeEmu('Phase 3.10A · settlement-release attempt evidence', () => {
 
   async function payment(uid: string, net: number, daysAgo = 40) {
     const id = `p310-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: 'e', status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: 'event_registration', category: 'ticketed', organizerUid: uid, entityId: 'e', entityType: 'event', sourceId: id, sourceType: 'registration',
       payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net, platformFeeBasePaise: 0, platformFeeGstPaise: 0, platformFeeTotalPaise: 0, gatewayFeeEstimatePaise: 0,

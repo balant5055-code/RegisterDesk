@@ -36,6 +36,9 @@ function asRead(d: Doc | undefined): Doc | undefined {
   return out
 }
 
+// RD-B5 Task 7 — POST now consults the platform File Uploads switch first. This suite is about the
+// photo route with uploads ON; the switch itself is covered by batch5UploadControl.
+vi.mock('@/lib/uploads/uploadControlServer', () => ({ uploadsRefusal: async () => null }))
 vi.mock('@/lib/env', () => ({
   ATTENDEE_SESSION_SECRET: 'test-attendee-session-secret',
   TICKET_SECRET:           'test-ticket-secret',

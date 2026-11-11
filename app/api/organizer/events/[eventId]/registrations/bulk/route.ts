@@ -27,6 +27,7 @@ import {
   cancelRegistration, restoreRegistration, checkInRegistration,
   RegistrationNotFoundError, UnauthorizedCancellationError,
   AlreadyCancelledError, NotCancelledError, CapacityBlocksRestoreError, CheckInNotAllowedError,
+  PaymentNotRefundedError, PaymentNotApprovableError,
 } from '@/lib/firebase/firestore/registrations'
 import type { RegistrationDocument, AuditAction } from '@/lib/registrations/types'
 
@@ -71,8 +72,10 @@ export async function POST(
   // ── 2. Parse body ────────────────────────────────────────────────────────
   let action: BulkAction
   let registrationIds: string[]
+  let cancelReason: string | null = null
   try {
-    const body       = await req.json() as { action?: unknown; registrationIds?: unknown }
+    const body       = await req.json() as { action?: unknown; registrationIds?: unknown; reason?: unknown }
+    cancelReason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : null
     const validActs: BulkAction[] = ['check_in', 'cancel', 'restore', 'resend_email']
     if (!validActs.includes(body.action as BulkAction)) return empty('Invalid action', 400)
     action = body.action as BulkAction
@@ -154,7 +157,7 @@ export async function POST(
           continue
         }
       } else if (action === 'cancel') {
-        await cancelRegistration(id, uid)
+        await cancelRegistration(id, uid, { source: 'organizer_bulk', actorUid: callerUid, reason: cancelReason })
       } else { // restore
         await restoreRegistration(id, uid)
       }
@@ -190,8 +193,10 @@ function mapActionError(action: Exclude<BulkAction, 'resend_email'>, err: unknow
   if (err instanceof UnauthorizedCancellationError) return 'Forbidden'
   if (action === 'cancel') {
     if (err instanceof AlreadyCancelledError) return 'Already cancelled'
+    if (err instanceof PaymentNotRefundedError) return err.reason === 'REFUND_IN_PROGRESS' ? 'Refund in progress' : 'Refund required'   // RD-B11 D4
   } else if (action === 'restore') {
     if (err instanceof NotCancelledError)          return 'Not cancelled'
+    if (err instanceof PaymentNotApprovableError)  return 'Payment refunded'   // RD-B11 D1
     if (err instanceof CapacityBlocksRestoreError) return err.reason === 'LICENCE_INACTIVE' ? 'Licence not active' : err.reason === 'PASS_CAPACITY_FULL' ? 'Pass is at capacity' : 'Event is at capacity'
   } else { // check_in
     if (err instanceof CheckInNotAllowedError) {

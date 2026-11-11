@@ -10,7 +10,8 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getEventBySlug }              from '@/lib/firebase/firestore/events'
-import { checkDuplicateRegistration }  from '@/lib/registrations/duplicateCheck'
+import { checkDuplicateRegistration, findDuplicateWarning, resolveDuplicatePolicy, warningLookupScope } from '@/lib/registrations/duplicateCheck'
+import { adminAuth } from '@/lib/firebase/admin'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import type { RegistrationRules }      from '@/components/wizard/registrationFormConfig'
 
@@ -23,6 +24,11 @@ interface CheckDuplicateBody {
 export interface CheckDuplicateResponse {
   duplicate: boolean
   field?:    'email' | 'mobile'
+  /**
+   * RD-B3 Task 5 — Warn Only: an existing registration uses this email / mobile, but the event
+   * ALLOWS it. The page asks the attendee to confirm; it never blocks on this.
+   */
+  warning?:  { field: 'email' | 'mobile' }
   error?:    string
 }
 
@@ -64,5 +70,30 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckDuplicat
     limitPerMobile: regRules?.limitPerMobile ?? false,
   })
 
-  return NextResponse.json({ duplicate: result.duplicate, ...(result.field ? { field: result.field } : {}) })
+  if (result.duplicate) {
+    return NextResponse.json({ duplicate: true, ...(result.field ? { field: result.field } : {}) })
+  }
+  // RD-B11 R2 — a Warn Only match is reported only for identifiers the caller has PROVEN are theirs
+  // (verified ID token), so this public endpoint cannot be used to find out who is registered.
+  const scope = warningLookupScope({ email, phone }, await verifiedCaller(req))
+  const warning = scope.email || scope.phone
+    ? await findDuplicateWarning({
+        slug, email: scope.email, phone: scope.phone, policy: resolveDuplicatePolicy(regRules),
+        limitPerEmail: regRules?.limitPerEmail ?? false, limitPerMobile: regRules?.limitPerMobile ?? false,
+      })
+    : null
+  return NextResponse.json({ duplicate: false, ...(warning ? { warning } : {}) })
+}
+
+/** The signed-in caller's verified identifiers (optional — guests are allowed; an invalid token is a guest). */
+async function verifiedCaller(req: NextRequest): Promise<{ email: string | null; emailVerified: boolean; phone: string | null } | null> {
+  const header = req.headers.get('authorization') ?? ''
+  const token  = header.startsWith('Bearer ') ? header.slice(7) : ''
+  if (!token) return null
+  try {
+    const d = await adminAuth.verifyIdToken(token)
+    return { email: d.email ?? null, emailVerified: d.email_verified === true, phone: d.phone_number ?? null }
+  } catch {
+    return null
+  }
 }

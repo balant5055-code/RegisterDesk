@@ -60,7 +60,10 @@ export function CustomMobileBar({ admission, passes, availability, isFreeEvent }
         <div className="mx-auto flex h-[4.5rem] max-w-3xl items-center justify-between gap-4 px-4 sm:px-6">
           <div className="min-w-0">
             <p className={cn(LUXE_LABEL, 'flex items-center gap-1.5 tracking-[0.14em]')}>
-              <span aria-hidden className={cn('size-1.5 shrink-0 rounded-pill', isOpen ? 'bg-action' : 'bg-hero-accent-rule')} />
+              <span aria-hidden className="relative flex size-1.5 shrink-0">
+                {isOpen && <span className="absolute inline-flex size-full animate-ping rounded-full bg-success opacity-60 motion-reduce:hidden" />}
+                <span className={cn('relative inline-flex size-1.5 rounded-full', isOpen ? 'bg-success' : 'bg-hero-accent-rule')} />
+              </span>
               <span className="truncate">{status}</span>
             </p>
             {price && (

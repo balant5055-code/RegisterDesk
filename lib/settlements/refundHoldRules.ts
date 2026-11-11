@@ -1,7 +1,7 @@
 // F1 follow-up · the PURE rules of the settlement refund-hold review (no Firestore, no network), shared by
 // lib/settlements/refundHoldReview.ts and its tests. See that file for the full policy.
 
-export const REFUND_HOLD_OUTCOMES = ['record_review', 'lift_hold_no_refund'] as const
+export const REFUND_HOLD_OUTCOMES = ['record_review', 'lift_hold_no_refund', 'apply_partial_refund_and_release'] as const
 export type RefundHoldOutcome = typeof REFUND_HOLD_OUTCOMES[number]
 export const isRefundHoldOutcome = (v: unknown): v is RefundHoldOutcome => (REFUND_HOLD_OUTCOMES as readonly unknown[]).includes(v)
 
@@ -35,6 +35,62 @@ export function attemptLiftState(
     }
   }
   return { block: null, open }
+}
+
+/**
+ * PL-A5 · P2-03 · PURE — may a settlement held by ONE external (dashboard / outside RegisterDesk) PARTIAL refund be
+ * resolved by applying the organizer's proportional share and returning the row to the normal release?
+ *
+ * The share rule is not new: it is the one F-09 already applies automatically to an external partial refund of a
+ * RELEASED settlement, and P1-B to a partial refund RegisterDesk initiates on an UNRELEASED one (planManualReversal —
+ * round(net × refund ÷ charged), from the bucket holding the net). Here it only runs on a Super Admin's explicit decision,
+ * and only when the evidence is complete and unambiguous:
+ *   • a registration settlement (donations keep their own refund model), completed, held, never released;
+ *   • no manual-refund hold, no open dispute hold, no refund operation in flight, the payment NOT fully refunded;
+ *   • EXACTLY one refund on the hold — recorded (linked, side effects not yet applied), counted on the payment for the
+ *     same amount (the count happens only on a signed refund.processed), below the charge,
+ *     reviewed only as a partial refund (any other review reason is a contradiction this does not explain);
+ *   • every other non-failed refund record of the payment counted;
+ *   • Razorpay's own refund list agrees: its live refunds are all processed and add up to what RegisterDesk counted.
+ */
+export function evaluatePartialApply(input: {
+  isDonation: boolean; ledgerStatus: unknown; releaseStatus: unknown; alreadyReleased: boolean
+  manualRefundHold: boolean; disputeHold: boolean; refundInFlight: boolean; fullyRefunded: boolean
+  holdRefundIds: string[]
+  /** every registrationRefunds record of the payment */
+  records: Array<{ id: string; status: unknown; amountPaise: unknown; reviewReasons: string[] }>
+  /** paymentIntents.gatewayRefundsPaise */
+  counted: Record<string, unknown>
+  chargedPaise: number
+  /** Σ of Razorpay's live (non-failed) refunds of the payment — every one of them processed — or null when not */
+  gatewayProcessedTotalPaise: number | null
+}): { ok: true; refundId: string; amountPaise: number } | { ok: false; why: string } {
+  if (input.isDonation) return { ok: false, why: 'donation_not_supported' }
+  if (input.manualRefundHold) return { ok: false, why: 'manual_refund_hold' }
+  if (input.disputeHold) return { ok: false, why: 'dispute_hold' }
+  if (input.alreadyReleased || input.releaseStatus === 'released') return { ok: false, why: 'settlement_already_released' }
+  if (input.releaseStatus !== 'held') return { ok: false, why: 'not_held' }
+  if (input.ledgerStatus !== 'completed') return { ok: false, why: 'ledger_not_completed' }
+  if (input.refundInFlight) return { ok: false, why: 'refund_in_flight' }
+  if (input.fullyRefunded) return { ok: false, why: 'fully_refunded' }
+  if (input.holdRefundIds.length !== 1) return { ok: false, why: 'not_exactly_one_refund' }
+  const refundId = input.holdRefundIds[0]
+  const rec = input.records.find(r => r.id === refundId)
+  if (!rec) return { ok: false, why: 'refund_record_missing' }
+  // recorded money out whose side effects were NOT applied yet ('linked'); a failed / unlinked one is never applied, and an
+  // already 'processed' one already had its side effects
+  if (rec.status !== 'linked' && rec.status !== 'recorded') return { ok: false, why: rec.status === 'processed' ? 'refund_already_applied' : 'refund_not_linked' }
+  const amount = typeof rec.amountPaise === 'number' && Number.isSafeInteger(rec.amountPaise) && rec.amountPaise > 0 ? rec.amountPaise : 0
+  if (!amount || input.counted[refundId] !== amount) return { ok: false, why: 'refund_not_counted' }
+  if (rec.reviewReasons.some(x => x !== 'partial_refund')) return { ok: false, why: 'review_reason_not_partial' }
+  const countedTotal = Object.values(input.counted).reduce<number>((t, v) => t + (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0), 0)
+  if (!(input.chargedPaise > 0) || countedTotal >= input.chargedPaise) return { ok: false, why: 'fully_refunded' }
+  for (const r of input.records) {
+    if (r.status === 'failed') continue
+    if (!Object.prototype.hasOwnProperty.call(input.counted, r.id)) return { ok: false, why: 'other_refund_unsettled' }
+  }
+  if (input.gatewayProcessedTotalPaise === null || input.gatewayProcessedTotalPaise !== countedTotal) return { ok: false, why: 'gateway_disagrees' }
+  return { ok: true, refundId, amountPaise: amount }
 }
 
 export const LIFT_CLOSABLE_REVIEW_REASONS: ReadonlySet<string> = new Set(['partial_refund', 'failed_after_counted'])

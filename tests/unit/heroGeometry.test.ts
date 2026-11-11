@@ -217,11 +217,19 @@ describe('the hero claims nothing it cannot source', () => {
 // ═══ 5 · Emphasis, and one headline ══════════════════════════════════════════
 
 describe('the statement', () => {
-  it('exactly one h1 on the page — the headline', () => {
-    expect((code(COPY).match(/<motion\.h1/g) ?? [])).toHaveLength(1)
-    for (const f of [HERO, STAGE, BACKDROP]) {
-      expect(code(f), f).not.toMatch(/<h1/)
+  // RD-SEO-A — the h1 is the DESCRIPTIVE line (what RegisterDesk is), rendered once by the
+  // server-side HomeHero. The rotating slogan stays the display statement as a <motion.p>.
+  it('exactly one h1 on the page — the descriptive line in HomeHero', () => {
+    const hero = code(HERO)
+    expect((hero.match(/<h1\b/g) ?? [])).toHaveLength(1)
+    expect(hero).toContain('Event Management, Registration &amp; Ticketing Platform')
+    for (const f of [COPY, STAGE, BACKDROP]) {
+      expect(code(f), f).not.toMatch(/<(motion\.)?h1\b/)
     }
+  })
+
+  it('the slogan is still the display statement, as a paragraph', () => {
+    expect((code(COPY).match(/<motion\.p\s+variants=\{m\.headline\}/g) ?? [])).toHaveLength(1)
   })
 
   it('the headline is set in the display face, at real scale', () => {

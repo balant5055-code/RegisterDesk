@@ -11,7 +11,11 @@
 // Existing registrations, payments and history are untouched: this only refuses NEW seats.
 // An event with no licence document (free / legacy) is never blocked here.
 
-export type LicenceBlockState = 'refund_in_progress' | 'refunded' | 'suspended' | 'cancelled'
+import { reversalRegistrationBlock } from './paymentReversalRules'
+
+/** OP-A3 · LIC-1 — `payment_reversed` / `payment_disputed`: the licence's payment was refunded or charged back
+ *  OUTSIDE RegisterDesk (paymentReversalRules). New seats stop; seats already sold and capacity are untouched. */
+export type LicenceBlockState = 'refund_in_progress' | 'refunded' | 'suspended' | 'cancelled' | 'payment_reversed' | 'payment_disputed'
 
 /** The refusal reason every seat-adding path reports for a blocked licence. */
 export const LICENCE_INACTIVE = 'LICENCE_INACTIVE' as const
@@ -29,5 +33,6 @@ export function licenceRegistrationBlock(data: unknown): LicenceBlockState | nul
   const lifecycle = d.admin?.lifecycle
   if (lifecycle === 'suspended') return 'suspended'
   if (lifecycle === 'cancelled') return 'cancelled'
-  return null
+  // OP-A3 · LIC-1 — an active external refund / chargeback of a seat-bearing order of this licence.
+  return reversalRegistrationBlock(d)
 }

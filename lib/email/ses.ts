@@ -209,6 +209,34 @@ function extractSesError(err: unknown): SesErrorFields {
   }
 }
 
+// ─── PL-A9B · P2-1 — a network failure that provably happened BEFORE the request left this machine ────────────────
+//
+// SES never saw such a request, so it cannot have been accepted: it is a DEFINITE failure (retried in-process by the
+// engine, then by the notification outbox's backoff), not an ambiguous one. Proof = the Node network error's `code`
+// AND the `syscall` that failed — the TCP connect or the DNS lookup, both of which complete before any byte of the
+// request is written. Observed shapes (AWS SDK v3, node-http-handler):
+//   refused → { code: 'ECONNREFUSED', syscall: 'connect', errno }           — no $metadata.httpStatusCode
+//   reset   → { name: 'TimeoutError', code: 'ECONNRESET', "socket hang up" } — bytes may have left: AMBIGUOUS
+//   timeout → AbortError (our AbortSignal.timeout) / TimeoutError           — AMBIGUOUS
+// Everything else (no syscall, a reset / pipe / read timeout, any SES HTTP status) keeps the existing rule.
+const UNSENT_BY_SYSCALL: Readonly<Record<string, readonly string[]>> = {
+  connect:     ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL'],
+  getaddrinfo: ['ENOTFOUND', 'EAI_AGAIN'],
+}
+
+/** PURE — true only when the error PROVES the request was never transmitted (walks `cause`, depth 4). */
+export function sesFailureDefinitelyUnsent(err: unknown): boolean {
+  let x: unknown = err
+  for (let depth = 0; depth < 4 && x && typeof x === 'object'; depth++) {
+    const e = x as { code?: unknown; syscall?: unknown; $metadata?: { httpStatusCode?: unknown }; cause?: unknown }
+    if (typeof e.$metadata?.httpStatusCode === 'number') return false        // SES answered: the HTTP-status rule decides
+    const stage = typeof e.syscall === 'string' ? UNSENT_BY_SYSCALL[e.syscall] : undefined
+    if (stage && typeof e.code === 'string' && stage.includes(e.code)) return true
+    x = e.cause
+  }
+  return false
+}
+
 // Compact single-line diagnostic for the Communication Log (emailLogs) / server
 // logs. SERVER-ONLY — carries raw provider detail and must never reach a client.
 function formatSesErrorDetail(f: SesErrorFields): string {
@@ -284,20 +312,27 @@ export class SESProvider implements EmailProvider {
       // surfaced via errorDetail (server-only); the client-facing `error` stays
       // the normalized, non-leaking label.
       const fields = extractSesError(err)
+      const unsent = sesFailureDefinitelyUnsent(err)
+      // PL-A9B · P3-3 — the recipient address is NOT logged (server logs are no place for attendee data); the network
+      // code and stage are, so the failure stays diagnosable.
+      const net = err as { code?: unknown; syscall?: unknown } | null
       console.error('[ses] SendEmailCommand failed', {
         name:           fields.name,
         message:        fields.message,
         code:           fields.code,
         requestId:      fields.requestId,
         httpStatusCode: fields.httpStatusCode,
-        recipient:      to,
+        networkCode:    typeof net?.code === 'string' ? net.code : undefined,
+        networkStage:   typeof net?.syscall === 'string' ? net.syscall : undefined,
+        notSent:        unsent,
       })
       // RD-COMMS-P2-D — SES ANSWERED (an HTTP status below 500) ⇒ a definite rejection, nothing was
       // queued. No status (timeout / abort / network) or a 5xx ⇒ it may have been accepted: unknown.
-      const definite = typeof fields.httpStatusCode === 'number' && fields.httpStatusCode < 500
+      // PL-A9B · P2-1 — EXCEPT a network failure that provably happened before the request was sent (above): definite.
+      const definite = (typeof fields.httpStatusCode === 'number' && fields.httpStatusCode < 500) || unsent
       return {
         success:     false,
-        error:       normalizeSesError(err),
+        error:       unsent ? 'Email service unreachable (not sent)' : normalizeSesError(err),
         errorDetail: formatSesErrorDetail(fields),
         ...(definite ? {} : { deliveryUnknown: true }),
       }

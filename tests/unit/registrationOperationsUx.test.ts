@@ -370,7 +370,8 @@ describe('7 — the drawer reads state → record → action → danger', () => 
 
   it('DANGER ZONE is structurally LAST', () => {
     const danger = at('Danger Zone')
-    for (const earlier of ['Operational Identity', 'Form Responses', '<ParticipantWorkspace360', 'Audit History', 'Issue Refund']) {
+    // P1 — 'Issue Refund' (a Super-Admin-only gateway call that always failed for organizers) became the Request Refund panel
+    for (const earlier of ['Operational Identity', 'Form Responses', '<ParticipantWorkspace360', 'Audit History', '<RefundRequestPanel']) {
       expect(at(earlier), earlier).toBeLessThan(danger)
     }
   })
@@ -606,7 +607,7 @@ describe('11 — nothing here costs a read it did not before', () => {
   it('every existing row action still exists', () => {
     for (const action of [
       'Resend Email', 'Download PDF', 'Approve Registration', 'Reject Registration',
-      'Undo Check-In', 'Restore Registration', 'Issue Refund', 'Cancel Registration',
+      'Undo Check-In', 'Restore Registration', '<RefundRequestPanel', 'Cancel Registration',   // P1: was 'Issue Refund'
       'Edit Registration',
     ]) {
       expect(CLIENT, action).toContain(action)

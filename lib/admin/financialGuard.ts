@@ -21,6 +21,20 @@ export function reasonErrorResponse(r: Extract<ReasonResult, { ok: false }>): Ne
 }
 
 /** How many Super Admins the deployment configures (ADMIN_UIDS) — for actionable maker-checker errors. */
+/**
+ * PL-A5B — RegisterDesk runs with ONE Super Admin (owner decision, 2026-11-08). Every financial approval — manual attendee
+ * refunds, payouts and transfer exceptions, direct gateway refunds, organizer refund-request approvals — may be initiated
+ * and approved by the same authorized Super Admin. Single-admin approval does NOT weaken any financial validation (caps,
+ * gateway-authoritative status, claims, idempotency, dispute reservations, holds, payout exposure stay enforced); the
+ * audit row states who acted and how the approval relates to the request.
+ */
+export const AUTHORIZATION_MODEL = 'single_super_admin' as const
+
+/** PURE — how the approving / recording Super Admin relates to the one who initiated (audit metadata only, never a gate). */
+export function approverRelation(initiatedBy: string | null | undefined, actingUid: string): 'same_admin' | 'distinct_approver' | 'legacy_no_initiator' {
+  return !initiatedBy ? 'legacy_no_initiator' : initiatedBy === actingUid ? 'same_admin' : 'distinct_approver'
+}
+
 export function configuredSuperAdminCount(): number {
   return new Set((process.env.ADMIN_UIDS ?? '').split(',').map(u => u.trim()).filter(Boolean)).size
 }

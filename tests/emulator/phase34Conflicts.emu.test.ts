@@ -107,12 +107,12 @@ describeEmu('Phase 3.4 · refund conflict resolution', () => {
   }
   /** A signed refund webhook (the donation webhook's real payload shape). */
   function refundEvent(event: 'refund.processed' | 'refund.failed', eventId: string, d: { id: string; paymentId: string; orderId: string }, r: { id: string; amount: number; notes?: Record<string, string> }) {
-    const body = JSON.stringify({ id: eventId, event, payload: {
+    const body = JSON.stringify({ entity: 'event', event, payload: {
       refund:  { entity: { id: r.id, payment_id: d.paymentId, amount: r.amount, status: event === 'refund.failed' ? 'failed' : 'processed', notes: r.notes ?? {} } },
       payment: { entity: { id: d.paymentId, order_id: d.orderId, amount: r.amount, currency: 'INR', status: 'captured', notes: { donationId: d.id } } },
     } })
     const sig = crypto.createHmac('sha256', WHSEC).update(body).digest('hex')
-    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig }, body }))
+    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId }, body }))
   }
   const post = async (handler: (r: NextRequest) => Promise<Response>, url: string, body: Json, auth = 'Bearer super') => {
     const r = await handler(new NextRequest(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: auth }, body: JSON.stringify(body) }))

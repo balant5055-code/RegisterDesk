@@ -50,10 +50,15 @@ describe('licensing never touches the communication wallet', () => {
   }
 
   it('the webhook backstop settles licensing without any wallet outcome', () => {
-    const src = code('app/api/webhooks/razorpay/route.ts')
+    const src = code('app/api/webhooks/razorpay/route.ts') + code('lib/licensing/licencePaymentRecovery.ts')   // F-05 — the recovery moved to the shared module
     expect(src).not.toContain("kind === 'insufficient'")
     expect(src).toContain("activation.kind === 'underpaid'")
-    expect(src).toContain("applied.kind === 'underpaid'")
+    // Financial remediation Phase 2 — the capacity branch was extracted into the shared settlement
+    // module the webhook calls; the same rule is pinned where it now lives.
+    const settlement = code('lib/licensing/serviceOrderSettlement.ts')
+    expect(src).toContain('await settleCapturedCapacityPayment({')
+    expect(settlement).not.toContain("kind === 'insufficient'")
+    expect(settlement).toContain("applied.kind === 'underpaid'")
   })
 })
 
@@ -88,7 +93,8 @@ describe('Razorpay collects the WHOLE amount', () => {
     const src = code('app/api/licensing/purchase/route.ts')
     expect(src).toContain('const coversFullPrice = remainder === existing.amountPaise')
     // RD-EVENT-COMMERCE-02 — also superseded when the persisted order is for a different selection.
-    expect(src).toContain("if (decision === 'supersede' || !coversFullPrice || !sameSelection) {")
+    // OP-A3 · LIC-8 — and when the checkout is past its 30-minute window (licenceOrderExpiry.ts)
+    expect(src).toContain("if (decision === 'supersede' || !coversFullPrice || !sameSelection || expiredCheckout) {")
   })
 })
 

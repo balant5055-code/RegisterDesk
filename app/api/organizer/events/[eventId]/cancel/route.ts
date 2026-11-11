@@ -6,6 +6,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { applyLifecycleTransition }  from '@/lib/events/lifecycle'
+import { eventSlugForDraft, protectCancelledEvent } from '@/lib/registrations/eventCancellationProtection'
 import type { StatusChangeResponse } from '@/types/events'
 
 export async function POST(
@@ -24,6 +25,14 @@ export async function POST(
   const cancelReason = typeof body.cancelReason === 'string' ? body.cancelReason : undefined
 
   const result = await applyLifecycleTransition(uid, eventId, 'cancel', cancelReason)
+
+  // F-07 — protect the event's paid registrations now (cancellation liabilities + settlement holds), within a budget;
+  // the registration-reconciliation cron resumes an unfinished pass. The release job already refuses the event's
+  // settlements until the pass completes, so a failure here delays protection but never releases money.
+  if (result.success) {
+    const slug = await eventSlugForDraft(uid, eventId).catch(() => null)
+    if (slug) await protectCancelledEvent(slug, { budgetMs: 8_000 }).catch(err => console.error('[events/cancel] cancellation protection deferred to cron:', err))
+  }
 
   return NextResponse.json(
     { success: result.success, lifecycleStatus: result.lifecycleStatus, error: result.error },

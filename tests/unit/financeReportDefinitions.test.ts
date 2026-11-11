@@ -252,7 +252,9 @@ describe('the UI displays money rather than computing it', () => {
 
   it('the finance page computes no fee total of its own', () => {
     expect(page).not.toMatch(/platformFeeTotalPaise\s*\+\s*\w*[Gg]ateway/)
-    expect(page).toContain('formatCompactINR(tx.totalFeesPaise)')
+    // PL-A6 · P2-09 — the fee is rendered by the shared FeeCell: the SERVER's attribution (attendeeBorne / organizerBorne
+    // fee, who bore it) — still no fee arithmetic in the page, and no longer a deduction when the attendee paid it
+    expect(page).toContain('<FeeCell t={tx} />')
   })
 
   it('the server supplies the total, with the components still separate', () => {

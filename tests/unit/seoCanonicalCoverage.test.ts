@@ -94,7 +94,16 @@ describe.each([
   // description and an Open Graph block above is unchanged.
   it('is non-indexable when the PARENT event is private, matching the event route', () => {
     const src = code(read(file))
-    expect(src).toMatch(/robots:\s*event\?\.visibility === 'private'\s*\?\s*\{\s*index:\s*false,\s*follow:\s*false\s*\}\s*:\s*undefined/)
+    // RD-SEO-E2 — the private-parent rule is still the FIRST branch (noindex, nofollow); the
+    // expression now continues with the closed-applications branch instead of `: undefined`.
+    expect(src).toMatch(/robots:\s*event\?\.visibility === 'private'\s*\?\s*\{\s*index:\s*false,\s*follow:\s*false\s*\}\s*:/)
+  })
+
+  it('is noindex, follow while its application form is not open (RD-SEO-E2)', () => {
+    const src = code(read(file))
+    // SEO-1 — a parent event that is no longer live is noindex, follow as well.
+    expect(src).toMatch(/!isIndexableLiveEvent\(event\) \|\| !isApplicationOpen\(ed, '(speaker|sponsor)'\) \? \{ index: false, follow: true \} : undefined/)
+    expect(src).toContain("from '@/lib/events/applicationAvailability'")
   })
 
   it('still 404s on a non-public LIFECYCLE, which robots cannot express', () => {
@@ -137,8 +146,10 @@ describe('RD-SEO-02 · /campaign/[slug] metadata', () => {
 
   it('marks a PRIVATE campaign noindex, matching the event route', () => {
     expect(src).toMatch(/campaign\.visibility === 'private'\s*\?\s*\{\s*index:\s*false,\s*follow:\s*false\s*\}/)
-    // The same rule the event detail page applies, so the two public record types agree.
-    expect(code(read(EVENT))).toMatch(/visibility === 'private'\s*\?\s*\{\s*index:\s*false,\s*follow:\s*false\s*\}/)
+    // The same rule the event detail page applies, so the two public record types agree. SEO-1: the event page
+    // now reads it through lib/events/eventIndexability (private → noindex, nofollow).
+    expect(code(read(EVENT))).toContain('robots: eventRobots(eventIndexState(event)),')
+    expect(code(read('lib/events/eventIndexability.ts'))).toContain("if (state === 'private') return { index: false, follow: false }")
   })
 })
 
@@ -258,7 +269,9 @@ describe('RD-SEO-03 · admin event preview cannot be indexed', () => {
 
   it('the sitemap admits only publicly visible lifecycle statuses', () => {
     const src = code(read(SITEMAP))
-    expect(src).toContain("['published', 'registration_closed', 'completed']")
+    // SEO-1/SEO-2 — live states only (SITEMAP_LIFECYCLE).
+    expect(src).toContain("[...SITEMAP_LIFECYCLE]")
+    expect(code(read('lib/events/eventIndexability.ts'))).toContain("export const SITEMAP_LIFECYCLE = ['published', 'registration_closed'] as const")
     // pending_review must never reach the sitemap, with or without a preview feature.
     expect(src).not.toContain('pending_review')
   })

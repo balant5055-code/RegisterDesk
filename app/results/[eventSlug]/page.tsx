@@ -30,7 +30,7 @@ import { CalendarDays, Trophy } from 'lucide-react'
 import {
   RaceCard, ResultsBreadcrumb, ResultsHeader, ResultsShell,
 } from '@/features/race-operations/components/public/ResultsChrome'
-import { getEventResults } from '@/features/race-operations/services/publicResults'
+import { getEventResults, resultsArePublicFor } from '@/features/race-operations/services/publicResults'
 import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { canExposePublicEvent } from '@/lib/events/publicVisibility'
 import { isContentTakenDown } from '@/lib/admin/moderation'
@@ -60,6 +60,8 @@ type Params = { params: Promise<{ eventSlug: string }> }
 
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
   const { eventSlug } = await params
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
+  if (!(await resultsArePublicFor(eventSlug))) notFound()
   const event = await getEventResults(eventSlug).catch(() => null)
   if (!event) {
     const name = await publicEventName(eventSlug)
@@ -100,6 +102,8 @@ function fmtDate(iso: string | null): string | null {
 
 export default async function EventResultsPage({ params }: Params) {
   const { eventSlug } = await params
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
+  if (!(await resultsArePublicFor(eventSlug))) notFound()
   const event = await getEventResults(eventSlug).catch(() => null)
 
   if (!event) {

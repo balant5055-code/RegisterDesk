@@ -24,6 +24,20 @@ export function canApplySideEffects(status: RegistrationRefundStatus): boolean {
   return status !== 'processed' && status !== 'failed'
 }
 
+/**
+ * P1 final review · is this record a CONFIRMED refund (money that actually left), for refund TOTALS? A failed refund
+ * never is. A refund RegisterDesk initiated through the protected route under P1-B (it carries a refund operation id) is
+ * recorded when the gateway ACCEPTS it; until the gateway confirms it (record 'processed', or the gateway answered
+ * 'processed' at once — metadata.gatewayStatus) it is GATEWAY-PENDING, not a completed refund. Records without an
+ * operation id (every refund before P1-B, webhook-recorded gateway facts, manual refunds) keep their existing meaning.
+ */
+export function isConfirmedRefundRecord(r: { status?: RegistrationRefundStatus | string; origin?: unknown; metadata?: Record<string, unknown> | null }): boolean {
+  if (r.status === 'failed') return false
+  const opId = r.metadata?.refundOperationId
+  if (r.origin === 'organizer' && typeof opId === 'string' && opId && r.status !== 'processed' && r.metadata?.gatewayStatus !== 'processed') return false
+  return true
+}
+
 /** W1 — does this record represent money that actually left (counted in refund totals)? */
 export function isCountedRefund(status: RegistrationRefundStatus | undefined): boolean {
   return status !== 'failed'
@@ -186,6 +200,12 @@ export interface ParsedRefundEvent {
   paymentMismatch: boolean
   paymentAmountPaise: number | null
   failureReason: string | null
+  /** Phase 4 — the refund entity's OWN status (pending / processed / failed), when the payload carried it. */
+  gatewayStatus?: string | null
+  /** Phase 4 — the refund entity's created_at (seconds), as milliseconds. */
+  gatewayCreatedAtMs?: number | null
+  /** P1-B — the refund OPERATION id RegisterDesk put in the refund's notes when it initiated it (null otherwise). */
+  refundOperationId?: string | null
 }
 
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
@@ -208,8 +228,11 @@ export function parseRazorpayRefundEvent(payload: unknown): { ok: true; event: P
     event: {
       refundId: r.id, amountPaise: r.amount, currency: isStr(r.currency) ? r.currency : null, paymentId: r.payment_id,
       orderId, paymentMismatch,
+      refundOperationId: isStr((r as { notes?: { refundOperationId?: unknown } }).notes?.refundOperationId) ? String((r as { notes?: { refundOperationId?: unknown } }).notes!.refundOperationId) : null,
       paymentAmountPaise: pay && typeof pay.amount === 'number' && Number.isInteger(pay.amount) ? pay.amount : null,
       failureReason: failure ? failure.slice(0, 300) : null,
+      gatewayStatus: isStr((r as { status?: unknown }).status) ? String((r as { status?: unknown }).status) : null,
+      gatewayCreatedAtMs: typeof (r as { created_at?: unknown }).created_at === 'number' && Number.isFinite((r as { created_at: number }).created_at) ? (r as { created_at: number }).created_at * 1000 : null,
     },
   }
 }

@@ -1,8 +1,8 @@
 // In-process fixed-window rate limiter using a module-level Map.
 //
 // This is the SINGLE rate-limit backend for the platform (RD-REDIS-REMOVE). It is used
-// directly (checkRateLimit / checkPolicy) and via the distributed-limiter adapter
-// (lib/rateLimit/redis.ts), which now delegates here.
+// directly (checkRateLimit / checkPolicy) and via the legacy-named "distributed" adapter
+// (lib/rateLimit/redis.ts), which now delegates here — PL-A8 · P3-10: NOT distributed; every call counts per instance.
 //
 // TRADE-OFF: Each Lambda / Edge function instance maintains its own counter. This blocks
 // a single attacker hammering one instance but does NOT enforce a single global limit

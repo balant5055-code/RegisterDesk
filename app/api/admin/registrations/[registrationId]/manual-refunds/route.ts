@@ -3,7 +3,7 @@
 //   GET  → the manual refunds recorded for this registration (any status)
 //   POST → REQUEST a manual refund (maker): money to be returned to the attendee OUTSIDE the gateway.
 //          Body: { requestKey, amountPaise, method, recipientName, recipientDetail?, reason, confirmNoGatewayRefund? }
-//          A different Super Admin completes it with the transfer reference (/api/admin/manual-refunds/[id]).
+//          A Super Admin (PL-A5B: may be the same one) completes it with the transfer reference (/api/admin/manual-refunds/[id]).
 //
 // Nothing here sends money. See lib/refunds/manualRefunds.ts for the claim, exclusivity and accounting rules.
 

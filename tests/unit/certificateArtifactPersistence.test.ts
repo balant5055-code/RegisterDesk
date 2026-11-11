@@ -19,6 +19,9 @@ const created:  Record<string, unknown>[] = []
 
 let uploadShouldFail = false
 let createShouldFail = false
+// P2-5 — the record write throws, but the record DID commit (a timed-out commit).
+let createCommittedAnyway = false
+const committed: Record<string, unknown>[] = []
 
 vi.mock('@/features/platform-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/platform-storage')>()
@@ -61,7 +64,19 @@ vi.mock('@/lib/certificates/firestore', () => ({
     created.push(input)
     return { ...input, status: 'generated' }
   },
-  getCertificate:       async () => null,
+  // Financial remediation P2-5 — the record is written through the claim gate; a failure is SETTLED
+  // (the claim + unit released only when the records prove no certificate exists for the claim).
+  issueCertificateUnderClaim: async (input: Record<string, unknown>) => {
+    if (createShouldFail) { events.push('create:FAIL'); if (createCommittedAnyway) committed.push(input); throw new Error('firestore unavailable') }
+    events.push('create')
+    created.push(input)
+    return { ...input, status: 'generated' }
+  },
+  settleFailedIssuance: async (a: { registrationId: string }) => {
+    if (committed.length) { events.push('settle:issued'); return 'issued' }
+    events.push('release'); released.push(a.registrationId); return 'released'
+  },
+  getCertificate:       async () => (committed.length ? { ...committed[0], status: 'generated' } : null),
   getActiveTemplate:    async () => null,
   getTemplateById:      async () => null,
   recordCertificateRegeneration: async () => {},
@@ -116,7 +131,7 @@ const run = () => generateCertificate({
 beforeEach(() => {
   events.length = 0; uploaded.length = 0; deleted.length = 0
   created.length = 0; released.length = 0
-  uploadShouldFail = false; createShouldFail = false
+  uploadShouldFail = false; createShouldFail = false; createCommittedAnyway = false; committed.length = 0
 })
 
 describe('A · the artifact exists before the record', () => {
@@ -193,9 +208,23 @@ describe('C · Firestore failure after upload cleans up the object', () => {
     expect(released).toEqual(['reg-1'])
   })
 
-  it('cleans up BEFORE releasing the claim, so a retry never races its own leftover', async () => {
+  // Financial remediation P2-5 — the ORDER is now settle-then-delete. Deleting first would destroy the
+  // artifact of a record that committed despite the error (a timed-out commit), leaving an issued
+  // certificate without its bytes. A retry cannot race the leftover: a released claim makes the retry
+  // mint a NEW certificateId, whose key is different.
+  it('settles FIRST (claim + unit released only on proof), THEN deletes the unreferenced object', async () => {
     await expect(run()).rejects.toThrow()
-    expect(events.indexOf('delete')).toBeLessThan(events.indexOf('release'))
+    expect(events.indexOf('release')).toBeGreaterThanOrEqual(0)
+    expect(events.indexOf('release')).toBeLessThan(events.indexOf('delete'))
+  })
+
+  it('a record that COMMITTED although the write reported an error is the success it is: nothing deleted, nothing released', async () => {
+    createCommittedAnyway = true
+    const r = await run()
+    expect(r).toMatchObject({ created: true, certificate: { certificateId: 'RDC-2026-AB12CD' } })
+    expect(events).toContain('settle:issued')
+    expect(deleted).toEqual([])
+    expect(released).toEqual([])
   })
 
   it('leaves no certificate record behind', async () => {

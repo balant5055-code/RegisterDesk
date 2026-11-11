@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useAuth }            from '@/components/auth/AuthProvider'
 import { cn }                 from '@/lib/utils/cn'
 import { PayoutHistoryPanel } from './PayoutHistoryPanel'
+import { payoutProfileReadiness } from '@/lib/finance/organizerBalance'
 import {
   AlertCircle, BadgeCheck, Building2, ChevronLeft, Landmark,
   CreditCard, Loader2, Save, ShieldAlert, Smartphone,
@@ -299,10 +300,17 @@ export default function PayoutProfilePage() {
                     exactly that confusion once provider onboarding is on the roadmap. */}
                 Payment profile verified
               </div>
-            ) : (
-              <div className="flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-[12.5px] font-semibold text-amber-700 dark:border-amber-700/30 dark:bg-amber-900/20 dark:text-amber-400">
+            ) : payoutProfileReadiness(profile).state === 'rejected' ? (
+              // PL-A6 · P2-12 — a REJECTED profile used to read "verification pending" (the same rule as the payout
+              // request now decides the state: lib/finance/organizerBalance payoutProfileReadiness)
+              <div data-testid="payout-profile-rejected" className="flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-3 py-1.5 text-[12.5px] font-semibold text-red-700 dark:border-red-700/30 dark:bg-red-900/20 dark:text-red-400">
                 <ShieldAlert className="size-3.5" aria-hidden />
-                Payment profile verification pending
+                Payment profile needs changes — not verified
+              </div>
+            ) : (
+              <div data-testid="payout-profile-pending" className="flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-[12.5px] font-semibold text-amber-700 dark:border-amber-700/30 dark:bg-amber-900/20 dark:text-amber-400">
+                <ShieldAlert className="size-3.5" aria-hidden />
+                Payment profile verification pending — payouts unavailable until verified
               </div>
             )
           )}

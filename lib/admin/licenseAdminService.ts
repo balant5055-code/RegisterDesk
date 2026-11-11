@@ -38,8 +38,9 @@ import { getLicenseCatalog, getLicenseCatalogV2, type LicenseCatalog, type Licen
 import { pickVersionedDefinition } from '@/lib/licensing/licenseCatalogShared'
 import { resolveEffectiveEventLicense } from '@/lib/licensing/adminLicense'
 import { capacityPlanForRegistrationLimit, deriveStoredEventCapacity } from '@/lib/registrations/capacity'
-import { assessLicenceRefund, type LicenceRefundAssessment, type RefundServiceLine } from '@/lib/licensing/licenceRefundAssessment'
+import { assessLicenceRefund, outstandingCarriedIn, type LicenceRefundAssessment, type RefundServiceLine } from '@/lib/licensing/licenceRefundAssessment'
 import { readEventPhotoCapacity, txnReadPhotoCapacity } from '@/features/media-studio/services/photoCapacityGate'
+import { readPhotoConsumption, txnReadPhotoConsumption, photoUnitsUsed } from '@/features/media-studio/repositories/photoDeliveryLedger'
 import { soldFromCounter } from '@/lib/licensing/capacityChange'
 import {
   REFUND_HOLD_MIN_RELEASE_AGE_MS, refundHoldOldEnough, classifyGatewayRefunds, isDefinitiveGatewayRejection, gatewayErrorMessage,
@@ -48,6 +49,12 @@ import {
 import { atomicWalletCredit } from '@/lib/firebase/firestore/wallet'
 import { organizerRedemptionCounterRef } from '@/lib/licensing/coupons'
 import { ledgerRef as serviceLedgerRef, ledgerLine, heldRefundUnits, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
+import { serviceRefundGuardRef, guardedRefundRequestIds, resolveGuardKey, IDENTITY_MISMATCH_MESSAGE } from '@/lib/wallet/serviceRefundGuard'
+import { REFUND_UNITS_RETIRED_STATUSES } from '@/lib/wallet/serviceRequestRules'
+import { otherOrderFact, otherOrderEventKeys, isSeparateServiceOrder, type OtherOrderFact, type CheckoutLookup } from '@/lib/licensing/licenceRefundOtherOrders'
+import { fetchOrderPayments, lookupPaymentsWithTimeout, LOOKUP_TIMEOUT_MS } from '@/lib/licensing/serviceOrderSweep'
+/** Phase 6 — a service refund blocks a licence refund while it is open or holds retired units / committed money. */
+const BLOCKING_SERVICE_REFUND_STATUSES = ['submitted', ...REFUND_UNITS_RETIRED_STATUSES]
 import { SERVICE_KINDS } from '@/lib/licensing/serviceAllowances'
 
 /** RD-M5 — the per-organizer coupon counter a licence order's redemption belongs to (null ⇒ none). */
@@ -427,6 +434,7 @@ const AUDIT_ACTION: Record<LicenseAdminActionType, AdminAuditAction> = {
   releaseRefundHold:          'license.refund_hold_released',
   completeRefund:             'license.refund_completed',
   acknowledgeRefundFailure:   'license.refund_failure_acknowledged',
+  resolveOtherOrder:          'license.other_order_resolved',
 }
 
 const HISTORY_ACTION: Record<LicenseAdminActionType, LicenseHistoryAction> = {
@@ -454,6 +462,7 @@ const HISTORY_ACTION: Record<LicenseAdminActionType, LicenseHistoryAction> = {
   releaseRefundHold:          'refund_hold_released',
   completeRefund:             'refund_completed',
   acknowledgeRefundFailure:   'refund_failure_acknowledged',
+  resolveOtherOrder:          'other_order_resolved',
 }
 
 /** The licence-history entry (immutable, append-only) for one admin action. */
@@ -584,6 +593,7 @@ export async function applyLicenseAction(
   if (action === 'releaseRefundHold') return releaseStuckRefundHold(eventId, adminUid, reason, actorRole, respond)
   if (action === 'completeRefund') return completeInterruptedRefund(eventId, adminUid, reason, actorRole, respond)
   if (action === 'acknowledgeRefundFailure') return acknowledgeLicenceRefundFailure(eventId, adminUid, reason, actorRole, respond)
+  if (action === 'resolveOtherOrder') return resolveOtherOrderForLicenceRefund(eventId, req, adminUid, reason, actorRole, respond)
 
   // ── Request validation that needs no stored state (before any transaction) ──
   const limitKey = req.limitKey ?? 'maxRegistrations'
@@ -837,6 +847,19 @@ export async function applyLicenseAction(
 const refundedMarkerOf = (d: unknown): boolean =>
   !!d && typeof d === 'object' && (d as { refundedAt?: unknown }).refundedAt != null
 
+/**
+ * Financial remediation Phase 8 — the photo units a licence refund counts as USED: the units held now
+ * (stored + uploading) or, larger, every unit ever delivered (a deleted delivered photo stays used), and
+ * why the delivered-photo history cannot prove it (`problem`). In a transaction: reads only, before writes.
+ */
+async function photoUsageFor(txn: FirebaseFirestore.Transaction | null, organizerUid: string, draftId: string): Promise<{ used: number; problem: string | null }> {
+  const [held, pc] = txn
+    ? await Promise.all([txnReadPhotoCapacity(txn, organizerUid, draftId).then(c => c.used), txnReadPhotoConsumption(txn, organizerUid, draftId)])
+    : await Promise.all([readEventPhotoCapacity(organizerUid, draftId).then(c => c.used), readPhotoConsumption(organizerUid, draftId)])
+  return { used: Math.max(held, photoUnitsUsed(pc)), problem: pc.status === 'verified' ? null : pc.reason }
+}
+const NO_PHOTO_USAGE = { used: 0, problem: null }
+
 /** RD-SA-COMMERCE-P1 — the assessment inputs read from one consistent set of snapshots (a
  *  transaction's, or plain reads for a preview). Reads only; no writes. */
 function refundAssessmentFrom(args: {
@@ -847,7 +870,34 @@ function refundAssessmentFrom(args: {
   /** RD-SA-COMMERCE-P1 — photos holding the event's paid photo capacity (media usage is NOT a ledger
    *  counter: it is the stored-photo count the photo gate maintains). 0 when the order has no media. */
   photosUsed: number
+  /** Financial remediation P1 — the event's CANONICAL ledger (its guard key's) for carried-in credits,
+   *  and the photos holding its capacity (only read when media units were carried in). */
+  carriedLedger?: ServiceLedgerDoc
+  carriedPhotosUsed?: number
+  /** Financial remediation Phase 7 — the event's other orders (capacity changes, add-ons). */
+  otherOrders?: OtherOrderFact[]
+  /** Financial remediation Phase 8 — why the delivered-photo history cannot establish the used units. */
+  photoHistoryProblem?: string | null
 }): LicenceRefundAssessment {
+  // Phase 7 — the event's OWN unused units per kind (its canonical ledger), so the assessment can tell
+  // what the activation order retires from what another order still holds.
+  const ownLedger = args.carriedLedger ?? args.ledger
+  const ownUnusedByKind: Record<string, number> = {}
+  if (ownLedger) {
+    for (const k of SERVICE_KINDS) {
+      const l = ledgerLine(ownLedger, k)
+      const used = k === 'media' ? Math.max(0, args.carriedPhotosUsed ?? args.photosUsed) : l.consumed
+      ownUnusedByKind[k] = Math.max(0, l.purchased - used - l.carriedOut - l.refunded)
+    }
+  }
+  const carriedInOutstanding: Record<string, number> = {}
+  if (args.carriedLedger) {
+    for (const k of SERVICE_KINDS) {
+      const l = ledgerLine(args.carriedLedger, k)
+      const c = outstandingCarriedIn({ ...l, consumed: k === 'media' ? Math.max(0, args.carriedPhotosUsed ?? 0) : l.consumed })
+      if (c > 0) carriedInOutstanding[k] = c
+    }
+  }
   const lines: Record<string, RefundServiceLine> = {}
   if (args.ledger) {
     for (const k of SERVICE_KINDS) {
@@ -865,7 +915,48 @@ function refundAssessmentFrom(args: {
       refundedOrders: args.ledger.refundedOrders, lines,
     } : null,
     walletChargePaise: args.walletChargePaise,
+    carriedInOutstanding,
+    otherOrders: args.otherOrders, ownUnusedByKind,
+    photoHistoryProblem: args.photoHistoryProblem ?? null,
   })
+}
+
+// ═══ Financial remediation Phase 7 · the event's other orders ═══════════════════════════════════════
+
+/**
+ * READ-ONLY gateway lookups, made BEFORE the claim transaction (never inside one), for the event's
+ * still-`created` separate checkouts: captured ⇒ 'captured'; authorised, unknown, unusable or timed out ⇒
+ * 'unresolved' (fail closed — never "unpaid"); nothing captured or authorised ⇒ 'none'.
+ */
+async function lookupOtherCheckouts(slug: string, draftKey: string | null): Promise<Map<string, CheckoutLookup>> {
+  const out = new Map<string, CheckoutLookup>()
+  const snap = await adminDb.collection(LICENSE_ORDERS_COLLECTION).where('eventId', 'in', otherOrderEventKeys(slug, draftKey)).where('status', '==', 'created').limit(50).get()
+  for (const d of snap.docs) {
+    const o = d.data() as { purpose?: unknown; razorpayOrderId?: unknown }
+    if (!isSeparateServiceOrder(o.purpose) || typeof o.razorpayOrderId !== 'string' || !o.razorpayOrderId) continue
+    const r = await lookupPaymentsWithTimeout(() => fetchOrderPayments(o.razorpayOrderId as string), LOOKUP_TIMEOUT_MS)
+    if (r.state !== 'ok') { out.set(d.id, 'unresolved'); continue }
+    if (r.payments.some(p => p.status === 'captured')) out.set(d.id, 'captured')
+    else if (r.payments.some(p => p.status === 'authorized')) out.set(d.id, 'unresolved')
+    else out.set(d.id, 'none')
+  }
+  return out
+}
+
+/** The facts for the event's other orders, read through `get` (a transaction's, or plain reads for a preview). */
+async function otherOrderFacts(
+  get: { query: (q: FirebaseFirestore.Query) => Promise<FirebaseFirestore.QuerySnapshot>; doc: (r: FirebaseFirestore.DocumentReference) => Promise<FirebaseFirestore.DocumentSnapshot> },
+  slug: string, draftKey: string | null, activationOrderId: string | null, checkouts: Map<string, CheckoutLookup>,
+): Promise<OtherOrderFact[]> {
+  const snap = await get.query(adminDb.collection(LICENSE_ORDERS_COLLECTION).where('eventId', 'in', otherOrderEventKeys(slug, draftKey)).limit(100))
+  const others = snap.docs.filter(d => d.id !== activationOrderId && isSeparateServiceOrder(d.get('purpose')))
+  const facts = others.map(d => otherOrderFact(d.id, d.data() as Record<string, unknown>))
+  const pays = await Promise.all(facts.map(f => (f.status === 'paid' && f.paymentId ? get.doc(adminDb.collection('gatewayRefundPayments').doc(f.paymentId)) : Promise.resolve(null))))
+  return facts.map((f, i) => ({
+    ...f,
+    externalRefundProcessedPaise: Number((pays[i]?.exists ? (pays[i]!.get('totals') as { processedPaise?: unknown } | undefined)?.processedPaise : 0) ?? 0) || 0,
+    checkout: f.status === 'created' ? checkouts.get(f.orderId) ?? null : null,
+  }))
 }
 
 async function refundLicense(
@@ -901,7 +992,7 @@ async function refundLicense(
     const [openBroadcast, serviceRefunds] = await Promise.all([
       adminDb.collection('broadcastCampaigns').where('eventSlug', '==', eventId).where('billingSettlement', '==', 'pending').limit(1).get(),
       draftKey
-        ? adminDb.collection('walletServiceRequests').where('sourceDraftId', '==', draftKey).where('status', 'in', ['submitted', 'approved', 'processed']).limit(10).get()
+        ? adminDb.collection('walletServiceRequests').where('sourceDraftId', '==', draftKey).where('kind', '==', 'refund').where('status', 'in', BLOCKING_SERVICE_REFUND_STATUSES).limit(1).get()
         : Promise.resolve(null),
     ])
     if (!openBroadcast.empty) throw new LicenseActionError('A WhatsApp broadcast for this event has not finished settling. Refund the licence once it has ended (the cron settles it within minutes).', 409)
@@ -928,13 +1019,21 @@ async function refundLicense(
       draftKeyForLedger ? serviceLedgerRef(draftKeyForLedger).get() : Promise.resolve(null),
     ])
     const order = orderSnap?.exists ? orderSnap.data() as Record<string, unknown> : null
-    const photosUsed = draftKeyForLedger && orderHasMedia(order) ? (await readEventPhotoCapacity(organizerUid, draftKeyForLedger)).used : 0
+    const photoUse = draftKeyForLedger && orderHasMedia(order) ? await photoUsageFor(null, organizerUid, draftKeyForLedger) : NO_PHOTO_USAGE
+    const photosUsed = photoUse.used
+    const previewKey = resolveGuardKey({ orderId: doc.orderId, liveDraftId: evSnap.exists ? evSnap.get('draftId') : undefined, eventId })
+    const carriedSnap = previewKey ? (previewKey === draftKeyForLedger ? lgSnap : await serviceLedgerRef(previewKey).get()) : null
+    const carriedLedger = carriedSnap?.exists ? carriedSnap.data() as ServiceLedgerDoc : undefined
+    const carriedUse = previewKey && ledgerLine(carriedLedger, 'media').carriedIn > 0 ? await photoUsageFor(null, organizerUid, previewKey) : NO_PHOTO_USAGE
+    const carriedPhotosUsed = carriedUse.used
+    const previewOthers = await otherOrderFacts({ query: q => q.get(), doc: r => r.get() }, eventId, previewKey, doc.orderId ?? null, await lookupOtherCheckouts(eventId, previewKey))
     const refundAssessment = refundAssessmentFrom({
       licence: snap.data() as Record<string, unknown>,
       order, orderId: doc.orderId ?? null,
       organizerUid, event: evSnap.exists ? evSnap.data() : undefined, counter: cSnap.exists ? cSnap.data() : undefined,
       ledger: lgSnap?.exists ? lgSnap.data() as ServiceLedgerDoc : undefined,
-      walletChargePaise: walletUsed, photosUsed,
+      walletChargePaise: walletUsed, photosUsed, carriedLedger, carriedPhotosUsed, otherOrders: previewOthers,
+      photoHistoryProblem: photoUse.problem ?? carriedUse.problem,
     })
     return respond({
       refundAssessment,
@@ -959,6 +1058,8 @@ async function refundLicense(
   // P1-2 — the hold and the order carry THIS attempt's id; every later step that ends the hold re-checks
   // it in its own transaction, so no actor can act on another attempt's hold.
   const attemptId = randomUUID()
+  // Phase 7 — gateway state of the event's open separate checkouts (read-only, outside the transaction).
+  const otherCheckouts = await lookupOtherCheckouts(eventId, doc.orderId?.startsWith('lic_') ? doc.orderId.slice(4) : null)
   const claimed = await adminDb.runTransaction<{ ok: true; claim: RefundClaim } | { ok: false; assessment: LicenceRefundAssessment }>(async txn => {
     const lSnap = await txn.get(licenseRef(eventId))
     if (!lSnap.exists) throw new LicenseActionError('No license exists for this event', 404)
@@ -972,13 +1073,51 @@ async function refundLicense(
     }
     const [evSnap, cSnap] = await txn.getAll(evRef, counterRef)
     const lgSnap = draftKeyForLedger ? await txn.get(serviceLedgerRef(draftKeyForLedger)) : null
-    const photosUsed = draftKeyForLedger && orderHasMedia(o) ? (await txnReadPhotoCapacity(txn, organizerUid, draftKeyForLedger)).used : 0
+    // Financial remediation Phase 8 — delivered photos stay used after deletion; read in THIS transaction
+    // (a deletion writes the photo lock this reads, so the two serialise).
+    const photoUse = draftKeyForLedger && orderHasMedia(o) ? await photoUsageFor(txn, organizerUid, draftKeyForLedger) : NO_PHOTO_USAGE
+    const photosUsed = photoUse.used
     const ledger = lgSnap?.exists ? lgSnap.data() as ServiceLedgerDoc : undefined
     if (ledger?.refundHold) throw new LicenseActionError('Units of this event are already held by a refund in progress.', 409)
+    // Financial remediation P2-8 — the event-service refund check, INSIDE this transaction (the check
+    // above the transaction is only a fast early answer). The guard lists every refund request
+    // submitted since the guard existed — a concurrent submission writes it, so whichever commits
+    // second re-runs and refuses; the queries cover requests submitted before the guard existed:
+    // refund requests only, by the canonical draft id AND by this event's slug, so any number of
+    // other requests can never hide one (limit 1: one is enough to refuse). The guard is keyed by the
+    // canonical draft id (never a client-written slug), so every event is protected.
+    const evData = evSnap.exists ? evSnap.data() as Record<string, unknown> : undefined
+    const guardKey = resolveGuardKey({ orderId: doc.orderId, liveDraftId: evData?.draftId, eventId })
+    // Fail closed: the activation order and the live event name different drafts, or the live event
+    // belongs to another account than the licence — requests for this event cannot be matched to it.
+    if (!guardKey || (typeof evData?.uid === 'string' && evData.uid !== organizerUid)) {
+      throw new LicenseActionError(IDENTITY_MISMATCH_MESSAGE, 409, { code: 'EVENT_IDENTITY_MISMATCH' })
+    }
+    const openRefunds = (field: 'sourceDraftId' | 'sourceSlug', value: string) => txn.get(adminDb.collection('walletServiceRequests')
+      .where(field, '==', value).where('kind', '==', 'refund').where('status', 'in', BLOCKING_SERVICE_REFUND_STATUSES).limit(1))
+    const [guardSnap, byDraft, bySlug] = await Promise.all([
+      txn.get(serviceRefundGuardRef(guardKey)), openRefunds('sourceDraftId', guardKey), openRefunds('sourceSlug', eventId),
+    ])
+    if (guardedRefundRequestIds(guardSnap.data()).length > 0 || !byDraft.empty || !bySlug.empty) {
+      throw new LicenseActionError('An event-service refund for this event is open or already approved/paid. Resolve it first — a licence refund returns the full order amount, which would refund those units twice.', 409)
+    }
+    // Financial remediation P1 — carried-in credits, from the event's canonical ledger (read in THIS
+    // transaction: a carry-forward approval INTO this event writes it, so the two serialise).
+    const carriedSnap = guardKey === draftKeyForLedger ? lgSnap : await txn.get(serviceLedgerRef(guardKey))
+    const carriedLedger = carriedSnap?.exists ? carriedSnap.data() as ServiceLedgerDoc : undefined
+    const carriedUse = ledgerLine(carriedLedger, 'media').carriedIn > 0
+      ? (guardKey === draftKeyForLedger && orderHasMedia(o) ? photoUse : await photoUsageFor(txn, organizerUid, guardKey))
+      : NO_PHOTO_USAGE
+    const carriedPhotosUsed = carriedUse.used
+    // Phase 7 — the event's other orders, read in THIS transaction: a concurrent settlement of one of them
+    // (it writes the order) makes this claim re-run against the settled state; an order created after this
+    // read cannot settle against the refund hold this claim writes (the apply transactions refuse it).
+    const otherOrders = await otherOrderFacts({ query: q => txn.get(q), doc: r => txn.get(r) }, eventId, guardKey, doc.orderId ?? null, otherCheckouts)
     const assessment = refundAssessmentFrom({
       licence: lData, order: o, orderId: doc.orderId ?? null, organizerUid,
       event: evSnap.exists ? evSnap.data() : undefined, counter: cSnap.exists ? cSnap.data() : undefined,
-      ledger, walletChargePaise: walletUsed, photosUsed,
+      ledger, walletChargePaise: walletUsed, photosUsed, carriedLedger, carriedPhotosUsed, otherOrders,
+      photoHistoryProblem: photoUse.problem ?? carriedUse.problem,
     })
     // No refund amount exists in the policy for a partial refund — a Super Admin must decide.
     if (assessment.conflicts.length) return { ok: false, assessment }
@@ -994,6 +1133,13 @@ async function refundLicense(
     }
     txn.set(licenseRef(eventId), {
       refundHold: { at: FieldValue.serverTimestamp(), by: adminUid, orderId: doc.orderId ?? null, attemptId, phase: 'claimed' satisfies RefundHoldPhase },
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+    // P2-8 — the claim on the draft-keyed guard: every service-request submission / approval for this
+    // event (and every carry-forward INTO it) reads it in its own transaction and refuses while this
+    // licence's refundHold is set. No clean-up: the licence's own hold decides (serviceRefundGuard).
+    txn.set(serviceRefundGuardRef(guardKey), {
+      draftId: guardKey, licenceRefund: { eventId, orderId: doc.orderId ?? null, attemptId, at: FieldValue.serverTimestamp() },
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true })
     const holdUnits: Record<string, number> = {}
@@ -1029,6 +1175,8 @@ async function refundLicense(
         refundReview: {
           at: FieldValue.serverTimestamp(), by: adminUid, reason,
           conflicts: codes, totalRefundPaise: a.totalRefundPaise,
+          // Phase 7 — the other orders that block the refund, each with its state (durable evidence).
+          otherOrders: a.otherOrders.filter(x => x.blocking),
           sold: a.sold, capacityBefore: a.capacityBefore, capacityAfter: a.capacityAfter,
         },
         updatedAt: FieldValue.serverTimestamp(),
@@ -1037,7 +1185,7 @@ async function refundLicense(
         eventId, organizerUid, action: 'refund_review_required', fromTier: tier, toTier: tier,
         actorUid: adminUid, reason, orderId: doc.orderId,
         note: `Refund needs a Super Admin decision: ${codes.join(', ')}`,
-        after: { conflicts: a.conflicts, totalRefundPaise: a.totalRefundPaise, sold: a.sold, capacityBefore: a.capacityBefore, capacityAfter: a.capacityAfter, services: a.services },
+        after: { conflicts: a.conflicts, totalRefundPaise: a.totalRefundPaise, sold: a.sold, capacityBefore: a.capacityBefore, capacityAfter: a.capacityAfter, services: a.services, otherOrders: a.otherOrders },
       }, { adminUid, actorRole, action: 'license.refund_review_required', metadata: { reason, conflicts: codes, totalRefundPaise: a.totalRefundPaise } })
     }).catch(async err => {
       console.error(`[license-refund] could not record the review state for ${eventId}`, err)
@@ -1315,7 +1463,7 @@ async function settleLicenceRefund(ctx: {
         const counterRef  = !alreadyRefunded && claim.wasPaid ? couponCounterRefOf(o) : null
         const counterSnap = counterRef ? await txn.get(counterRef) : null
         // RD-SA-COMMERCE-P1 — media usage (stored photos) for the bound below; read before any write.
-        const photosNow = lRef && ledgerDraftId && orderHasMedia(o) ? (await txnReadPhotoCapacity(txn, organizerUid, ledgerDraftId)).used : 0
+        const photosNow = lRef && ledgerDraftId && orderHasMedia(o) ? (await photoUsageFor(txn, organizerUid, ledgerDraftId)).used : 0
         if (counterRef && counterSnap?.exists) {
           const n = (counterSnap.data() as { count?: unknown }).count
           const cur = typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : 0
@@ -1710,7 +1858,7 @@ async function completeInterruptedRefund(
   // blocked by the hold since the claim; a conflict no longer matters — the money is already back).
   const walletUsed = await historicalWalletChargePaise(orderId, eventId)
   const [evSnap, cSnap] = await Promise.all([adminDb.doc(`events/${eventId}`).get(), adminDb.doc(`registrationCounters/${eventId}`).get()])
-  const photosUsed = draftKey && orderHasMedia(order) ? (await readEventPhotoCapacity(organizerUid, draftKey)).used : 0
+  const photosUsed = draftKey && orderHasMedia(order) ? (await photoUsageFor(null, organizerUid, draftKey)).used : 0
   const assessment = refundAssessmentFrom({
     licence: lic, order, orderId, organizerUid,
     event: evSnap.exists ? evSnap.data() : undefined, counter: cSnap.exists ? cSnap.data() : undefined,
@@ -1905,4 +2053,64 @@ async function acknowledgeLicenceRefundFailure(
     }, { adminUid, actorRole, action: 'license.refund_failure_acknowledged', metadata: { reason, refundIds: rf.refundIds ?? [] } })
   })
   return respond({ message: 'The failed refund was acknowledged. Nothing was refunded or restored.' })
+}
+
+/**
+ * Financial remediation Phase 7 — a Super Admin RESOLVES one separate paid order of the event so that a
+ * licence refund may proceed (classifyOtherOrder treats it as resolved_by_decision). It records a decision
+ * only: the order's entitlement, its money and the ledger are NOT touched (an entitlement change still goes
+ * through its own workflow). Outcomes:
+ *   refunded_outside_registerdesk — requires the Phase 4 gateway evidence: processed refunds of the order's
+ *                                   payment covering its amount;
+ *   no_refund_due                 — the Super Admin's documented decision (e.g. the organizer keeps no claim).
+ * One transaction with its history + audit rows; the same outcome again is `already`.
+ */
+const OTHER_ORDER_OUTCOMES = ['refunded_outside_registerdesk', 'no_refund_due'] as const
+async function resolveOtherOrderForLicenceRefund(
+  eventId: string, req: LicenseAdminActionRequest, adminUid: string, reason: string, actorRole: AuditActorRole,
+  respond: (extra?: Partial<LicenseAdminActionResponse>) => LicenseAdminActionResponse,
+): Promise<LicenseAdminActionResponse> {
+  const orderId = typeof req.otherOrderId === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(req.otherOrderId) ? req.otherOrderId : null
+  const outcome = (OTHER_ORDER_OUTCOMES as readonly unknown[]).includes(req.otherOrderOutcome) ? req.otherOrderOutcome as (typeof OTHER_ORDER_OUTCOMES)[number] : null
+  if (!orderId) throw new LicenseActionError('otherOrderId is required.', 400)
+  if (!outcome) throw new LicenseActionError(`otherOrderOutcome must be one of: ${OTHER_ORDER_OUTCOMES.join(', ')}.`, 400)
+  const already = await adminDb.runTransaction(async tx => {
+    const [ls, os] = await Promise.all([tx.get(licenseRef(eventId)), tx.get(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId))])
+    if (!ls.exists) throw new LicenseActionError('No license exists for this event', 404)
+    if (!os.exists) throw new LicenseActionError('Order not found.', 404)
+    const l = ls.data() as Record<string, unknown>
+    const o = os.data() as Record<string, unknown>
+    const draftKey = typeof l.orderId === 'string' && l.orderId.startsWith('lic_') ? l.orderId.slice(4) : null
+    if (!otherOrderEventKeys(eventId, draftKey).includes(String(o.eventId)) || o.organizerUid !== l.organizerUid) {
+      throw new LicenseActionError('This order does not belong to this event.', 409, { code: 'ORDER_NOT_OF_EVENT' })
+    }
+    if (orderId === l.orderId || !isSeparateServiceOrder(o.purpose)) throw new LicenseActionError('Only a separate capacity or add-on order can be resolved here.', 409, { code: 'NOT_A_SEPARATE_ORDER' })
+    if (o.status !== 'paid') throw new LicenseActionError(`Only a paid order needs a resolution (this one is ${String(o.status)}).`, 409, { code: 'ORDER_NOT_PAID' })
+    const prev = o.licenceRefundResolution as { outcome?: unknown } | undefined
+    if (prev?.outcome === outcome) return true
+    if (prev?.outcome) throw new LicenseActionError(`This order is already resolved as ${String(prev.outcome)}.`, 409, { code: 'ALREADY_RESOLVED' })
+    let gatewayProcessedPaise: number | null = null
+    if (outcome === 'refunded_outside_registerdesk') {
+      const pay = typeof o.razorpayPaymentId === 'string' && o.razorpayPaymentId ? await tx.get(adminDb.collection('gatewayRefundPayments').doc(o.razorpayPaymentId)) : null
+      gatewayProcessedPaise = Number((pay?.exists ? (pay.get('totals') as { processedPaise?: unknown } | undefined)?.processedPaise : 0) ?? 0) || 0
+      const amount = typeof o.razorpayAmountPaise === 'number' ? o.razorpayAmountPaise : Number(o.amountPaise ?? 0)
+      if (gatewayProcessedPaise < amount || amount <= 0) {
+        throw new LicenseActionError('Razorpay has no recorded refund covering this order’s payment — re-check it from Finance › External Refunds first.', 409, { code: 'GATEWAY_REFUND_UNVERIFIED' })
+      }
+    }
+    const storedVersion = typeof l.version === 'number' && l.version >= 1 ? l.version as number : 1
+    const tier: AnyEventLicenseTier = isValidTierForVersion(l.tier as string, storedVersion) ? l.tier as AnyEventLicenseTier : defaultLicenseTierForVersion(storedVersion)
+    tx.set(os.ref, {
+      licenceRefundResolution: { outcome, by: adminUid, reason, at: FieldValue.serverTimestamp(), ...(gatewayProcessedPaise !== null ? { gatewayProcessedPaise } : {}) },
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+    stageLicenseHistory(tx, {
+      eventId, organizerUid: String(l.organizerUid ?? ''), action: 'other_order_resolved', fromTier: tier, toTier: tier,
+      actorUid: adminUid, reason, orderId,
+      note: `Separate order ${orderId} resolved for a licence refund (${outcome}) — nothing refunded, retired or moved by this action`,
+      after: { orderId, outcome, ...(gatewayProcessedPaise !== null ? { gatewayProcessedPaise } : {}) },
+    }, { adminUid, actorRole, action: 'license.other_order_resolved', metadata: { reason, orderId, outcome, entitlementChanged: false } })
+    return false
+  })
+  return respond({ message: already ? 'Already resolved — nothing changed.' : 'The order is resolved for a licence refund. Its entitlement was not changed.' })
 }

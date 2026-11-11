@@ -16,6 +16,7 @@ import { validateEventPublish } from '@/lib/events/validatePublish'
 import { sendEventReviewEmail } from '@/lib/events/reviewNotifications'
 import { governPublish, recordPublish, extractIdentity } from '@/lib/events/governance'
 import { liveEventBelongsTo } from '@/lib/events/liveEventRef'
+import { checkPublishAgreement, feePolicyApplies, agreementRefusal, buildAgreementRecord } from '@/lib/legal/organizerAgreement'
 
 type Ctx = { params: Promise<{ eventId: string }> }
 
@@ -74,6 +75,19 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
   let body: Record<string, unknown> | null = null
   try { body = await req.json() } catch { body = null }
   const confirmed = body?.confirmIdentityChange === true
+
+  // RD-B7 Task 9 — re-entering review is a new act of submission: the organizer accepts the CURRENT
+  // Publish Agreement again (an earlier acceptance is never reused). Checked before anything is
+  // written; the paid/free decision comes from the stored draft, never the request.
+  const agreementCheck = checkPublishAgreement(body?.agreement, { paidEvent: feePolicyApplies(d) })   // RD-B11 D3
+  if (!agreementCheck.ok) {
+    const refusal = agreementRefusal(agreementCheck)
+    return NextResponse.json({ success: false, canPublish: false, reason: refusal.reason, error: refusal.error }, { status: refusal.status })
+  }
+  const agreement = buildAgreementRecord({
+    check: agreementCheck, organizerUid: uid, acceptedBy: authz.callerUid, eventId, action: 'republish',
+  })
+
   const gov = await governPublish({ eventId, draft: d, slug, confirmed })
   if (!gov.ok) {
     return NextResponse.json(
@@ -91,7 +105,7 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
   }
 
   // ── Lifecycle transition: unpublished → pending_review (reuses the license) ─
-  const result = await applyLifecycleTransition(uid, eventId, 'republish', undefined, undefined, authz.callerUid)
+  const result = await applyLifecycleTransition(uid, eventId, 'republish', undefined, undefined, authz.callerUid, { agreement })
   if (!result.success) {
     return NextResponse.json({ success: false, error: result.error }, { status: result.statusCode })
   }

@@ -126,6 +126,20 @@ describeEmu('RD-LICENSE-E2E-03 · publish capacity hardening on real Firestore',
     drafts.add(id)
     await adminDb.doc(`users/${UID}/eventDrafts/${id}`).set(draftDoc(id, extra))
   }
+  /**
+   * OP-A3 · LIC-5 (policy change, 2026-11-10) — a PAID historical tier order is HELD before publish (orders carry no
+   * licence version; tier ids repeat across V1/V2). The first publish is refused and records an open review; a Super
+   * Admin `honour_current` decision then lets publish read the tier exactly as before.
+   */
+  async function heldThenHonoured(id: string) {
+    const held = await doPublish(id)
+    expect([held.status, held.body.reason]).toEqual([409, 'LEGACY_TIER_REVIEW_REQUIRED'])
+    expect((await adminDb.collection('events').where('draftId', '==', id).get()).empty).toBe(true)
+    expect((await adminDb.doc(`licenseOrders/lic_${id}`).get()).data()).toMatchObject({ status: 'paid', legacyTierReview: { state: 'open' } })
+    const { resolveLegacyTierReview } = await import('@/lib/licensing/legacyTierReview')
+    expect(await resolveLegacyTierReview({ orderId: `lic_${id}`, adminUid: 'lic5-super', decision: 'honour_current', reason: 'verified as a current-catalog purchase', requestId: `lic5_${id}`.slice(0, 80) }))
+      .toMatchObject({ ok: true, decision: 'honour_current' })
+  }
   async function doPublish(id: string) {
     const res  = await publish(req({ draftId: id }))
     const body = await res.json() as { canPublish?: boolean; reason?: string; error?: string; slug?: string }
@@ -234,6 +248,7 @@ describeEmu('RD-LICENSE-E2E-03 · publish capacity hardening on real Firestore',
       razorpayPaymentId: 'pay_legacy_paid', razorpayAmountPaise: def.licensePricePaise,
       createdAt: new Date('2026-06-01T00:00:00Z'), updatedAt: new Date('2026-06-01T00:00:00Z'), paidAt: new Date('2026-06-01T00:00:00Z'),
     })
+    await heldThenHonoured(id)
     const r = await doPublish(id)
     expect(r.status).toBe(200)
     const ev = await eventOf(r.body.slug!)
@@ -433,6 +448,7 @@ describeEmu('RD-LICENSE-E2E-03 · publish capacity hardening on real Firestore',
       const ord = (await adminDb.doc(`licenseOrders/lic_${id}`).get()).data()!
       expect(ord.status).toBe('paid')
       expect(ord.amountPaise).toBe(STORED)                     // frozen — never re-priced to the catalog's ₹1,234
+      await heldThenHonoured(id)                               // OP-A3 · LIC-5 — held for a Super Admin decision first
       const r = await doPublish(id)                            // the grandfathered publish path still honours it
       expect(r.status).toBe(200)
       expect((await adminDb.doc(`eventLicenses/${r.body.slug}`).get()).data()!.tier).toBe('professional')

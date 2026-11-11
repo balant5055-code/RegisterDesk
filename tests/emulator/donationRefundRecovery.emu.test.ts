@@ -11,6 +11,8 @@
 import crypto from 'crypto'
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+// PL-A4 · P1-04 — paymentEvents are keyed by the hashed x-razorpay-event-id (lib/donations/donationWebhookIdentity)
+import { providerEventKey } from '@/lib/disputes/disputeDelivery'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -68,12 +70,15 @@ describeEmu('Phase 2 · durable donation-refund accounting recovery', () => {
   const ptx = async (id: string) => (await db.doc(`platformTransactions/${id}`).get()).data() ?? {}
   const rec = async (refundId: string) => (await db.doc(`donationRefunds/${refundId}`).get()).data() ?? {}
   const reversalRows = async (donationId: string) => (await db.collection('platformTransactions').where('parentTransactionId', '==', `ptx_${donationId}`).get()).size
-  const evt = async (eventId: string) => (await db.doc(`paymentEvents/${eventId}`).get()).data() ?? {}
+  const evt = async (eventId: string) => (await db.doc(`paymentEvents/${providerEventKey(eventId)}`).get()).data() ?? {}
   const backdate = (id: string) => db.doc(`platformTransactions/${id}`).update({ paidAt: new Date(Date.now() - 10 * 86_400_000) })
   const dueNow = (refundId: string) => db.doc(`donationRefunds/${refundId}`).update({ 'accountingRecovery.nextAttemptAt': FS.Timestamp.fromMillis(Date.now() - 1_000) })
 
   async function payment(uid: string, net: number, kind: 'donation' | 'registration') {
     const id = `drr-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `drr-camp-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed',
       organizerUid: uid, entityId: `drr-camp-${P}`, entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind,
@@ -93,12 +98,12 @@ describeEmu('Phase 2 · durable donation-refund accounting recovery', () => {
   }
   /** A signed refund.processed delivery (the donation webhook's real payload shape). */
   function refundProcessed(eventId: string, d: { id: string; paymentId: string; orderId: string }, refundId: string, amount: number) {
-    const body = JSON.stringify({ id: eventId, event: 'refund.processed', payload: {
+    const body = JSON.stringify({ entity: 'event', event: 'refund.processed', payload: {
       refund:  { entity: { id: refundId, payment_id: d.paymentId, amount, status: 'processed' } },
       payment: { entity: { id: d.paymentId, order_id: d.orderId, amount, currency: 'INR', status: 'captured', notes: { donationId: d.id } } },
     } })
     const sig = crypto.createHmac('sha256', WHSEC).update(body).digest('hex')
-    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig }, body }))
+    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId }, body }))
   }
   const organizerRefund = (donationId: string, amountPaise: number) => orgRefund(
     new NextRequest(`http://x/api/organizer/donations/${donationId}/refund`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer super' }, body: JSON.stringify({ amountPaise, reason: 'donor asked for a refund' }) }),

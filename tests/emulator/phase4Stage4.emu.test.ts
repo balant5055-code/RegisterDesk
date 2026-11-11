@@ -407,8 +407,12 @@ describeEmu('RD-PHASE4-S4 · financial controls & audit logging on real Firestor
   }, T)
 
   it('LIC · F3 once the gateway refunded, a failed history/audit write does NOT turn into a failure — it is recorded for reconciliation', async () => {
-    const slug = await licence('refund', { orderId: `lic_p4s4_${P}` })
-    await put(`licenseOrders/lic_p4s4_${P}`, { orderId: `lic_p4s4_${P}`, status: 'paid', razorpayPaymentId: `pay_lic_${P}`, amountPaise: 5_000, organizerUid: `p4s4-lo-${P}` })
+    // Financial remediation P1 — the activation order is `lic_<draftId>` of the live event's OWN draft
+    // (`d-<slug>`, set by licence()); a licence whose order names another draft is refused as an
+    // identity mismatch, so the fixture's ids must agree as real records do.
+    const orderId = `lic_d-p4s4-lic-refund-${P}`
+    const slug = await licence('refund', { orderId })
+    await put(`licenseOrders/${orderId}`, { orderId, status: 'paid', razorpayPaymentId: `pay_lic_${P}`, amountPaise: 5_000, organizerUid: `p4s4-lo-${P}` })
     cleanup.add(`walletTransactions/license_refund_${slug}`)
     h.admin = SUPER
     failAuditCreate('licenseHistory/')

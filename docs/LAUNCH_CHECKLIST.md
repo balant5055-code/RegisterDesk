@@ -40,12 +40,70 @@ Legend: ⛔ blocks launch · ⚠️ required before scaling · ✅ verify
 | 2.3 | `RAZORPAY_WEBHOOK_SECRET` set | ⛔ | Finance |
 | 2.4 | `NEXT_PUBLIC_RAZORPAY_KEY_ID` set (client checkout) — **silent checkout failure if missing** | ⛔ | Finance |
 | 2.5 | **BOTH webhook URLs registered** in Razorpay dashboard with the same secret: `/api/webhooks/razorpay` (registration + wallet top-up + registration refund) AND `/api/razorpay/webhook` (donations) | ⛔ | Finance |
-| 2.6 | Webhook events subscribed: `payment.captured`, `payment.failed`, `refund.processed` | ⛔ | Finance |
+| 2.6 | Webhook events subscribed **per endpoint**, in **Live** mode, exactly as listed in "2.6 · Webhook events by endpoint" below — the registration endpoint needs **11** events (payments, refunds incl. `refund.created` / `refund.failed`, and all six `payment.dispute.*`), the donation endpoint **4**. Not verified until an operator completes the 2.6 verification steps below. | ⛔ | Finance |
 | 2.7 | **Payment capture = Automatic** (Razorpay dashboard → Payment capture settings, all payments) and the late-authorization window reviewed. RegisterDesk creates orders WITHOUT a capture instruction and confirms a registration on the checkout signature, so correctness depends on account-level auto-capture. The recovery sweep refuses to settle a payment still `authorized` (RD-FIN-02 · R2), but verify-payment does not re-fetch status. | ⛔ | Finance |
 | 2.7 | Settlement/payout bank details configured in Razorpay | ⚠️ | Finance |
 
 > **Two-webhook note:** missing either URL silently disables crash-recovery
 > reconciliation for that money type. Both are required.
+
+### 2.6 · Webhook events by endpoint
+
+Established from the route source (PL-A3, 2026-11-08). Razorpay sends each registered URL only the events
+subscribed on **that** URL, so the two endpoints are configured separately. `<production-domain>` is the
+deployed app's public origin (`NEXT_PUBLIC_APP_URL`); HTTPS on port 443, method `POST`.
+
+**A. `https://<production-domain>/api/webhooks/razorpay`** — registrations, registration refunds and disputes,
+wallet top-ups, licence / service-order recovery, non-registration refund records. Subscribe **all 11**:
+
+| Event | Handled by (`app/api/webhooks/razorpay/route.ts`) | Why it is required |
+|---|---|---|
+| `payment.captured` | `POST` → registration settlement (`settleCapturedRegistration`), wallet top-up credit, licence recovery (`recoverLicensePaymentCaptured`), orphan licence-payment hold | Settles a paid registration / top-up / licence when the browser never returned |
+| `payment.failed` | `POST` → `markPaymentIntentFailed` (only an intent still `created`) | Closes abandoned registration intents |
+| `refund.created` | `handleRefundCreated` | S-02b / S-02c: blocks settlement of, and holds the organizer net of, a payment being refunded; links refund operations |
+| `refund.processed` | `handleRegistrationRefund` | Applies a registration refund (ledger reversal, counters, hold closure); records non-registration refunds |
+| `refund.failed` | `handleRegistrationRefundFailed` | Records a failed refund; licence / service-payout failure states |
+| `payment.dispute.created` | `handleDisputeEvent` (`lib/disputes/paymentDisputes.ts`) | Opens the dispute; holds / reserves the disputed settlement |
+| `payment.dispute.under_review` | `handleDisputeEvent` | Keeps the dispute open and protected |
+| `payment.dispute.action_required` | `handleDisputeEvent` | Keeps the dispute open and protected |
+| `payment.dispute.won` | `handleDisputeEvent` | Lifts this dispute's hold / reservation |
+| `payment.dispute.lost` | `handleDisputeEvent` → `applyDisputeLoss` | A full loss with consistent evidence reverses the settlement (existing reversal / clawback); a partial or contradictory loss goes to Super Admin review |
+| `payment.dispute.closed` | `handleDisputeEvent` | Sends an outcome-less close to Super Admin review |
+
+Every other event (e.g. `payment.authorized`, `payment.pending`, `refund.speed_changed`) is acknowledged `200`
+and ignored by this endpoint — not required. The dispute events only have an effect once the dispute code
+(P2.3 / WS4) is deployed; subscribe them in the same release.
+
+**B. `https://<production-domain>/api/razorpay/webhook`** — donations only. Subscribe these **4**:
+
+| Event | Handled by (`app/api/razorpay/webhook/route.ts`) |
+|---|---|
+| `payment.captured` | `handlePaymentCaptured` → `completeDonation` |
+| `payment.failed` | `handlePaymentFailed` → `failDonation` |
+| `refund.processed` | `handleRefundProcessed` → `settleDonationRefundOutcome` |
+| `refund.failed` | `handleRefundFailed` → `recordDonationRefundGatewayOutcome` |
+
+`refund.created` and the dispute events are not handled by this endpoint (recorded as `skipped`) — do not rely on it
+for them. ⚠️ **Event identity (PL-A3 finding, fixed in PL-A4 — not yet deployed):** the route used to require a
+top-level `id` in the body, which Razorpay's event body does not carry, and answered `400` to every genuine delivery.
+It now keys deliveries by the `x-razorpay-event-id` header (else the exact signed body's SHA-256). After deploying,
+confirm in step 4 below that URL B's deliveries answer `2xx`.
+
+**Secret.** Both routes verify `X-Razorpay-Signature` (HMAC-SHA256 of the raw body) with the single variable
+`RAZORPAY_WEBHOOK_SECRET`, so **both** dashboard webhooks must be saved with that **same** secret value. A missing
+secret fails closed (both routes load `lib/razorpay/client.ts`, which requires it). After rotating it, update the
+variable and both webhooks together.
+
+**2.6 verification steps (operator — Razorpay Dashboard, Live mode):**
+
+1. Accounts & Settings → Webhooks (**Live** mode, not Test): exactly one webhook for URL A and one for URL B, with the
+   production origin, HTTPS, and status **Active**.
+2. URL A has exactly the 11 events in table A ticked; URL B the 4 in table B.
+3. Both webhooks' secret equals the deployed `RAZORPAY_WEBHOOK_SECRET` (re-enter it if unknown; never paste it into
+   tickets or chat).
+4. Delivery logs for each URL: recent deliveries answered `2xx`. Investigate any `400` (signature mismatch / unusable
+   payload) or `5xx` (retried) responses and any delivery Razorpay reports as failed.
+5. Record the date, operator and screenshots of the event lists in the release notes. Until then 2.5 / 2.6 stay ⛔.
 
 ## 3. Amazon SES (Email)
 

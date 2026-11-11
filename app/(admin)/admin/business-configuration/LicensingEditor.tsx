@@ -258,6 +258,24 @@ export function LicensingEditor({
                 }} />
               <span className="text-[10.5px] text-muted-foreground">Currently {formatPaise(eff('activationRatePaise'))} per chargeable registration. A blank field inherits the default.</span>
             </label>
+            {/* 2026-11-02 — the launch-offer strike-through on /pricing. DISPLAY ONLY: never charged,
+                never on an order. Shown only while it is higher than the activation rate. */}
+            <label className="flex flex-col gap-1">
+              <span className="text-[11.5px] text-muted-foreground">Regular rate shown struck through (₹, display only)</span>
+              <RupeeInput paise={typeof draft.regularActivationRatePaise === 'number' ? draft.regularActivationRatePaise : undefined}
+                placeholder="2.00"
+                emptyAs={null}
+                onChange={v => {
+                  const next = { ...draft }
+                  if (v === null) delete next.regularActivationRatePaise; else next.regularActivationRatePaise = v
+                  onDraftChange(next)
+                }} />
+              <span className="text-[10.5px] text-muted-foreground">
+                {typeof draft.regularActivationRatePaise === 'number' && draft.regularActivationRatePaise > eff('activationRatePaise')
+                  ? `Pricing page shows ${formatPaise(draft.regularActivationRatePaise)} struck through, then ${formatPaise(eff('activationRatePaise'))}.`
+                  : 'Not above the activation rate ⇒ no offer is shown. Enter 0 to switch the offer off.'}
+              </span>
+            </label>
             {numField('gstRatePercent', 'GST on activation (%)',
               'Applied to the activation fee and to the capacity-reduction charge.',
               { max: 100, step: 0.01 })}

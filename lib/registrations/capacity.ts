@@ -62,9 +62,11 @@ export function deriveStoredEventCapacity(eventData: {
 //               and the settlement transaction's own derivation). An uncapped event whose every
 //               LIVE pass is capped is bounded by Σ live pass quantities (source 'passes').
 //               Never the licence, never draft pricing. No live doc ⇒ the draft's intent.
-//   used      = registrationCounters.totalCount — exactly what the gate compares: confirmed
-//               registrations. A cancellation releases a seat; a REFUND does not (the
-//               registration stays confirmed until cancelled).
+//   used      = registrationCounters.totalCount — confirmed registrations. A cancellation
+//               releases a seat; a REFUND does not (the registration stays confirmed until
+//               cancelled). NOTE: since RD-B11 R1 the gate and the registration transactions also
+//               count seats RESERVED by paid registrations awaiting approval (seatsTaken); this
+//               summary does not yet, so "remaining" can be overstated (remediation P3-a).
 //   remaining = max(0, total − used); overBy flags an oversell. Uncapped ⇒ null.
 
 export type EventCapacitySource = 'event' | 'passes' | 'unlimited' | 'draft' | 'unknown'

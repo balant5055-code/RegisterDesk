@@ -63,6 +63,57 @@ export interface ReconciliationCase {
   detectedAt:     Timestamp
   lastCheckedAt:  Timestamp
   resolvedAt:     Timestamp | null
+  // ── F-01 follow-up · the STRANDED-CAPTURE marker (see strandedFieldsFor) ──
+  /** When a possibly-captured payment with no registration was first recorded. NEVER cleared. */
+  strandedAt?:          Timestamp
+  /** Present ⇔ the late recovery pass still owns the case; when it is due. Only that pass (or a resolution) removes it. */
+  strandedNextCheckAt?: Timestamp
+  /** The late pass's own lifecycle, independent of the mutable verdict above. */
+  strandedState?:       StrandedState
+  /** The strongest evidence ever seen: 'captured' once any observer verified a capture. */
+  strandedEvidence?:    'captured' | 'unverified'
+  strandedReviewReason?: string
+}
+
+/**
+ * F-01 follow-up — the late recovery pass's lifecycle of a stranded capture:
+ *   open          due for re-verification (strandedNextCheckAt set)
+ *   resolved      a registration exists
+ *   held          a captured-payment hold record exists (Super Admin, Finance › Failed refunds)
+ *   not_captured  the gateway shows no capture and none was ever verified
+ *   review        needs a Super Admin: recovery gate-blocked, a verified capture the gateway no longer shows,
+ *                 or the intent is missing (strandedReviewReason). No automatic action is ever taken from here.
+ */
+export type StrandedState = 'open' | 'resolved' | 'held' | 'not_captured' | 'review'
+
+/**
+ * F-01 follow-up — PURE. The stranded-capture fields an upsert writes. The marker is OPENED the first time a
+ * possibly-captured payment ('captured' or 'unverified') with no registration is recorded, by whichever observer
+ * records it (verify / webhook via settlement, the sweep, the organizer recover route); it is CLOSED here only by a
+ * resolution (a registration exists — the final fact). Every other verdict — requires_review, unverified,
+ * actionable — leaves the late pass's ownership exactly as it is, so no observer can make a stranded capture
+ * invisible to it. 'captured' evidence is sticky: it is never downgraded by a later 'unverified'.
+ */
+export function strandedFieldsFor(
+  c: { paymentState: CasePaymentState; status: CaseStatus },
+  existing: { strandedAt?: unknown; strandedState?: unknown; strandedEvidence?: unknown } | null,
+): Record<string, unknown> {
+  const has = !!existing?.strandedAt
+  if (c.status === 'resolved') {
+    return has ? { strandedState: 'resolved', strandedNextCheckAt: FieldValue.delete() } : {}
+  }
+  const possiblyCaptured = c.paymentState === 'captured' || c.paymentState === 'unverified'
+  const evidence = c.paymentState === 'captured' || existing?.strandedEvidence === 'captured' ? 'captured' : 'unverified'
+  if (!has) {
+    return possiblyCaptured
+      ? { strandedAt: FieldValue.serverTimestamp(), strandedNextCheckAt: FieldValue.serverTimestamp(), strandedState: 'open', strandedEvidence: evidence }
+      : {}
+  }
+  // a capture verified AFTER the pass closed the case as never captured (an order accepts further attempts): reopen it
+  if (c.paymentState === 'captured' && existing?.strandedState === 'not_captured') {
+    return { strandedState: 'open', strandedNextCheckAt: FieldValue.serverTimestamp(), strandedEvidence: 'captured' }
+  }
+  return evidence !== existing?.strandedEvidence ? { strandedEvidence: evidence } : {}
 }
 
 /**
@@ -162,6 +213,8 @@ export async function upsertReconciliationCase(c: CaseUpsert): Promise<void> {
         c.status === 'resolved'
           ? (existing?.status === 'resolved' ? existing.resolvedAt : FieldValue.serverTimestamp())
           : null,
+      // F-01 follow-up — the durable stranded-capture marker (opened once, closed only by a resolution)
+      ...strandedFieldsFor(c, existing),
     }, { merge: true })
   } catch {
     // Swallowed deliberately. See the contract note above: the money outcome is already

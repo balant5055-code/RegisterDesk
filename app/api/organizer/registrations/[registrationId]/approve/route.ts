@@ -14,8 +14,12 @@ import {
   NotPendingError,
   UnauthorizedCancellationError,
   CapacityBlocksApprovalError,
+  PaymentNotApprovableError,
 } from '@/lib/firebase/firestore/registrations'
-import { sendApprovalEmail }          from '@/lib/registrations/sendApprovalEmail'
+import { PAID_APPROVAL_MESSAGE } from '@/lib/registrations/paidRejection'
+import { confirmationOutboxId, scheduleAttendeeDelivery } from '@/lib/notifications/attendeeOutbox'
+import { sendApprovalWhatsApp }       from '@/lib/registrations/approvalWhatsApp'
+import { runAfterResponse }           from '@/lib/server/afterResponse'
 
 export interface ApproveRegistrationResponse {
   success: boolean
@@ -58,6 +62,10 @@ export async function POST(
     if (err instanceof UnauthorizedCancellationError) {
       return NextResponse.json({ success: false, error: 'Forbidden' }, { status: 403 })
     }
+    // RD-B11 D1 — the payment was refunded / is refunding: never confirmed.
+    if (err instanceof PaymentNotApprovableError) {
+      return NextResponse.json({ success: false, error: PAID_APPROVAL_MESSAGE[err.reason], code: err.reason }, { status: 409 })
+    }
     console.error('[approve] Unexpected error:', { registrationId, err })
     return NextResponse.json({ success: false, error: 'Failed to approve registration' }, { status: 500 })
   }
@@ -67,10 +75,16 @@ export async function POST(
     console.error('[approve] Failed to write audit entry:', err),
   )
 
-  // ── 4. Send confirmation email (fire-and-forget) ───────────────────────────
-  sendApprovalEmail(registrationId).catch(err =>
-    console.error('[approve] Failed to send confirmation email:', err),
-  )
+  // ── 4b. RD-B6 Task 8 — the attendee WhatsApp confirmation, INDEPENDENT of the email below and
+  // only now that the approval transaction has committed. Scheduled with after() so the platform
+  // keeps it alive (a detached send was frozen with the response). Billing, the event switch and
+  // duplicate protection live in the sender (lib/registrations/approvalWhatsApp).
+  await runAfterResponse(`whatsapp-approval ${registrationId}`, () => sendApprovalWhatsApp(registrationId))
+
+  // ── 4. Confirmation email ──────────────────────────────────────────────────
+  // PL-A8C — staged durably by approveRegistration in the approval transaction (reg_confirm_{registrationId});
+  // delivered right after the response, and by the ops-alerts cron if that does not happen.
+  scheduleAttendeeDelivery(confirmationOutboxId(registrationId))
 
   return NextResponse.json({ success: true })
 }

@@ -396,7 +396,8 @@ describeEmu('RD-PRINT-BILL-P7 · Super Admin ID-badge visibility (real Firestore
   }, T)
 
   it('J · event deletion removes the event but RETAINS claims, rounds, refund trackers, orders and the ledger', async () => {
-    const { runEventDeletion } = await import('@/lib/events/eventDeletion')
+    // the manifest's retention rules (the ungated engine; the production runner additionally requires the deletion gate)
+    const { runUngatedEventDeletionForTests: runEventDeletion } = await import('@/lib/events/eventDeletion')
     const slug = `${P}-evdel`, draft = `${P}-dDel`, oid = `bdg_${hex('evdel')}`
     await set(`events/${slug}`, { uid: ORG, draftId: draft, slug, lifecycleStatus: 'cancelled' })
     await set(`printBadgeClaims/${draft}__r1`, { organizerUid: ORG, eventId: draft, eventSlug: slug, registrationId: 'r1', mode: 'units' })

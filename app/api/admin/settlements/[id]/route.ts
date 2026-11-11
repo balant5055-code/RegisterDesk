@@ -62,7 +62,7 @@ import { sendOrganizerWhatsApp } from '@/lib/notifications/organizerWhatsApp'
 import { notifySettlement } from '@/lib/notifications/inbox/notify'
 import { stageAdminAudit } from '@/lib/admin/audit'
 import {
-  requireSuperAdmin, parseFinancialReason, reasonErrorResponse,
+  requireSuperAdmin, parseFinancialReason, reasonErrorResponse, AUTHORIZATION_MODEL,
 } from '@/lib/admin/financialGuard'
 import { enqueueWebhook } from '@/lib/integrations/webhooks'
 import { PAYOUT_PROFILE_UNVERIFIED_MESSAGE } from '@/lib/payout/verification'
@@ -77,6 +77,7 @@ import { recordableUtr } from '@/lib/settlements/utr'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
 import type { OrganizerPayoutProfileDoc } from '@/lib/payout/types'
 import { runAfterResponse } from '@/lib/server/afterResponse'
+import { readPayoutExposure } from '@/lib/settlements/payoutExposure'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -480,7 +481,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           metadata: {
             organizerUid: settlement.organizerUid, amountPaise: amount, utrNumber, bankReference: bankReference || null, paidBy: paidBy || null,
             approvedBy: settlement.approvedBy ?? null, approvedAt: settlement.approvedAt ?? null, recordedBy: adminUid,
-            makerChecker: recorderRelation(settlement.approvedBy, adminUid), transferConfirmed: true,
+            makerChecker: recorderRelation(settlement.approvedBy, adminUid), authorizationModel: AUTHORIZATION_MODEL, transferConfirmed: true,
             destinationBinding: binding.mode, destination: settlement.payoutDestination?.label ?? null,
             reviewResolution: 'paid_after_transfer', takenFromAvailablePaise: take, shortfallPaise: shortfall, clawbackId: claw?.clawbackId ?? null,
             reviewTrigger: settlement.payoutReview?.trigger ?? null, otherRequestsReviewed: plan.reviewed,
@@ -644,6 +645,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
             organizerUid: d.organizerUid, amountPaise: d.amountPaise, utrNumber: utr,
             paidVia: 'transfer_exception', exceptionInitiatedBy: ex.initiatedBy, exceptionApprovedBy: adminUid, settlementApprovedBy: d.approvedBy ?? null,
             makerChecker: ex.initiatedBy === adminUid || d.approvedBy === adminUid ? 'same_admin' : 'distinct_initiator_and_approver',
+            authorizationModel: AUTHORIZATION_MODEL,
             settlementApprovedAt: d.approvedAt ?? null, exceptionInitiatedAt: ex.initiatedAt ?? null, transferConfirmed: true, bindingCode: binding.code, fingerprint: ex.fingerprint,
             evidence: { originalDestination: ex.evidence.originalDestination, transferSource: ex.evidence.transfer.source, transferReference: ex.evidence.transfer.reference },
             takenFromAvailablePaise: plan.takePaise, shortfallPaise: plan.shortfallPaise, clawbackId: plan.clawbackId,
@@ -774,6 +776,16 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
       if (wallet.availablePaise < settlement.amountPaise) {
         throw new Error(`INSUFFICIENT:${wallet.availablePaise}`)
       }
+      // F-09 — revalidated at payment: what stays in the wallet after this payout (less the OTHER requests' reservations)
+      // must still cover the organizer's outstanding clawbacks, open already-released cancellation liabilities and open
+      // disputes (lib/settlements/payoutExposure.ts) — read in THIS transaction, before any write.
+      const exposureRead = await readPayoutExposure(settlement.organizerUid, tx)
+      if (!exposureRead.ok) throw new Error('EXPOSURE_UNVERIFIABLE')
+      const ownHold = settlement.reserved === true ? Math.min(wallet.inTransitPaise ?? 0, settlement.amountPaise) : 0
+      const leftAfter = wallet.availablePaise - settlement.amountPaise - ((wallet.inTransitPaise ?? 0) - ownHold)
+      if (exposureRead.exposure.totalPaise > 0 && leftAfter < exposureRead.exposure.totalPaise) {
+        throw new Error(`EXPOSURE_HELD:${exposureRead.exposure.totalPaise}:${exposureRead.exposure.clawbackOutstandingPaise}:${exposureRead.exposure.liabilityReservedPaise}:${exposureRead.exposure.disputeReservedPaise}`)
+      }
       // M1.3 — one UTR, one payout: refused before any write; reserved atomically with the payout below
       if (await readTransferReferenceConflict(tx, paidUtr, id, utrNumber)) throw new Error('UTR_IN_USE')
       tx.create(adminDb.collection(TRANSFER_REFERENCES_COLLECTION).doc(paidUtr), {
@@ -831,6 +843,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           approvedAt:         settlement.approvedAt ?? null,
           recordedBy:         adminUid,
           makerChecker:       recorderRelation(settlement.approvedBy, adminUid),
+          authorizationModel: AUTHORIZATION_MODEL,
           transferConfirmed:  true,
           destinationBinding: binding.mode,
           destination:        settlement.payoutDestination?.label ?? null,
@@ -887,6 +900,16 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
         { error: `Settlement must be 'approved' before marking paid (current: '${state}').` },
         { status: 409 },
       )
+    }
+    if (msg === 'EXPOSURE_UNVERIFIABLE') {
+      return NextResponse.json({ error: 'The organizer\'s outstanding debt and reservations cannot be verified right now. Nothing was changed.', code: 'EXPOSURE_UNVERIFIABLE' }, { status: 409 })
+    }
+    if (msg.startsWith('EXPOSURE_HELD:')) {
+      const [total, claw, liab, disp] = msg.split(':').slice(1).map(v => parseInt(v, 10) || 0)
+      return NextResponse.json({
+        error: `This payout would release money held back for the organizer's debt or reservations (₹${(total / 100).toFixed(2)}). Nothing was changed. If the transfer was already sent, record it with record_transfer.`,
+        code: 'EXPOSURE_HELD', exposure: { totalPaise: total, clawbackOutstandingPaise: claw, liabilityReservedPaise: liab, disputeReservedPaise: disp },
+      }, { status: 409 })
     }
     if (msg.startsWith('INSUFFICIENT:')) {
       const avail = parseInt(msg.split(':')[1] ?? '0', 10)

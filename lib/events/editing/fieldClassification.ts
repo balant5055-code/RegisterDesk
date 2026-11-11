@@ -123,3 +123,21 @@ export function requiresAttendeeNotification(changedKeys: string[]): boolean {
 export function impactfulSubset(changedKeys: string[]): string[] {
   return changedKeys.filter(k => IMPACTFUL_SET.has(k))
 }
+
+// ─── RD-SETTINGS-06 · venue-type relevance ──────────────────────────────────────────
+//
+// The event editor's blank venue carries `online.platform: 'zoom'` even for an in-person event, so
+// the first Save Changes of an event created elsewhere reported "online platform changed" — an
+// attendee notification for a field attendees of a physical event never see. A venue field is
+// attendee-impactful only when the venue (before or after the change) is of a kind that uses it.
+
+const ONLINE_VENUE_KEYS   = new Set(['onlinePlatform', 'onlineMeetingUrl'])
+const PHYSICAL_VENUE_KEYS = new Set(['venueName', 'venueCity', 'venueAddress'])
+
+/** Drop venue fields that do not apply to the venue type(s) the event had before/after the change. */
+export function relevantImpactfulFields(fields: string[], venueTypes: (string | null | undefined)[]): string[] {
+  const types = venueTypes.map(t => (typeof t === 'string' && t ? t : 'physical'))
+  const usesOnline   = types.some(t => t === 'online' || t === 'hybrid')
+  const usesPhysical = types.some(t => t === 'physical' || t === 'hybrid')
+  return fields.filter(f => (!ONLINE_VENUE_KEYS.has(f) || usesOnline) && (!PHYSICAL_VENUE_KEYS.has(f) || usesPhysical))
+}

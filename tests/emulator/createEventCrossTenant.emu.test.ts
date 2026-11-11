@@ -14,6 +14,7 @@
 
 import { describe, it, expect, beforeAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { withPublishAgreement } from '../helpers/publishAgreement'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -152,7 +153,7 @@ describeEmu('RD-CE-FIX C1 · cross-organizer live event isolation', () => {
     as(A)
     const { PATCH: edit } = await import('@/app/api/organizer/events/[eventId]/edit/route')
     const { POST: save }  = await import('@/app/api/organizer/events/[eventId]/save-changes/route')
-    const { POST: repub } = await import('@/app/api/organizer/events/[eventId]/republish/route')
+    const repub = withPublishAgreement((await import('@/app/api/organizer/events/[eventId]/republish/route')).POST)
     expect((await edit(req('PATCH', { info: { name: 'HIJACKED' } }), ctx({ eventId: FORGED }))).status).not.toBe(200)
     expect((await save(req('POST', {}), ctx({ eventId: FORGED }))).status).not.toBe(200)
     expect((await repub(req('POST', {}), ctx({ eventId: FORGED }))).status).not.toBe(200)

@@ -9,6 +9,8 @@
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { FULL_PUBLISH_AGREEMENT, withPublishAgreement } from '../helpers/publishAgreement'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 const h = vi.hoisted(() => ({ caller: '', admin: '' }))
 
@@ -59,7 +61,7 @@ const T = 180_000
 const P = `rc${process.pid}`
 const ORG = `${P}-org`, ADMIN = `${P}-admin`
 type Json = Record<string, unknown>
-const AGREEMENT = { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }
+const AGREEMENT = FULL_PUBLISH_AGREEMENT   // RD-B7 Task 9 — versioned, as the real client sends it
 
 /** A draft that passes every publish requirement (free capacity 100 ⇒ no payment). */
 function draftDoc(id: string, type: string, extra: Json = {}): Json {
@@ -127,11 +129,11 @@ describeEmu('release controls · event type availability, Marketing templates, c
     typesAdmin     = await import('@/app/api/admin/settings/event-types/route') as unknown as { GET: R; PUT: R }
     typesOrganizer = (await import('@/app/api/organizer/event-types/route')).GET as R
     createDraft    = (await import('@/app/api/organizer/drafts/route')).POST as R
-    saveDraft      = (await import('@/app/api/organizer/drafts/[draftId]/route')).PATCH as R
+    saveDraft      = withDraftVersion((await import('@/app/api/organizer/drafts/[draftId]/route')).PATCH) as R
     duplicate      = (await import('@/app/api/organizer/events/[eventId]/duplicate/route')).POST as R
     publish        = (await import('@/app/api/events/publish/route')).POST as R
     review         = (await import('@/app/api/admin/events/[slug]/review/route')).POST as R
-    resubmit       = (await import('@/app/api/organizer/events/[eventId]/resubmit/route')).POST as R
+    resubmit       = withPublishAgreement((await import('@/app/api/organizer/events/[eventId]/resubmit/route')).POST as R)
     deleteEvent    = (await import('@/app/api/organizer/events/[eventId]/route')).DELETE as R
     governance     = await import('@/app/api/admin/whatsapp-templates/governance/route') as unknown as { GET: R; PUT: R }
     svc            = await import('@/lib/whatsappTemplates/service')

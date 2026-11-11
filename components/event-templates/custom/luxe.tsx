@@ -22,8 +22,11 @@ export function LuxeEyebrow({ children, className }: { children: ReactNode; clas
 /** Small-caps field label (inside cards and lists). */
 export const LUXE_LABEL = 'text-fs-2xs font-semibold uppercase tracking-[0.18em] text-hero-eyebrow'
 
-/** Raised card on the page: hairline, no shadow. */
-export const LUXE_CARD = 'rounded-surface border border-border/70 bg-card'
+/**
+ * Raised card on the page. 2026-10-31 polish (owner: "next-level UI"): a softer hairline and a
+ * low, wide shadow, so cards lift off the lightly tinted page body instead of sitting flat on it.
+ */
+export const LUXE_CARD = 'rounded-surface border border-border/60 bg-card shadow-[0_1px_2px_rgb(15_23_42_/_0.04),0_18px_40px_-32px_rgb(15_23_42_/_0.4)]'
 
 /**
  * One body section. `first:` rules let the first block in the column sit flush with the
@@ -33,11 +36,12 @@ export function LuxeBlock({ id, eyebrow, title, aside, children }: {
   id?: string; eyebrow: string; title: string; aside?: ReactNode; children: ReactNode
 }) {
   return (
-    <section id={id} className="scroll-mt-24 border-t border-border/60 py-8 first:border-t-0 first:pt-0 last:pb-0 sm:py-10 sm:last:pb-0">
-      <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
+    // 2026-10-31 polish: one tighter, even rhythm (28 / 36px) and a lighter, smaller serif title.
+    <section id={id} className="scroll-mt-24 border-t border-border/50 py-7 first:border-t-0 first:pt-0 last:pb-0 sm:py-9 sm:last:pb-0">
+      <header className="mb-4 flex flex-wrap items-end justify-between gap-3 sm:mb-5">
         <div>
           <LuxeEyebrow>{eyebrow}</LuxeEyebrow>
-          <h2 className="mt-2 font-display text-fs-xl font-normal tracking-[-0.01em] text-hero-ink leading-tight sm:text-fs-2xl">
+          <h2 className="mt-1.5 font-display text-fs-xl font-light tracking-[-0.015em] text-hero-ink leading-tight sm:text-[1.75rem]">
             {title}
           </h2>
         </div>

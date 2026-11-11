@@ -52,6 +52,9 @@ const POLICY: Readonly<Record<StorageAssetType, TypePolicy>> = {
   // Identical to the temporary form: the finalized object is the SAME bytes, copied.
   'event-certificate-photo':     { mimeTypes: ['image/jpeg', 'image/webp', 'image/png'], maxBytes: 4 * MB },
   'event-finisher-badge':  { mimeTypes: ['image/png', 'image/jpeg', 'image/webp'], maxBytes: 10 * MB },
+  // RD-REG-DOCS-01 — the platform ceiling for a participant document. Each File Upload field may
+  // narrow both the types and the size (lib/registrations/participantUploads.ts), never widen them.
+  'event-registration-document': { mimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'], maxBytes: 10 * MB },
   // RD-PHOTO-01 — PNG ONLY, and deliberately so: the overlay must carry an alpha channel,
   // and JPEG cannot. The narrow policy is what makes "transparent PNG" enforceable at the
   // storage boundary rather than only in the UI.
@@ -180,6 +183,13 @@ export function assertVisibilityAllowed(
     throw new StorageError(
       'FORBIDDEN',
       'Certificate templates cannot be stored with PUBLIC visibility. Use PRIVATE or SIGNED_URL.',
+    )
+  }
+  // RD-REG-DOCS-01 — a participant's document may carry personal data; it is never enumerable.
+  if (type === 'event-registration-document' && visibility === 'PUBLIC') {
+    throw new StorageError(
+      'FORBIDDEN',
+      'Registration documents cannot be stored with PUBLIC visibility. Use PRIVATE or SIGNED_URL.',
     )
   }
   if (type === 'event-report' && visibility === 'PUBLIC') {

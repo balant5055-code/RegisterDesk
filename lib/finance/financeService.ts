@@ -32,6 +32,7 @@ import { adminDb } from '@/lib/firebase/admin'
 import { readFinanceFromLedger } from '@/lib/platform/pricing'
 import type { PlatformTransactionDocument } from '@/lib/fees/types'
 import { resolveRegistrationOrderId } from '@/lib/registrations/paymentIdentifiers'
+import { totalRefundedPaise, type PaymentDisplayInput } from '@/lib/registrations/paymentDisplay'
 
 /**
  * Who bore a fee.
@@ -300,7 +301,8 @@ export function buildFinanceTransactionView(
     // Tax is INSIDE the gateway fee, so it is never a third term here.
     totalFeesPaise:          fig.platformFeeTotalPaise + gatewayFeePaise,
     organizerNetPaise:       fig.netSettlementPaise,
-    refundAmountPaise:       int(reg?.refundAmount),
+    // P1-B review — the TOTAL refunded so far (cumulative; partial refunds included), never one installment
+    refundAmountPaise:       totalRefundedPaise((reg ?? {}) as PaymentDisplayInput),
 
     attendeeBorneFeePaise:  attribution.attendeeBorneFeePaise,
     organizerBorneFeePaise: attribution.organizerBorneFeePaise,

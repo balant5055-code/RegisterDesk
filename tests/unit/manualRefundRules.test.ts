@@ -112,7 +112,10 @@ describe('exclusivity with gateway refunds', () => {
     expect(acc).toMatch(/manualRefundsPaise/)
     expect(acc).toMatch(/'manual_refund_conflict'/)
     const route = src('app/api/organizer/registrations/[registrationId]/refund/route.ts')
-    expect(route.match(/manualRefunds\)?\??\.refundedPaise/g)?.length ?? 0).toBeGreaterThanOrEqual(2)   // preflight + in the claim transaction
+    expect(route.match(/manualRefunds\)?\??\.refundedPaise/g)?.length ?? 0).toBeGreaterThanOrEqual(1)   // preflight
+    // P1-B — the claim transaction moved to the refund-operation store (the route calls it); its re-check lives there
+    expect(route).toMatch(/claimRefundOperation\(/)
+    expect(src('lib/refunds/refundOperationStore.ts')).toMatch(/manualRefunds\?\.refundedPaise/)
     expect(src('app/api/admin/failed-refunds/[id]/retry/route.ts')).toMatch(/manualRefundsPaise/)
     expect(src('lib/firebase/firestore/platformTransactions.ts')).toMatch(/MANUAL_REFUND_PRESENT/)
     expect(src('lib/settlements/releaseFunds.ts')).toMatch(/releasableNetAfterManualRefunds\(/)

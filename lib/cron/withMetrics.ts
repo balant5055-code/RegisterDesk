@@ -11,6 +11,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { recordCronExecution } from '@/lib/monitoring/cronMetrics'
 
+// F-08 E — a handler may attach a small structured summary of its run (e.g. the effective sweep modes) to the response;
+// it is recorded as operationsMetrics/{cron}.lastRunInfo. Never sent to the caller (kept beside the response, not in it).
+const runInfo = new WeakMap<object, Record<string, unknown>>()
+export function attachCronRunInfo(res: NextResponse, info: Record<string, unknown>): void { runInfo.set(res, info) }
+
 export function withCronMetrics(
   cronName: string,
   handler: (req: NextRequest) => Promise<NextResponse>,
@@ -20,7 +25,8 @@ export function withCronMetrics(
     try {
       const res = await handler(req)
       if (res.status !== 401) {
-        void recordCronExecution(cronName, { ok: res.status < 400, durationMs: Date.now() - start, detail: `status=${res.status}` })
+        const info = runInfo.get(res)
+        void recordCronExecution(cronName, { ok: res.status < 400, durationMs: Date.now() - start, detail: `status=${res.status}`, ...(info ? { info } : {}) })
       }
       return res
     } catch (err) {

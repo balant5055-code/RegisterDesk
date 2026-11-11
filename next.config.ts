@@ -286,6 +286,24 @@ const nextConfig: NextConfig = {
       },
     ]
   },
+
+  // SEO-1 — the /platform/* marketing pages were public from 2026-07-17 to 2026-10-07 (deleted in
+  // d48131d) and now 404. Where a page of today says the SAME thing, the old URL moves there
+  // permanently so its search history carries over. Pages with no true equivalent
+  // (/platform/certificates, /finance, /identifiers, /resources) are deliberately NOT redirected:
+  // sending them to a loosely related page or the home page would be a soft 404 to Google.
+  async redirects() {
+    return SEO_PERMANENT_REDIRECTS.map(([source, destination]) => ({ source, destination, permanent: true }))
+  },
 }
+
+export const SEO_PERMANENT_REDIRECTS: ReadonlyArray<readonly [string, string]> = [
+  ['/platform',              '/event-management-software'],
+  ['/platform/registration', '/event-registration-platform'],
+  ['/platform/payments',     '/event-ticketing-platform'],
+  ['/platform/check-in',     '/qr-code-event-check-in'],
+  ['/platform/participants', '/event-registration-platform'],
+  ['/platform/security',     '/security'],
+]
 
 export default nextConfig

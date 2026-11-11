@@ -14,7 +14,9 @@ import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
 import { reviewReminderNotice, actionRequiredNotice, reviewClosedNotice } from '@/lib/notifications/reviewDeadlineAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
 import { stageAdminAudit, type AdminAuditParams } from '@/lib/admin/audit'
+import { AGREEMENT_ACCEPTANCES_COLLECTION, type buildAgreementRecord } from '@/lib/legal/organizerAgreement'
 import { REVIEW_HISTORY, buildReviewHistoryEntry, isReviewHistoryAction, reviewActorRole, revisedSections } from './reviewHistory'
+import { deletionGateRef, restoreGateDecision } from './eventDeletionGate'
 import {
   readReviewDeadline, newChangesDeadline, enterActionRequired, markReminders, nextDeadlineStep,
   nextDeadlineAt, reviewDeadlinePassed, currentDueAt, type ReviewDeadline,
@@ -35,7 +37,7 @@ export interface TransitionResult {
   /** RD-REVIEW-01 — id of the reviewHistory entry this transition appended (review actions only). */
   reviewEntryId?:   string
   /** RD-REVIEW-02 — a stable reason for a refusal the caller may want to explain. */
-  code?:            'STATUS_CHANGED' | 'REVIEW_CYCLE_STALE' | 'DEADLINE_PASSED' | 'REVIEW_CLOSED' | 'NOT_DUE' | 'USE_CLOSE_EVENT'
+  code?:            'STATUS_CHANGED' | 'REVIEW_CYCLE_STALE' | 'DEADLINE_PASSED' | 'REVIEW_CLOSED' | 'NOT_DUE' | 'USE_CLOSE_EVENT' | 'EVENT_DELETION_IN_PROGRESS'
   /** RD-REVIEW-02 — the review cycle the event is in after the transition. */
   reviewCycleId?:   string | null
 }
@@ -50,6 +52,12 @@ export interface TransitionOptions {
   audit?:           AdminAuditParams
   /** Organizer-visible reason recorded with a review closure. */
   closureReason?:   string
+  /**
+   * RD-B7 Task 9 — the organizer's Publish Agreement acceptance for THIS act (resubmit / republish),
+   * already validated and built on the server. Written with the transition — draft, live event and
+   * the append-only acceptance log — so an event never re-enters review without a current acceptance.
+   */
+  agreement?:       ReturnType<typeof buildAgreementRecord>
 }
 
 /** RD-REVIEW-02 — the admin decisions: each may only answer an event that is pending review. */
@@ -75,6 +83,9 @@ const eventNameOf = (d: Record<string, unknown>): string => {
   const info = ((d.eventDetails as Record<string, unknown> | undefined)?.info ?? {}) as { name?: unknown }
   return typeof info.name === 'string' ? info.name.trim() : ''
 }
+
+/** RD-B6 Task 8 — the service switches approval carries from the reviewed draft to the live event. */
+export const APPROVAL_SYNCED_SERVICE_FLAGS = ['whatsappEnabled', 'certEnabled', 'smsEnabled'] as const
 
 export async function applyLifecycleTransition(
   uid:           string,
@@ -406,6 +417,19 @@ export async function applyLifecycleTransition(
         return { success: false, error: 'This event changed while it was being reviewed. Reload and try again.', statusCode: 409, code: 'STATUS_CHANGED' }
       }
     }
+    // F-01 follow-up — an event whose permanent deletion has started is never restored (it would take sales again
+    // on a half-deleted event). Read in THIS transaction, so a restore and the deletion gate serialize. A gate that
+    // was opened but under which NOTHING was destroyed (the deletion stopped before marking destruction started) is
+    // aborted by this restore — written below with the other writes (reads first) — so it cannot block for ever.
+    const restoreGate = action === 'restore' ? deletionGateRef(slug) : null
+    let abortRestoreGate = false
+    if (restoreGate && slug) {
+      const decision = restoreGateDecision((await txn.get(restoreGate)).data(), { eventSlug: slug, eventId, organizerUid: uid })
+      if (decision !== 'allow' && decision !== 'abort_unstarted') {
+        return { success: false, error: 'This event is being permanently deleted, so it can no longer be restored.', statusCode: 409, code: 'EVENT_DELETION_IN_PROGRESS' }
+      }
+      abortRestoreGate = decision === 'abort_unstarted'
+    }
     let contentUpdate: Record<string, unknown> = {}
     if (syncsContent && eventRef && eventExists && eventData && slug) {
       const counterSnap = counterRef ? await txn.get(counterRef) : null
@@ -423,6 +447,28 @@ export async function applyLifecycleTransition(
       contentRevised = revisedSections(eventData, sync.update)
     }
     const fresh = freshDraft.data() as Record<string, unknown>
+    // RD-B7 Task 9 — the acceptance this re-submission was made under (server time; identities from
+    // the verified caller). Replaces the previous one on the draft and live event; the log keeps both.
+    if (opts.agreement) {
+      const accepted = { ...opts.agreement, acceptedAt: FieldValue.serverTimestamp() }
+      draftUpdate.publishAgreement = accepted
+      if (eventRef && eventExists) eventUpdate.publishAgreement = accepted
+      txn.set(adminDb.collection(AGREEMENT_ACCEPTANCES_COLLECTION).doc(), { ...accepted, eventSlug: slug ?? null })
+    }
+    // RD-B6 Task 8 — approval copies no CONTENT (what was reviewed is what goes live), but the
+    // operational SERVICE SWITCHES do follow the reviewed draft: while an event is pending review the
+    // License & Services switches write only the draft, and every sender reads the LIVE document — so
+    // a switch changed while pending was silently lost at approval. Exactly these three flags, only
+    // when the draft holds a real boolean (anything else leaves the live value as it is), read from
+    // THIS transaction's snapshot and written with the approval in the same transaction. Never a
+    // price, pass, quantity or prepaid balance.
+    if (action === 'approve' && eventRef && eventExists && !('pricing' in contentUpdate)) {
+      const draftPricing = (fresh.pricing ?? null) as Record<string, unknown> | null
+      for (const flag of APPROVAL_SYNCED_SERVICE_FLAGS) {
+        const v = draftPricing?.[flag]
+        if (typeof v === 'boolean') eventUpdate[`pricing.${flag}`] = v
+      }
+    }
     if (action === 'resubmit') {
       // The request being answered is cleared above, so keep it as `lastReviewRequest` — what the
       // Super Admin compares the resubmission against. Read from the transactional snapshot.
@@ -492,6 +538,9 @@ export async function applyLifecycleTransition(
     }
     txn.update(draftRef, draftUpdate)
     if (eventRef && eventExists) txn.update(eventRef, { ...contentUpdate, ...eventUpdate })
+    if (restoreGate && abortRestoreGate) {
+      txn.update(restoreGate, { state: 'aborted', abortedAt: FieldValue.serverTimestamp(), abortedBy: 'restore', updatedAt: FieldValue.serverTimestamp() })
+    }
     if (reviewAlert) stageOutboxMessage(txn, reviewAlert)
     if (closureNotice) stageOutboxMessage(txn, closureNotice)
     if (opts.audit) {
@@ -517,14 +566,15 @@ export async function applyLifecycleTransition(
     }).catch(() => { /* best-effort change log */ })
   }
 
-  // ── 7. Audit (fire-and-forget) — archive / restore only ───────────────────
+  // ── 7. Audit (fire-and-forget) — archive / restore / complete ─────────────
   // Uses the existing organizer audit collection (teamAuditLogs), the same one the
-  // delete route writes to. Never blocks or fails the transition.
-  if (action === 'archive' || action === 'restore') {
+  // delete route writes to. Never blocks or fails the transition. RBC-1: a manual
+  // completion opens the 24-hour unused-credit refund window (UCR-1), so who did it is kept.
+  if (action === 'archive' || action === 'restore' || action === 'complete') {
     void adminDb.collection('teamAuditLogs').add({
       organizerUid: uid,
       actorUid:     actorUid ?? uid,
-      action:       action === 'archive' ? 'event.archived' : 'event.restored',
+      action:       action === 'archive' ? 'event.archived' : action === 'complete' ? 'event.completed' : 'event.restored',
       entityType:   'event',
       entityId:     eventId,
       metadata:     { slug: slug ?? null, lifecycleStatus: newStatus },

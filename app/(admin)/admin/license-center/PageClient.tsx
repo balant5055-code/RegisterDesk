@@ -725,7 +725,7 @@ function BusinessWorkspace() {
         <Kpi icon={Undo2} label="Refunded" value={ls.refundedCount === null ? 'Unavailable' : num(ls.refundedCount)} />
         <Kpi icon={Percent} label="Discount given" value={ls.discountGivenPaise === null ? 'Unavailable' : rupees(ls.discountGivenPaise)} />
         <Kpi icon={Gift} label="Redemptions" value={num(ls.couponRedemptions)} />
-        <Kpi icon={IndianRupee} label="Platform gross" value={rupees(data.platform.lifetimeGrossPaise)} />
+        <Kpi icon={IndianRupee} label="Organizer gross (before refunds)" value={rupees(data.platform.lifetimeGrossPaise)} />
       </div>
 
       <div className="grid gap-4 lg:grid-cols-2">

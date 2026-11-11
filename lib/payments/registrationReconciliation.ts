@@ -9,6 +9,7 @@
 // the credit can be retried out of band. Retry is idempotent because
 // recordPlatformTransactionAndCredit is keyed on the ledger doc id.
 
+import { createHash } from 'crypto'
 import { FieldValue, FieldPath, Timestamp } from 'firebase-admin/firestore'
 import type { Query, QueryDocumentSnapshot, DocumentData } from 'firebase-admin/firestore'
 import { adminDb }    from '@/lib/firebase/admin'
@@ -22,12 +23,15 @@ import {
 import { buildRegistrationLedgerAndCredit } from '@/lib/payments/registrationLedger'
 import type { PaymentIntentRecord } from '@/lib/firebase/firestore/paymentIntents'
 // RD-PAY-P0-3 — orphaned-capture recovery. The SAME settlement the webhook uses.
-import { settleCapturedRegistration } from '@/lib/payments/settleCapturedRegistration'
+import { settleCapturedRegistration, parkRefundedAtGateway } from '@/lib/payments/settleCapturedRegistration'
+import { REFUND_PENDING_AT_GATEWAY, pendingPreSettlementRefunds } from '@/lib/payments/preSettlementRefund'
 import { closeRefundHoldAfterFullRefund } from '@/lib/refunds/registrationRefunds'
-import { upsertReconciliationCase, type CasePaymentState, type CaseStatus } from '@/lib/payments/reconciliationCases'
+import { upsertReconciliationCase, RECONCILIATION_CASES, type CasePaymentState, type CaseStatus, type StrandedState } from '@/lib/payments/reconciliationCases'
+import { EventDeletionCreditRefusedError } from '@/lib/events/eventDeletionGate'
 import { resolvePaymentProvider, readProvider } from '@/lib/payments/providers'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { refundAttentionAlert } from '@/lib/notifications/actionAlerts'
+import { readCursor, compareAndSetCursor } from '@/lib/reconciliation/cursor'
 
 const COLLECTION = 'registrationFinancialReconciliation'
 const REFUND_REVERSAL_COLLECTION = 'refundLedgerReconciliation'
@@ -129,6 +133,77 @@ export interface RecordRefundReversalInput {
  * reversal + wallet debit failed. Never throws into the caller — the Razorpay
  * refund already succeeded and the registration is validly 'refunded'.
  */
+/**
+ * F-01 follow-up — a PROCESSED refund (the money has left) whose registration no longer exists. Its ledger
+ * reversal is never silently skipped, and it is not run automatically either: no registration-side claim can be
+ * taken, and which wallet/bucket to debit for a vanished registration is a person's decision. The case is
+ * recorded in the refund-ledger reversal queue as `needs_review` (escalationReason 'registration_missing') with
+ * every identifier a Super Admin needs, and alerted in the SAME transaction (Operations health already counts
+ * this queue's needs_review records as critical). The drain never retries a needs_review record.
+ *
+ * EVERY refund is kept: one record per registration carries the complete history — `missingRegistrationRefunds`
+ * (refund id → amount, kind, when; deep-merged, so an earlier refund is never overwritten), the id list and the
+ * running total refunded. Idempotent per REFUND id (a redelivery changes nothing). A partial refund is recorded the
+ * same way (it is reviewed elsewhere too; nothing is reversed for a partial). A record that is a normal queued
+ * reversal ('pending') keeps its status — it still runs — and only gains the history.
+ */
+export type MissingRegistrationRefundKind = 'full' | 'partial' | 'exceeds' | 'already_full' | 'manual_conflict'
+export async function escalateRefundReversalForMissingRegistration(input: {
+  registrationId: string; refundId: string; orderId: string; organizerUid: string | null; eventSlug: string | null; amountPaise: number
+  kind: MissingRegistrationRefundKind
+}): Promise<'escalated' | 'appended' | 'already' | 'nothing_owed'> {
+  const ref = adminDb.collection(REFUND_REVERSAL_COLLECTION).doc(input.registrationId)
+  const ptxRef = adminDb.collection('platformTransactions').doc(`ptx_${input.registrationId}`)
+  let alertId: string | null = null
+  const out = await adminDb.runTransaction(async tx => {
+    alertId = null
+    const [snap, ptx] = await Promise.all([tx.get(ref), tx.get(ptxRef)])
+    const history = (snap.get('missingRegistrationRefunds') ?? {}) as Record<string, { amountPaise?: unknown }>
+    if (history[input.refundId]) return 'already' as const                   // this refund is already recorded
+    // only a ledger row that is still COMPLETED owes a reversal: none was ever credited (e.g. F-02 skipped the credit
+    // of a registration refunded first), or it was already reversed — then nothing is owed (unless a history exists)
+    const owed = ptx.exists && ptx.get('status') === 'completed'
+    if (!owed && (!snap.exists || !Object.keys(history).length)) return 'nothing_owed' as const
+    const prior = Object.values(history).reduce<number>((t, r) => t + (typeof r?.amountPaise === 'number' ? r.amountPaise : 0), 0)
+    const keepQueued = snap.exists && snap.get('status') === 'pending'      // a normal queued reversal still runs
+    tx.set(ref, {
+      registrationId: input.registrationId, ptxId: ptxRef.id, orderId: input.orderId,
+      ...(input.organizerUid ? { organizerUid: input.organizerUid } : {}), ...(input.eventSlug ? { eventSlug: input.eventSlug } : {}),
+      // the complete history: deep-merged, so every earlier refund stays exactly as recorded
+      missingRegistrationRefunds: { [input.refundId]: { amountPaise: input.amountPaise, kind: input.kind, recordedAt: FieldValue.serverTimestamp() } },
+      missingRegistrationRefundIds: FieldValue.arrayUnion(input.refundId),
+      missingRegistrationRefundedPaise: prior + input.amountPaise,
+      lastRefundId: input.refundId,
+      ledgerExists: ptx.exists, ledgerStatus: ptx.exists ? (ptx.get('status') ?? null) : null,
+      ledgerNetSettlementPaise: ptx.exists && typeof ptx.get('netSettlementPaise') === 'number' ? ptx.get('netSettlementPaise') : null,
+      ...(keepQueued ? {} : {
+        status: 'needs_review', escalationReason: 'registration_missing', nextAttemptAt: FieldValue.delete(),
+        ...(snap.get('escalatedAt') ? {} : { escalatedAt: FieldValue.serverTimestamp() }),
+      }),
+      lastError: 'refund processed after its registration was deleted — ledger reversal not run automatically',
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+    if (keepQueued) return 'appended' as const
+    const alert = refundAttentionAlert({
+      // one alert per REFUND: a short stable hash (the alert id is cut at 80 characters — a long key would drop the
+      // refund id and make a second refund's alert collide with the first, failing this transaction)
+      attention: 'queue_escalated', key: `rrm-${createHash('sha256').update(`${input.registrationId}|${input.refundId}`).digest('hex').slice(0, 40)}`,
+      registrationId: input.registrationId, eventSlug: input.eventSlug, amountPaise: input.amountPaise,
+      reason: 'the refund was processed after the registration was deleted — the ledger reversal was NOT run', when: istNow(),
+    })
+    alertId = alert.id
+    stageOutboxMessage(tx, alert)
+    return Object.keys(history).length ? 'appended' as const : 'escalated' as const
+  })
+  if (out === 'escalated' || out === 'appended') {
+    captureFinancialError(new Error('refund processed for a missing registration — ledger reversal escalated for review'), {
+      scope: 'refundReversalReconciliation.registration_missing', registrationId: input.registrationId, refundId: input.refundId, orderId: input.orderId,
+    })
+    if (alertId) scheduleOutboxDelivery(alertId)
+  }
+  return out
+}
+
 export async function recordRefundLedgerReconciliation(
   input: RecordRefundReversalInput,
 ): Promise<void> {
@@ -168,16 +243,17 @@ export interface RetryResult { scanned: number; resolved: number; stillPending: 
  * credited (ledger doc exists) is a no-op credit and is marked resolved.
  */
 export async function retryPendingRegistrationFinancials(limitN = 100): Promise<RetryResult> {
-  // Single-equality filter → automatic single-field index (no composite needed).
-  const snap = await adminDb.collection(COLLECTION)
-    .where('status', '==', 'pending')
-    .limit(limitN)
-    .get()
+  // F-01 follow-up — GENUINELY FAIR, over the WHOLE queue: a persistent round-robin cursor (the document id of the last
+  // record this drain took). Each run takes the next limitN pending records after it, in document-id order
+  // (equality + id order: no composite index), wrapping to the start when it reaches the end — so every pending
+  // record is attempted within ceil(pending / limitN) runs, however many there are and however often the others
+  // fail; a failing record can never occupy a fixed window. One run reads limitN records + the cursor document.
+  const due = await nextCreditDrainWindow(limitN)
 
   let resolved = 0
   let stillPending = 0
 
-  for (const doc of snap.docs) {
+  for (const doc of due) {
     const d = doc.data() as { ledger?: PlatformTransactionData; credit?: RevenueCreditInput }
     if (!d.ledger || !d.credit) {
       // Malformed record — mark resolved-skipped so it stops being scanned.
@@ -185,13 +261,24 @@ export async function retryPendingRegistrationFinancials(limitN = 100): Promise<
       continue
     }
     try {
-      await recordPlatformTransactionAndCredit(d.ledger, d.credit)   // idempotent
+      const r = await recordPlatformTransactionAndCredit(d.ledger, d.credit)   // idempotent
+      // F-02 — a credit for a registration already refunded is never applied; the record is resolved with why.
       await doc.ref.set(
-        { status: 'resolved', resolvedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() },
+        { status: 'resolved', resolvedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+          ...(r.skipped ? { resolution: r.skipped } : r.held ? { resolution: 'credited_held_for_refund_review' } : {}),
+          // F-01 follow-up — the registration was missing and its approval unverified: credited, held for integrity review.
+          ...(r.integrityHeld ? { integrityHeld: true } : {}) },
         { merge: true },
       )
       resolved++
     } catch (e) {
+      // F-01 follow-up — a credit refused because its registration was deleted with its event can never apply:
+      // it gets its terminal state now (resolved on conclusive refund evidence, else Super Admin review).
+      if (e instanceof EventDeletionCreditRefusedError) {
+        const v = await settleRefusedCredit(doc.ref, d.ledger, e.message).catch(() => null)
+        if (v === 'resolved') { resolved++; continue }
+        if (v === 'needs_review') continue
+      }
       await doc.ref.set(
         {
           attempts:  FieldValue.increment(1),
@@ -204,7 +291,50 @@ export async function retryPendingRegistrationFinancials(limitN = 100): Promise<
     }
   }
 
-  return { scanned: snap.size, resolved, stillPending }
+  return { scanned: due.length, resolved, stillPending }
+}
+
+/**
+ * The credit drain's resume cursor — the project's durable reconciler cursor (lib/reconciliation/cursor.ts:
+ * reconciliationCursors/{key}.after = the last record id taken). Concurrent drains are safe: the replay is idempotent.
+ */
+export const CREDIT_DRAIN_CURSOR_KEY = 'recon:registration-credit-drain'
+
+/** Claim attempts per run: a lost claim re-reads the (advanced) cursor and claims the NEXT window. */
+const CREDIT_DRAIN_CLAIM_ATTEMPTS = 3
+
+/**
+ * The next fair window of pending credit records, CLAIMED before it is processed: the cursor moves past it by an
+ * atomic compare-and-set (lib/reconciliation/cursor.ts compareAndSetCursor) from the value this run read. If another
+ * run moved the cursor meanwhile, the claim fails, this run re-reads the cursor and claims the next window instead —
+ * so overlapping runs take DIFFERENT windows, a delayed run never writes an older cursor (it never writes after
+ * processing at all), and the cursor only ever moves forward round the queue. A run that cannot claim within
+ * CREDIT_DRAIN_CLAIM_ATTEMPTS processes nothing (the others are advancing it).
+ */
+async function nextCreditDrainWindow(limitN: number): Promise<QueryDocumentSnapshot<DocumentData>[]> {
+  if (limitN <= 0) return []
+  for (let attempt = 0; attempt < CREDIT_DRAIN_CLAIM_ATTEMPTS; attempt++) {
+    const after = await readCursor(CREDIT_DRAIN_CURSOR_KEY)
+    const { window, next } = await creditDrainWindowAfter(after, limitN)
+    if (await compareAndSetCursor(CREDIT_DRAIN_CURSOR_KEY, after, next)) return window
+  }
+  return []
+}
+
+/** Reads the window after `after` (wrapping at the end of the queue) and the cursor value that follows it. */
+async function creditDrainWindowAfter(after: string | null, limitN: number): Promise<{ window: QueryDocumentSnapshot<DocumentData>[]; next: string | null }> {
+  const base = () => adminDb.collection(COLLECTION).where('status', '==', 'pending').orderBy(FieldPath.documentId())
+  const tail = (await (after ? base().startAfter(after) : base()).limit(limitN).get()).docs
+  let window = tail
+  if (after && tail.length < limitN) {
+    // the end of the queue: continue from its start, up to the records already taken (ids <= the cursor)
+    const head = (await base().limit(limitN - tail.length).get()).docs.filter(d => d.id <= after)
+    window = [...tail, ...head]
+  }
+  const last = window.length ? window[window.length - 1].id : null
+  // a window that ended the queue without wrapping (no cursor before) starts over next run
+  const next = !after && tail.length < limitN ? null : last
+  return { window, next }
 }
 
 // ─── Post-commit ledger self-heal (RD-PAY-GA-01A) ──────────────────────────────
@@ -272,8 +402,14 @@ export async function recoverUncreditedRegistrations(limitN = 500): Promise<Ledg
     const missing  = candidates.filter((_, idx) => !ptxSnaps[idx].exists)
     alreadyOk = candidates.length - missing.length
 
+    // F-01 follow-up — a credit already refused because its registration was deleted with its event has its terminal
+    // record: it is not attempted (or re-queued) again on every run.
+    const recSnaps = missing.length ? await adminDb.getAll(...missing.map(i => adminDb.collection(COLLECTION).doc(i.registrationId as string))) : []
+    const refusedTerminal = new Set(recSnaps.filter(r => r.exists && (r.get('status') === 'needs_review'
+      || (r.get('status') === 'resolved' && r.get('resolution') === 'refunded_registration_deleted'))).map(r => r.id))
     for (const intent of missing) {
       const registrationId = intent.registrationId as string
+      if (refusedTerminal.has(registrationId)) continue
       let bundle
       try {
         bundle = await buildRegistrationLedgerAndCredit({
@@ -297,7 +433,9 @@ export async function recoverUncreditedRegistrations(limitN = 500): Promise<Ledg
         continue   // daily global-reconciliation wallet audit remains the final backstop
       }
       try {
-        await recordPlatformTransactionAndCredit(bundle.ledger, bundle.credit)   // idempotent
+        const r = await recordPlatformTransactionAndCredit(bundle.ledger, bundle.credit)   // idempotent
+        // F-02 — a refunded registration is not "missing" its credit: nothing is written, nothing counted.
+        if (r.skipped) continue
         recovered++
         captureFinancialError('registration_ledger_self_healed', {
           scope:  'ledgerSweep.recovered',
@@ -305,6 +443,17 @@ export async function recoverUncreditedRegistrations(limitN = 500): Promise<Ledg
           registrationId, orderId: intent.orderId,
         })
       } catch (recordErr) {
+        // F-01 follow-up — refused (the registration was deleted with its event): recorded once, then given its
+        // terminal state at once — never left pending for the drain to retry for ever.
+        if (recordErr instanceof EventDeletionCreditRefusedError) {
+          await recordRegistrationFinancialReconciliation({
+            registrationId, orderId: intent.orderId, paymentId: intent.paymentId ?? '',
+            ledger: bundle.ledger, credit: bundle.credit, error: recordErr.message,
+          })
+          await settleRefusedCredit(adminDb.collection(COLLECTION).doc(registrationId), bundle.ledger, recordErr.message)
+            .catch(err => captureFinancialError(err, { scope: 'ledgerSweep.refused_credit_classify_failed', registrationId }))
+          continue
+        }
         // Transient — hand off to the existing idempotent drainer (retryPendingRegistrationFinancials).
         await recordRegistrationFinancialReconciliation({
           registrationId,
@@ -506,6 +655,7 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
     // counts — the same defence-in-depth check the webhook applies to its payload, so a
     // mismatched or foreign payment can never settle this registration.
     let payment: { id?: string; status?: string } | undefined
+    let refundedPaymentId: string | undefined
     try {
       // RD-PAYMENT-PROVIDER-CONTRACT-04 — asked of the intent's OWN provider, so a sweep
       // over mixed-provider intents contacts the right gateway for each one. The predicate
@@ -515,6 +665,11 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
         (p.status === 'captured' || p.status === 'authorized') &&
         p.currency === 'INR' && p.amountPaise === intent.amount)
       payment = hit ? { id: hit.providerPaymentId, status: hit.status } : undefined
+      // S-02b — no live capture, but a payment of the intent's own amount the gateway reports REFUNDED (a full refund)
+      // AND reports captured (its own flag). `refunded` alone is not proof of capture — a late authorization Razorpay
+      // refunded without capturing reads `refunded`, captured false — so without the flag the old no_matching_payment
+      // path applies (no hold that could block a later valid payment on this order).
+      refundedPaymentId = hit ? undefined : payments.find(p => p.currency === 'INR' && p.amountPaise === intent.amount && p.status === 'refunded' && p.captured === true)?.providerPaymentId
     } catch (err) {
       // FAIL-CLOSED: unreachable is NOT unpaid. Leave the intent alone and look again.
       captureFinancialError(err, { scope: 'captureSweep.fetch_payments_failed', detail: 'left recoverable', orderId: intent.orderId })
@@ -523,6 +678,23 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
       // as `not_captured` would be the same mistake as treating an unreachable gateway as
       // "unpaid": it hides a possible orphan behind a network blip.
       await recordCase(intent, { paymentState: 'unverified', paymentId: null, status: 'requires_review', reason: 'razorpay_unreachable' })
+      continue
+    }
+
+    // S-02b — captured (the gateway's own flag), then fully refunded, never settled: never settled or credited — parked for Super Admin review
+    // (or deferred while a refund on the intent is still pending at the gateway). Never refunded here.
+    if (!payment?.id && refundedPaymentId) {
+      const outcome = await parkRefundedAtGateway({ orderId: intent.orderId, paymentId: refundedPaymentId, intent, source: 'sweep' })
+      if (outcome.kind === 'held') out.held++
+      else if (outcome.kind === 'already_settled') out.alreadyOk++
+      else out.uncertain++
+      const settledId = outcome.kind === 'already_settled' ? outcome.registrationId : null
+      await recordCase(intent, {
+        paymentState: 'captured', paymentId: refundedPaymentId,
+        status: settledId ? 'resolved' : (outcome.kind === 'deferred' ? 'actionable' : 'requires_review'),
+        reason: settledId ? 'recovered' : `${outcome.kind}:${'reason' in outcome ? outcome.reason : 'unknown'}`,
+        registrationId: settledId,
+      })
       continue
     }
 
@@ -844,4 +1016,466 @@ export async function retryPendingRefundHoldClosures(limitN = 100): Promise<Hold
     }
   }
   return out
+}
+
+// ─── F-01 follow-up · the LATE capture pass — captures older than the sweep's 24 h window ─────────────────
+//
+// The capture sweep above only scans intents created in the last 24 h. A captured payment that every observer
+// failed to settle or park inside that window — a long outage, a stuck cron — would age out of it with nothing
+// left watching. Scanning every old `created` intent is not an option: abandoned checkouts stay `created` for ever.
+//
+// The signal is the reconciliation case's STRANDED marker (reconciliationCases.ts strandedFieldsFor): opened the
+// first time any observer records a possibly-captured payment with no registration, and owned from then on by
+// this pass alone — the sweep and the organizer recover route rewrite the case's VERDICT (status, paymentState,
+// reason) but never the marker, so a stranded capture cannot fall out of this pass's view. Only a resolution (a
+// registration exists) closes it elsewhere.
+//
+//   • due strands only: `strandedNextCheckAt <= now`, oldest first (single-field range + order: no composite
+//     index). Each verdict re-schedules or closes the strand, so nothing is re-read every run and nothing starves;
+//   • a strand is a POINTER, never proof. Before acting, the capture is re-verified at the gateway through the same
+//     provider contract and the same predicate as the sweep (captured, INR, the intent's own amount); an
+//     unverified payment is never settled or credited;
+//   • no gateway call when the local record already answers: a PAID intent with a registration → resolved; an
+//     existing hold record → held (Super Admin, Finance › Failed refunds); a missing intent → review;
+//   • at most `limitN` gateway calls per run; the rest stay due and come first next run;
+//   • settlement only through settleCapturedRegistration, exactly as the sweep calls it (the recovery token for a
+//     terminal intent): one registration, one credit, or one atomic park — never a refund, a release or a
+//     terminal-marking of its own;
+//   • OWNER DECISION (P2-5) — a recovery blocked by the event / lifecycle gate goes to SUPER ADMIN REVIEW: the case
+//     is classified `review` (gate_blocked:<reason>), alerted, shown in Finance and Operations health, and no longer
+//     re-checked (no more gateway calls). No hold, registration, credit, refund or release is created for it;
+//   • every case is isolated: a throw is recorded on the case (strandedLastError, strandedAttempts, re-scheduled)
+//     and the run continues;
+//   • every verdict is written to the case (strandedState / strandedReviewReason / lastCheckedAt): the audit trail.
+export const STRANDED_RECHECK_MS = 6 * 60 * 60 * 1000
+/** Re-checks (≈ 3 days at 6 h) after which an unresolvable strand goes to Super Admin review — never retried for ever. */
+export const STRANDED_MAX_CHECKS = 12
+/**
+ * S-02b — a strand whose payment has a refund still pending at the gateway, past the cap: Super Admin review AND
+ * re-checked daily (`strandedRefundWatch`). Once watched, a RETRYABLE result (gateway unreachable, authorized only,
+ * a deferred settlement, a case that threw) re-schedules it daily instead of closing it; only a decided verdict
+ * (resolved, held, not captured, review for a non-retryable reason) ends the watch.
+ */
+export const STRANDED_REFUND_WATCH_MS = 24 * 60 * 60 * 1000
+const REFUND_PENDING_NOTE = `deferred:${REFUND_PENDING_AT_GATEWAY}`
+const STRANDED_DUE_PAGE = 100
+const STRANDED_ADOPT_PAGE = 500
+const STRANDED_ADOPT_SCAN_CAP = 2_000
+
+export interface StrandedCaptureResult {
+  adopted:            number   // legacy actionable cases (written before the marker) given one
+  scanned:            number   // due strands read
+  inWindow:           number   // still inside the capture sweep's window: re-scheduled to its end
+  alreadySettled:     number   // the intent is paid with a registration: resolved, no gateway call
+  alreadyHeld:        number   // a hold record exists: held, no gateway call
+  gatewayCalls:       number
+  recovered:          number   // re-verified captured → registration created now
+  held:               number   // re-verified captured → refused and parked (atomic) now
+  gateBlocked:        number   // re-verified captured, recovery blocked by the gate → Super Admin review
+  notCaptured:        number   // no capture now and none ever verified: closed
+  needsReview:        number   // a verified capture the gateway no longer shows, or a missing intent: review
+  retryLater:         number   // gateway unreachable / authorized only / settlement deferred: re-scheduled
+  failures:           number   // a case threw: recorded on it and re-scheduled; the run continued
+  deferredForNextRun: number   // due, but this run's gateway budget was spent (stay due)
+  scanCapped:         boolean
+  /** A verdict NOT applied: another process changed the case meanwhile (resolved, held, decided or re-scheduled it). */
+  superseded:         number
+}
+
+/** The case verdict a strand's outcome writes — applied together with the strand, in the same transaction. */
+type CaseVerdict = { paymentState: CasePaymentState; paymentId: string | null; status: CaseStatus; reason: string; registrationId?: string | null }
+
+/** What one strand's check reports back to the run: the case verdict, and (S-02b) whether a refund is pending at the gateway. */
+type StrandSink = { case?: CaseVerdict; refundPending?: boolean }
+
+type StrandVerdict =
+  | { close: Exclude<StrandedState, 'open'>; reviewReason?: string }
+  | { retryAtMs: number; note: string }
+
+export async function recoverStrandedCaptures(limitN = 25, nowMs = Date.now()): Promise<StrandedCaptureResult> {
+  const out: StrandedCaptureResult = {
+    adopted: 0, scanned: 0, inWindow: 0, alreadySettled: 0, alreadyHeld: 0, gatewayCalls: 0, recovered: 0, held: 0,
+    gateBlocked: 0, notCaptured: 0, needsReview: 0, retryLater: 0, failures: 0, deferredForNextRun: 0, scanCapped: false, superseded: 0,
+  }
+  const cases = adminDb.collection(RECONCILIATION_CASES)
+
+  // 0. Backward compatibility: an actionable case written before the marker existed is adopted. Paged by document id
+  //    (equality + id order: no composite index), so already-adopted cases never hide later legacy ones; bounded.
+  let adoptCursor: QueryDocumentSnapshot<DocumentData> | null = null
+  for (let scanned = 0; scanned < STRANDED_ADOPT_SCAN_CAP;) {
+    let q = cases.where('status', '==', 'actionable').orderBy(FieldPath.documentId()).limit(STRANDED_ADOPT_PAGE)
+    if (adoptCursor) q = q.startAfter(adoptCursor)
+    const page = await q.get()
+    scanned += page.size
+    for (const d of page.docs) {
+      if (d.get('strandedAt')) continue
+      await d.ref.set({ strandedAt: FieldValue.serverTimestamp(), strandedNextCheckAt: FieldValue.serverTimestamp(), strandedState: 'open',
+        strandedEvidence: d.get('paymentState') === 'captured' ? 'captured' : 'unverified' }, { merge: true })
+        .then(() => { out.adopted++ }, () => {})
+    }
+    if (page.size < STRANDED_ADOPT_PAGE) break
+    adoptCursor = page.docs[page.docs.length - 1]
+  }
+
+  // 1. The due strands, oldest first.
+  const snap = await cases.where('strandedNextCheckAt', '<=', Timestamp.fromMillis(nowMs))
+    .orderBy('strandedNextCheckAt', 'asc').limit(STRANDED_DUE_PAGE + 1).get()
+  out.scanCapped = snap.size > STRANDED_DUE_PAGE
+  const due = snap.docs.slice(0, STRANDED_DUE_PAGE)
+  out.scanned = due.length
+
+  const at = (ms: number) => Timestamp.fromMillis(ms)
+  /**
+   * Applies a verdict — the strand AND the case verdict — in ONE transaction that re-reads the case and writes only if
+   * it is still the SAME open strand this pass scanned (state 'open', strandedNextCheckAt unchanged, not resolved).
+   * Otherwise another process decided it meanwhile (a webhook / sweep / recover-route resolution, a hold, another
+   * run): nothing is written, so an older verdict can never overwrite a resolved or held case. False ⇒ superseded.
+   */
+  const applyGuarded = async (doc: QueryDocumentSnapshot<DocumentData>, fields: (cur: FirebaseFirestore.DocumentSnapshot) => Record<string, unknown>): Promise<boolean> => {
+    const was = doc.get('strandedNextCheckAt') as Timestamp | undefined
+    const applied = await adminDb.runTransaction(async tx => {
+      const cur = await tx.get(doc.ref)
+      const now = cur.get('strandedNextCheckAt') as Timestamp | undefined
+      if (!cur.exists || cur.get('strandedState') !== 'open' || cur.get('status') === 'resolved' || !now || !was || !now.isEqual(was)) return false
+      tx.set(doc.ref, fields(cur), { merge: true })
+      return true
+    })
+    if (!applied) out.superseded++
+    return applied
+  }
+  const caseFields = (cv: CaseVerdict, cur: FirebaseFirestore.DocumentSnapshot): Record<string, unknown> => ({
+    paymentState: cv.paymentState, paymentId: cv.paymentId, status: cv.status, reason: cv.reason,
+    ...(cv.registrationId !== undefined ? { registrationId: cv.registrationId } : {}),
+    ...(cv.paymentState === 'captured' ? { strandedEvidence: 'captured' } : {}),
+    lastCheckedAt: FieldValue.serverTimestamp(),
+    resolvedAt: cv.status === 'resolved' ? (cur.get('status') === 'resolved' ? cur.get('resolvedAt') : FieldValue.serverTimestamp()) : null,
+  })
+  const apply = async (doc: QueryDocumentSnapshot<DocumentData>, v0: StrandVerdict, checks: number, sink: StrandSink) => {
+    const cv0 = sink.case
+    const watchEligible = !!sink.refundPending || doc.get('strandedRefundWatch') === true
+    const exhausting = 'retryAtMs' in v0 && v0.note !== 'in_sweep_window' && checks + 1 >= STRANDED_MAX_CHECKS
+    // S-02b — a payment with a refund still pending at the gateway (or already watched) is NOT closed at the cap by a
+    // RETRYABLE result: its refund's outcome decides it (a failed refund must still settle it). It goes to Super Admin
+    // review (alerted once, on entry) and stays watched daily whatever the retryable note — gateway unreachable,
+    // authorized only, a deferred settlement; a failed refund also reopens it at once (preSettlementRefund).
+    const watch = exhausting && 'retryAtMs' in v0 && watchEligible
+    const cv: CaseVerdict | undefined = watch
+      ? { ...(cv0 ?? { paymentState: 'captured', paymentId: null }), status: 'requires_review', reason: `late_recovery:${REFUND_PENDING_AT_GATEWAY}:review` }
+      : cv0
+    // a re-check that would exceed the cap goes to Super Admin review instead (with why) — never retried for ever
+    const v: StrandVerdict = watch && 'retryAtMs' in v0
+      ? { retryAtMs: nowMs + STRANDED_REFUND_WATCH_MS, note: v0.note }
+      : exhausting && 'retryAtMs' in v0 ? { close: 'review', reviewReason: `retry_exhausted:${v0.note}` } : v0
+    const strand = 'close' in v
+      ? { strandedState: v.close, strandedNextCheckAt: FieldValue.delete(), strandedClosedAt: FieldValue.serverTimestamp(),
+          ...('retryAtMs' in v0 ? { strandedChecks: FieldValue.increment(1) } : {}),   // the exhausting check is counted too
+          ...(v.reviewReason ? { strandedReviewReason: v.reviewReason } : {}), strandedLastCheckedAt: FieldValue.serverTimestamp() }
+      : { strandedState: 'open', strandedNextCheckAt: at(v.retryAtMs), strandedNote: v.note, strandedLastCheckedAt: FieldValue.serverTimestamp(),
+          ...(v.note === 'in_sweep_window' ? {} : { strandedChecks: FieldValue.increment(1) }),
+          ...(watch ? { strandedReviewReason: `retry_exhausted:${REFUND_PENDING_NOTE}`, strandedRefundWatch: true } : {}) }
+    const applied = await applyGuarded(doc, cur => ({ ...(cv ? caseFields(cv, cur) : {}), ...strand }))
+    if (applied && watch && doc.get('strandedRefundWatch') !== true) {             // alerted once, when the watch starts
+      out.needsReview++
+      captureFinancialError('stranded_capture_refund_pending_review', { scope: 'strandedCaptures.review', caseId: doc.id, reason: `retry_exhausted:${REFUND_PENDING_NOTE}` })
+    }
+    if (applied && 'close' in v && v.close === 'review' && v.reviewReason?.startsWith('retry_exhausted:')) {
+      out.needsReview++
+      captureFinancialError('stranded_capture_retry_exhausted', { scope: 'strandedCaptures.review', caseId: doc.id, reason: v.reviewReason })
+    }
+  }
+
+  for (const doc of due) {
+    try {
+      const c = doc.data() as { orderId?: unknown; strandedEvidence?: unknown }
+      const sink: StrandSink = {}
+      const v = await recoverOneStrand(doc, c, nowMs, limitN, out, sink)
+      if (v) await apply(doc, v, checksOf(doc), sink)
+    } catch (err) {
+      out.failures++
+      captureFinancialError(err, { scope: 'strandedCaptures.case_failed', detail: 'recorded on the case and re-scheduled; the run continued', caseId: doc.id })
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 500)
+      const exhausted = checksOf(doc) + 1 >= STRANDED_MAX_CHECKS
+      // S-02b — a watched strand (or one whose last verdict was a pending-refund deferral) is re-checked daily: one
+      // transient throw never ends the watch
+      const watched = doc.get('strandedRefundWatch') === true || doc.get('strandedNote') === REFUND_PENDING_NOTE
+      await applyGuarded(doc, () => ({
+        strandedAttempts: FieldValue.increment(1), strandedChecks: FieldValue.increment(1), strandedLastError: message, strandedLastCheckedAt: FieldValue.serverTimestamp(),
+        ...(exhausted && watched
+          ? { strandedNextCheckAt: at(nowMs + STRANDED_REFUND_WATCH_MS), strandedRefundWatch: true, strandedReviewReason: `retry_exhausted:${REFUND_PENDING_NOTE}`, status: 'requires_review' }
+          : exhausted
+          ? { strandedState: 'review', strandedReviewReason: 'retry_exhausted:case_failed', strandedNextCheckAt: FieldValue.delete(), strandedClosedAt: FieldValue.serverTimestamp() }
+          : { strandedNextCheckAt: at(nowMs + STRANDED_RECHECK_MS) }),
+      })).catch(() => false)
+    }
+  }
+  return out
+}
+
+const checksOf = (doc: QueryDocumentSnapshot<DocumentData>) => {
+  const n = doc.get('strandedChecks')
+  return typeof n === 'number' && Number.isFinite(n) ? n : 0
+}
+
+/** One due strand → its verdict (null ⇒ leave it due: the gateway budget is spent). Throws are isolated by the caller. */
+async function recoverOneStrand(
+  doc: QueryDocumentSnapshot<DocumentData>,
+  c: { orderId?: unknown; strandedEvidence?: unknown },
+  nowMs: number, limitN: number, out: StrandedCaptureResult,
+  /** Receives the case verdict, which the caller applies with the strand in one guarded transaction (never written here). */
+  sink: StrandSink,
+): Promise<StrandVerdict | null> {
+  const orderId = typeof c.orderId === 'string' && c.orderId ? c.orderId : doc.id
+  const intentSnap = await adminDb.collection('paymentIntents').doc(orderId).get()
+  if (!intentSnap.exists) {                                                 // never act without the server-side intent
+    out.needsReview++
+    captureFinancialError('stranded_capture_intent_missing', { scope: 'strandedCaptures.review', orderId })
+    return { close: 'review', reviewReason: 'intent_missing' }
+  }
+  const intent = intentFromSnapshot(intentSnap as QueryDocumentSnapshot<DocumentData>)
+  // S-02b — a refund still pending at the gateway keeps this strand watched past the cap (apply)
+  sink.refundPending = pendingPreSettlementRefunds(intentSnap.data() ?? {}).length > 0
+  const createdMs = (intent.createdAt as { toMillis?: () => number } | null)?.toMillis?.() ?? 0
+  if (createdMs >= nowMs - CAPTURE_SWEEP_LOOKBACK_MS) {                       // the sweep owns it until its window ends
+    out.inWindow++
+    return { retryAtMs: createdMs + CAPTURE_SWEEP_LOOKBACK_MS, note: 'in_sweep_window' }
+  }
+  if (intent.status === 'paid' && intent.registrationId) {
+    out.alreadySettled++
+    sink.case = ({ paymentState: 'captured', paymentId: intent.paymentId ?? null, status: 'resolved', reason: 'recovered', registrationId: intent.registrationId })
+    return { close: 'resolved' }
+  }
+  const holdSnaps = await adminDb.getAll(
+    adminDb.collection('failedRefunds').doc(`settlement_hold_${intent.orderId}`),
+    adminDb.collection('failedRefunds').doc(`duplicate_hold_${intent.orderId}`),
+  )
+  const hold = holdSnaps.find(s => s.exists)
+  if (hold) {                                                               // a Super Admin decides it — never settled from here
+    out.alreadyHeld++
+    sink.case = ({ paymentState: 'captured', paymentId: (hold.get('paymentId') as string | undefined) ?? null, status: 'requires_review', reason: `held:${hold.id.startsWith('duplicate') ? 'duplicate_hold' : 'settlement_hold'}` })
+    return { close: 'held' }
+  }
+  if (out.gatewayCalls >= limitN) { out.deferredForNextRun++; return null }
+
+  // Re-verify at the gateway: the sweep's provider contract and predicate, unchanged.
+  out.gatewayCalls++
+  let payment: { id?: string; status?: string } | undefined
+  let refundedPaymentId: string | undefined
+  try {
+    const payments = await resolvePaymentProvider(intent.provider).fetchOrderPayments(intent.orderId)
+    const hit = payments.find(p =>
+      (p.status === 'captured' || p.status === 'authorized') &&
+      p.currency === 'INR' && p.amountPaise === intent.amount)
+    payment = hit ? { id: hit.providerPaymentId, status: hit.status } : undefined
+    // S-02b — no live capture, but a payment of the intent's own amount the gateway reports REFUNDED (a full refund)
+    // AND reports captured (its own flag); `refunded` alone is not proof of capture (see the capture sweep).
+    refundedPaymentId = hit ? undefined : payments.find(p => p.currency === 'INR' && p.amountPaise === intent.amount && p.status === 'refunded' && p.captured === true)?.providerPaymentId
+  } catch (err) {
+    captureFinancialError(err, { scope: 'strandedCaptures.fetch_payments_failed', detail: 'inconclusive: nothing settled; re-checked later', orderId: intent.orderId })
+    out.retryLater++
+    // the verdict says only what is KNOWN: a strand whose capture was never verified stays 'unverified'
+    sink.case = ({ paymentState: c.strandedEvidence === 'captured' ? 'captured' : 'unverified', paymentId: null, status: 'actionable', reason: 'late_recovery:razorpay_unreachable' })
+    return { retryAtMs: nowMs + STRANDED_RECHECK_MS, note: 'gateway_unreachable' }
+  }
+  // S-02b — captured (the gateway's own flag), then fully refunded, never settled: parked for Super Admin review (never settled, credited or
+  // refunded), or deferred while a refund on the intent is still pending at the gateway.
+  if (!payment?.id && refundedPaymentId) {
+    const outcome = await parkRefundedAtGateway({ orderId: intent.orderId, paymentId: refundedPaymentId, intent, source: 'sweep' })
+    if (outcome.kind === 'held') {
+      out.held++
+      sink.case = ({ paymentState: 'captured', paymentId: refundedPaymentId, status: 'requires_review', reason: `late_recovery:held:${outcome.reason}` })
+      return { close: 'held' }
+    }
+    if (outcome.kind === 'already_settled') {
+      out.alreadySettled++
+      sink.case = ({ paymentState: 'captured', paymentId: refundedPaymentId, status: 'resolved', reason: 'recovered', registrationId: outcome.registrationId })
+      return { close: 'resolved' }
+    }
+    out.retryLater++
+    const reason = 'reason' in outcome ? outcome.reason : 'unknown'
+    sink.case = ({ paymentState: 'captured', paymentId: refundedPaymentId, status: 'actionable', reason: `late_recovery:deferred:${reason}` })
+    return { retryAtMs: nowMs + STRANDED_RECHECK_MS, note: `deferred:${reason}` }
+  }
+  if (!payment?.id) {
+    if (c.strandedEvidence === 'captured') {
+      // an observer verified a capture that the gateway no longer shows: a person reconciles it
+      out.needsReview++
+      captureFinancialError('stranded_capture_not_found_at_gateway', { scope: 'strandedCaptures.review', orderId: intent.orderId })
+      sink.case = ({ paymentState: 'not_captured', paymentId: null, status: 'requires_review', reason: 'late_recovery:no_matching_payment' })
+      return { close: 'review', reviewReason: 'no_matching_payment' }
+    }
+    out.notCaptured++
+    sink.case = ({ paymentState: 'not_captured', paymentId: null, status: 'requires_review', reason: 'no_matching_payment' })
+    return { close: 'not_captured' }
+  }
+  if (payment.status === 'authorized') {                                    // not money yet: never settled
+    out.retryLater++
+    return { retryAtMs: nowMs + STRANDED_RECHECK_MS, note: 'authorized_not_captured' }
+  }
+
+  const isTerminalRecovery = intent.status === 'registration_failed'
+  const outcome = await settleCapturedRegistration({
+    orderId: intent.orderId, paymentId: payment.id, intent, source: 'sweep',
+    ...(isTerminalRecovery ? { recovery: { verifiedCapturedPaymentId: payment.id } } : {}),
+  })
+  if (outcome.kind === 'settled' || outcome.kind === 'already_settled') {
+    if (outcome.kind === 'settled') {
+      out.recovered++
+      captureFinancialError('stranded_capture_recovered', {
+        scope: 'strandedCaptures.recovered', detail: 'captured payment found after the capture sweep window and settled',
+        orderId: intent.orderId, paymentId: payment.id, registrationId: outcome.registrationId,
+      })
+    } else {
+      out.alreadySettled++
+    }
+    sink.case = ({ paymentState: 'captured', paymentId: payment.id, status: 'resolved', reason: 'recovered', registrationId: outcome.registrationId })
+    return { close: 'resolved' }
+  }
+  if (outcome.kind === 'held') {
+    out.held++
+    sink.case = ({ paymentState: 'captured', paymentId: payment.id, status: 'requires_review', reason: `late_recovery:held:${outcome.reason}` })
+    return { close: 'held' }
+  }
+  if (outcome.reason.startsWith('recovery_blocked:')) {
+    // OWNER DECISION (P2-5): Super Admin review — no hold, no registration, no credit, no refund; no more gateway calls.
+    out.gateBlocked++
+    const gateReason = outcome.reason.slice('recovery_blocked:'.length)
+    sink.case = ({ paymentState: 'captured', paymentId: payment.id, status: 'requires_review', reason: `gate_blocked:${gateReason}` })
+    captureFinancialError('stranded_capture_gate_blocked', {
+      scope: 'strandedCaptures.gate_blocked', detail: 'captured payment whose recovery the event/lifecycle gate blocks — Super Admin review',
+      orderId: intent.orderId, paymentId: payment.id, amountPaise: intent.amount, eventSlug: intent.eventSlug, organizerUid: intent.organizerUid, gateReason,
+    })
+    return { close: 'review', reviewReason: `gate_blocked:${gateReason}` }
+  }
+  if (outcome.reason === 'intent_paid_without_registration') {
+    // a data inconsistency (paid, no registration): waiting cannot fix it — a person reconciles it
+    out.needsReview++
+    sink.case = ({ paymentState: 'captured', paymentId: payment.id, status: 'requires_review', reason: 'late_recovery:intent_paid_without_registration' })
+    captureFinancialError('stranded_capture_paid_without_registration', { scope: 'strandedCaptures.review', orderId: intent.orderId })
+    return { close: 'review', reviewReason: 'intent_paid_without_registration' }
+  }
+  out.retryLater++
+  sink.case = ({ paymentState: 'captured', paymentId: payment.id, status: 'actionable', reason: `late_recovery:deferred:${outcome.reason}` })
+  return { retryAtMs: nowMs + STRANDED_RECHECK_MS, note: `deferred:${outcome.reason}` }
+}
+
+// ─── F-01 follow-up · a deferred credit REFUSED because its registration was deleted with its event ────────────
+//
+// recordPlatformTransactionAndCredit refuses (EventDeletionCreditRefusedError, nothing written) a credit whose
+// registration its event's deletion removed. Such a record can never be applied, so it is never left `pending`
+// (where it was retried for ever, re-queued by the uncredited sweep, counted by the deletion guard and could starve
+// the drain). It gets ONE terminal state, decided on the retained refund evidence — nothing is discarded (the
+// ledger + credit payload stay on the record) and no amount is ever marked paid, credited or released:
+//   • resolved (resolution 'refunded_registration_deleted') — the payment is CONCLUSIVELY refunded in full at the
+//     gateway: the intent's full-refund marker names a live refund record of this payment and the gateway refund
+//     total equals the charge, with no manual refund involved. Nothing was owed to the organizer;
+//   • needs_review (reviewReason 'credit_refused_registration_deleted') — anything else. Alerted (Super Admin feed)
+//     and counted in Operations health; not counted by the deletion guard (which reads only 'pending').
+const REFUSED_CREDIT_REVIEW = 'credit_refused_registration_deleted'
+
+export interface RefusedCreditEvidence {
+  /** The payment intent's charge. */
+  chargedPaise:   number | null
+  /** The intent names the ledger row's payment. */
+  paymentMatches: boolean
+  manualRefunds:  boolean
+  /** The intent's full-refund marker (the refund that brought the gateway total to the charge). */
+  fullBy:         string | null
+  /** EVERY gateway refund the intent counts for this payment, with its own registration-refund record. */
+  refunds: Array<{
+    id: string; countedPaise: number | null
+    record: { status: string | null; paymentMatches: boolean; registrationMatches: boolean; amountPaise: number | null } | null
+  }>
+  /** The refund set is complete (the intent's map was read in full). */
+  complete:       boolean
+}
+
+/**
+ * The ONE successful terminal status of a registration refund (lib/refunds/types.ts RegistrationRefundStatus):
+ * 'processed' — the registration was updated, the ledger reversed and the wallet debited. 'recorded' and 'linked'
+ * (side effects still pending), 'unlinked' (not attributed), 'failed', a missing record and anything unknown are NOT
+ * conclusive.
+ */
+export const REFUND_RECORD_SUCCESS = 'processed'
+
+/**
+ * PURE — is the payment conclusively refunded in full at the gateway? Every refund the intent counts must be a
+ * PROCESSED record of THIS payment and THIS registration for exactly the counted amount; the full-refund marker
+ * must be one of them; the counted total must equal the charge; no manual refund may be involved.
+ */
+export function refusedCreditRefundedInFull(e: RefusedCreditEvidence): boolean {
+  if (e.chargedPaise === null || e.chargedPaise <= 0 || !e.paymentMatches || e.manualRefunds || !e.complete) return false
+  if (!e.fullBy || e.refunds.length === 0 || !e.refunds.some(r => r.id === e.fullBy)) return false
+  let total = 0
+  for (const r of e.refunds) {
+    if (r.countedPaise === null || r.countedPaise <= 0 || !r.record) return false
+    if (r.record.status !== REFUND_RECORD_SUCCESS || !r.record.paymentMatches || !r.record.registrationMatches) return false
+    if (r.record.amountPaise !== r.countedPaise) return false
+    total += r.countedPaise
+  }
+  return total === e.chargedPaise
+}
+
+const REFUSED_EVIDENCE_REFUND_CAP = 50
+
+async function refusedCreditEvidence(ledger: PlatformTransactionData): Promise<RefusedCreditEvidence> {
+  const orderId = typeof ledger.gatewayOrderId === 'string' && ledger.gatewayOrderId ? ledger.gatewayOrderId : null
+  const paymentId = typeof ledger.gatewayPaymentId === 'string' && ledger.gatewayPaymentId ? ledger.gatewayPaymentId : null
+  const registrationId = typeof ledger.sourceId === 'string' && ledger.sourceId ? ledger.sourceId : null
+  const intent = orderId ? (await adminDb.collection('paymentIntents').doc(orderId).get()).data() : undefined
+  const charged = typeof intent?.amount === 'number' && Number.isInteger(intent.amount) && intent.amount > 0 ? intent.amount : null
+  const map = intent?.gatewayRefundsPaise && typeof intent.gatewayRefundsPaise === 'object' && !Array.isArray(intent.gatewayRefundsPaise)
+    ? Object.entries(intent.gatewayRefundsPaise as Record<string, unknown>) : []
+  const counted = map.slice(0, REFUSED_EVIDENCE_REFUND_CAP)
+  const snaps = counted.length ? await adminDb.getAll(...counted.map(([id]) => adminDb.collection('registrationRefunds').doc(id))) : []
+  const posInt = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null)
+  const refunds = counted.map(([id, amount], i) => {
+    const rec = snaps[i]
+    return {
+      id, countedPaise: posInt(amount),
+      record: rec?.exists ? {
+        status: typeof rec.get('status') === 'string' ? rec.get('status') as string : null,
+        paymentMatches: !!paymentId && rec.get('gatewayPaymentId') === paymentId,
+        registrationMatches: !!registrationId && rec.get('registrationId') === registrationId,
+        amountPaise: posInt(rec.get('amountPaise')),
+      } : null,
+    }
+  })
+  const manual = !!intent?.manualRefundsPaise && typeof intent.manualRefundsPaise === 'object' && Object.keys(intent.manualRefundsPaise).length > 0
+  return {
+    chargedPaise: charged, paymentMatches: !!paymentId && intent?.paymentId === paymentId, manualRefunds: manual,
+    fullBy: typeof intent?.gatewayRefundFullBy === 'string' && intent.gatewayRefundFullBy ? intent.gatewayRefundFullBy : null,
+    refunds, complete: map.length <= REFUSED_EVIDENCE_REFUND_CAP,
+  }
+}
+
+/** Gives a refused credit's reconciliation record its terminal state (see above). Idempotent; never throws past the caller's catch. */
+export async function settleRefusedCredit(ref: FirebaseFirestore.DocumentReference, ledger: PlatformTransactionData, error: string): Promise<'resolved' | 'needs_review'> {
+  const evidence = await refusedCreditEvidence(ledger)
+  if (refusedCreditRefundedInFull(evidence)) {
+    await ref.set({
+      status: 'resolved', resolution: 'refunded_registration_deleted', refusalEvidence: evidence,
+      lastError: error.slice(0, 500), resolvedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+    return 'resolved'
+  }
+  let alertId: string | null = null
+  await adminDb.runTransaction(async tx => {
+    alertId = null
+    const snap = await tx.get(ref)
+    if (snap.get('status') === 'needs_review' && snap.get('reviewReason') === REFUSED_CREDIT_REVIEW) return
+    tx.set(ref, {
+      status: 'needs_review', reviewReason: REFUSED_CREDIT_REVIEW, refusalEvidence: evidence,
+      lastError: error.slice(0, 500), escalatedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+    const m = refundAttentionAlert({
+      attention: 'queue_escalated', key: `${COLLECTION}-${ref.id}-refused`, registrationId: ref.id,
+      eventSlug: typeof ledger.entityId === 'string' ? ledger.entityId : null, amountPaise: evidence.chargedPaise,
+      reason: 'a deferred credit was refused because its registration was deleted with its event, and the payment is not conclusively refunded — reconcile it', when: istNow(),
+    })
+    alertId = m.id
+    stageOutboxMessage(tx, m)
+  })
+  captureFinancialError(new Error('refused credit needs review: registration deleted with its event'), { scope: 'registrationReconciliation.refused_credit_review', registrationId: ref.id })
+  if (alertId) scheduleOutboxDelivery(alertId)
+  return 'needs_review'
 }

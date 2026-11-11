@@ -10,8 +10,65 @@ import { adminDb } from '@/lib/firebase/admin'
 import { PRINT_BADGE_ROUNDS, STALE_ROUND_MS } from '@/lib/printAssets/badgeBilling/decisions'
 import { OPERATIONS_METRICS, type CronMetricDoc } from '@/lib/monitoring/cronMetrics'
 import { REFUND_HOLD_MIN_RELEASE_AGE_MS } from '@/lib/licensing/licenceRefundHold'
+import { readHeldSettlementBreakdown, countDisputeHeldSettlements } from '@/lib/settlements/releaseEligibilityRead'
+import { RELEASE_HEALTH_PERSISTENT_RUNS, RELEASE_BACKLOG_ALERT_MS } from '@/lib/settlements/releaseRunHealth'
+import { readDebtTotals } from '@/lib/settlements/debtTotals'
 
 type Query = FirebaseFirestore.Query
+
+// ─── F-01 follow-up · captured-payment holds ─────────────────────────────────
+// failedRefunds holds three kinds of CAPTURED payment that were deliberately not refunded (settleCapturedRegistration
+// CapturedHoldKind). They are counted by kind and state — never as ordinary failed refunds — and each PAYMENT is
+// counted once: holds are keyed per order (settlement_hold / duplicate_hold) or per payment (duplicate_payment_hold),
+// so one payment could in principle carry two records; it is then counted in the first matching category below.
+export const CAPTURED_HOLD_KINDS = ['settlement_hold', 'duplicate_hold', 'duplicate_payment_hold'] as const
+const CAPTURED_HOLD_READ_CAP = 2_000
+const UNRESOLVED_APPROVED = new Set(['open', 'pending', 'retrying'])
+
+export interface CapturedHoldBreakdown {
+  settlementAwaitingReview: number
+  settlementApprovedForRefund: number
+  /** of settlementApprovedForRefund, those in status 'open' — the ones the failedRefunds 'open' count includes */
+  settlementApprovedOpen: number
+  duplicateAwaitingReview: number
+  capped: boolean
+}
+
+/** PURE — classify hold records (kind, status, orderId, paymentId), each payment counted at most once. */
+export function classifyCapturedHolds(rows: Array<{ kind?: unknown; status?: unknown; orderId?: unknown; paymentId?: unknown }>, capped = false): CapturedHoldBreakdown {
+  const out: CapturedHoldBreakdown = { settlementAwaitingReview: 0, settlementApprovedForRefund: 0, settlementApprovedOpen: 0, duplicateAwaitingReview: 0, capped }
+  const seen = new Set<string>()
+  const key = (r: { orderId?: unknown; paymentId?: unknown }) =>
+    typeof r.paymentId === 'string' && r.paymentId ? `pay:${r.paymentId}` : typeof r.orderId === 'string' && r.orderId ? `order:${r.orderId}` : null
+  // settlement holds first (the stronger claim on a payment), then the duplicate kinds
+  const ordered = [...rows].sort((a, b) => Number(b.kind === 'settlement_hold') - Number(a.kind === 'settlement_hold'))
+  for (const r of ordered) {
+    const st = typeof r.status === 'string' ? r.status : ''
+    const unresolved = st === 'review' || UNRESOLVED_APPROVED.has(st)
+    if (!unresolved) continue                                   // retried / resolved / ignored: nothing outstanding
+    const k = key(r)
+    if (k) { if (seen.has(k)) continue; seen.add(k) }
+    if (r.kind === 'settlement_hold') {
+      if (st === 'review') out.settlementAwaitingReview++
+      else { out.settlementApprovedForRefund++; if (st === 'open') out.settlementApprovedOpen++ }
+    } else if ((r.kind === 'duplicate_hold' || r.kind === 'duplicate_payment_hold') && st === 'review') {
+      out.duplicateAwaitingReview++
+    }
+  }
+  return out
+}
+
+/** Bounded read of the hold records (single-field 'in' filter: no composite index). Null when the read fails. */
+async function readCapturedHoldBreakdown(): Promise<CapturedHoldBreakdown | null> {
+  try {
+    const snap = await adminDb.collection('failedRefunds').where('kind', 'in', [...CAPTURED_HOLD_KINDS])
+      .select('kind', 'status', 'orderId', 'paymentId').limit(CAPTURED_HOLD_READ_CAP + 1).get()
+    const docs = snap.docs.slice(0, CAPTURED_HOLD_READ_CAP).map(d => d.data())
+    return classifyCapturedHolds(docs, snap.size > CAPTURED_HOLD_READ_CAP)
+  } catch {
+    return null
+  }
+}
 
 async function countOf(q: Query): Promise<number> {
   try { return (await q.count().get()).data().count } catch { return -1 }   // -1 = query failed
@@ -29,7 +86,29 @@ function tsToMillis(v: unknown): number {
 
 export interface FinancialHealth {
   pendingSettlements: number
+  /**
+   * Open failed refunds. F-01 follow-up — a settlement hold a Super Admin approved for refund is 'open' too, but it is
+   * not a failed refund: it is subtracted here and counted in settlementHoldsApprovedForRefund instead.
+   */
   failedRefunds: number
+  /** F-01 follow-up — captured payments whose settlement was refused, awaiting a Super Admin ('review'; -1 = failed). */
+  settlementHoldsAwaitingReview?: number
+  /** F-01 follow-up — settlement holds approved for refund whose refund has not been issued yet (-1 = failed). */
+  settlementHoldsApprovedForRefund?: number
+  /** F-01 follow-up — duplicate-payment holds awaiting review (duplicate_hold + duplicate_payment_hold; -1 = failed). */
+  duplicatePaymentHoldsAwaitingReview?: number
+  /** F-01 follow-up — the hold read hit its cap: the three counts above are lower bounds. */
+  capturedHoldsCapped?: boolean
+  /** F-01 follow-up — stranded captures the late recovery pass still owns (re-verified at the gateway; -1 = failed). */
+  strandedCapturesOpen?: number
+  /** F-01 follow-up — stranded captures needing a Super Admin (gate-blocked, capture not found, intent missing; -1 = failed). */
+  strandedCapturesNeedingReview?: number
+  /** F-01 follow-up — of those, recoveries blocked by the event / lifecycle gate (owner decision: review, never automatic). */
+  strandedCapturesGateBlocked?: number
+  /** F-01 follow-up — the gate-blocked split read hit its cap: strandedCapturesGateBlocked is a LOWER BOUND. */
+  strandedCapturesGateCapped?: boolean
+  /** F-01 follow-up — deferred credits refused because the registration was deleted with its event, not conclusively refunded. */
+  refusedCreditsNeedingReview?: number
   /** walletTopupReconciliation 'pending' — a captured top-up whose credit the cron is retrying (auto-drains). */
   pendingWalletTopups: number
   // RD-WALLET-W2.g (G10) — HELD top-up records: never retried, waiting for a Super Admin (Admin ›
@@ -42,8 +121,52 @@ export interface FinancialHealth {
   pendingRegistrationReconciliation: number
   pendingDonationReconciliation: number
   outstandingClawbacks: number
+  /**
+   * F-09 — AMOUNTS beside the counts (aggregates over every record; -1 = query failed). Optional: additive.
+   *   outstandingClawbackPaise    — Σ outstanding of open / partially recovered clawbacks (the count is outstandingClawbacks)
+   *   cancellationExposureCount / Paise — open F-07 liabilities whose net was already released (reserved against payouts)
+   *   disputesProtectedCount / disputeExposurePaise — payment disputes holding / reserving money; disputesNeedingReview
+   */
+  outstandingClawbackPaise?: number
+  cancellationExposureCount?: number
+  cancellationExposurePaise?: number
+  disputesProtectedCount?: number
+  disputeExposurePaise?: number
+  disputesNeedingReview?: number
   /** RD-PRINT-P8 (W6) — badge purchase payments recorded as suspicious and not yet reviewed (-1 = query failed). */
   badgeSuspiciousUnreviewed: number
+  /**
+   * Captured licence-family payments held for review (failedRefunds kind 'license_payment_review', status 'review':
+   * amount / currency / order mismatches and orphaned payments whose Razorpay order matches no licence order). Not
+   * counted in failedRefunds (they are 'review', not 'open'). -1 = query failed. Optional: additive.
+   */
+  licencePaymentReviewsAwaitingReview?: number
+  /**
+   * F-05 — activation orders (`lic_`, purpose 'purchase') still `created` between 30 min and 7 days old (the
+   * service-orders-reconcile grace and watch windows), from a bounded read (a lower bound when capped; -1 = failed).
+   * Mostly abandoned checkouts: whether one was PAID is answered by that cron's activation report, not here.
+   */
+  activationOrdersStaleCreated?: number
+  activationOrdersStaleCreatedCapped?: boolean
+  /**
+   * F-05 follow-up — open licence-activation recovery cases (licenceActivationRecovery, status 'open'): orders an
+   * enforcing service-orders-reconcile run could not conclude (unknown gateway status, transient failure, authorised
+   * payment). Revisited by every run regardless of age until conclusive (-1 = query failed).
+   */
+  licenceActivationRecoveryOpen?: number
+  /** F-08 D — open capacity / add-on recovery cases (serviceOrderRecovery, status 'open'; -1 = query failed). */
+  serviceOrderRecoveryOpen?: number
+  /**
+   * F-08 E — the recovery sweeps' EFFECTIVE modes and report completeness, from their last recorded run
+   * (operationsMetrics/{cron}.lastRunInfo). null = never recorded (or unreadable). A report is only `clean` when
+   * complete; `serviceReportOldestCycleAt` says how current that is.
+   */
+  sweepModes?: {
+    serviceOrders: string | null; licenceActivation: string | null; walletTopups: string | null
+    serviceReportComplete: boolean | null; serviceReportClean: boolean | null; serviceReportOldestCycleAt: string | null
+    activationReportComplete: boolean | null; walletSweepComplete: boolean | null
+    serviceSweepLastRunAt: string | null; walletSweepLastRunAt: string | null
+  }
   /** RD-PRINT-P8 (W6) — open badge billing rounds older than 24 h, from a bounded scan (a lower bound; -1 = failed). */
   badgeRoundsStale: number
   /** RD-SA-COMMERCE-P1 (P1-5) — licence refund holds older than 15 min: an unfinished refund that is blocking
@@ -73,6 +196,26 @@ export interface FinancialHealth {
   refundHoldClosuresNeedsReview: number
   /** F1 — settlement transactions held because a refund of their payment is open for review (-1 = failed). */
   settlementsHeldForRefundReview: number
+  /** F-01 follow-up — held completed settlements awaiting organizer approval (expected state; -1 = failed). */
+  settlementsHeldAwaitingApproval?: number
+  /** F-01 follow-up — held for integrity review: registration missing, approval unverified (-1 = failed). */
+  settlementsHeldForIntegrityReview?: number
+  /** F-01 follow-up — held for any other reason (manual-refund / reversal-pending / legacy; -1 = failed). */
+  settlementsHeldOther?: number
+  /** F-10 — settlements held by an open payment dispute (their row stays 'pending'; -1 = count failed). */
+  settlementsHeldForDispute?: number
+  /**
+   * F-10 — the HOURLY settlement release's last recorded run (operationsMetrics/release-funds.releaseHealth): its state
+   * (released | refused | nothing_due | auto_release_disabled | settlements_disabled | frozen | failed — a disabled run is
+   * never a release), the consecutive-run streaks and the oldest overdue releasable row. null = never recorded.
+   */
+  releaseEngine?: {
+    state: string | null; lastRunAt: string | null; lastReleasedAt: string | null
+    consecutiveCappedRuns: number; consecutiveBudgetRuns: number; consecutiveRefusedRuns: number; consecutiveFailedRuns: number; consecutiveDisabledRuns: number
+    oldestOverdueMs: number | null
+  } | null
+  /** F-01 follow-up — the held breakdown read hit its cap: the three counts above are lower bounds. */
+  settlementsHeldBreakdownCapped?: boolean
   /** F2 — registration refunds carrying a review reason (partial / contradictory / failed-after; -1 = failed). */
   registrationRefundsNeedingReview: number
 }
@@ -177,10 +320,13 @@ export const CRON_INTERVAL_MS: Record<string, number> = {
   'media-credit-sessions': 10 * MIN,
   // RD-PRINT-P8 (W6) — ID-badge purchase and billing-round recovery.
   'badge-orders-reconcile': 10 * MIN, 'badge-rounds-reconcile': 10 * MIN,
-  // Group C — cron-cleanup.yml, hourly
+  // Financial remediation Phase 3 — captured capacity / add-on payment recovery.
+  'service-orders-reconcile': 10 * MIN,
+  // Group C — cron-cleanup.yml, hourly. F-10 — release-funds moved here from Group D (its only scheduled path):
+  // stale after 2 h 5 min, so ONE missed / failed hourly run never alerts and a stopped job alerts within ~2 hours.
+  'release-funds': 60 * MIN,
   'certificate-claims': 60 * MIN,
   // Group D — cron-maintenance.yml, daily at 02:00 UTC
-  'release-funds': 24 * 60 * MIN,
   'session-reconciliation': 24 * 60 * MIN, 'global-reconciliation': 24 * 60 * MIN, 'storage-cleanup': 24 * 60 * MIN,
 }
 // A cron is STALE when its last success is older than 2× its interval + a 5-min grace
@@ -202,6 +348,8 @@ const CRITICAL_STALE_CRONS = new Set([
   // RD-PRINT-P8 (W6) — staleness here means captured badge payments go unsettled, or badge units stay
   // reserved by rounds nothing is settling.
   'badge-orders-reconcile', 'badge-rounds-reconcile',
+  // Financial remediation Phase 3 — staleness here means captured capacity / add-on payments nothing recovers.
+  'service-orders-reconcile',
 ])
 
 /** RD-PRINT-P8 (W6) — bounded scan for open badge rounds older than STALE_ROUND_MS (age checked in memory, no index). */
@@ -223,6 +371,7 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
   const now = Date.now()
 
   // ── Financial ──
+  let activationStaleCapped = false   // F-05 — set by the index-26 read below
   const financialP = Promise.all([
     countOf(col('settlementRequests').where('status', '==', 'pending')),
     countOf(col('failedRefunds').where('status', '==', 'open')),
@@ -241,7 +390,9 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
     countOf(col('eventLicenses').where('refundHold.at', '<', Timestamp.fromMillis(now - REFUND_HOLD_MIN_RELEASE_AGE_MS))),
     countOf(col('licenseOrders').where('status', '==', 'refunding')),
     // F1 / F2 — single-field equality / inequality: no composite index.
-    countOf(col('platformTransactions').where('releaseStatus', '==', 'held')),
+    // F-01 follow-up — ONLY refund-review holds (the Refund holds list's own query): approval-held and integrity-held
+    // rows are counted separately below and must never read as "a refund is open for review".
+    countOf(col('platformTransactions').where('releaseHold.reason', '==', 'refund_review')),
     // M1 — OPEN reviews only: a review closed with evidence (reviewClosed) no longer alerts.
     countOf(col('registrationRefunds').where('reviewOpen', '==', true)),
     // M2 — index 15 (appended last so no earlier index moves).
@@ -266,6 +417,23 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
     countOf(col('refundLedgerReconciliation').where('status', '==', 'needs_review')),
     countOf(col('refundHoldClosureReconciliation').where('status', '==', 'refused')),
     countOf(col('refundHoldClosureReconciliation').where('status', '==', 'needs_review')),
+    // Orphaned-payment backstop — index 25 (appended last so no earlier index moves; equality only).
+    countOf(col('failedRefunds').where('kind', '==', 'license_payment_review').where('status', '==', 'review')),
+    // F-05 — index 26 (appended last; equality only, age checked in memory over a bounded read).
+    col('licenseOrders').where('purpose', '==', 'purchase').where('status', '==', 'created').limit(500).get().then(snap => {
+      const t = Date.now()
+      const n = snap.docs.filter(d => {
+        const c = d.get('createdAt') as { toMillis?: () => number } | undefined
+        const ms = typeof c?.toMillis === 'function' ? c.toMillis() : null
+        return ms !== null && ms < t - 30 * MIN && ms > t - 7 * 24 * 60 * MIN
+      }).length
+      activationStaleCapped = snap.size >= 500
+      return n
+    }).catch(() => -1),
+    // F-05 follow-up — index 27 (appended last; equality only).
+    countOf(col('licenceActivationRecovery').where('status', '==', 'open')),
+    // F-08 D — index 28 (appended last; equality only).
+    countOf(col('serviceOrderRecovery').where('status', '==', 'open')),
   ])
 
   // ── Webhook ──
@@ -343,11 +511,58 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
   // Phase 3.9 — the window above holds at most 1,000 reports, so a flood (a first run over legacy data writes
   // thousands) pushes older findings — including urgent ones — out of it. The global run now records its EXACT
   // counts (reconciliationRuns); when the latest run is inside the window, its counts are used instead.
+  // F-08 E — the sweeps' last recorded run summaries (two document reads; a failed read is null, never a guess)
+  const sweepP = (async () => Promise.all([col(OPERATIONS_METRICS).doc('service-orders-reconcile').get(), col(OPERATIONS_METRICS).doc('wallet-reconciliation').get()]))()   // never throws synchronously
+    .then(([s, w]) => {
+      const si = (s.exists ? s.get('lastRunInfo') : null) as Record<string, unknown> | null, wi = (w.exists ? w.get('lastRunInfo') : null) as Record<string, unknown> | null
+      const str = (v: unknown) => (typeof v === 'string' ? v : null), bool = (v: unknown) => (typeof v === 'boolean' ? v : null)
+      const oldest = typeof si?.reportOldestCycleCompletedAtMs === 'number' ? new Date(si.reportOldestCycleCompletedAtMs).toISOString() : null
+      return {
+        serviceOrders: str(si?.serviceOrders), licenceActivation: str(si?.licenceActivation), walletTopups: str(wi?.walletTopups),
+        serviceReportComplete: bool(si?.reportComplete), serviceReportClean: bool(si?.reportClean), serviceReportOldestCycleAt: oldest,
+        activationReportComplete: bool(si?.activationReportComplete), walletSweepComplete: bool(wi?.staleSweepComplete),
+        serviceSweepLastRunAt: s.exists ? tsToISO(s.get('lastRunAt')) : null, walletSweepLastRunAt: w.exists ? tsToISO(w.get('lastRunAt')) : null,
+      }
+    }).catch(() => null)
   const runP = col('reconciliationRuns').orderBy('finishedAt', 'desc').limit(1).get()
     .then(s => (s.empty ? null : s.docs[0].data() as { finishedAt?: unknown; mismatchesByType?: Record<string, number>; unverifiableByType?: Record<string, number> }))
     .catch(() => null)
 
-  const [fin, wh, bc, tally, crons, run] = await Promise.all([financialP, webhookP, broadcastP, integrityP, cronP, runP])
+  // F-01 follow-up — the held settlements by kind (bounded read; a failed read reports -1, never 0).
+  const heldP = readHeldSettlementBreakdown().catch(() => null)
+  // F-10 — dispute-held settlements and the hourly release's recorded health (a failed read is -1 / null, never a guess)
+  const disputeHeldP = countDisputeHeldSettlements()
+  const releaseP = (async () => col(OPERATIONS_METRICS).doc('release-funds').get())()
+    .then(s => {
+      const r = (s.exists ? s.get('releaseHealth') : null) as Record<string, unknown> | null
+      if (!r) return null
+      const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+      const iso = (v: unknown) => (typeof v === 'number' ? new Date(v).toISOString() : null)
+      return {
+        state: typeof r.lastState === 'string' ? r.lastState : null, lastRunAt: iso(r.lastRunAtMs), lastReleasedAt: iso(r.lastReleasedAtMs),
+        consecutiveCappedRuns: num(r.consecutiveCappedRuns), consecutiveBudgetRuns: num(r.consecutiveBudgetRuns), consecutiveRefusedRuns: num(r.consecutiveRefusedRuns),
+        consecutiveFailedRuns: num(r.consecutiveFailedRuns), consecutiveDisabledRuns: num(r.consecutiveDisabledRuns),
+        oldestOverdueMs: typeof r.oldestOverdueMs === 'number' ? r.oldestOverdueMs : null,
+      }
+    }).catch(() => null)
+  // F-01 follow-up — captured-payment holds by kind and state (bounded read; a failed read reports -1, never 0).
+  const capturedP = readCapturedHoldBreakdown()
+  // F-01 follow-up — stranded captures (the late recovery pass) and refused credits awaiting a Super Admin.
+  const strandedP = Promise.all([
+    countOf(col('paymentReconciliationCases').where('strandedNextCheckAt', '>=', Timestamp.fromMillis(0))),
+    (async () => {   // the TOTAL is an exact count; the gate-blocked split is a bounded read (capped ⇒ a lower bound)
+      try {
+        const total = await countOf(col('paymentReconciliationCases').where('strandedState', '==', 'review'))
+        const s = await col('paymentReconciliationCases').where('strandedState', '==', 'review').select('strandedReviewReason').limit(501).get()
+        const docs = s.docs.slice(0, 500)
+        return { total, gate: docs.filter(x => String(x.get('strandedReviewReason') ?? '').startsWith('gate_blocked:')).length, capped: s.size > 500 }
+      } catch { return null }
+    })(),
+    countOf(col('registrationFinancialReconciliation').where('status', '==', 'needs_review')),
+  ])
+  // F-09 — debt and reserved exposure as AMOUNTS (aggregates; a failed read is -1, never 0)
+  const debtP = readDebtTotals().catch(() => null)
+  const [fin, wh, bc, tally, crons, run, held, captured, stranded, debt, sweepModes, disputeHeld, releaseEngine] = await Promise.all([financialP, webhookP, broadcastP, integrityP, cronP, runP, heldP, capturedP, strandedP, debtP, sweepP, disputeHeldP, releaseP])
   const integrity = run && tsToMillis(run.finishedAt) >= now - DATA_INTEGRITY_WINDOW_MS
     ? (() => {
       const m = run.mismatchesByType ?? {}, u = run.unverifiableByType ?? {}
@@ -363,14 +578,31 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
 
   return {
     financial: {
-      pendingSettlements: fin[0], failedRefunds: fin[1], pendingWalletTopups: fin[2],
+      // F-01 follow-up — an approved settlement hold is not a failed refund (unknown when the hold read failed: unchanged)
+      pendingSettlements: fin[0], failedRefunds: fin[1] >= 0 && captured ? Math.max(0, fin[1] - captured.settlementApprovedOpen) : fin[1], pendingWalletTopups: fin[2],
+      settlementHoldsAwaitingReview: captured?.settlementAwaitingReview ?? -1, settlementHoldsApprovedForRefund: captured?.settlementApprovedForRefund ?? -1,
+      duplicatePaymentHoldsAwaitingReview: captured?.duplicateAwaitingReview ?? -1, capturedHoldsCapped: captured?.capped ?? false,
+      strandedCapturesOpen: stranded[0], strandedCapturesNeedingReview: stranded[1]?.total ?? -1,
+      strandedCapturesGateBlocked: stranded[1]?.gate ?? -1, strandedCapturesGateCapped: stranded[1]?.capped ?? false, refusedCreditsNeedingReview: stranded[2],
       walletTopupsNeedsReview: fin[6], walletTopupsExhausted: fin[7], walletTopupDuplicatePayments: fin[8],
       pendingRegistrationReconciliation: fin[3], pendingDonationReconciliation: fin[4], outstandingClawbacks: fin[5],
+      outstandingClawbackPaise: debt?.clawbackOutstandingPaise ?? -1,
+      cancellationExposureCount: debt?.cancellationExposureCount ?? -1, cancellationExposurePaise: debt?.cancellationExposurePaise ?? -1,
+      disputesProtectedCount: debt?.disputesProtectedCount ?? -1, disputeExposurePaise: debt?.disputeExposurePaise ?? -1,
+      disputesNeedingReview: debt?.disputesNeedingReview ?? -1,
       badgeSuspiciousUnreviewed: fin[9], badgeRoundsStale: fin[10],
       licenceRefundHoldsStale: fin[11], licenceOrdersRefunding: fin[12], licenceRefundFailuresOpen: fin[15], refundHoldClosuresPending: fin[16],
       donationRefundAccountingRetrying: fin[17], donationRefundAccountingNeedsReview: fin[18], donationRefundsAwaitingGatewayStale: fin[19], donationRefundAttemptsUnresolved: fin[20],
       refundLedgerReversalsPending: fin[21], refundLedgerReversalsNeedsReview: fin[22], refundHoldClosuresRefused: fin[23], refundHoldClosuresNeedsReview: fin[24],
+      licencePaymentReviewsAwaitingReview: fin[25],
+      activationOrdersStaleCreated: fin[26], activationOrdersStaleCreatedCapped: activationStaleCapped,
+      licenceActivationRecoveryOpen: fin[27],
+      serviceOrderRecoveryOpen: fin[28],
+      ...(sweepModes ? { sweepModes } : {}),
       settlementsHeldForRefundReview: fin[13], registrationRefundsNeedingReview: fin[14],
+      settlementsHeldAwaitingApproval: held?.awaitingApproval ?? -1, settlementsHeldForIntegrityReview: held?.integrity ?? -1,
+      settlementsHeldOther: held?.other ?? -1, settlementsHeldBreakdownCapped: held?.capped ?? false,
+      settlementsHeldForDispute: disputeHeld, releaseEngine,
     },
     webhook: { pendingDeliveries: wh[0], failedDeliveries: wh[1], exhaustedRetries: wh[1], oldestPendingAt: wh[2] },
     broadcast: { scheduled: bc[0], sending: bc[1], failed: bc[2], stuckSending: bc[3], notificationEmailsFailed: bc[4], notificationEmailsUnconfirmed: bc[5] },
@@ -402,6 +634,14 @@ export function evaluateAlerts(h: OperationsHealth): OperationalAlert[] {
   const push = (id: string, severity: AlertSeverity, message: string) => alerts.push({ id, severity, message })
 
   if (h.financial.failedRefunds > 0) push('failed_refunds', 'critical', `${h.financial.failedRefunds} failed refund(s) need manual action.`)
+  // F-01 follow-up — captured payments that were deliberately NOT refunded: never failed refunds, never auto-resolved.
+  const holdsPlus = h.financial.capturedHoldsCapped ? '+' : ''
+  if ((h.financial.settlementHoldsAwaitingReview ?? 0) > 0) push('settlement_holds_review', 'warning', `${h.financial.settlementHoldsAwaitingReview}${holdsPlus} captured payment(s) awaiting settlement review: the registration was refused, none exists, and the payment was NOT refunded — a Super Admin decides each (Admin › Finance › Failed refunds).`)
+  if ((h.financial.settlementHoldsApprovedForRefund ?? 0) > 0) push('settlement_holds_refund_pending', 'critical', `${h.financial.settlementHoldsApprovedForRefund}${holdsPlus} settlement hold(s) approved for refund are still awaiting the refund — retry each from Admin › Finance › Failed refunds.`)
+  // F-01 follow-up — captured money with no registration and no hold that a person must decide (never automatic).
+  if ((h.financial.strandedCapturesNeedingReview ?? 0) > 0) push('stranded_captures_review', 'critical', `${h.financial.strandedCapturesNeedingReview} captured payment(s) with no registration need Super Admin review (${Math.max(0, h.financial.strandedCapturesGateBlocked ?? 0)}${h.financial.strandedCapturesGateCapped ? '+' : ''} with recovery blocked by the event/lifecycle gate) — nothing is settled, held or refunded automatically (Admin › Finance › Failed refunds).`)
+  if ((h.financial.refusedCreditsNeedingReview ?? 0) > 0) push('refused_credits_review', 'critical', `${h.financial.refusedCreditsNeedingReview} deferred credit(s) were refused because the registration was deleted with its event and the payment is not conclusively refunded — reconcile each (registrationFinancialReconciliation 'needs_review').`)
+  if ((h.financial.duplicatePaymentHoldsAwaitingReview ?? 0) > 0) push('duplicate_payment_holds_review', 'warning', `${h.financial.duplicatePaymentHoldsAwaitingReview}${holdsPlus} duplicate-payment hold(s) awaiting review — the payment was NOT refunded (Admin › Finance › Failed refunds › Review).`)
   // RD-SA-COMMERCE-P1 (P1-5) — an unfinished licence refund stops every sale of its event. Critical, with the
   // count in the message (a new hold changes it). Never auto-released: Admin › Licenses › "Refund hold".
   if (h.financial.licenceRefundHoldsStale > 0) push('licence_refund_holds_stale', 'critical', `${h.financial.licenceRefundHoldsStale} licence refund hold(s) older than 15 minutes are blocking sales (Admin › Licenses › Refund hold).`)
@@ -417,10 +657,35 @@ export function evaluateAlerts(h: OperationsHealth): OperationalAlert[] {
   if (h.financial.refundHoldClosuresPending > 0) push('refund_hold_closures_pending', 'warning', `${h.financial.refundHoldClosuresPending} settlement refund-hold closure(s) failed and are queued for retry by the registration-reconciliation cron (refundHoldClosureReconciliation) — the holds stay in place.`)
   if (h.financial.licenceRefundFailuresOpen > 0) push('licence_refund_failures', 'critical', `${h.financial.licenceRefundFailuresOpen} licence refund(s) FAILED at the gateway after being accepted — the licence stays refunded; a Super Admin must decide (Admin › Licenses).`)
   // F1 / F2 — never resolve on their own; a Super Admin decides each one (funds stay unreleased meanwhile).
-  if (h.financial.settlementsHeldForRefundReview > 0) push('settlements_held_refund_review', 'warning', `${h.financial.settlementsHeldForRefundReview} settlement transaction(s) held: a refund of the payment is open for review (platformTransactions releaseStatus 'held').`)
+  if (h.financial.settlementsHeldForRefundReview > 0) push('settlements_held_refund_review', 'warning', `${h.financial.settlementsHeldForRefundReview} settlement transaction(s) held: a refund of the payment is open for review (platformTransactions releaseHold reason 'refund_review').`)
+  // F-01 follow-up — awaiting approval is an expected state (no alert). An integrity hold never resolves on its own and
+  // has no in-app resolution yet: the funds stay held in pending, never released, refunded or reversed automatically.
+  if ((h.financial.settlementsHeldForIntegrityReview ?? 0) > 0) push('settlements_held_integrity_review', 'warning', `${h.financial.settlementsHeldForIntegrityReview}${h.financial.settlementsHeldBreakdownCapped ? '+' : ''} settlement transaction(s) held for integrity review: the registration is missing and its approval could not be verified (platformTransactions integrityHold). Funds stay held; there is no automatic release or refund.`)
+  // F-10 — the hourly settlement release: disabled / paused, persistent cap / budget stops, repeated refusals or failures,
+  // and a growing backlog. Each needs RELEASE_HEALTH_PERSISTENT_RUNS runs in a row (or RELEASE_BACKLOG_ALERT_MS overdue):
+  // one transient run never alerts. A stopped job is the cron-staleness alert (2 h 5 min).
+  const re = h.financial.releaseEngine
+  if (re?.state === 'auto_release_disabled') push('settlement_auto_release_disabled', 'warning', 'Automatic settlement release is DISABLED (Business Configuration › settlements.autoRelease): the hourly job releases nothing — eligible funds wait for a manual Super Admin release.')
+  if (re?.state === 'settlements_disabled' || re?.state === 'frozen') push('settlement_release_paused', 'warning', `Settlement release is ${re.state === 'frozen' ? 'FROZEN' : 'DISABLED'} (Business Configuration › settlements): no funds are being released.`)
+  if (re && re.consecutiveCappedRuns >= RELEASE_HEALTH_PERSISTENT_RUNS) push('settlement_release_row_cap', 'warning', `The settlement release reached its per-run row limit ${re.consecutiveCappedRuns} runs in a row — eligible releases are queuing (oldest first).`)
+  if (re && re.consecutiveBudgetRuns >= RELEASE_HEALTH_PERSISTENT_RUNS) push('settlement_release_budget', 'warning', `The settlement release ran out of its time budget ${re.consecutiveBudgetRuns} runs in a row — eligible releases are queuing (oldest first).`)
+  if (re && re.consecutiveRefusedRuns >= RELEASE_HEALTH_PERSISTENT_RUNS) push('settlement_release_refusals', 'warning', `Eligible settlement releases were refused ${re.consecutiveRefusedRuns} runs in a row (e.g. a pending balance that cannot cover a release) — see Admin › Finance › Release engine.`)
+  if (re && re.consecutiveFailedRuns >= RELEASE_HEALTH_PERSISTENT_RUNS) push('settlement_release_failing', 'warning', `The settlement release job failed ${re.consecutiveFailedRuns} runs in a row.`)
+  if (re && typeof re.oldestOverdueMs === 'number' && re.oldestOverdueMs > RELEASE_BACKLOG_ALERT_MS) push('settlement_release_backlog', 'warning', `A releasable settlement has waited ${Math.floor(re.oldestOverdueMs / 3_600_000)} h past its eligibility without being released — the release backlog is not draining.`)
+  if ((h.financial.settlementsHeldOther ?? 0) > 0) push('settlements_held_other', 'warning', `${h.financial.settlementsHeldOther}${h.financial.settlementsHeldBreakdownCapped ? '+' : ''} settlement transaction(s) held for another reason (a manual refund in progress, a refund reversal pending, or a legacy hold).`)
   if (h.financial.registrationRefundsNeedingReview > 0) push('registration_refunds_review', 'warning', `${h.financial.registrationRefundsNeedingReview} registration refund(s) need review (registrationRefunds.reviewOpen).`)
+  // F-05 follow-up — captured licence-activation payments the sweep could not conclude yet (never auto-resolved by age).
+  // F-08 D / E — capacity / add-on orders the sweep could not conclude, and a report that cannot yet be relied on
+  if ((h.financial.serviceOrderRecoveryOpen ?? 0) > 0) push('service_order_recovery_open', 'warning', `${h.financial.serviceOrderRecoveryOpen} capacity / add-on order(s) could not be concluded by the service-orders-reconcile sweep yet (unknown gateway status, an authorised payment, a transient failure) — revisited every run until settled or held (serviceOrderRecovery).`)
+  const sm = h.financial.sweepModes
+  if (sm?.serviceOrders === 'report' && sm.serviceReportClean === false) push('service_order_report_not_clean', 'warning', `The service-orders-reconcile report ${sm.serviceReportComplete ? 'found captured, unresolved or authorised payments' : 'has not yet covered every eligible order — it is not a clean report'} (report mode: nothing is settled).`)
+  if ((h.financial.licenceActivationRecoveryOpen ?? 0) > 0) push('licence_activation_recovery_open', 'warning', `${h.financial.licenceActivationRecoveryOpen} licence activation order(s) could not be concluded by the service-orders-reconcile sweep yet (unknown gateway status, a transient failure or an authorised payment) — revisited every run until settled or held (licenceActivationRecovery).`)
   if (h.financial.licenceOrdersRefunding > 0) push('licence_orders_refunding', 'warning', `${h.financial.licenceOrdersRefunding} licence order(s) in "refunding" — an unfinished refund (Admin › License Center).`)
-  if (h.financial.outstandingClawbacks > 0) push('clawbacks', 'warning', `${h.financial.outstandingClawbacks} outstanding clawback(s).`)
+  if (h.financial.outstandingClawbacks > 0) push('clawbacks', 'warning', `${h.financial.outstandingClawbacks} outstanding clawback(s)${(h.financial.outstandingClawbackPaise ?? -1) >= 0 ? ` — ₹${((h.financial.outstandingClawbackPaise ?? 0) / 100).toFixed(2)} owed by organizers` : ''}.`)
+  // F-09 — reserved exposure and disputes never resolve on their own: a Super Admin decides each one.
+  if ((h.financial.cancellationExposureCount ?? 0) > 0) push('cancellation_exposure', 'warning', `${h.financial.cancellationExposureCount} open cancellation liabilit(ies) over an already-released net (₹${(Math.max(0, h.financial.cancellationExposurePaise ?? 0) / 100).toFixed(2)} reserved against payouts) — Admin › Cancellation liabilities.`)
+  if ((h.financial.disputesProtectedCount ?? 0) > 0) push('disputes_open', 'warning', `${h.financial.disputesProtectedCount} payment dispute(s) holding ₹${(Math.max(0, h.financial.disputeExposurePaise ?? 0) / 100).toFixed(2)} of organizer funds.`)
+  if ((h.financial.disputesNeedingReview ?? 0) > 0) push('disputes_review', 'warning', `${h.financial.disputesNeedingReview} payment dispute(s) need review (invalid, ambiguous or contradictory evidence).`)
   // RD-WALLET-W2.g — held top-ups never resolve on their own (guard -1 = query failed). A warning:
   // the dashboard shows it; only critical alerts page.
   const heldTopups = heldWalletTopupCount(h.financial)
@@ -429,6 +694,8 @@ export function evaluateAlerts(h: OperationsHealth): OperationalAlert[] {
   // there is no "mark reviewed" action yet, so a page could never clear — its money is also covered by
   // the open-hold (failedRefunds) critical alert where a hold exists. A stale open round holds units
   // (the recovery cron settles ended jobs; a stale one belongs to a job still running).
+  // Orphaned-payment backstop — captured licence money nothing applied, awaiting an explicit Super Admin decision.
+  if ((h.financial.licencePaymentReviewsAwaitingReview ?? 0) > 0) push('licence_payment_reviews', 'warning', `${h.financial.licencePaymentReviewsAwaitingReview} captured licence payment(s) held for review — nothing was applied and nothing was refunded (Admin › Finance › Failed refunds › Review).`)
   if (h.financial.badgeSuspiciousUnreviewed > 0) push('badge_suspicious_payments', 'warning', `${h.financial.badgeSuspiciousUnreviewed} ID-badge payment(s) recorded as suspicious and not reviewed (License Center › ID badges).`)
   if (h.financial.badgeRoundsStale > 0) push('badge_rounds_stale', 'warning', `${h.financial.badgeRoundsStale} ID-badge billing round(s) open for more than 24 hours (License Center › ID badges › Generation reconciliation).`)
   // RD-NOTIFY-01 — a notification email (Super Admin alert / organizer decision) that never reached

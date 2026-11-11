@@ -178,6 +178,11 @@ export function validateEventValues(input: EventValueInput, mode: 'publish' | 'u
       bad('pass_price', 'Invalid Pass Price', 'the price must be ₹0 or more, with at most 2 decimal places.')
     } else if (isFree && price > 0) {
       bad('pass_price_free', 'Paid Pass On A Free Event', 'a free event cannot have a priced pass.')
+    } else if (!isFree && str(p.type) === 'paid' && price === 0) {
+      // RD-B2 Task 4 — the pass editor already refuses to save a paid pass without a price; this is
+      // the same rule at publish, so a pass converted by the Free → Paid switch cannot go live at ₹0.
+      // (A free pass on a paid event is `type: 'free'` and stays allowed.)
+      bad('pass_price_missing', 'Price Required', 'set a price for this paid pass, or make it a free pass.')
     }
     if (p.unlimited !== true) {
       const q = p.quantity

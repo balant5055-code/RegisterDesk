@@ -45,6 +45,10 @@ export const AUDIT_ACTIONS = [
   'platform.event_type_availability_changed',
   // RD-WA-MARKETING-01 — a Super Admin enabled / disabled organizer Marketing WhatsApp templates.
   'platform.whatsapp_marketing_templates_changed',
+  // RD-B5 Task 7 — a Super Admin turned organizer / attendee file uploads on or off.
+  'platform.uploads_switch_changed',
+  // RD-REG-DOCS-01 — a Super Admin turned participant registration document uploads on or off platform-wide.
+  'platform.participant_uploads_switch_changed',
   // Campaign moderation
   'campaign.taken_down',
   'campaign.restored',
@@ -88,6 +92,14 @@ export const AUDIT_ACTIONS = [
   'license.feature_override',
   'license.payment_received',
   'license.refunded',
+  // OP-A3 · LIC-1 — a Super Admin decision on an external refund / chargeback of a licence-family payment
+  'license.payment_reversal_reviewed',
+  // OP-A3 · LIC-1 final review — a Super Admin re-read the gateway refund list for a licence-family order (read-only)
+  'license.payment_reversal_reconciled',
+  // OP-A3 · PAY-9 — a Super Admin closed the review of a capture refused because its payment had been refunded
+  'license.capture_after_refund_reviewed',
+  // OP-A3 · LIC-5 — a Super Admin decided a paid historical tier order held before publish (honour / refund hold)
+  'license.legacy_tier_reviewed',
   'license.reissued',
   'license.note_added',
   // EA-4 S1 — governance / expiry / consumption controls
@@ -141,6 +153,9 @@ export const AUDIT_ACTIONS = [
   // RD-COUPON-SWITCH-01 — a Super Admin switched an event's coupons off / back on.
   'event.coupons_disabled',
   'event.coupons_enabled',
+  // RD-REG-DOCS-01 — a Super Admin allowed / stopped participant document uploads for ONE event.
+  'event.participant_uploads_enabled',
+  'event.participant_uploads_disabled',
   // RD-EVENT-COMMERCE-04 — per-event capacity commercial terms (events/{slug}.commercial).
   // Also recorded in licenseHistory; mirrored here so it appears in the admin audit log.
   'commercial_terms.set',
@@ -172,15 +187,60 @@ export const AUDIT_ACTIONS = [
   'settlement.transfer_exception_requested',
   'settlement.transfer_exception_declined',
   'finance.auto_release',                 // the automatic (cron) fund release run
-  'failed_refund.review_resolved',        // a 'review' hold closed (resolved / ignored) with a reason
+  'finance.export',                       // P2.1G — a Super Admin financial CSV export (what was exported, never its content)
+  // P2.3 · WS2 — administrative CASE TRACKING of a financial exception (metadata only; never changes the record)
+  'finance.exception_opened',
+  'finance.exception_status_changed',
+  'finance.exception_assigned',
+  'finance.exception_note_added',
+  'finance.exception_evidence_added',
+  'finance.exception_dismissed',
+  'finance.exception_reopened',
+  // P2.3 · WS3 — REPORT-ONLY refund recovery: a Super Admin gateway EVIDENCE check (read-only; never a refund, never a state change)
+  'finance.refund_recovery_checked',      // one refund operation checked against the gateway's refund list
+  'finance.refund_recovery_run',          // a bounded evidence-check run (≤ 25 operations) started by a Super Admin
+  // P2.3 · WS4-A — a Super Admin acknowledged a payment dispute's REVIEW (metadata only: never a hold, reservation, wallet or clawback)
+  'dispute.review_acknowledged',
+  // P2.3 · WS4-B step 2 — a Super Admin finalized the loss SUMMARY of an already-committed dispute reversal (metadata only:
+  // never a reversal, debit, credit, clawback, payout or refund)
+  'dispute.loss_summary_finalized',
+  // P2.3 · WS4-B step 3 — a Super Admin resumed a PENDING full loss (recorded signed LOST; the reversal had not committed):
+  // the authorization (eligibility proven, intent recorded) and the outcome are two facts of ONE request. The reversal and any
+  // clawback keep their own existing (system) audit events.
+  'dispute.loss_resume_authorized',
+  'dispute.loss_resume_completed',
+  // the fence: a request that LOST ownership (a newer generation took over) records only its OWN non-authoritative end here
+  'dispute.loss_resume_superseded',
+  // P2.3 · WS4-B step 4 — a Super Admin confirmed a FULL loss recorded while the dispute was in review (S5): the authorization,
+  // and the confirmation itself — written only once the reversal is proven applied (any other end is loss_resume_completed)
+  'dispute.full_loss_confirm_authorized',
+  'dispute.full_loss_confirmed',
+  // P2.3 · WS4-C — a Super Admin confirmed a PARTIAL loss (C1 evidence; the partial-loss ledger transaction): the authorization,
+  // and the confirmation — written only once the partial loss is proven applied (any other end is loss_resume_completed)
+  'dispute.partial_loss_confirm_authorized',
+  'dispute.partial_loss_confirmed',
+  // P2.3 · WS4-H (H1) — a Super Admin RESOLVED one chargeback refund reservation (evidence + basis; no money moves, no outcome changes)
+  'dispute.chargeback_reservation_resolved',
+  'failed_refund.review_resolved',       // a 'review' hold closed (resolved / ignored) with a reason
   'failed_refund.review_refund_approved', // a 'review' hold approved for an explicit Super Admin refund
   'registration.refunded',                // a Super Admin registration refund (gateway id + amount)
   'registration.refund_initiated',        // RD-REFUND-STATUS-01 — accepted by Razorpay, not yet processed
+  'registration.refund_finalized_from_gateway', // PL-A5 · P2-04 — a stalled full refund's gateway outcome applied (system)
+  'settlement.refund_hold_partial_applied',     // PL-A5 · P2-03 — Super Admin applied an external partial refund's share
   // RD-REFUND-MANUAL-01 — a MANUAL attendee refund (money returned outside the gateway): maker requests,
-  // a different Super Admin records the completed transfer (reference) — or the request is cancelled.
+  // a Super Admin (PL-A5B: may be the requester) records the completed transfer (reference) — or the request is cancelled.
   'registration.manual_refund_requested',
   'registration.manual_refund_completed',
   'registration.manual_refund_cancelled',
+  // P1 — organizer refund REQUESTS (lib/refunds/refundRequests): the organizer requests, a Super Admin approves
+  // (the gateway refund then goes through the existing protected service) or rejects; the outcome is recorded.
+  'registration.refund_request_created',
+  'registration.refund_request_approved',
+  'registration.refund_request_rejected',
+  'registration.refund_request_outcome',
+  // F-07 — paid-cancellation liabilities (lib/settlements/cancellationLiabilityReview)
+  'registration.cancellation_liability_resolved',    // Super Admin no-refund decision (reason required)
+  'registration.cancellation_liability_reconciled',  // refund evidence applied (partial / full)
   'license.refund_audit_recovered',
   // RD-SA-COMMERCE-P1 — licence refund review state + refund-hold release.
   'license.refund_review_required',
@@ -192,6 +252,8 @@ export const AUDIT_ACTIONS = [
   // M2 — a licence refund the gateway accepted then reported FAILED (system), and its acknowledgement.
   'license.refund_failed_at_gateway',
   'license.refund_failure_acknowledged',
+  // Financial remediation Phase 7 — a separate paid order resolved so a licence refund may proceed (nothing refunded or retired).
+  'license.other_order_resolved',
   // RD-PHASE4-S4 closeout — reconciliation of a recorded audit-write failure (adminAuditFailures).
   'audit_failure.replayed',
   'audit_failure.resolved_present',
@@ -202,6 +264,11 @@ export const AUDIT_ACTIONS = [
   'wallet_service_request.approved',      // units taken out of the ledger (refund) or moved (carry-forward)
   'wallet_service_request.rejected',
   'wallet_service_request.processed',     // refund made OUTSIDE the system; external reference recorded
+  // Financial remediation Phase 6 — payout tracking and reversible approvals (no money moves in any of them).
+  'wallet_service_request.payout_initiated',
+  'wallet_service_request.payout_failed',
+  'wallet_service_request.approval_reversed',   // the exact retired units / capacity restored
+  'wallet_service_request.restoration_review',  // a reversal refused: nothing restored, held for review
   // RD-PREPROD · D3 — Super Admin organizer deletion. `requested` is written BEFORE any data is
   // touched (no deletion without its audit row); `result` records the outcome of each run.
   'organizer.deletion_requested',
@@ -232,6 +299,10 @@ export const AUDIT_ACTIONS = [
   'whatsapp_inbox.conversation_viewed',
   'whatsapp_inbox.conversation_marked_read',
   'whatsapp_inbox.unmatched_viewed',
+  // Financial remediation Phase 4 (P2-2) — a gateway refund made outside RegisterDesk: reviewed (no
+  // entitlement change), or re-read from the gateway (read-only reconciliation).
+  'gateway_refund.reviewed',
+  'gateway_refund.reconciled',
 ] as const
 
 export type AdminAuditAction = typeof AUDIT_ACTIONS[number]
@@ -274,6 +345,14 @@ export const AUDIT_ENTITY_TYPES = [
   // WhatsApp Inbox — a conversation, and an unmatched inbound receipt.
   'whatsapp_conversation',
   'whatsapp_inbound',
+  // Financial remediation Phase 4 — a gatewayRefunds record.
+  'gateway_refund',
+  // P2.3 · WS2 — a financialExceptionCases tracking case
+  'financial_exception',
+  // P2.3 · WS3 — a refundRecoveryChecks evidence record (one refund operation) or an evidence-check run
+  'refund_recovery',
+  // P2.3 · WS4-A — a paymentDisputes record (a Razorpay chargeback of a registration payment)
+  'dispute',
 ] as const
 
 export type AdminAuditEntityType = typeof AUDIT_ENTITY_TYPES[number]
@@ -286,9 +365,9 @@ export type AdminAuditEntityType = typeof AUDIT_ENTITY_TYPES[number]
 export const FINANCIAL_AUDIT_ENTITY_TYPES: readonly AdminAuditEntityType[] = [
   'settlement', 'finance', 'payout_profile', 'failed_refund', 'donation', 'clawback', 'billing',
   'license', 'license_coupon', 'badge_coupon', 'platform_settings', 'media_credit_refund', 'media_credit_grant',
-  'audit_failure', 'wallet_topup', 'wallet_service_request',
+  'audit_failure', 'wallet_topup', 'wallet_service_request', 'gateway_refund', 'financial_exception', 'refund_recovery', 'dispute',
 ]
-const FINANCIAL_ACTION_PREFIXES = ['registration.refunded', 'registration.refund_initiated', 'registration.manual_refund_', 'commercial_terms.', 'pricing_override.', 'settlement.', 'finance.', 'license.', 'license_coupon.', 'badge_coupon.', 'print_badge_', 'clawback.', 'donation.', 'media_credit']
+const FINANCIAL_ACTION_PREFIXES = ['registration.refunded', 'registration.refund_initiated', 'registration.refund_request_', 'registration.manual_refund_', 'registration.cancellation_liability_', 'commercial_terms.', 'pricing_override.', 'settlement.', 'finance.', 'license.', 'license_coupon.', 'badge_coupon.', 'print_badge_', 'clawback.', 'donation.', 'media_credit']
 
 export function isFinancialAuditEntry(row: { entityType?: unknown; action?: unknown }): boolean {
   if (typeof row.entityType === 'string' && (FINANCIAL_AUDIT_ENTITY_TYPES as readonly string[]).includes(row.entityType)) return true

@@ -33,7 +33,7 @@ import type { EventEditPayload, EventEditResponse } from '@/types/events'
 import { introducedValueIssues, applyFieldPaths } from '@/lib/events/eventValueRules'
 import { galleryChangeProblem, galleryOf } from '@/lib/events/galleryLimits'
 import { resolvePlatformPricing }    from '@/lib/platform/pricing/resolver'
-import { isReviewClosed }            from '@/lib/events/lifecycleStateMachine'
+import { contentEditLock, editLockedBody, type EditLock } from '@/lib/events/editing/editEligibility'
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
@@ -106,12 +106,10 @@ export async function PATCH(
 
   const d       = draftSnap.data() as Record<string, unknown>
   // RD-REVIEW-02 — an event closed during review is permanently closed for ordinary editing.
-  if (isReviewClosed(d)) {
-    return NextResponse.json(
-      { success: false, error: 'This event was closed during review and can no longer be edited.' },
-      { status: 409 },
-    )
-  }
+  // RD-EDIT-04 — and so is every other locked lifecycle state (in review, completed, cancelled,
+  // archived): the ONE shared rule, the same one the wizard's save paths apply.
+  const lock = contentEditLock(d)
+  if (lock) return NextResponse.json(editLockedBody(lock), { status: 409 })
   const isPublished = d.status === 'published'
 
   // ── 3b. Locate the live document BEFORE anything is computed from the slug ──
@@ -207,12 +205,16 @@ export async function PATCH(
   // RD-REVIEW-02 — a transaction (it was a blind batch) so the closure check above cannot race a
   // permanent review closure: the draft is re-read here, and if a closure commits after that read,
   // Firestore retries this transaction, which then sees the closure and writes nothing.
-  let closedMeanwhile = false as boolean   // set inside the transaction callback (not narrowed away)
+  // RD-EDIT-04 — the shared lock is re-checked on the transactional snapshot (a cancel / complete /
+  // archive committing after the read above makes Firestore retry this, which then writes nothing).
+  let closedMeanwhile = null as EditLock | 'gone' | null   // set inside the transaction callback
   try {
     await adminDb.runTransaction(async txn => {
-      closedMeanwhile = false
+      closedMeanwhile = null
       const fresh = await txn.get(draftRef)
-      if (!fresh.exists || isReviewClosed(fresh.data() as Record<string, unknown>)) { closedMeanwhile = true; return }
+      if (!fresh.exists) { closedMeanwhile = 'gone'; return }
+      const freshLock = contentEditLock(fresh.data() as Record<string, unknown>)
+      if (freshLock) { closedMeanwhile = freshLock; return }
       txn.update(draftRef, draftUpdate)
 
       // `liveRef` is non-null for every published event — step 3b already refused the
@@ -223,12 +225,9 @@ export async function PATCH(
     console.error('[edit] Failed to save:', err)
     return NextResponse.json({ success: false, error: 'Failed to save changes' }, { status: 500 })
   }
-  if (closedMeanwhile) {
-    return NextResponse.json(
-      { success: false, error: 'This event was closed during review and can no longer be edited.' },
-      { status: 409 },
-    )
-  }
+  const meanwhile = closedMeanwhile as EditLock | 'gone' | null
+  if (meanwhile === 'gone') return NextResponse.json({ success: false, error: 'Event not found' }, { status: 404 })
+  if (meanwhile) return NextResponse.json(editLockedBody(meanwhile), { status: 409 })
 
   const notificationRequired = requiresAttendeeNotification(changedFields)
 
@@ -245,6 +244,7 @@ export async function PATCH(
       changedFields, impactfulFields, reason,
       attendeesNotified: false, isRollback: false,
       before: beforeSnapshot, after: afterSnapshot,
+      source: 'settings',
     })
   }
 

@@ -35,6 +35,7 @@ import type {
   Speaker, Sponsor,
 } from '@/components/wizard/eventDetailsConfig'
 import { ONLINE_PLATFORM_LABELS } from '@/components/wizard/eventDetailsConfig'
+import { extractSponsors, publicSpeakerSection } from '@/lib/events/eventPeople'
 import type { EventDetailProps, PassPublic } from '@/components/event-templates/types'
 import type { PublishedEvent } from '@/lib/firebase/firestore/events'
 import type { EventLifecycleStatus } from '@/types/events'
@@ -173,30 +174,11 @@ export function eventImageUrls(ed: EventDetailsDraft): { bannerUrl: string; logo
   }
 }
 
-function extractSpeakers(typeDetails: Record<string, unknown> | null): Speaker[] {
-  if (!typeDetails) return []
-  // judges is used by the Awards type; speakers/trainers/artists by others.
-  const lists = [typeDetails.speakers, typeDetails.trainers, typeDetails.artists, typeDetails.judges]
-  return lists
-    .filter(Array.isArray)
-    .flatMap(l => l as Speaker[])
-    .filter(s => s.name?.trim())
-    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-}
-
-function extractSponsors(ed: EventDetailsDraft, typeDetails: Record<string, unknown> | null): Sponsor[] {
-  let list: Sponsor[]
-  // Try the new top-level sponsors field first.
-  if (Array.isArray(ed.sponsors) && ed.sponsors.length > 0) {
-    list = (ed.sponsors as Sponsor[]).filter(s => s.name?.trim())
-  } else if (typeDetails && Array.isArray(typeDetails.sponsors)) {
-    // Backward-compat: old Conference events stored sponsors inside typeDetails.sponsors.
-    list = (typeDetails.sponsors as Sponsor[]).filter(s => s.name?.trim())
-  } else {
-    return []
-  }
-  return list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-}
+// RD-PEOPLE-01 Phase 2 · speakers and sponsors come from the ONE shared resolver module
+// (lib/events/eventPeople.ts) — the same rules the organizer API, the wizard preview, print assets
+// and SEO now read. Output is identical to the former inline readers for every well-formed event
+// (parity-pinned in tests/unit/eventPeople.test.ts); the one intentional change is that a null or
+// malformed sponsor/person entry is now SKIPPED, where the inline readers threw and failed the page.
 
 // C2 + M2: stamp each public pass with (a) its effective early-bird display price and
 // (b) its sales-window state, both resolved via the ONE canonical resolver at a single
@@ -399,8 +381,8 @@ export function buildEventPageProps(
 
   // ── Type-specific ──────────────────────────────────────────────────────────
   const typeDetails = ed.typeDetails as Record<string, unknown> | null
-  const speakers    = extractSpeakers(typeDetails)
-  const sponsors    = extractSponsors(ed, typeDetails)
+  const speakers: Speaker[] = publicSpeakerSection(ed).map(x => x.person)
+  const sponsors: Sponsor[] = extractSponsors(ed)
   const experience  = Array.isArray(ed.experience) ? ed.experience : []
   const timeline    = Array.isArray(ed.timeline) ? ed.timeline : []
   const galleryMedia = Array.isArray(ed.gallery) ? ed.gallery : []

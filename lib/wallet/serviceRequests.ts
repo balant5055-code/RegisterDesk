@@ -25,6 +25,17 @@
 
 import { AggregateField, FieldValue, Timestamp, type Transaction } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
+import { serviceRefundGuardRef, txnLicenceRefundInFlight, requestIdentityMismatch, IDENTITY_MISMATCH_MESSAGE } from './serviceRefundGuard'
+import { licenceRegistrationBlock } from '@/lib/licensing/licenceRegistrationBlock'
+import { reversalBlocksServiceRequests } from '@/lib/licensing/paymentReversalRules'
+
+/** OP-A3 · LIC-1 — a licence-family payment of this event was refunded / charged back outside RegisterDesk. */
+const PAYMENT_REVERSAL_REFUSAL = 'A payment for this event was refunded or disputed at the payment gateway. A Super Admin must review it before any units of this event can be refunded or moved.'
+import { isReviewClosed } from '@/lib/events/lifecycleStateMachine'
+// Type only — the module itself loads the Razorpay client, which this module never needs.
+import type { RefundLink } from '@/lib/payments/gatewayRefunds'
+/** Phase 6 — the Phase 4 gateway-refund records (lib/payments/gatewayRefunds GATEWAY_REFUNDS). */
+const GATEWAY_REFUNDS = 'gatewayRefunds'
 import { stageAdminAudit } from '@/lib/admin/audit'
 import type { AdminAuditAction } from '@/lib/admin/auditConstants'
 import { LICENSE_ORDERS_COLLECTION, EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
@@ -37,6 +48,9 @@ import type { CapacityChargeSnapshot } from '@/lib/licensing/schema'
 import { currentCapacityFromEvent, soldFromCounter } from '@/lib/licensing/capacityChange'
 import { photoCapacityUsageQuery } from '@/features/media-studio/repositories/assetRepo'
 import { txnReadPhotoCapacity, txnTouchPhotoLock } from '@/features/media-studio/services/photoCapacityGate'
+import {
+  readPhotoConsumption, txnReadPhotoConsumption, txnDeliveryInit, type PhotoConsumption,
+} from '@/features/media-studio/repositories/photoDeliveryLedger'
 import { checkPhotoPurchase, paidPhotoCapacity } from '@/lib/licensing/photoCapacity'
 import { draftFacts, type DraftFacts } from './eventWalletService'
 import { effectiveLifecycleStatus } from '@/lib/events/listingTabs'
@@ -51,7 +65,11 @@ import {
   SERVICE_REQUESTS_COLLECTION, REQUESTABLE_SERVICES, isLedgerService,
   requestEligibility, valuationFor, destinationProblem, decisionTransition, targetStatus,
   isClosedLifecycle, eventClosedAtMs, refundDeadlineMs, withinRefundWindow, refundWindowSnapshot, refundedAmountProblem,
+  // Financial remediation Phase 6
+  unitsRetiredStatus, REFUND_UNITS_RETIRED_STATUSES, isPayoutMethod, RAZORPAY_REFUND_ID, reversalProblem, type PayoutMethod,
   type RefundWindowSnapshot, type CapacityRefundRecord,
+  // UCR-1
+  refundDeductionPaise, allocateProportionally, type RefundDeduction, type ServiceRefundGatewayEntry,
   type RequestableService, type LedgerService, type ServiceRequestKind, type ServiceRequestStatus, type ServiceRequestAction,
   type ServiceRequestView, type ServiceRequestHistoryEntry, type EventRequestsView, type EventServiceView,
   type ServiceState, type PurchaseLot, type ValuationPart, type Eligibility,
@@ -104,6 +122,21 @@ interface RequestDoc {
    *  approved amount was capped by, and that cap. Processing attributes the refunded money to them. */
   badgeAllocation?: ValuationPart[]
   badgeCapPaise?: number
+  /** Phase 6 — the payout (method + reference), every recorded failure, the reversal / a refused reversal's review. */
+  payout?: { method: PayoutMethod; reference: string | null; by: string; at: unknown }
+  /** Phase 6 — a Razorpay payout's refund id (the gateway callback finds the request by it). */
+  gatewayRefundId?: string | null
+  payoutFailures?: Array<{ at: string; by: string; reason: string; source: 'super_admin' | 'gateway'; gatewayRefundId: string | null }>
+  /** UCR-1 — the 2% deduction frozen at submission (WhatsApp / certificates / photos, from 2026-11-10). */
+  deduction?: RefundDeduction | null
+  /** UCR-1 — written once at approval: the per-purchase-line parts behind the cap and the approved (net) money on each. */
+  gatewayAllocation?: Array<{ lineId: string; orderId: string; units: number; grossPaise: number; netPaise: number }>
+  /** UCR-1 — a server-side Razorpay payout: one refund per original payment (lib/wallet/serviceRefundGateway.ts). */
+  gateway?: { attempt: number; entries: ServiceRefundGatewayEntry[] }
+  /** UCR-1 — every Razorpay refund id of the server-side payout (the gateway callback finds the request by it). */
+  gatewayRefundIds?: string[]
+  reversal?: { by: string; reason: string; at: unknown; unitsRestored: number | null; capacityBefore: number | null; capacityAfter: number | null }
+  restorationReview?: { by: string; reason: string; problem: string; at: unknown }
   createdAt?: unknown; updatedAt?: unknown
 }
 
@@ -116,6 +149,10 @@ export function toOrganizerView(v: ServiceRequestView): ServiceRequestView {
     ...v,
     decision: v.decision ? { ...v.decision, by: '' } : v.decision,
     processed: v.processed ? { ...v.processed, by: '' } : v.processed,
+    payout: v.payout ? { ...v.payout, by: '' } : v.payout,
+    payoutFailures: v.payoutFailures?.map(f => ({ ...f, by: '' })),
+    reversal: v.reversal ? { ...v.reversal, by: '' } : v.reversal,
+    restorationReview: v.restorationReview ? { ...v.restorationReview, by: '' } : v.restorationReview,
     history: v.history.map(h => (h.role === 'super_admin' ? { ...h, by: '' } : h)),
   }
 }
@@ -140,6 +177,12 @@ export function toView(id: string, d: RequestDoc): ServiceRequestView {
     window: d.window && typeof d.window.submittedAt === 'string' ? d.window : null,
     refundedAmountPaise: typeof d.refundedAmountPaise === 'number' ? d.refundedAmountPaise : null,
     capacity: d.capacity && typeof d.capacity.before === 'number' ? d.capacity : null,
+    payout: d.payout ? { method: d.payout.method, reference: d.payout.reference ?? null, by: d.payout.by, at: isoOf(d.payout.at) } : null,
+    payoutFailures: Array.isArray(d.payoutFailures) ? d.payoutFailures : [],
+    reversal: d.reversal ? { ...d.reversal, at: isoOf(d.reversal.at) } : null,
+    restorationReview: d.restorationReview ? { ...d.restorationReview, at: isoOf(d.restorationReview.at) } : null,
+    deduction: d.deduction && typeof d.deduction.netPaise === 'number' ? d.deduction : null,
+    gateway: d.gateway && Array.isArray(d.gateway.entries) ? { attempt: d.gateway.attempt, entries: d.gateway.entries } : null,
   }
 }
 
@@ -155,7 +198,11 @@ const requestsForEventQuery = (draftId: string) => col().where('sourceDraftId', 
 
 /** Aggregates are read once before the transaction (the transaction re-checks the rest; a photo
  *  refund also re-counts stored photos inside it — see approve). */
-interface Aggregates { usage: Record<'whatsapp' | 'certificates' | 'print_badges', number | null>; storedPhotos: number | null }
+interface Aggregates {
+  usage: Record<'whatsapp' | 'certificates' | 'print_badges', number | null>; storedPhotos: number | null
+  /** Financial remediation Phase 8 — delivered photos stay used after deletion (photoDeliveryLedger). */
+  photoConsumption?: PhotoConsumption | null
+}
 
 async function usageConsumed(draftId: string, service: 'whatsapp' | 'certificates' | 'print_badges'): Promise<number | null> {
   try {
@@ -168,20 +215,23 @@ async function usageConsumed(draftId: string, service: 'whatsapp' | 'certificate
 // in-flight uploads). The same query the gate re-counts inside its transaction.
 const storedPhotosQuery = (uid: string, draftId: string) => photoCapacityUsageQuery(uid, draftId).count()
 async function readAggregates(uid: string, draftId: string): Promise<Aggregates> {
-  const [wa, cert, badges, stored] = await Promise.all([
+  const [wa, cert, badges, stored, photoConsumption] = await Promise.all([
     usageConsumed(draftId, 'whatsapp'), usageConsumed(draftId, 'certificates'), usageConsumed(draftId, 'print_badges'),
     storedPhotosQuery(uid, draftId).get().then(s => s.data().count).catch(() => null),
+    readPhotoConsumption(uid, draftId).catch(() => null),
   ])
-  return { usage: { whatsapp: wa, certificates: cert, print_badges: badges }, storedPhotos: stored }
+  return { usage: { whatsapp: wa, certificates: cert, print_badges: badges }, storedPhotos: stored, photoConsumption }
 }
 
 interface EventRecords {
   uid: string
-  draft: DraftFacts & { closedAtMs: number | null }
+  draft: DraftFacts & { closedAtMs: number | null; closedAutomatically: boolean }
   /** The live event's slug, only once events/{slug} confirms this organizer AND this draft. */
   slug: string | null
   eventDoc: Rec | null
   licence: Rec | null
+  /** A licence exists at the verified slug but belongs to another account (identity unresolvable). */
+  licenceForeign: boolean
   sold: number | null
   ledger: ServiceLedgerDoc | undefined
   ledgerOwnerProblem: boolean
@@ -190,8 +240,11 @@ interface EventRecords {
   agg: Aggregates
 }
 
+/** UCR-1 — cancelled AUTOMATICALLY because both review deadlines passed (lib/events/lifecycle expire_review). */
+const autoCancelled = (d: Rec) => (d.reviewClosure as { source?: unknown } | null | undefined)?.source === 'deadline_expired'
 const closedAtOf = (d: Rec) => eventClosedAtMs({
   completedAt: tsMs(d.completedAt), cancelledAt: tsMs(d.cancelledAt), archivedAt: tsMs(d.archivedAt), restoredAt: tsMs(d.restoredAt),
+  cancelledAutomatically: autoCancelled(d),
 })
 
 async function readRecords(rd: Reader, uid: string, draftId: string, agg: Aggregates): Promise<EventRecords | null> {
@@ -215,8 +268,8 @@ async function readRecords(rd: Reader, uid: string, draftId: string, agg: Aggreg
   // there), never from the draft a client may have written. A draft with no live event of its own
   // was never published and can never read as closed, whatever it claims.
   const draft = slug && ev
-    ? { ...facts, lifecycle: effectiveLifecycleStatus(ev), closedAtMs: closedAtOf(ev) }
-    : { ...facts, lifecycle: isClosedLifecycle(facts.lifecycle) ? 'draft' as const : facts.lifecycle, closedAtMs: null }
+    ? { ...facts, lifecycle: effectiveLifecycleStatus(ev), closedAtMs: closedAtOf(ev), closedAutomatically: effectiveLifecycleStatus(ev) === 'cancelled' && autoCancelled(ev) }
+    : { ...facts, lifecycle: isClosedLifecycle(facts.lifecycle) ? 'draft' as const : facts.lifecycle, closedAtMs: null, closedAutomatically: false }
   const lic = slug && licSnap?.exists && (licSnap.data() as Rec).organizerUid === uid ? licSnap.data() as Rec : null
   // Activation / add-on orders key the draft id; capacity orders key the slug.
   const ordersSnap = await rd.query(adminDb.collection(LICENSE_ORDERS_COLLECTION)
@@ -229,6 +282,7 @@ async function readRecords(rd: Reader, uid: string, draftId: string, agg: Aggreg
   }
   return {
     uid, draft, slug, eventDoc: slug ? ev : null, licence: lic,
+    licenceForeign: !!(slug && licSnap?.exists && (licSnap.data() as Rec).organizerUid !== uid),
     sold: slug && counterSnap ? soldFromCounter(counterSnap.exists ? counterSnap.data() as Rec : undefined) : null,
     ledger, ledgerOwnerProblem,
     orders: ordersSnap.docs.map(o => ({ ...(o.data() as Rec), orderId: o.id }) as Rec & { orderId: string }).filter(o => o.organizerUid === uid),
@@ -248,6 +302,24 @@ const destSlugOf = (draft: Rec, draftId: string): string | null => {
   const slug = draftFacts('x', draft).claimedSlug ?? draftId
   return slug && ID.test(slug) ? slug : null
 }
+/**
+ * Financial remediation P1 — a carry-forward destination's canonical identity, read through `rd`
+ * (inside a transaction when `rd` is). The same rule as the licence-refund claim (resolveGuardKey):
+ * when this organizer has a live event or licence at the destination's slug, the destination draft
+ * must be that event's canonical draft — otherwise a licence refund on it could not see this move.
+ */
+async function destinationIdentityMismatch(rd: Reader, uid: string, destDraftId: string): Promise<boolean> {
+  const dSnap = await rd.doc(draftRef(uid, destDraftId))
+  const slug = dSnap.exists ? destSlugOf(dSnap.data() as Rec, destDraftId) : null
+  if (!slug) return false
+  const [live, lic] = await Promise.all([
+    rd.doc(adminDb.collection('events').doc(slug)), rd.doc(adminDb.collection(EVENT_LICENSES_COLLECTION).doc(slug)),
+  ])
+  const liveOwn = live.exists && (live.data() as Rec).uid === uid ? live.data() as Rec : null
+  const licOwn = lic.exists && (lic.data() as Rec).organizerUid === uid ? lic.data() as Rec : null
+  if (!liveOwn && !licOwn) return false          // not this organizer's event: nothing of theirs a licence refund could claim
+  return requestIdentityMismatch({ draftId: destDraftId, slug, liveDraftId: liveOwn?.draftId, licenceOrderId: licOwn?.orderId, licenceForeign: !!liveOwn && lic.exists && !licOwn })
+}
 function destinationFacts(uid: string, draftId: string, draft: Rec, live: Rec | null): DraftFacts {
   const f = draftFacts(draftId, draft)
   if (live && liveEventBelongsTo(live, uid, draftId)) return { ...f, lifecycle: effectiveLifecycleStatus(live) }
@@ -265,7 +337,7 @@ const lineLots = (rec: EventRecords, service: LedgerService): (PurchaseLot & { i
     .map((i, n) => ({ orderId: n === 0 ? o.orderId : `${o.orderId}#${n}`, at: orderAt(o), quantity: int(i.quantity), totalPaise: int(i.totalPaise), item: i })))
 
 const approvedRequests = (rec: EventRecords, service: RequestableService, exceptId?: string) => rec.requests
-  .filter(r => r.id !== exceptId && r.kind === 'refund' && r.service === service && (r.status === 'approved' || r.status === 'processed'))
+  .filter(r => r.id !== exceptId && r.kind === 'refund' && r.service === service && unitsRetiredStatus(r.status))
 const approvedPaiseOf = (rec: EventRecords, service: RequestableService, exceptId?: string) =>
   approvedRequests(rec, service, exceptId).reduce((n, r) => n + num(r.approvedAmountPaise), 0)
 const hasOpen = (rec: EventRecords, service: RequestableService, exceptId?: string) =>
@@ -304,8 +376,16 @@ function photoState(rec: EventRecords): ServiceState {
   s.lots = strip(lots); s.paidPaise = lots.reduce((n, x) => n + x.totalPaise, 0)
   s.purchased = l.purchased; s.carriedIn = l.carriedIn; s.carriedOut = l.carriedOut; s.refunded = l.refunded
   s.applicable = l.purchased > 0 || l.carriedIn > 0 || lots.length > 0
-  const used = rec.agg.storedPhotos
-  s.facts = { storedPhotos: used, baseCapAtPurchase: null }
+  // Financial remediation Phase 8 — `held` (stored + uploading) is what the upload gate counts; a
+  // refund counts every unit ever DELIVERED as used too, even if the photo was deleted since
+  // (consumed = held + delivered-then-deleted). Unknown history is never read as unused.
+  const held = rec.agg.storedPhotos
+  const pc = rec.agg.photoConsumption ?? null
+  const used = held === null ? null : pc?.status === 'verified' ? Math.max(held, pc.consumed) : held
+  s.facts = {
+    storedPhotos: held, baseCapAtPurchase: null,
+    deliveredThenDeleted: pc?.releasedDelivered ?? null, photoUnitsConsumed: pc?.status === 'verified' ? pc.consumed : null,
+  }
   const net = paidPhotoCapacity(l)
   if (!s.applicable) { s.notApplicableReason = 'No photo capacity was bought for this event.'; return s }
   // RD-PHOTO-01 — there is NO free photo base: every photo the event holds (stored or uploading)
@@ -316,7 +396,7 @@ function photoState(rec: EventRecords): ServiceState {
     const ownUsed = Math.min(l.purchased, used)
     s.usedFront = ownUsed; s.removedBack = l.carriedOut + l.refunded
     s.ownUnused = Math.max(0, l.purchased - ownUsed - l.carriedOut - l.refunded)
-    s.remaining = Math.max(0, net - used)
+    s.remaining = Math.max(0, net - (held ?? used))
   } else {
     // The photo count is unreadable: what remains is unknown — showing the full net would silently
     // claim nothing was used.
@@ -325,6 +405,9 @@ function photoState(rec: EventRecords): ServiceState {
   if (rec.ledgerOwnerProblem) s.problem = OWNER_PROBLEM
   else if (lots.reduce((n, x) => n + x.quantity, 0) !== l.purchased) s.problem = { code: 'LEDGER_UNRECONCILED', reason: 'The purchased photo units do not match the paid orders — requires Super Admin review.' }
   else if (used === null) s.problem = { code: 'USAGE_UNVERIFIABLE', reason: 'The photo count could not be read right now. Try again later.' }
+  else if (!pc) s.problem = { code: 'USAGE_UNVERIFIABLE', reason: 'The photo delivery history could not be read right now. Try again later.' }
+  else if (pc.status === 'incomplete') s.problem = { code: 'PHOTO_HISTORY_INCOMPLETE', reason: `${pc.reason} Requires Super Admin review.` }
+  else if (pc.status === 'contradictory') s.problem = { code: 'PHOTO_HISTORY_CONTRADICTORY', reason: `${pc.reason} Requires Super Admin review.` }
   return s
 }
 
@@ -428,6 +511,7 @@ function eligibilityOf(rec: EventRecords, kind: ServiceRequestKind, s: ServiceSt
     lifecycle: rec.draft.lifecycle, campaignType: rec.draft.campaignType,
     openRequest: hasOpen(rec, s.service, opts.exceptId), closedAtMs: rec.draft.closedAtMs,
     windowAt: opts.windowAt, approvedPaise: approvedPaiseOf(rec, s.service, opts.exceptId),
+    closedAutomatically: rec.draft.closedAutomatically,
   })
 }
 
@@ -524,6 +608,27 @@ export async function submitServiceRequests(args: {
     const rec = await readRecords(inTxn(txn), uid, draftId, agg)
     if (!rec) throw new ServiceRequestError(404, 'EVENT_NOT_FOUND', 'Event not found.')
     const locks = await Promise.all(wanted.map(s => txn.get(lockRef(draftId, s))))
+    // Financial remediation P2-8 — no request (refund or carry-forward) while a licence refund for this
+    // event is in flight, nor a carry-forward INTO an event whose licence refund is. Read in THIS
+    // transaction: the ledger and licence (readRecords) and the draft-keyed guard the claim writes —
+    // the guard needs no URL slug. A claim that commits after these reads makes this transaction
+    // re-run and refuse here.
+    if (rec.ledger?.refundHold || rec.licence?.refundHold || await txnLicenceRefundInFlight(txn, draftId)) {
+      throw new ServiceRequestError(409, 'LICENCE_REFUND_IN_PROGRESS', 'A licence refund for this event is in progress. Submit this request after it has finished.')
+    }
+    // OP-A3 · LIC-1 — an external refund / chargeback is active or awaiting review: the money already left once
+    if (reversalBlocksServiceRequests(rec.ledger) || reversalBlocksServiceRequests(rec.licence)) {
+      throw new ServiceRequestError(409, 'PAYMENT_REVERSAL_REVIEW', PAYMENT_REVERSAL_REFUSAL)
+    }
+    if (dest && await txnLicenceRefundInFlight(txn, dest.draftId)) {
+      throw new ServiceRequestError(409, 'LICENCE_REFUND_IN_PROGRESS', 'A licence refund for the destination event is in progress. Choose another event or try again after it has finished.')
+    }
+    // P1 — ONE canonical identity with the licence-refund claim (resolveGuardKey): the guard this
+    // request is keyed by must be the one a claim on this event (or the destination) reads. Fail closed.
+    if (requestIdentityMismatch({ draftId, slug: rec.slug, liveDraftId: rec.eventDoc?.draftId, licenceOrderId: rec.licence?.orderId, licenceForeign: rec.licenceForeign })
+        || (dest && await destinationIdentityMismatch(inTxn(txn), uid, dest.draftId))) {
+      throw new ServiceRequestError(409, 'EVENT_IDENTITY_MISMATCH', IDENTITY_MISMATCH_MESSAGE)
+    }
     wanted.forEach((service, n) => {
       if (locks[n].exists) throw new ServiceRequestError(409, 'REQUEST_OPEN', 'A request for this service is already awaiting a decision.')
       const e = eligibilityOf(rec, kind, stateOf(rec, service), kind === 'refund' ? { windowAt: nowMs } : {})
@@ -542,6 +647,8 @@ export async function submitServiceRequests(args: {
         groupId,
         refundUpperBoundPaise: kind === 'refund' ? e.upperBoundPaise ?? null : null,
         valuation: kind === 'refund' ? e.valuation ?? [] : [],
+        // UCR-1 — the 2% deduction, computed once on this request's gross and frozen (WhatsApp / certificates / photos).
+        ...(kind === 'refund' && e.deduction ? { deduction: e.deduction } : {}),
         approvedAmountPaise: null, externalReference: null,
         // S1 — the window evidence as accepted, from the SAME closure instant the eligibility check
         // just used inside this transaction. Refunds only (carry-forward has no window).
@@ -553,6 +660,12 @@ export async function submitServiceRequests(args: {
       txn.create(refs[n], doc as unknown as FirebaseFirestore.DocumentData)
       txn.create(lockRef(draftId, service), { requestId: refs[n].id, organizerUid: uid, createdAt: FieldValue.serverTimestamp() })
     })
+    // P2-8 — the guard a licence-refund claim reads in ITS transaction (lib/wallet/serviceRefundGuard).
+    if (kind === 'refund') {
+      txn.set(serviceRefundGuardRef(draftId), {
+        draftId, refundRequestIds: FieldValue.arrayUnion(...refs.map(r => r.id)), updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
+    }
     stageOutboxMessage(txn, alert)
   })
   scheduleOutboxDelivery(alert.id)
@@ -711,6 +824,139 @@ function stageDecisionAudit(txn: Transaction, adminUid: string, id: string, r: R
   })
 }
 
+// ═══ Financial remediation Phase 6 · reversing an approval whose payout did not happen ═══════════════
+//
+// One transaction over the request, the event's records (draft, live event, licence, counter, ledger,
+// requests, orders — readRecords), the draft-keyed licence-refund guard and this service's request lock.
+// The EXACT units (ledger.<service>.refunded -= quantity) or capacity (events / licence back to the
+// approval's recorded `before`) are restored only when reversalProblem() finds nothing wrong; otherwise
+// NOTHING is restored and the request is held as review_required with the reason. Exactly once: the
+// request's own status gates it (a reversed request is `already`), and everything is one transaction.
+
+const NO_AGG: Aggregates = { usage: { whatsapp: null, certificates: null, print_badges: null }, storedPhotos: null }
+
+async function stageApprovalReversal(txn: Transaction, a: {
+  adminUid: string; id: string; reqRef: FirebaseFirestore.DocumentReference; r: RequestDoc; reason: string
+  entry: (x: ServiceRequestHistoryEntry['action'], note: string) => ServiceRequestHistoryEntry
+}): Promise<void> {
+  const { r, id, reqRef, adminUid, reason } = a
+  // Reads (all before any write).
+  const rec = await readRecords(inTxn(txn), r.organizerUid, r.sourceDraftId, NO_AGG)
+  const inFlight = !!(rec?.ledger?.refundHold || rec?.licence?.refundHold) || await txnLicenceRefundInFlight(txn, r.sourceDraftId)
+  const lockSnap = await txn.get(lockRef(r.sourceDraftId, r.service))
+  const isCapacity = r.service === 'registrations'
+  const parts = Array.isArray(r.valuation) ? r.valuation : []
+  const backingOrdersPaid = !!rec && parts.length > 0 && parts.every(p => {
+    const oid = String(p.orderId ?? '').split('#')[0]
+    return rec.orders.some(o => o.orderId === oid && o.status === 'paid')
+  })
+  const line = rec && isLedgerService(r.service) ? ledgerLine(rec.ledger, r.service) : null
+  const capNow = rec ? currentCapacityFromEvent(rec.eventDoc ?? undefined) : null
+  const ev = rec?.eventDoc ?? null
+  const problem = !rec ? 'event_not_found' : reversalProblem({
+    approvedQuantity: r.quantity,
+    ledger: isCapacity || !line ? null : { purchased: line.purchased, consumed: line.consumed, carriedIn: line.carriedIn, carriedOut: line.carriedOut, refunded: line.refunded },
+    capacity: isCapacity ? { recordedAfter: r.capacity?.after ?? null, recordedBefore: r.capacity?.before ?? null, now: capNow, sold: rec.sold } : null,
+    // The one licence-state rule every seat-adding path uses (suspended / cancelled / refunded / refund in flight).
+    licenceActive: !!rec.licence && licenceRegistrationBlock(rec.licence) === null,
+    licenceRefundInFlight: inFlight,
+    eventEligible: !!rec.slug && !!ev && !isReviewClosed(ev) && rec.draft.lifecycle !== 'archived'
+      && !requestIdentityMismatch({ draftId: r.sourceDraftId, slug: rec.slug, liveDraftId: ev.draftId, licenceOrderId: rec.licence?.orderId, licenceForeign: rec.licenceForeign }),
+    otherRequestOpen: lockSnap.exists || rec.requests.some(x => x.id !== id && x.service === r.service && x.status === 'submitted'),
+    backingOrdersPaid,
+    moneyRecorded: typeof r.refundedAmountPaise === 'number' || !!r.processed,
+  })
+
+  if (problem) {
+    // Held for review: nothing about the entitlement changes; the units / capacity stay retired.
+    stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.restoration_review', reason, { problem, entitlementChanged: false })
+    txn.update(reqRef, {
+      status: 'review_required', restorationReview: { by: adminUid, reason, problem, at: FieldValue.serverTimestamp() },
+      history: FieldValue.arrayUnion(a.entry('review_required', `${reason} (reversal refused: ${problem} — nothing was restored)`)),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+    return
+  }
+
+  let reversal: { unitsRestored: number | null; capacityBefore: number | null; capacityAfter: number | null }
+  if (isCapacity) {
+    const restored = r.capacity!.before
+    txn.set(adminDb.doc(`events/${rec!.slug}`), { totalCapacity: restored, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    txn.set(adminDb.collection(EVENT_LICENSES_COLLECTION).doc(rec!.slug!), { capacity: restored, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    reversal = { unitsRestored: null, capacityBefore: capNow, capacityAfter: restored }
+  } else {
+    txn.set(ledgerRef(r.sourceDraftId), { [r.service]: { refunded: FieldValue.increment(-r.quantity) }, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    reversal = { unitsRestored: r.quantity, capacityBefore: null, capacityAfter: null }
+  }
+  // P2-8 — a reversed refund no longer blocks a licence refund (no money left, units restored).
+  txn.set(serviceRefundGuardRef(r.sourceDraftId), { refundRequestIds: FieldValue.arrayRemove(id), updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+  stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.approval_reversed', reason, { ...reversal, approvedAmountPaise: r.approvedAmountPaise, entitlementChanged: true })
+  txn.update(reqRef, {
+    status: 'reversed', reversal: { by: adminUid, reason, at: FieldValue.serverTimestamp(), ...reversal },
+    history: FieldValue.arrayUnion(a.entry('reversed', `${reason} (${isCapacity ? `capacity ${reversal.capacityBefore} → ${reversal.capacityAfter}` : `${r.quantity} unit(s) restored`}; no money was paid)`)),
+    updatedAt: FieldValue.serverTimestamp(),
+  })
+}
+
+/**
+ * Phase 6 — reads only: why a Razorpay payout cannot be confirmed (null when the gateway evidence holds).
+ * The evidence is the Phase 4 record of the gateway refund (written from Razorpay's own webhook / a
+ * read-only reconciliation), never a client-supplied value.
+ */
+async function txnGatewayPayoutProblem(txn: Transaction, a: { requestId: string; r: RequestDoc; refundId: string; refundedPaise: number }): Promise<string | null> {
+  if (!RAZORPAY_REFUND_ID.test(a.refundId)) return 'A Razorpay payout is confirmed by its refund id (rfnd_…).'
+  const [g, used] = await Promise.all([
+    txn.get(adminDb.collection(GATEWAY_REFUNDS).doc(a.refundId)),
+    txn.get(col().where('gatewayRefundId', '==', a.refundId).limit(3)),
+  ])
+  if (!g.exists) return 'This Razorpay refund has not been recorded from the gateway yet — re-check it from Finance › External Refunds, then try again.'
+  const d = g.data() as { status?: string; amountPaise?: number; currency?: string | null; link?: RefundLink }
+  if (d.status !== 'processed') return `Razorpay reports this refund as ${d.status ?? 'unknown'} — it is not a completed payout.`
+  if (d.currency !== 'INR') return 'The Razorpay refund is not in INR.'
+  if (d.amountPaise !== a.refundedPaise) return `The Razorpay refund is ₹${((d.amountPaise ?? 0) / 100).toFixed(2)}, not the amount entered.`
+  const l = d.link
+  if (!l || l.verification !== 'payment_matches' || l.organizerUid !== a.r.organizerUid) return 'The Razorpay refund is not verifiably of a payment of this organizer.'
+  if (l.eventId !== a.r.sourceDraftId && l.eventId !== (a.r.sourceSlug ?? null)) return 'The Razorpay refund is of a payment of another event.'
+  if (used.docs.some(x => x.id !== a.requestId)) return 'This Razorpay refund is already recorded on another request.'
+  return null
+}
+
+/**
+ * Phase 6 — the gateway reported a refund FAILED (refund.failed webhook). A service-refund payout made
+ * as that Razorpay refund (payout_initiated with this refund id) becomes payout_failed, recorded with the
+ * gateway as its source. Idempotent (a redelivery finds the failure already recorded / the status
+ * already failed). Nothing else changes: the units stay retired until a Super Admin decides.
+ */
+export async function recordGatewayPayoutFailure(args: { gatewayRefundId: string; failureReason: string | null }): Promise<{ requestIds: string[] }> {
+  if (!RAZORPAY_REFUND_ID.test(args.gatewayRefundId)) return { requestIds: [] }
+  const snap = await col().where('gatewayRefundId', '==', args.gatewayRefundId).limit(3).get()
+  const moved: string[] = []
+  for (const d of snap.docs) {
+    const changed = await adminDb.runTransaction(async txn => {
+      const s = await txn.get(d.ref)
+      const r = s.data() as RequestDoc | undefined
+      if (!r || r.kind !== 'refund' || r.status !== 'payout_initiated' || r.payout?.method !== 'razorpay_refund' || r.gatewayRefundId !== args.gatewayRefundId) return false
+      if ((r.payoutFailures ?? []).some(f => f.source === 'gateway' && f.gatewayRefundId === args.gatewayRefundId)) return false
+      const at = new Date().toISOString()
+      const note = `Razorpay reported refund ${args.gatewayRefundId} as FAILED${args.failureReason ? `: ${args.failureReason}` : ''}`
+      txn.update(d.ref, {
+        status: 'payout_failed',
+        payoutFailures: FieldValue.arrayUnion({ at, by: 'gateway', reason: note, source: 'gateway', gatewayRefundId: args.gatewayRefundId }),
+        history: FieldValue.arrayUnion({ at, by: 'gateway', role: 'super_admin', action: 'payout_failed', note } satisfies ServiceRequestHistoryEntry),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+      stageAdminAudit(txn, {
+        adminUid: 'system', actorRole: 'system', action: 'wallet_service_request.payout_failed', entityType: 'wallet_service_request', entityId: d.id,
+        reason: note, metadata: { source: 'gateway', gatewayRefundId: args.gatewayRefundId, kind: r.kind, service: r.service, quantity: r.quantity, organizerUid: r.organizerUid, sourceDraftId: r.sourceDraftId },
+        before: { status: r.status },
+      })
+      return true
+    })
+    if (changed) moved.push(d.id)
+  }
+  return { requestIds: moved }
+}
+
 // ═══ RD-PRINT-BILL-P4 · badge refund processing (inside the mark_processed transaction) ════════════
 // A badge refund's money is attributed to the paid badge orders its approval was valued from
 // (`badgeAllocation`, exact per-order parts). Processed in full (refunded = approved = the verified
@@ -807,6 +1053,8 @@ export async function decideServiceRequest(args: {
   approvedAmountPaise?: number | null; externalReference?: string | null
   /** S2 — mark_processed only: the money actually refunded outside RegisterDesk (≤ approved). */
   refundedAmountPaise?: number | null
+  /** Phase 6 — mark_payout_initiated / mark_processed: how the payout was made. */
+  payoutMethod?: PayoutMethod | null
 }): Promise<DecisionOutcome> {
   const { adminUid, id, action, reason } = args
   if (!isRequestId(id)) throw new ServiceRequestError(404, 'REQUEST_NOT_FOUND', 'Request not found.')
@@ -859,12 +1107,56 @@ export async function decideServiceRequest(args: {
 
     if (action === 'reject') {
       releaseLock()
+      if (r.kind === 'refund') {
+        // P2-8 — only approved / processed refunds keep blocking a licence refund.
+        txn.set(serviceRefundGuardRef(r.sourceDraftId), { refundRequestIds: FieldValue.arrayRemove(id), updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      }
       stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.rejected', reason, {})
       txn.update(reqRef, {
         status: 'rejected', decision: { action: 'rejected', by: adminUid, reason, at: FieldValue.serverTimestamp() },
         history: FieldValue.arrayUnion(entry('rejected', reason)), updatedAt: FieldValue.serverTimestamp(),
       })
       notify('rejected', reason)
+      return false
+    }
+
+    // UCR-1 — a payout RegisterDesk issued at Razorpay (serviceRefundGateway) is completed only by the gateway's own
+    // answers; it is never also recorded by hand (a manual record could double-count the same money).
+    if (r.gateway?.entries?.length && r.status === 'payout_initiated' && (action === 'mark_payout_initiated' || action === 'mark_processed' || action === 'mark_payout_failed')) {
+      throw new ServiceRequestError(409, 'GATEWAY_PAYOUT_ACTIVE', 'This refund is being paid through Razorpay by RegisterDesk. Use "Process through Razorpay" to resume it; it completes when Razorpay confirms.')
+    }
+
+    // ═══ Financial remediation Phase 6 · payout tracking and reversible approvals ═══════════════════
+    if (action === 'mark_payout_initiated') {
+      const method = args.payoutMethod
+      if (!isPayoutMethod(method)) throw new ServiceRequestError(400, 'PAYOUT_METHOD_REQUIRED', "Choose the payout method: 'manual_bank' or 'razorpay_refund'.")
+      const ref = args.externalReference ?? null
+      if (method === 'razorpay_refund' && (!ref || !RAZORPAY_REFUND_ID.test(ref))) {
+        throw new ServiceRequestError(400, 'GATEWAY_REFUND_ID_REQUIRED', 'A Razorpay payout is identified by its refund id (rfnd_…).')
+      }
+      stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.payout_initiated', reason, { method, reference: ref, attempt: (r.payoutFailures?.length ?? 0) + 1 })
+      txn.update(reqRef, {
+        status: 'payout_initiated', payout: { method, reference: ref, by: adminUid, at: FieldValue.serverTimestamp() },
+        gatewayRefundId: method === 'razorpay_refund' ? ref : null,
+        history: FieldValue.arrayUnion(entry('payout_initiated', `${reason} (${method === 'razorpay_refund' ? 'Razorpay refund' : 'bank transfer'}${ref ? ` · ${ref}` : ''} — not yet confirmed)`)),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+      return false
+    }
+
+    if (action === 'mark_payout_failed') {
+      const failure = { at: now, by: adminUid, reason, source: 'super_admin' as const, gatewayRefundId: r.gatewayRefundId ?? null }
+      stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.payout_failed', reason, { method: r.payout?.method ?? null, reference: r.payout?.reference ?? null, source: 'super_admin' })
+      txn.update(reqRef, {
+        status: 'payout_failed', payoutFailures: FieldValue.arrayUnion(failure),
+        history: FieldValue.arrayUnion(entry('payout_failed', `${reason} (the units stay retired until the approval is reversed or the payout is retried)`)),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+      return false
+    }
+
+    if (action === 'reverse_approval') {
+      await stageApprovalReversal(txn, { adminUid, id, reqRef, r, reason, entry })
       return false
     }
 
@@ -875,6 +1167,20 @@ export async function decideServiceRequest(args: {
       const refundedProblem = refundedAmountProblem(args.refundedAmountPaise, r.approvedAmountPaise)
       if (refundedProblem) throw new ServiceRequestError(400, 'REFUNDED_AMOUNT_INVALID', refundedProblem)
       const refunded = args.refundedAmountPaise as number
+      // Phase 6 — a RAZORPAY payout is processed only on the gateway's own evidence: the recorded
+      // (Phase 4) gateway refund, processed, in INR, for exactly this amount, of a payment of THIS event's
+      // organizer, and not already used by another request. A bank transfer keeps the existing rule (the
+      // Super Admin records the bank reference and the amount); the two are never mixed.
+      const method: PayoutMethod = args.payoutMethod ?? r.payout?.method ?? 'manual_bank'
+      if (!isPayoutMethod(method)) throw new ServiceRequestError(400, 'PAYOUT_METHOD_INVALID', 'Unknown payout method.')
+      // A payout started as a Razorpay refund is never confirmed as a bank transfer (or the reverse).
+      if (r.payout?.method && r.payout.method !== method) {
+        throw new ServiceRequestError(409, 'PAYOUT_METHOD_MISMATCH', `This payout was started as a ${r.payout.method === 'razorpay_refund' ? 'Razorpay refund' : 'bank transfer'}; confirm it the same way, or record it as failed and start a new payout.`)
+      }
+      if (method === 'razorpay_refund') {
+        const problem = await txnGatewayPayoutProblem(txn, { requestId: id, r, refundId: ref, refundedPaise: refunded })
+        if (problem) throw new ServiceRequestError(409, 'GATEWAY_REFUND_UNVERIFIED', problem)
+      }
       // RD-PRINT-BILL-P4 — badge refunds: per-order refund tracking + the organizer coupon release.
       // Reads happen here, before the first write of this branch.
       const badge = r.service === 'print_badges' && r.kind === 'refund'
@@ -883,7 +1189,8 @@ export async function decideServiceRequest(args: {
       stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.processed', reason, { approvedAmountPaise: r.approvedAmountPaise, refundedAmountPaise: refunded, externalReference: ref, ...(badge ? { badgeOrders: badge } : {}) })
       txn.update(reqRef, {
         status: 'processed', externalReference: ref, refundedAmountPaise: refunded,
-        processed: { by: adminUid, reason, externalReference: ref, refundedAmountPaise: refunded, at: FieldValue.serverTimestamp() },
+        ...(method === 'razorpay_refund' ? { gatewayRefundId: ref } : {}),
+        processed: { by: adminUid, reason, externalReference: ref, refundedAmountPaise: refunded, payoutMethod: method, at: FieldValue.serverTimestamp() },
         history: FieldValue.arrayUnion(entry('processed', `${reason} (₹${(refunded / 100).toFixed(2)} refunded of ₹${((r.approvedAmountPaise ?? 0) / 100).toFixed(2)} approved · reference ${ref})`)), updatedAt: FieldValue.serverTimestamp(),
       })
       notify('processed', `₹${(refunded / 100).toFixed(2)} refunded · reference ${ref}`)
@@ -900,16 +1207,33 @@ export async function decideServiceRequest(args: {
     const photoMove = r.service === 'media'
     // The gate's own counter (and the lock it serialises on), plus a re-count of the assets: the
     // larger is used, so a refund can never treat a photo that holds capacity as unused.
-    const photoHeld = photoMove ? (await txnReadPhotoCapacity(txn, r.organizerUid, r.sourceDraftId)).used : 0
+    const photoCap = photoMove ? await txnReadPhotoCapacity(txn, r.organizerUid, r.sourceDraftId) : null
+    const photoHeld = photoCap?.used ?? 0
+    // Financial remediation Phase 8 — the delivered-photo history, read in THIS transaction (deletions
+    // write the same lock document, so a deletion and this approval serialise; a delivery changes
+    // neither held nor delivered-then-deleted, so it cannot change the answer).
     const aggNow: Aggregates = photoMove
-      ? { ...agg!, storedPhotos: Math.max(photoHeld, (await txn.get(storedPhotosQuery(r.organizerUid, r.sourceDraftId))).data().count) }
+      ? {
+          ...agg!, storedPhotos: Math.max(photoHeld, (await txn.get(storedPhotosQuery(r.organizerUid, r.sourceDraftId))).data().count),
+          photoConsumption: await txnReadPhotoConsumption(txn, r.organizerUid, r.sourceDraftId),
+        }
       : agg!
+    const photoDeliveryInit = photoCap ? await txnDeliveryInit(txn, r.organizerUid, r.sourceDraftId, photoCap.lockSnap, photoCap.anyAssetEver) : null
     const rec = await readRecords(inTxn(txn), r.organizerUid, r.sourceDraftId, aggNow)
     if (!rec) throw new ServiceRequestError(409, 'EVENT_NOT_FOUND', 'The source event no longer exists.')
     // RD-SA-COMMERCE-P1 — a licence refund in flight holds this event's units / capacity (read in THIS
     // transaction: the ledger and the licence it writes). Moving them now could refund them twice.
-    if (rec.ledger?.refundHold || rec.licence?.refundHold) {
+    // P2-8 — and the draft-keyed guard the claim writes, so an event with no URL slug is covered too.
+    if (rec.ledger?.refundHold || rec.licence?.refundHold || await txnLicenceRefundInFlight(txn, r.sourceDraftId)) {
       throw new ServiceRequestError(409, 'LICENCE_REFUND_IN_PROGRESS', 'A licence refund for this event is in progress. Decide this request after it has finished.')
+    }
+    // OP-A3 · LIC-1 — never approve units whose payment is reversed (or awaiting review) at the gateway
+    if (reversalBlocksServiceRequests(rec.ledger) || reversalBlocksServiceRequests(rec.licence)) {
+      throw new ServiceRequestError(409, 'PAYMENT_REVERSAL_REVIEW', PAYMENT_REVERSAL_REFUSAL)
+    }
+    // P1 — the same canonical identity as the licence-refund claim (fail closed).
+    if (requestIdentityMismatch({ draftId: r.sourceDraftId, slug: rec.slug, liveDraftId: rec.eventDoc?.draftId, licenceOrderId: rec.licence?.orderId, licenceForeign: rec.licenceForeign })) {
+      throw new ServiceRequestError(409, 'EVENT_IDENTITY_MISMATCH', IDENTITY_MISMATCH_MESSAGE)
     }
     const destRef = r.destinationDraftId ? draftRef(r.organizerUid, r.destinationDraftId) : null
     const destLedgerRef = r.destinationDraftId ? ledgerRef(r.destinationDraftId) : null
@@ -921,6 +1245,17 @@ export async function decideServiceRequest(args: {
     // unpublish re-runs the approval against the new state).
     const destSlug = destDraftSnap?.exists ? destSlugOf(destDraftSnap.data() as Rec, destDraftSnap.id) : null
     const destLiveSnap = destSlug ? await txn.get(adminDb.collection('events').doc(destSlug)) : null
+    // P2-8 — a carry-forward never moves units INTO an event whose licence refund is in flight: the
+    // destination ledger's hold, or the destination's draft-keyed guard (which the claim writes —
+    // a claim committing after this read re-runs this approval).
+    if (r.kind === 'carry_forward' && r.destinationDraftId && (
+      (destLedgerSnap?.exists && (destLedgerSnap.data() as ServiceLedgerDoc).refundHold)
+      || await txnLicenceRefundInFlight(txn, r.destinationDraftId))) {
+      throw new ServiceRequestError(409, 'LICENCE_REFUND_IN_PROGRESS', 'A licence refund for the destination event is in progress. Decide this request after it has finished.')
+    }
+    if (r.kind === 'carry_forward' && r.destinationDraftId && await destinationIdentityMismatch(inTxn(txn), r.organizerUid, r.destinationDraftId)) {
+      throw new ServiceRequestError(409, 'EVENT_IDENTITY_MISMATCH', IDENTITY_MISMATCH_MESSAGE)
+    }
     const state = stateOf(rec, r.service)
     const e = eligibilityOf(rec, r.kind, state, { exceptId: id })        // no windowAt: a submission rule
     if (!e.eligible) throw new ServiceRequestError(409, e.code, `Cannot approve: ${e.reason}`)
@@ -935,9 +1270,17 @@ export async function decideServiceRequest(args: {
       if (typeof amt !== 'number' || !Number.isInteger(amt) || amt < 1) {
         throw new ServiceRequestError(400, 'AMOUNT_REQUIRED', 'Enter the amount to refund (in rupees, more than zero).')
       }
-      if (amt > cap.capPaise) throw new ServiceRequestError(400, 'AMOUNT_ABOVE_LIMIT', `The amount cannot exceed the verified refundable amount for these units (₹${(cap.capPaise / 100).toFixed(2)}).`)
+      // UCR-1 — a request carrying the 2% deduction is approved at most at its NET: the deduction of the cap verified
+      // NOW, and never above the net the organizer was shown (a deduction is never charged twice, never re-priced up).
+      const limit = r.deduction ? Math.min(r.deduction.netPaise, cap.capPaise - refundDeductionPaise(cap.capPaise)) : cap.capPaise
+      if (amt > limit) throw new ServiceRequestError(400, 'AMOUNT_ABOVE_LIMIT', `The amount cannot exceed the verified refundable amount for these units (₹${(limit / 100).toFixed(2)}${r.deduction ? ` after the ${r.deduction.percent}% deduction` : ''}).`)
+      // UCR-1 — the approved money attributed to the purchase lines behind the cap (exact sum), for a server-side payout.
+      const nets = allocateProportionally(amt, cap.parts.map(p => p.valuePaise))
+      const gatewayAllocation = r.deduction
+        ? cap.parts.map((p, n) => ({ lineId: p.orderId, orderId: p.orderId.split('#')[0], units: p.units, grossPaise: p.valuePaise, netPaise: nets[n] }))
+        : null
       releaseLock()
-      if (photoMove) txnTouchPhotoLock(txn, r.organizerUid, r.sourceDraftId, 'refund', aggNow.storedPhotos ?? photoHeld)
+      if (photoMove) txnTouchPhotoLock(txn, r.organizerUid, r.sourceDraftId, 'refund', aggNow.storedPhotos ?? photoHeld, photoDeliveryInit)
       // S4 — a capacity refund records the event's enforced capacity before / refunded / after, from the
       // values read in THIS transaction, on the request and in the audit row.
       let capacity: CapacityRefundRecord | null = null
@@ -960,6 +1303,7 @@ export async function decideServiceRequest(args: {
         ...(capacity ? { capacity } : {}),
         // RD-PRINT-BILL-P4 — the exact per-order parts behind this cap (badge refunds only).
         ...(r.service === 'print_badges' ? { badgeAllocation: cap.parts, badgeCapPaise: cap.capPaise } : {}),
+        ...(gatewayAllocation ? { gatewayAllocation } : {}),
         decision: { action: 'approved', by: adminUid, reason, at: FieldValue.serverTimestamp() },
         history: FieldValue.arrayUnion(entry('approved', `${reason} (₹${(amt / 100).toFixed(2)} approved; not yet refunded${capacity ? ` · capacity ${capacity.before} → ${capacity.after}` : ''})`)),
         updatedAt: FieldValue.serverTimestamp(),
@@ -985,7 +1329,7 @@ export async function decideServiceRequest(args: {
       if (!fits.ok) throw new ServiceRequestError(409, 'PHOTO_CAPACITY_EXCEEDED', `Cannot approve: ${fits.message}`)
     }
     releaseLock()
-    if (photoMove) txnTouchPhotoLock(txn, r.organizerUid, r.sourceDraftId, 'carry_forward', aggNow.storedPhotos ?? photoHeld)
+    if (photoMove) txnTouchPhotoLock(txn, r.organizerUid, r.sourceDraftId, 'carry_forward', aggNow.storedPhotos ?? photoHeld, photoDeliveryInit)
     stageDecisionAudit(txn, adminUid, id, r, 'wallet_service_request.approved', reason, {})
     txn.set(ledgerRef(r.sourceDraftId), { [r.service]: { carriedOut: FieldValue.increment(r.quantity) }, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
     txn.set(destLedgerRef, {
@@ -1042,7 +1386,7 @@ export interface RefundReconRow {
 const RECON_PAGE = 50
 export async function reconcileServiceRefunds(opts: { cursor?: string | null; limit?: number | null } = {}) {
   const limit = Math.min(Math.max(Math.trunc(Number(opts.limit) || RECON_PAGE), 1), 100)
-  let q = col().where('kind', '==', 'refund').where('status', 'in', ['approved', 'processed']).orderBy('createdAt', 'desc').limit(limit + 1)
+  let q = col().where('kind', '==', 'refund').where('status', 'in', [...REFUND_UNITS_RETIRED_STATUSES]).orderBy('createdAt', 'desc').limit(limit + 1)
   if (opts.cursor && isRequestId(opts.cursor)) {
     const c = await col().doc(opts.cursor).get()
     if (c.exists) q = q.startAfter(c)
@@ -1086,7 +1430,7 @@ export async function reconcileServiceRefunds(opts: { cursor?: string | null; li
       col().where('sourceDraftId', '==', g.draftId).limit(500).get(),
     ])
     const sum = reqs.docs.map(x => x.data() as RequestDoc)
-      .filter(x => x.kind === 'refund' && x.service === g.service && (x.status === 'approved' || x.status === 'processed'))
+      .filter(x => x.kind === 'refund' && x.service === g.service && unitsRetiredStatus(x.status))
       .reduce((n, x) => n + x.quantity, 0)
     const ledger = ledgerSnap.exists ? ledgerSnap.data() as ServiceLedgerDoc : undefined
     const ledgerRefunded = ledgerLine(ledger, g.service as 'whatsapp' | 'certificates' | 'media' | 'print_badges').refunded

@@ -8,7 +8,9 @@ const ok = { ledgerStatus: 'completed', releaseStatus: 'held', alreadyReleased: 
 
 describe('refund-hold outcomes', () => {
   it('offers ONLY review and the evidence-gated lift — never a release / debit / absorb outcome', () => {
-    expect([...REFUND_HOLD_OUTCOMES]).toEqual(['record_review', 'lift_hold_no_refund'])
+    // PL-A5 · P2-03 — plus the evidence-gated application of ONE external partial refund (the F-09 / P1-B share rule);
+    // still never a "release anyway", platform-absorb or free-form debit outcome
+    expect([...REFUND_HOLD_OUTCOMES]).toEqual(['record_review', 'lift_hold_no_refund', 'apply_partial_refund_and_release'])
     for (const o of ['release_anyway', 'release', 'debit_organizer', 'absorb_loss', 'force_release', '', null, undefined, 1]) expect(isRefundHoldOutcome(o)).toBe(false)
   })
 })

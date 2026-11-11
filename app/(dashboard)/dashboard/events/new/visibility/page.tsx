@@ -3,6 +3,7 @@
 import { Suspense, useEffect }         from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { intentFromParams, saveIntent } from '@/lib/wallet/purchaseIntent'
+import { editorSectionFromParams, saveEditorSection } from '@/lib/events/editorPath'
 
 const DRAFT_KEY = 'rd_event_draft_id'
 
@@ -24,6 +25,8 @@ function VisibilityRelayContent() {
     saveIntent(intentFromParams(searchParams))
     if (draftId) {
   localStorage.setItem(DRAFT_KEY, draftId)
+      // RD-EDIT-04 — a deep link (`&section=schedule`…) opens the wizard at that section of THIS draft.
+      saveEditorSection(draftId, editorSectionFromParams(searchParams))
     } else {
       localStorage.removeItem(DRAFT_KEY)
     }

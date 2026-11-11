@@ -110,7 +110,7 @@ describe('mark left, name above tagline', () => {
     expect(html).not.toContain('/_next/image')
     expect(html).not.toContain(LEGACY_MARK)
     // Icon first in DOM order — it is drawn to the LEFT of the text.
-    expect(html.indexOf(CANONICAL_MARK)).toBeLessThan(html.indexOf('RegisterDesk<'))
+    expect(html.indexOf(CANONICAL_MARK)).toBeLessThan(html.indexOf('Register<'))
   })
 
   it('the declared box IS the source viewBox, read from the file rather than retyped', () => {
@@ -149,7 +149,7 @@ describe('mark left, name above tagline', () => {
 
   it('the name comes before the tagline, never beside or above it', () => {
     const html = render()
-    expect(html.indexOf('RegisterDesk<')).toBeLessThan(html.indexOf('POWERING EVENTS'))
+    expect(html.indexOf('Desk</span>')).toBeLessThan(html.indexOf('POWERING EVENTS'))
     // A column, so the tagline sits UNDER the name rather than next to it.
     expect(html).toContain('flex-col')
   })
@@ -245,6 +245,8 @@ describe('the lockup is one link to / named RegisterDesk', () => {
       .replace(/<img\b[^>]*aria-hidden="true"[^>]*>/g, '')
       // Then the tagline's span together with its contents.
       .replace(/<span\b[^>]*aria-hidden="true"[^>]*>[\s\S]*?<\/span>/g, '')
+      // The wordmark is "Register" + <span>Desk</span>: adjacent inline text, one word.
+      .replace(/Register<span\b[^>]*>Desk<\/span>/g, 'RegisterDesk')
       .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
     expect(visible).toBe('RegisterDesk')
   })

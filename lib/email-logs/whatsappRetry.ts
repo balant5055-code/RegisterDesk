@@ -259,6 +259,15 @@ export async function retryWhatsAppConfirmation(
   // Accepted → the one acceptance record (charge + usage + status), retried; the route updates the
   // log row it claimed. The message is sent: a persistence failure must not turn this into a
   // failure the organizer would retry (a duplicate) — the status webhook recovers it instead.
+  // RD-B6 Task 8 — "accepted" without a wamid: UNKNOWN, exactly like a timeout. The hold is kept for
+  // Meta's webhook, the registration reads 'unknown' (so no further resend without the organizer's
+  // explicit confirmation), and the route reports it as unknown — never as delivered or failed.
+  if (!result.messageId) {
+    const error = 'Delivery status unknown — Meta accepted the message but returned no message id'
+    recordStatus(args.registrationId, 'unknown', { reason: error })
+    return { ok: false, reason: 'send_unknown', error, providerResponse: 'HTTP 200 · no message id' }
+  }
+
   let debited = 0
   if (result.messageId) {
     try {

@@ -324,7 +324,8 @@ export async function POST(
   })
 
   // ── 7. Apply accounting now if the gateway already settled it ──────────────
-  if (gatewayStatus === 'processed' && outcome.record !== 'conflict') {
+  // OP-A2 · PAY-4 — a payment mismatch wrote nothing (and the accounting refuses it too): never applied here
+  if (gatewayStatus === 'processed' && outcome.record !== 'conflict' && outcome.record !== 'payment_mismatch') {
     try {
       await applyDonationRefundAccounting(refundId)
       await logAdminActionOrRecord({

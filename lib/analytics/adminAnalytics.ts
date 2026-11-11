@@ -7,6 +7,8 @@ import { AggregateField } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { organizersQuery } from '@/lib/organizer/identity'
 import { captureError } from '@/lib/monitoring/sentry'
+import { readPlatformRevenue } from '@/lib/finance/platformRevenueReader'
+import type { PlatformRevenue } from '@/lib/finance/platformRevenue'
 
 export interface Point { label: string; value: number }
 
@@ -18,6 +20,8 @@ export interface AdminAnalytics {
     organizers: number; publishedEvents: number; campaigns: number; totalRegistrations: number
     lifetimeGrossPaise: number; lifetimeFeesPaise: number; lifetimeNetPaise: number; pendingSettlementPaise: number
   }
+  /** PL-A7 closure — RegisterDesk's platform fee BASE retained after actual reversals (ledger; excludes GST, gateway, organizer money) */
+  platformRevenue: PlatformRevenue
   topOrganizers: { uid: string; name: string; grossPaise: number; netPaise: number }[]
   topEvents:     { eventId: string; name: string; registrations: number }[]
   licenseSales:  {
@@ -92,6 +96,8 @@ const tsMs = (v: unknown): number | null =>
 export async function getAdminAnalytics(): Promise<AdminAnalytics> {
   const events        = adminDb.collection('events')
   const revenueWallets = adminDb.collection('organizerRevenueWallets')
+  // read-only, never throws (fails closed with a reason) — runs alongside everything below
+  const platformRevenueP = readPlatformRevenue()
 
   // ── Platform totals (aggregation only) ──
   const [organizers, publishedEvents, campaigns, totalRegistrations,
@@ -219,6 +225,7 @@ export async function getAdminAnalytics(): Promise<AdminAnalytics> {
 
   return {
     platform: { organizers, publishedEvents, campaigns, totalRegistrations, lifetimeGrossPaise, lifetimeFeesPaise, lifetimeNetPaise, pendingSettlementPaise },
+    platformRevenue: await platformRevenueP,
     topOrganizers, topEvents,
     licenseSales: {
       paidCount, refundedCount, revenuePaise, byTier: toPoints(byTier), badgeExclusion: badge.ok ? 'applied' : 'unavailable', unavailable,

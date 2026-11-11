@@ -49,6 +49,8 @@ vi.mock('@/lib/certificates/firestore', () => ({
   findCertificate: async () => null,
   reserveCertificateId: async () => ({ certificateId: 'RDC-2026-CAP001', owned: true }),
   createCertificate: async (input: Record<string, unknown>) => { h.created++; return { ...input, status: 'generated' } },
+  issueCertificateUnderClaim: async (input: Record<string, unknown>) => { h.created++; return { ...input, status: 'generated' } },   // P2-5
+  settleFailedIssuance: async () => 'released',
   getCertificate: async () => null, getActiveTemplate: async () => null, getTemplateById: async () => null,
   recordCertificateRegeneration: async () => {}, releaseCertificateClaim: async () => {}, setCertificateArtifact: async () => {},
   getSettings: async () => null, recordTemplateUsage: async () => {},

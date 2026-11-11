@@ -135,6 +135,7 @@ describeEmu('RD-SA-COMMERCE-P1 · refund holds, review state, recovery, capacity
     for (const d of drafts) {
       for (const x of (await adminDb.collection(`eventServiceAllowances/${d}/usage`).get()).docs) await x.ref.delete()
       for (const x of (await adminDb.collection('mediaAssets').where('eventId', '==', d).get()).docs) await x.ref.delete()
+      for (const x of (await adminDb.collection('photoDeliveries').where('draftId', '==', d).get()).docs) await x.ref.delete()
       for (const x of (await adminDb.collection('walletServiceRequests').where('sourceDraftId', '==', d).get()).docs) await x.ref.delete()
       await adminDb.doc(`eventPhotoUsage/${d}`).delete().catch(() => null)
     }

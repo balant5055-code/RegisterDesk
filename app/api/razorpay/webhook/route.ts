@@ -7,45 +7,52 @@
 //      X-Razorpay-Signature using RAZORPAY_WEBHOOK_SECRET.
 //      Invalid signatures → 400, no processing, no audit entry.
 //
-// Idempotency model (two layers)
-//   Layer 1 — event-level:  paymentEvents/{eventId} is created atomically
-//             before any processing.  A duplicate event sees the existing doc
-//             and returns 200 immediately without touching donation state.
-//   Layer 2 — donation-level: donation.status is checked before calling
-//             completeDonation(). If already 'successful', the event is
-//             recorded as 'skipped' without re-incrementing counters.
+// Event identity (PL-A4 · P1-04)
+//   Razorpay's event body has NO top-level `id`; the event id is the `x-razorpay-event-id` header. The delivery key
+//   is lib/donations/donationWebhookIdentity: the header's id (validated, hashed into the dispute path's namespace),
+//   else the SHA-256 of the exact signed bytes. `body.id` is never an identity source and its absence is never a 400.
 //
-// Note: a true transaction-level race guard would require modifying
-// completeDonation() to check donation.status inside its own transaction.
-// That improvement is deferred; the two-layer guard above makes simultaneous
-// double-processing astronomically unlikely for normal traffic.
+// Idempotency model (two layers)
+//   Layer 1 — event-level:  paymentEvents/{key} is claimed atomically before any processing. A duplicate sees the
+//             existing doc and returns 200 without touching donation state; the SAME provider event id with DIFFERENT
+//             bytes is recorded as an identity conflict and NOT processed.
+//   Layer 2 — donation-level: every money transition is decided from the donation read INSIDE its own transaction
+//             (completeDonation: pending|failed → successful, once; failDonation: initiated|pending → failed only;
+//             refunds: refundService). So a duplicate, late or out-of-order event can never complete twice, credit
+//             twice, issue a second receipt, or overwrite a successful donation.
+//
+// Retry model (PL-A4 · P1-07)
+//   A handler that THROWS (a transient failure — nothing decided) releases its claim (retryable) and answers 500, so
+//   Razorpay redelivers; a claim left 'processing' past STALE_PROCESSING_MS (the process died) is re-claimable. A
+//   business refusal (mismatch, taken-down campaign, refunded donation…) is final: recorded and answered 200. The
+//   capture-recovery sweep (lib/donations/capturedDonation.ts, donation-reconciliation cron) is the backstop when
+//   redeliveries run out.
 //
 // Event types handled
-//   payment.captured  → completeDonation() — issues receipt + updates counter
-//   payment.failed    → failDonation()     — marks donation failed
+//   payment.captured  → completeCapturedDonation() → completeDonation() — also recovers a donation an earlier
+//                        failed attempt marked 'failed' (P1-05); receipt + payment record in the completion txn
+//   payment.failed    → failDonation() — guarded: never overwrites successful / refunded (P1-06)
 //   refund.processed  → updates donation to 'refunded' + stores refund metadata
+//   refund.failed     → records the failed refund outcome
 //   (any other)       → accepted and logged, no action
 
 import crypto                  from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue }          from 'firebase-admin/firestore'
 import { adminDb }             from '@/lib/firebase/admin'
-import { captureWebhookError } from '@/lib/monitoring/sentry'
+import { captureWebhookError, captureFinancialError } from '@/lib/monitoring/sentry'
 import {
   getDonation,
 } from '@/lib/firebase/firestore/donations'
-import { getCampaignBySlug }   from '@/lib/firebase/firestore/campaigns'
-import { isContentTakenDown }  from '@/lib/admin/moderation'
-import {
-  completeDonation,
-  failDonation,
-} from '@/lib/donations/donationService'
-import { attemptForRefund, recordDonationRefundGatewayOutcome, settleDonationRefundOutcome } from '@/lib/donations/refundService'
+import { failDonation } from '@/lib/donations/donationService'
+import { completeCapturedDonation } from '@/lib/donations/capturedDonation'
+import { donationEventIdentity, isIdentityConflict, PROVIDER_EVENT_ID_HEADER, type DonationEventIdentity } from '@/lib/donations/donationWebhookIdentity'
+import { attemptForRefund, recordDonationRefundGatewayOutcome, settleDonationRefundOutcome, type DonationRefundPaymentMismatch } from '@/lib/donations/refundService'
+import { donationIdFromPaymentNotes, summarizeDonationWebhookPayload } from '@/lib/donations/donationWebhookPayload'
+import { gatewayStatusFor, recordGatewayRefund, resolveRefundLink, type RefundEventType } from '@/lib/payments/gatewayRefunds'
 import { extractActualGatewayFee, recordActualGatewayFee } from '@/lib/payments/actualGatewayFee'
 import { logAdminActionOrRecord }      from '@/lib/admin/audit'
-import { RazorpayDonationGateway }     from '@/lib/razorpay/donationGateway'
-import { flagSuspiciousPayment }      from '@/lib/payments/flagSuspicious'
-import { RAZORPAY_WEBHOOK_SECRET, RAZORPAY_KEY_SECRET } from '@/lib/env'
+import { RAZORPAY_WEBHOOK_SECRET } from '@/lib/env'
 
 // Phase 3.1 — a delivery can never outlive STALE_PROCESSING_MS (a stale claim is re-claimable).
 export const maxDuration = 60
@@ -88,7 +95,8 @@ function warnIfAttemptConcluded(donationId: string, refund: RazorpayRefundEntity
 }
 
 interface RazorpayWebhookBody {
-  id:         string   // Razorpay event ID — used as paymentEvents doc ID
+  /** NOT sent by Razorpay (the event id is the x-razorpay-event-id header) — never read as identity. */
+  id?:        string
   event:      string
   created_at: number
   payload: {
@@ -103,10 +111,16 @@ type PaymentEventResult = 'processing' | 'processed' | 'skipped' | 'failed'
 
 interface PaymentEventDocument {
   id:           string
+  /** PL-A4 — how the key was derived, the validated provider event id, and the exact-body SHA-256 */
+  keySource:       DonationEventIdentity['source']
+  providerEventId: string | null
+  bodySha256:      string
   eventType:    string
   donationId:   string
   paymentId:    string
   orderId:      string
+  /** OP-A2 · PAY-8 — NOT the raw body any more: summarizeDonationWebhookPayload (ids, money facts, diagnostics).
+   *  Field name kept for compatibility with documents written before; `bodySha256` proves the signed bytes. */
   rawPayload:   unknown
   receivedAt:   unknown
   processedAt?: unknown
@@ -120,6 +134,8 @@ interface PaymentEventDocument {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function verifyWebhookSignature(rawBody: Buffer, signatureHeader: string): boolean {
+  // OP-A2 · PAY-6 — an HMAC keyed with an EMPTY secret is forgeable by anyone: never "verify" with one.
+  if (!RAZORPAY_WEBHOOK_SECRET) return false
   try {
     const expected    = crypto
       .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
@@ -134,33 +150,26 @@ function verifyWebhookSignature(rawBody: Buffer, signatureHeader: string): boole
   }
 }
 
-// Compute the expected Razorpay payment signature so completeDonation() can
-// verify it without receiving it from an untrusted source.
-// This is safe: we've already verified the webhook; we're just reconstructing
-// the deterministic HMAC that Razorpay would have sent to the browser.
-function computePaymentSignature(orderId: string, paymentId: string): string {
-  return crypto
-    .createHmac('sha256', RAZORPAY_KEY_SECRET)
-    .update(`${orderId}|${paymentId}`)
-    .digest('hex')
-}
-
 function eventRef(eventId: string) {
   return adminDb.collection('paymentEvents').doc(eventId)
 }
 
-/** Longer than any handler run (maxDuration below): a refund event still processing after this was abandoned. */
+/** Longer than any handler run (maxDuration below): an event still processing after this was abandoned. */
 const STALE_PROCESSING_MS = 15 * 60_000
 
+/** PL-A4 · P1-07 — the events whose handlers move money / state and are safe to re-run (each is idempotent). */
+const RETRYABLE_EVENTS = new Set(['payment.captured', 'payment.failed', 'refund.processed', 'refund.failed'])
+
 async function claimEventSlot(
-  eventId:    string,
+  identity:   DonationEventIdentity,
   eventType:  string,
   donationId: string,
   paymentId:  string,
   orderId:    string,
   rawPayload: unknown,
-): Promise<'claimed' | 'duplicate'> {
-  let outcome: 'claimed' | 'duplicate' = 'claimed'
+): Promise<'claimed' | 'duplicate' | 'conflict'> {
+  let outcome: 'claimed' | 'duplicate' | 'conflict' = 'claimed'
+  const eventId = identity.key
 
   await adminDb.runTransaction(async txn => {
     const existing = await txn.get(eventRef(eventId))
@@ -168,11 +177,17 @@ async function claimEventSlot(
       // Phase 2 — a delivery whose handler failed BEFORE it could record durable state was released
       // for redelivery (retryable): re-claim it exactly once (this transaction serialises claimers).
       const prev = existing.data() as Partial<PaymentEventDocument>
+      // PL-A4 · P1-04 — the SAME provider event id with DIFFERENT signed bytes: never processed; recorded once per body
+      if (isIdentityConflict(prev, identity)) {
+        txn.update(eventRef(eventId), { identityConflicts: FieldValue.arrayUnion({ bodySha256: identity.bodySha256, eventType }), lastConflictAt: FieldValue.serverTimestamp() })
+        outcome = 'conflict'
+        return
+      }
       // Phase 3.1 — a REFUND event still 'processing' long after any handler could run (the process died
       // before writing anything durable) is claimed again too; a recent one is a concurrent duplicate.
       const ms = (v: unknown) => (v as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0
       const receivedMs = Math.max(ms(prev.receivedAt), ms((prev as { reclaimedAt?: unknown }).reclaimedAt))   // the LATEST claim
-      const staleProcessing = prev.result === 'processing' && eventType.startsWith('refund.') && receivedMs > 0 && Date.now() - receivedMs > STALE_PROCESSING_MS
+      const staleProcessing = prev.result === 'processing' && RETRYABLE_EVENTS.has(eventType) && receivedMs > 0 && Date.now() - receivedMs > STALE_PROCESSING_MS
       if ((prev.retryable === true && prev.result === 'failed') || staleProcessing) {
         txn.update(eventRef(eventId), { result: 'processing', resultDetail: '', retryable: false, attempts: FieldValue.increment(1), reclaimedAt: FieldValue.serverTimestamp() })
         return
@@ -183,6 +198,9 @@ async function claimEventSlot(
 
     const doc: Omit<PaymentEventDocument, 'processedAt'> = {
       id:           eventId,
+      keySource:       identity.source,
+      providerEventId: identity.providerEventId,
+      bodySha256:      identity.bodySha256,
       eventType,
       donationId,
       paymentId,
@@ -216,9 +234,8 @@ async function finaliseEvent(
 
 async function handlePaymentCaptured(
   payment: RazorpayPaymentEntity,
-  eventId: string,
 ): Promise<{ result: Exclude<PaymentEventResult, 'processing'>; detail: string }> {
-  const donationId = payment.notes.donationId
+  const donationId = payment.notes?.donationId
   if (!donationId) {
     return { result: 'skipped', detail: 'no_donation_id_in_notes' }
   }
@@ -228,97 +245,34 @@ async function handlePaymentCaptured(
     return { result: 'failed', detail: `donation_not_found:${donationId}` }
   }
 
-  // ── The gateway fee, recorded BEFORE the idempotency return below ──────────
-  // Deliberately above it. In the common case the browser verify path has already
-  // completed the donation, so this handler returns "already_successful" at the next
-  // block — which is exactly how the registration ledger ended up with zero actual fees
-  // in production. The fee is independent of completion state, so it is captured here
-  // regardless of whether this delivery completes anything.
-  //
-  // Same write-once primitive and the same deterministic `ptx_<id>` key the donation
-  // ledger writes, so this only ever fills a gap and never creates a row. Awaited: work
-  // left pending when a serverless response returns can be dropped.
+  // ── The gateway fee, recorded BEFORE any idempotency return ───────────────
+  // In the common case the browser verify path has already completed the donation, so
+  // nothing below completes anything. The fee is independent of completion state, so it
+  // is captured regardless. Same write-once primitive and the same deterministic
+  // `ptx_<id>` key the donation ledger writes: it only ever fills a gap.
   const donationFee = extractActualGatewayFee(payment as { fee?: unknown; tax?: unknown })
   if (donationFee) {
     await recordActualGatewayFee(`ptx_${donationId}`, donationFee, { paymentId: payment.id })
   }
 
-  // Layer-2 idempotency: browser verify may have beaten us here
-  if (donation.status === 'successful') {
-    return { result: 'skipped', detail: 'already_successful' }
-  }
-
-  if (donation.status === 'failed') {
-    return { result: 'skipped', detail: 'donation_already_failed' }
-  }
-
-  // ── Amount + currency + order verification (defense-in-depth) ──────────────
-  // Verify the captured payment matches the donation recorded at order creation
-  // BEFORE completing the donation / crediting the organizer wallet. Order is
-  // verified when the donation stored an expected order id ("where applicable").
-  // On mismatch: flag suspicious and do NOT complete the donation.
-  if (
-    payment.currency !== 'INR' ||
-    payment.amount !== donation.amountPaise ||
-    (donation.razorpayOrderId !== undefined && payment.order_id !== donation.razorpayOrderId)
-  ) {
-    await flagSuspiciousPayment({
-      source: 'donation', reason: 'amount_or_order_mismatch',
-      paymentId: payment.id, orderId: payment.order_id, entityId: donationId,
-      expectedAmountPaise: donation.amountPaise, actualAmountPaise: payment.amount,
-      expectedCurrency: 'INR', actualCurrency: payment.currency,
-      expectedOrderId: donation.razorpayOrderId, actualOrderId: payment.order_id,
-    })
-    return {
-      result: 'failed',
-      detail: `amount_or_order_mismatch:expected=${donation.amountPaise}/${donation.razorpayOrderId ?? 'na'}:got=${payment.amount}/${payment.order_id}`,
+  // PL-A4 · P1-05 — the signed payment.captured IS the capture proof. The shared path checks order / amount / INR
+  // against the donation record and completes through completeDonation — including a donation an EARLIER failed attempt
+  // marked 'failed' (Razorpay retries on the same order). A refunded donation is never completed. Throws only on a
+  // transient failure (→ 500 → redelivery).
+  const r = await completeCapturedDonation({
+    donationId, source: 'webhook', flag: true,
+    payment: { id: payment.id, orderId: payment.order_id ?? null, amountPaise: typeof payment.amount === 'number' ? payment.amount : null, currency: payment.currency ?? null },
+  })
+  if (r.kind === 'already_completed') return { result: 'skipped', detail: 'already_successful' }
+  if (r.kind === 'refused') {
+    if (r.reason === 'amount_or_order_mismatch') {
+      return { result: 'failed', detail: `amount_or_order_mismatch:expected=${donation.amountPaise}/${donation.razorpayOrderId ?? 'na'}:got=${payment.amount}/${payment.order_id}` }
     }
+    if (r.reason === 'campaign_taken_down') return { result: 'failed', detail: `campaign_taken_down:${donation.campaignSlug}` }
+    return { result: 'skipped', detail: r.reason }
   }
-
-  // Load campaign for is80G (not stored on donation doc)
-  const campaign = await getCampaignBySlug(donation.campaignSlug)
-
-  // Admin moderation — never complete (credit/receipt) a donation to a
-  // taken-down campaign. Flag for manual refund; do not process.
-  if (campaign && isContentTakenDown(campaign.moderationStatus)) {
-    await flagSuspiciousPayment({
-      source: 'donation', reason: 'campaign_taken_down',
-      paymentId: payment.id, orderId: payment.order_id, entityId: donationId,
-      actualAmountPaise: payment.amount, actualCurrency: payment.currency,
-    })
-    return { result: 'failed', detail: `campaign_taken_down:${donation.campaignSlug}` }
-  }
-
-  const is80G    = campaign?.campaignDetails.taxConfig.enabled ?? false
-  const title    = campaign?.campaignDetails.basics.title ?? donation.campaignTitle
-
-  const gateway = new RazorpayDonationGateway()
-
-  await completeDonation(
-    {
-      donationId,
-      razorpayOrderId:   payment.order_id,
-      razorpayPaymentId: payment.id,
-      // Reconstruct the deterministic HMAC so completeDonation()'s verifySignature
-      // check passes. The webhook itself was already verified above.
-      razorpaySignature: computePaymentSignature(payment.order_id, payment.id),
-    },
-    gateway,
-    {
-      campaignSlug:  donation.campaignSlug,
-      campaignTitle: title,
-      organizerUid:  donation.organizerUid,
-      donorName:     donation.donorName,
-      donorEmail:    donation.donorEmail,
-      amountPaise:   donation.amountPaise,
-      amountRupees:  donation.amountRupees,
-      isAnonymous:   donation.isAnonymous,
-      is80G,
-    },
-  )
-
-  console.log(`[webhook] payment.captured: completed donation ${donationId}`)
-  return { result: 'processed', detail: 'completed' }
+  console.log(`[webhook] payment.captured: completed donation ${donationId} (was ${donation.status})`)
+  return { result: 'processed', detail: donation.status === 'failed' ? 'completed_after_failed_attempt' : 'completed' }
 }
 
 // ─── payment.failed ───────────────────────────────────────────────────────────
@@ -326,7 +280,7 @@ async function handlePaymentCaptured(
 async function handlePaymentFailed(
   payment: RazorpayPaymentEntity,
 ): Promise<{ result: Exclude<PaymentEventResult, 'processing'>; detail: string }> {
-  const donationId = payment.notes.donationId
+  const donationId = payment.notes?.donationId
   if (!donationId) {
     return { result: 'skipped', detail: 'no_donation_id_in_notes' }
   }
@@ -336,20 +290,19 @@ async function handlePaymentFailed(
     return { result: 'failed', detail: `donation_not_found:${donationId}` }
   }
 
-  // Already in a terminal state — don't overwrite successful donations
-  if (donation.status === 'successful') {
-    return { result: 'skipped', detail: 'donation_already_successful' }
-  }
-  if (donation.status === 'failed') {
-    return { result: 'skipped', detail: 'already_failed' }
-  }
-
   const failureReason = [
     payment.error_code,
     payment.error_description,
   ].filter(Boolean).join(': ') || 'Payment failed'
 
-  await failDonation(donationId, donation.donationPaymentId, failureReason)
+  // PL-A4 · P1-06 — the decision is made from the donation read INSIDE failDonation's transaction (the read above is
+  // only for routing): a successful / refunded donation is never overwritten, a duplicate failure is a no-op, and a
+  // failure racing a capture serializes on the donation document.
+  const r = await failDonation(donationId, donation.donationPaymentId, failureReason)
+  if (!r.changed) {
+    const detail = r.status === 'successful' ? 'donation_already_successful' : r.status === 'failed' ? 'already_failed' : `not_failable:${r.status ?? 'missing'}`
+    return { result: 'skipped', detail }
+  }
 
   console.log(`[webhook] payment.failed: marked donation ${donationId} failed — ${failureReason}`)
   return { result: 'processed', detail: `failed:${failureReason}` }
@@ -361,7 +314,9 @@ async function handleRefundProcessed(
   refund:  RazorpayRefundEntity,
   payment: RazorpayPaymentEntity,
 ): Promise<{ result: Exclude<PaymentEventResult, 'processing'>; detail: string }> {
-  const donationId = payment.notes.donationId
+  // OP-A2 · PAY-4 — notes.donationId only ROUTES the event; ownership is proven inside the outcome transaction
+  // (the refund's payment must be the donation's own stored payment), never by the notes.
+  const donationId = donationIdFromPaymentNotes(payment)
   if (!donationId) {
     return { result: 'skipped', detail: 'no_donation_id_in_notes' }
   }
@@ -387,6 +342,7 @@ async function handleRefundProcessed(
     gatewayStatus: 'processed', evidence: 'webhook_refund_processed', source: 'webhook',
     attemptId: refund.notes?.attemptId ?? null, initiatedBy: 'webhook',
   })
+  if (settled.record === 'payment_mismatch') return recordMismatchedDonationRefund(refund, payment, 'refund.processed', donationId, settled.mismatch ?? 'donation_payment_mismatch')
   if (settled.record === 'conflict') return { result: 'failed', detail: `refund_outcome_conflict:${refund.id}` }
   if (!settled.applied && settled.failure) {
     if (settled.failure.state === 'completed') return { result: 'processed', detail: `refunded:${refund.id}:applied_concurrently` }
@@ -414,6 +370,44 @@ async function handleRefundProcessed(
   return { result: 'processed', detail: `refunded:${refund.id}:applied=${result.applied}` }
 }
 
+// ─── OP-A2 · PAY-4 — a refund that does NOT belong to the donation its notes name ─────────────────────────
+
+const GATEWAY_REFUND_KEY = /^[A-Za-z0-9_-]{1,128}$/
+
+/**
+ * The refund's payment is not the donation's own stored payment (a duplicate capture on the donation's order, a
+ * registration / licence payment whose browser-set notes name a donation, or a donation with no recorded
+ * payment). NOTHING about the donation changed (the outcome transaction refused before any write). The refund is
+ * recorded durably for Super Admin review in the existing gateway-refund queue — idempotent per Razorpay refund
+ * id, never an entitlement or money change. A write failure THROWS ⇒ the delivery is released and redelivered.
+ */
+async function recordMismatchedDonationRefund(
+  refund: RazorpayRefundEntity, payment: RazorpayPaymentEntity, eventType: RefundEventType,
+  claimedDonationId: string, why: DonationRefundPaymentMismatch,
+): Promise<{ result: Exclude<PaymentEventResult, 'processing'>; detail: string }> {
+  captureFinancialError(new Error('donation webhook: refund does not belong to the donation its notes name'), {
+    scope: 'razorpay.donation_webhook.refund_payment_mismatch', why, claimedDonationId, refundId: refund.id, paymentId: refund.payment_id,
+  })
+  if (typeof refund.id !== 'string' || !GATEWAY_REFUND_KEY.test(refund.id) || typeof refund.payment_id !== 'string' || !GATEWAY_REFUND_KEY.test(refund.payment_id)) {
+    // Unrecordable ids: nothing can be keyed on them. The event document (its summary + body hash) is the record.
+    return { result: 'failed', detail: `refund_payment_mismatch_unrecordable:${why}` }
+  }
+  const r = refund as RazorpayRefundEntity & { currency?: unknown; created_at?: unknown; error_description?: string; error_reason?: string }
+  const obs = {
+    refundId: refund.id, paymentId: refund.payment_id, amountPaise: refund.amount,
+    currency: typeof r.currency === 'string' ? r.currency : null,
+    status: gatewayStatusFor(eventType, refund.status ?? null), eventType,
+    razorpayOrderId: payment.id === refund.payment_id && typeof payment.order_id === 'string' ? payment.order_id : null,
+    paymentMismatch: payment.id !== refund.payment_id,
+    gatewayCreatedAtMs: typeof r.created_at === 'number' ? r.created_at * 1000 : null,
+    failureReason: eventType === 'refund.failed' ? (r.error_description ?? r.error_reason ?? null) : null,
+    source: 'webhook' as const,
+  }
+  const link = await resolveRefundLink(obs)
+  await recordGatewayRefund(obs, { ...link, problems: [...link.problems, `donation_refund_${why}`] })
+  return { result: 'processed', detail: `refund_payment_mismatch_review:${refund.id}:${why}` }
+}
+
 // ─── refund.failed (Phase 2.1) ────────────────────────────────────────────────
 
 /**
@@ -426,7 +420,7 @@ async function handleRefundFailed(
   refund:  RazorpayRefundEntity,
   payment: RazorpayPaymentEntity,
 ): Promise<{ result: Exclude<PaymentEventResult, 'processing'>; detail: string }> {
-  const donationId = payment.notes.donationId
+  const donationId = donationIdFromPaymentNotes(payment)   // OP-A2 · PAY-4 — a routing hint only
   if (!donationId) return { result: 'skipped', detail: 'no_donation_id_in_notes' }
   const donation = await getDonation(donationId)
   if (!donation) return { result: 'failed', detail: `donation_not_found:${donationId}` }
@@ -437,6 +431,7 @@ async function handleRefundFailed(
     gatewayStatus: 'failed', evidence: 'webhook_refund_processed', source: 'webhook',
     attemptId: refund.notes?.attemptId ?? null, failureReason: r.error_description ?? r.error_reason ?? null, initiatedBy: 'webhook',
   })
+  if (rr.record === 'payment_mismatch') return recordMismatchedDonationRefund(refund, payment, 'refund.failed', donationId, rr.mismatch ?? 'donation_payment_mismatch')
   const outcome = rr.record === 'created' ? 'recorded_new' : rr.record === 'updated' ? 'recorded' : rr.record === 'conflict' ? 'conflict' : 'duplicate'
   console.log(`[webhook] refund.failed: donation ${donationId}, refundId=${refund.id}, outcome=${outcome}`)
   return { result: outcome === 'conflict' ? 'failed' : 'processed', detail: `refund_failed:${refund.id}:${outcome}` }
@@ -445,6 +440,14 @@ async function handleRefundFailed(
 // ─── Route handler ────────────────────────────────────────────────────────────
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
+  // OP-A2 · PAY-6 — fail CLOSED on a missing / empty webhook secret, explicitly (never relying on another module's
+  // import-time check). 503 (not 400): nothing is processed or written, and Razorpay keeps redelivering until the
+  // deployment is configured. The secret's value is never logged — only that it is absent.
+  if (!RAZORPAY_WEBHOOK_SECRET) {
+    console.error('[webhook] RAZORPAY_WEBHOOK_SECRET is not configured — donation webhook refused (nothing processed)')
+    return NextResponse.json({ error: 'Webhook not configured' }, { status: 503 })
+  }
+
   // Read raw body for signature verification before any JSON parsing
   const rawBody = Buffer.from(await req.arrayBuffer())
 
@@ -465,32 +468,45 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
   }
 
-  const eventId   = body.id
+  // PL-A4 · P1-04 — identity from the x-razorpay-event-id header (else the exact signed bytes); never body.id
+  const identity  = donationEventIdentity(rawBody, req.headers.get(PROVIDER_EVENT_ID_HEADER))
+  const eventId   = identity.key
   const eventType = body.event
-
-  if (!eventId) {
-    return NextResponse.json({ error: 'Missing event id' }, { status: 400 })
+  if (typeof eventType !== 'string' || !eventType) {
+    return NextResponse.json({ error: 'Missing event type' }, { status: 400 })
   }
 
-  const payment = body.payload.payment?.entity
-  const refund  = body.payload.refund?.entity
+  const payment = body.payload?.payment?.entity
+  const refund  = body.payload?.refund?.entity
 
-  const donationId = payment?.notes?.donationId ?? 'unknown'
+  // OP-A2 · PAY-8 — this URL receives EVERY payment / refund event on the account. One that names no donation is
+  // never handled here (each handler would skip it; the registration / licence webhook owns it), so it is
+  // acknowledged WITHOUT writing anything — no event document, no copy of someone else's payment payload.
+  const notedDonationId = donationIdFromPaymentNotes(payment)
+  if (!notedDonationId) {
+    return NextResponse.json({ received: true, skipped: 'no_donation_id_in_notes' })
+  }
+  const donationId = notedDonationId
   const paymentId  = payment?.id    ?? refund?.payment_id ?? ''
   const orderId    = payment?.order_id ?? ''
 
   // Layer-1 idempotency: atomic slot claim via Firestore transaction
   const claim = await claimEventSlot(
-    eventId,
+    identity,
     eventType,
     donationId,
     paymentId,
     orderId,
-    body,   // full payload stored as audit trail
+    summarizeDonationWebhookPayload(body),   // OP-A2 · PAY-8 — ids, money facts and diagnostics only (bodySha256 proves the bytes)
   )
 
   if (claim === 'duplicate') {
     console.log(`[webhook] Duplicate event ${eventId} (${eventType}) — skipped`)
+    return NextResponse.json({ received: true })
+  }
+  if (claim === 'conflict') {
+    // acknowledged (a redelivery cannot resolve it) and recorded on the event document — never processed
+    captureWebhookError(new Error('donation webhook: provider event id reused with a different body'), { scope: 'razorpay.donation_webhook.identity_conflict', eventType, eventId, providerEventId: identity.providerEventId })
     return NextResponse.json({ received: true })
   }
 
@@ -504,7 +520,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           outcome = { result: 'failed', detail: 'missing_payment_entity' }
           break
         }
-        outcome = await handlePaymentCaptured(payment, eventId)
+        outcome = await handlePaymentCaptured(payment)
         break
       }
 
@@ -545,9 +561,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const message = err instanceof Error ? err.message : 'unknown_error'
     captureWebhookError(err, { scope: 'razorpay.donation_webhook', eventType, eventId })
     outcome = { result: 'failed', detail: message }
-    // Phase 2 — a refund.processed whose handler threw recorded NOTHING durable (no refund record, or
-    // no recovery state): release the claim and answer 500 so Razorpay redelivers it.
-    if (eventType === 'refund.processed' || eventType === 'refund.failed') {
+    // Phase 2 / PL-A4 · P1-07 — a handler that THREW decided nothing durable (a refund with no record, a capture whose
+    // completion transaction never committed, a failure not written): release the claim and answer 500 so Razorpay
+    // redelivers it. Every one of these handlers is idempotent, so the redelivery finishes the work exactly once.
+    if (RETRYABLE_EVENTS.has(eventType)) {
       await finaliseEvent(eventId, outcome.result, outcome.detail, true).catch(() => {})
       return NextResponse.json({ received: false, retry: true }, { status: 500 })
     }
@@ -556,6 +573,6 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // Persist result to audit trail
   await finaliseEvent(eventId, outcome.result, outcome.detail)
 
-  // Always 200 for Razorpay (non-200 triggers retries) — except the refund.processed case above.
+  // 200 for every decided outcome — a non-2xx is reserved for the retryable throw above.
   return NextResponse.json({ received: true })
 }

@@ -8,8 +8,15 @@
 //   3. Registration, counter increment, claim docs, and payment intent update
 //      happen in ONE Firestore transaction — fully atomic.  Idempotency check
 //      inside the transaction prevents duplicates on retry (H2).
-//   4. If capacity is exceeded or registration fails after payment is captured,
-//      a Razorpay refund is triggered automatically and logged (M2).
+//   4. If capacity is exceeded or registration fails after payment is captured, the
+//      payment is HELD for review — nothing refunds automatically (RD-FIN-01).
+//   5. PL-A2 · P1-01 — the signature alone never settles. The payment is fetched from the
+//      gateway and must be THIS payment, on THIS order, for the intent's exact amount in INR,
+//      and CAPTURED. Authorized-only money is never settled here (the capture sweep settles
+//      it once captured); a gateway that cannot be reached settles nothing (503, transient).
+//   6. PL-A2 · P1-02 — a captured retry on an order an earlier failed attempt marked
+//      `registration_failed` is recovered through the SAME settlement, with the same
+//      `recovery` proof the payment.captured webhook passes. Holds still refuse inside it.
 
 import { NextRequest, NextResponse }  from 'next/server'
 import { adminAuth }                  from '@/lib/firebase/admin'
@@ -21,7 +28,10 @@ import { checkDistributedRateLimit }     from '@/lib/rateLimit/redis'
 // RD-PAY-P0-4 — THE one settlement, shared with the payment.captured webhook and the
 // reconciliation sweep. Everything from the gate check through the post-commit side effects
 // lives there, so all three paths write an identical registration.
-import { settleCapturedRegistration } from '@/lib/payments/settleCapturedRegistration'
+import { settleCapturedRegistration, parkRefundedAtGateway, type SettlementOutcome } from '@/lib/payments/settleCapturedRegistration'
+// PL-A2 · P1-01 — what the gateway's own record of the payment proves (pure).
+import { judgeVerifiedCapture, CAPTURE_LOOKUP_TIMEOUT_MS, type CaptureVerdict } from '@/lib/payments/verifiedCapture'
+import type { NormalizedPayment } from '@/lib/payments/providers/types'
 
 // ─── Request / response shapes ────────────────────────────────────────────────
 
@@ -58,6 +68,22 @@ async function verifyCheckoutSignature(
     providerPaymentId: paymentId,
     signature,
   })
+}
+
+// PL-A2 · P1-01 — the gateway's record of `paymentId`, bounded in time. A throw (not found yet,
+// network, auth) or a timeout is `unavailable`: the payment is NOT treated as unpaid, only as
+// not verifiable right now.
+async function fetchGatewayPayment(paymentId: string): Promise<{ ok: true; payment: NormalizedPayment | null } | { ok: false }> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), CAPTURE_LOOKUP_TIMEOUT_MS) })
+    const result = await Promise.race([resolvePaymentProvider('razorpay').fetchPayment(paymentId), timeout])
+    return result === 'timeout' ? { ok: false } : { ok: true, payment: result }
+  } catch {
+    return { ok: false }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 // RD-PAY-P0-4: the local FailedRefundContext / InviteCodeError / triggerRefund helpers
@@ -168,11 +194,15 @@ export async function POST(
   // trigger a second refund — even if the original blocking condition (gate /
   // capacity / duplicate) has since cleared. Without this, a refunded payment
   // could be converted into a confirmed registration + organizer credit on retry.
-  if (
-    intent.status === 'registration_failed' ||
-    intent.refundId !== undefined ||
-    intent.refundStatus !== undefined
-  ) {
+  //
+  // PL-A2 · P1-02 — ONE exception, the same one the payment.captured webhook makes (RD-FIN-04A):
+  // a terminal intent with NO registration and NO refund evidence. That is exactly the state a
+  // `payment.failed` for an earlier attempt leaves behind when the attendee then pays again on
+  // the same order. It is NOT refused here; it is recovered below, but only after the gateway
+  // proves THIS payment captured for the exact amount, and the settlement's own in-transaction
+  // checks (settlement / duplicate holds, refund evidence) still refuse anything parked.
+  const terminalStatus = intent.status === 'registration_failed' || intent.status === 'failed'
+  const terminalRefusal = () => {
     console.warn('[verify-payment] Intent is terminal (failed/refunded) — refusing:', {
       orderId:      razorpay_order_id,
       status:       intent.status,
@@ -189,6 +219,70 @@ export async function POST(
       { status: 409 },
     )
   }
+  if (
+    intent.refundId !== undefined ||
+    intent.refundStatus !== undefined ||
+    (terminalStatus && intent.registrationId)
+  ) {
+    return terminalRefusal()
+  }
+  const recoverTerminal = terminalStatus
+
+  // ── 4c. PL-A2 · P1-01 — the gateway must confirm the CAPTURE before anything settles ──
+  //
+  // The signature proves Razorpay issued this payment id for this order — not that the money
+  // was captured, nor for how much. The intent is the authority on the amount; the gateway is
+  // the authority on the payment. Only a replay of the payment that ALREADY settled this order
+  // skips the lookup (the settlement answers it from the intent without writing anything).
+  const isSettledReplay = intent.status === 'paid' && !!intent.registrationId && intent.paymentId === razorpay_payment_id
+  let refundedAtGateway: SettlementOutcome | null = null
+  if (!isSettledReplay) {
+    const lookup = await fetchGatewayPayment(razorpay_payment_id)
+    const verdict: CaptureVerdict = lookup.ok
+      ? judgeVerifiedCapture({ payment: lookup.payment, orderId: razorpay_order_id, paymentId: razorpay_payment_id, intentAmountPaise: intent.amount })
+      : { kind: 'pending', reason: 'not_found' }
+
+    if (verdict.kind === 'pending') {
+      // Not captured yet (authorized / pending), not visible yet, or the gateway is unreachable.
+      // NOTHING is settled and nothing is written. 503 is TRANSIENT to the client: the payment
+      // stays parked (no second order), and the capture sweep / payment.captured webhook settle
+      // it through the same function once Razorpay captures it.
+      console.warn('[verify-payment] capture not confirmed at the gateway — not settling:', {
+        orderId: razorpay_order_id, paymentId: razorpay_payment_id, why: lookup.ok ? verdict.reason : 'gateway_unavailable',
+      })
+      return NextResponse.json(
+        { success: false, error: 'Payment could not be verified right now. Please wait a moment — do not pay again.', reason: 'PAYMENT_NOT_CAPTURED' },
+        { status: 503 },
+      )
+    }
+
+    if (verdict.kind === 'refunded') {
+      // Captured, then fully refunded at the gateway, never settled: NEVER a registration. Parked for Super Admin
+      // review by the EXISTING S-02b function the capture sweep uses (never refunded again); its outcome is mapped below.
+      refundedAtGateway = await parkRefundedAtGateway({ orderId: razorpay_order_id, paymentId: razorpay_payment_id, intent, source: 'verify' })
+    }
+
+    if (verdict.kind === 'refused') {
+      // The gateway's record contradicts the claim, or the payment failed there.
+      // Nothing is settled and the intent is NOT mutated here: the webhook, the sweep and the
+      // review paths hold their own evidence and decide. Never an automatic refund.
+      captureFinancialError('verify_capture_refused', {
+        scope: `verify-payment.capture_${verdict.reason}`,
+        orderId: razorpay_order_id, paymentId: razorpay_payment_id, intentAmountPaise: intent.amount,
+      })
+      if (verdict.reason === 'payment_failed') {
+        // failed, or an authorization released uncaptured: no money was taken for THIS payment
+        return NextResponse.json(
+          { success: false, reason: 'PAYMENT_FAILED', error: 'Razorpay reports that this payment did not complete, so no registration was created. If money left your account, it is returned by your bank automatically.' },
+          { status: 409 },
+        )
+      }
+      return NextResponse.json(
+        { success: false, reason: 'PAYMENT_MISMATCH', error: 'This payment could not be matched to your registration and is being reviewed. Please do not pay again — our team will contact you shortly.' },
+        { status: 409 },
+      )
+    }
+  }
 
   // ── 5–8. RD-PAY-P0-4: settle through THE ONE shared settlement ─────────────
   //
@@ -201,17 +295,27 @@ export async function POST(
   //
   // Nothing about THIS route's contract changed: the same reasons, the same messages and the
   // same status codes are returned below, now mapped from the shared outcome.
-  const outcome = await settleCapturedRegistration({
+  const outcome = refundedAtGateway ?? await settleCapturedRegistration({
     orderId:   razorpay_order_id,
     paymentId: razorpay_payment_id,
     intent,
     source:    'verify',
     // An attendee who signed in after creating the order still gets it linked to them.
     ...(uid ? { uidOverride: uid } : {}),
+    // PL-A2 · P1-02 — the same proof the webhook supplies (RD-FIN-04A): only reached once the
+    // gateway confirmed THIS payment captured on THIS order for the exact amount (4c above).
+    ...(recoverTerminal ? { recovery: { verifiedCapturedPaymentId: razorpay_payment_id } } : {}),
   })
 
   if (outcome.kind === 'settled' || outcome.kind === 'already_settled') {
     return NextResponse.json({ success: true, registrationId: outcome.registrationId })
+  }
+
+  // PL-A2 · P1-02 — a recovery the settlement refused (a settlement / duplicate hold, refund
+  // evidence, or a substantive gate block) keeps the terminal intent's existing answer: the
+  // payment is parked and reviewed. Only a transaction that could not complete stays transient.
+  if (recoverTerminal && (outcome.kind === 'held' || (outcome.kind === 'deferred' && outcome.reason.startsWith('recovery_blocked')))) {
+    return terminalRefusal()
   }
 
   // RD-PAY-DUP-HOLD — a duplicate is refused WITHOUT an automatic refund, so this must not

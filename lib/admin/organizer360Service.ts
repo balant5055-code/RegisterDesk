@@ -13,6 +13,8 @@
 // missing index/field degrades to a neutral signal instead of failing the request.
 
 import { adminDb } from '@/lib/firebase/admin'
+import { readPayoutExposure } from '@/lib/settlements/payoutExposure'
+import { organizerBalance, payoutProfileReadiness } from '@/lib/finance/organizerBalance'
 import { isFinancialAuditEntry } from '@/lib/admin/auditConstants'
 import { ORGANIZER_ROLE } from '@/lib/organizer/identity'
 import { getAttendanceShardSums } from '@/lib/firebase/firestore/registrationCounters'
@@ -375,13 +377,15 @@ export async function getOrganizer360Business(uid: string): Promise<Organizer360
   const userSnap = await adminDb.doc(`users/${uid}`).get()
   if (!userSnap.exists) return null
 
-  const [walletSnap, payoutSnap, settlementsSnap, entitlements, licRollup, eventsRollup] = await Promise.all([
+  const [walletSnap, payoutSnap, settlementsSnap, entitlements, licRollup, eventsRollup, exposureRead] = await Promise.all([
     adminDb.doc(`organizerRevenueWallets/${uid}`).get(),
     adminDb.doc(`organizerPayoutProfiles/${uid}`).get(),
     adminDb.collection('settlementRequests').where('organizerUid', '==', uid).orderBy('requestedAt', 'desc').limit(10).get().catch(() => null),
     getWorkspaceEntitlements(uid).catch(() => null),
     loadLicenseRollup(uid),
     loadEventsWithCounters(uid),
+    // PL-A7 — the exposure the payout request subtracts, so the Super Admin sees the same withdrawable figure
+    readPayoutExposure(uid),
   ])
 
   // Join license orders for coupon + payment status (bounded getAll).
@@ -433,7 +437,9 @@ export async function getOrganizer360Business(uid: string): Promise<Organizer360
       verified:   p?.isVerified === true,
       method:     payoutMethodOf(p?.payoutMethod),
       verifiedAt: tsToISO(p?.verifiedAt),
+      state:      payoutProfileReadiness(payoutSnap.exists ? p : null).state,
     },
+    balance: organizerBalance(w ?? null, exposureRead.ok ? exposureRead.exposure : null),
     settlements: (settlementsSnap?.docs ?? []).map(d => {
       const s = d.data() as Record<string, unknown>
       return { id: d.id, amountPaise: numOf(s.amountPaise), status: String(s.status ?? 'unknown'), requestedAt: tsToISO(s.requestedAt) }

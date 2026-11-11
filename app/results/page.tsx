@@ -24,9 +24,19 @@ const DESCRIPTION =
 
 // Through the shared helper: the hand-rolled block carried everything but `images`, so
 // this page shared to social with no preview. keywords is page-specific and layered on.
-export const metadata: Metadata = {
-  ...buildMetadata({ title: TITLE, description: DESCRIPTION, path: '/results' }),
-  keywords: ['race results', 'marathon results', 'timing results', 'finish time', 'bib number', 'RegisterDesk'],
+//
+// RD-SEO-REWORK — while NO race has published results the page is an empty state ("No results
+// published yet"), which is not a useful search result and reads as a soft 404. It is then
+// `noindex, follow` (and app/sitemap.ts leaves it out); the first published race makes it
+// indexable again on the next ISR pass, with no change here. The check is the page's own data
+// source. A failed read is NOT treated as empty — an outage must never de-index the page.
+export async function generateMetadata(): Promise<Metadata> {
+  const hasResults = await getRecentResults(1).then(r => r.length > 0).catch(() => true)
+  return {
+    ...buildMetadata({ title: TITLE, description: DESCRIPTION, path: '/results' }),
+    robots: hasResults ? { index: true, follow: true } : { index: false, follow: true },
+    keywords: ['race results', 'marathon results', 'timing results', 'finish time', 'bib number', 'RegisterDesk'],
+  }
 }
 
 function fmtDate(iso: string | null): string | null {

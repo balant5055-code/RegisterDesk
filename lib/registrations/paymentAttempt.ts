@@ -14,6 +14,7 @@
 // A captured payment always outranks this decision: the caller asks Razorpay
 // (orders.fetchPayments) before minting a replacement, exactly as the license route does.
 
+import { createHash } from 'node:crypto'
 import type { PaymentIntentStatus } from '@/lib/firebase/firestore/paymentIntents'
 import type { FeeModel as EngineFeeModel } from '@/lib/fees/types'
 
@@ -37,6 +38,10 @@ export interface ExistingIntentSnapshot {
   passId:          string
   attendeeEmail:   string
   createdAtMs:     number | null
+  /** RD-B11 D6 — teamFingerprint() of the team stored on the intent ('' = no team). */
+  teamFingerprint?: string
+  /** RD-REG-DOCS-01 — documentsFingerprint() of the documents stored on the intent ('' = none). */
+  documentsFingerprint?: string
 }
 
 export interface AttemptRequest {
@@ -44,6 +49,30 @@ export interface AttemptRequest {
   amountPaise:       number
   attendeeEmail:     string
   nowMs:             number
+  /** RD-B11 D6 — teamFingerprint() of the team VALIDATED for this request ('' = no team). */
+  teamFingerprint?:  string
+  /** RD-REG-DOCS-01 — documentsFingerprint() of the documents VALIDATED for this request. */
+  documentsFingerprint?: string
+}
+
+/**
+ * RD-B11 D6 — a stable fingerprint of a team entry (name, size, captain and every member's name /
+ * email / phone, in order; emails case-folded, whitespace trimmed). '' when there is no team. Two
+ * attempts with different team details never share one payment order: the settled registration
+ * records the intent's team, so reusing the first order would silently keep the first team.
+ */
+export function teamFingerprint(team: unknown): string {
+  if (!team || typeof team !== 'object') return ''
+  const t = team as { name?: unknown; size?: unknown; captainIndex?: unknown; members?: unknown }
+  const s = (v: unknown) => typeof v === 'string' ? v.trim() : ''
+  const members = Array.isArray(t.members) ? t.members as Array<{ name?: unknown; email?: unknown; phone?: unknown }> : []
+  const canonical = JSON.stringify({
+    name: s(t.name),
+    size: typeof t.size === 'number' ? t.size : null,
+    captain: typeof t.captainIndex === 'number' ? t.captainIndex : null,
+    members: members.map(m => [s(m?.name), s(m?.email).toLowerCase(), s(m?.phone)]),
+  })
+  return createHash('sha256').update(canonical).digest('hex')
 }
 
 export type AttemptDecision =
@@ -56,7 +85,7 @@ export type AttemptDecision =
    * MUST ask Razorpay whether the old order was captured — `supersede` is only safe once
    * that comes back empty.
    */
-  | { kind: 'supersede'; why: 'expired' | 'price_changed' | 'pass_changed' | 'different_attendee' }
+  | { kind: 'supersede'; why: 'expired' | 'price_changed' | 'pass_changed' | 'different_attendee' | 'team_changed' | 'documents_changed' }
   /** Terminal (failed / held / refunded). create-order STILL asks the gateway before minting (RD-FIN-01). */
   | { kind: 'new_order'; why: 'terminal' }
 
@@ -99,6 +128,10 @@ export function decideExistingIntent(
   }
   if (intent.passId !== req.passId)      return { kind: 'supersede', why: 'pass_changed' }
   if (intent.amount !== req.amountPaise) return { kind: 'supersede', why: 'price_changed' }
+  // RD-B11 D6 — the team is part of what is being paid for (absent on both sides ⇒ unchanged).
+  if ((intent.teamFingerprint ?? '') !== (req.teamFingerprint ?? '')) return { kind: 'supersede', why: 'team_changed' }
+  // RD-REG-DOCS-01 — so are the documents: a retry with a replaced file must not settle the old one.
+  if ((intent.documentsFingerprint ?? '') !== (req.documentsFingerprint ?? '')) return { kind: 'supersede', why: 'documents_changed' }
 
   if (intent.createdAtMs === null || req.nowMs - intent.createdAtMs > INTENT_REUSE_WINDOW_MS) {
     return { kind: 'supersede', why: 'expired' }

@@ -41,6 +41,12 @@
 //
 // Content rule: identities, statuses and links only. Never bank/account numbers, PAN, IFSC,
 // credentials or attendee personal data.
+//
+// PL-A8B — ATTENDEE messages (audience 'attendee', lib/notifications/attendeeOutbox.ts) keep that rule by storing
+// REFERENCES ONLY (registration / refund id, the refund amount): no content, no address, no in-app item. They share the
+// lease, retry, backoff, drain and 'unconfirmed' semantics below, delivered through deliverAttendeeMessage under the one
+// pseudo-recipient key 'attendee'; personal data is read at delivery from the registration, never stored here.
+// A message with nothing to send (registration no longer confirmed, email not configured) settles 'skipped' (terminal).
 
 import { randomUUID } from 'crypto'
 import { FieldValue, Timestamp, type Transaction, type WriteBatch } from 'firebase-admin/firestore'
@@ -55,6 +61,8 @@ import { uniqueMailboxes, canonicalMailbox } from './mailbox'
 import { ADMIN_NOTIFICATIONS, type AdminNotificationKind } from './adminInbox'
 import { prepareNotification } from './inbox/write'
 import type { NotificationCategory, NotificationSeverity } from './inbox/types'
+import { ATTENDEE_RECIPIENT_KEY, readAttendeeAudience, scrubPersonalData, type AttendeeAudience } from './attendeeOutbox'
+import type { AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
 
 export const NOTIFICATION_OUTBOX = 'notificationOutbox'
 export const OUTBOX_MAX_ATTEMPTS = 8
@@ -66,6 +74,8 @@ const ID = /^[A-Za-z0-9_:.-]{1,200}$/
 export type OutboxAudience =
   | { kind: 'super_admins' }
   | { kind: 'organizer'; organizerUid: string }
+  /** PL-A8B — staged only through lib/notifications/attendeeOutbox.ts (references only), never stageOutboxMessage */
+  | AttendeeAudience
 
 export interface OutboxFact { label: string; value: string }
 
@@ -110,6 +120,8 @@ function inAppBody(m: OutboxMessageInput): string {
  */
 export function stageOutboxMessage(w: Transaction | WriteBatch, m: OutboxMessageInput): void {
   if (!ID.test(m.id)) throw new Error('invalid outbox id')
+  // PL-A8B — an attendee message carries no content: it is staged by attendeeOutbox.stageAttendeeNotification only
+  if (m.audience.kind === 'attendee') throw new Error('attendee messages are staged through attendeeOutbox')
   ;(w as WriteBatch).create(ref(m.id), outboxDoc(m))
   if (m.audience.kind === 'super_admins') {
     ;(w as WriteBatch).create(adminDb.collection(ADMIN_NOTIFICATIONS).doc(m.id), {
@@ -185,6 +197,7 @@ export function renderOutboxEmail(d: { subject: string; heading: string; intro: 
 
 /** Recipients, one per MAILBOX (two spellings of one Gmail inbox are one recipient). */
 async function recipientsFor(a: OutboxAudience): Promise<string[]> {
+  if (a.kind === 'attendee') return []   // delivered by deliverAttendeeMessage, never through this list
   if (a.kind === 'super_admins') return uniqueMailboxes(await superAdminRecipients())
   const id = await resolveOrganizerEmailIdentity(a.organizerUid)
   return id.email ? [id.email] : []
@@ -194,7 +207,7 @@ function absolute(path: string): string {
   try { return emailUrl(path) } catch { return path }
 }
 
-export type DeliveryOutcome = 'sent' | 'unconfirmed' | 'retry' | 'failed' | 'busy' | 'done' | 'missing'
+export type DeliveryOutcome = 'sent' | 'unconfirmed' | 'retry' | 'failed' | 'busy' | 'done' | 'missing' | 'skipped'
 type SkipReason = 'suppressed' | 'unconfirmed'
 
 /** Delivers one message (claim → send to each not-yet-reached recipient → record). Never throws. */
@@ -209,7 +222,7 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
       const s = await txn.get(r)
       if (!s.exists) return 'missing' as const
       const d = s.data() as { status?: string; leaseUntil?: Timestamp; leaseId?: string; inflight?: Record<string, string> }
-      if (d.status === 'sent' || d.status === 'unconfirmed' || d.status === 'failed') return 'done' as const
+      if (d.status === 'sent' || d.status === 'unconfirmed' || d.status === 'failed' || d.status === 'skipped') return 'done' as const
       if (d.status === 'sending' && d.leaseUntil && d.leaseUntil.toMillis() > now) return 'busy' as const
       const lease = Timestamp.fromMillis(now + LEASE_MS)
       // A recipient still marked in flight belongs to a driver that died or lost its lease mid-send:
@@ -230,6 +243,8 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
       skipped?: Record<string, SkipReason>; leaseId?: string
     }
     const d = (await r.get()).data() as Doc
+    // PL-A8B — an attendee message: one pseudo-recipient, personal data read at delivery (never stored here)
+    if (d.audience?.kind === 'attendee') return await deliverAttendeeMessage(r, d.audience, leaseId, now)
     const errors: string[] = []
     let to: string[] = []
     if (!notificationEngine.isAvailable(NotificationChannel.EMAIL)) errors.push('email channel disabled')
@@ -300,6 +315,74 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
     console.error('[notification-outbox] delivery error', { id, err })
     return 'retry'
   }
+}
+
+/**
+ * PL-A8B — the attendee branch of deliverOutboxMessage, called while holding the lease. The SAME per-recipient claim
+ * (token re-check + in-flight mark before the provider is called), outcome record and settle as the main path, under
+ * the pseudo-recipient ATTENDEE_RECIPIENT_KEY: delivered → 'sent'; no definite answer / suppressed → 'unconfirmed'
+ * (never re-sent); nothing to send → 'skipped'; a definite failure → backoff, then 'failed'. Errors are scrubbed of
+ * addresses before they are stored or logged. Never changes anything outside this outbox document.
+ */
+async function deliverAttendeeMessage(r: FirebaseFirestore.DocumentReference, rawAudience: unknown, leaseId: string, now: number): Promise<DeliveryOutcome> {
+  type ADoc = { attempts?: number; delivered?: Record<string, boolean>; skipped?: Record<string, string>; leaseId?: string }
+  const key = ATTENDEE_RECIPIENT_KEY
+  const audience = readAttendeeAudience(rawAudience)
+  const settle = (patch: Record<string, unknown>, result: DeliveryOutcome) => adminDb.runTransaction(async txn => {
+    const s = (await txn.get(r)).data() as ADoc
+    if (s.leaseId !== leaseId) return 'busy' as const
+    txn.update(r, { ...patch, leaseUntil: FieldValue.delete(), leaseId: FieldValue.delete() })
+    return result
+  })
+  const terminal = (status: 'sent' | 'unconfirmed' | 'skipped', extra: Record<string, unknown>) =>
+    ({ status, settledAt: FieldValue.serverTimestamp(), nextAttemptAt: FieldValue.delete(), ...extra })
+  if (!audience) return settle(terminal('skipped', { skipReason: 'invalid_audience', lastError: 'attendee: the message names no deliverable notification' }), 'skipped')
+
+  // per-recipient claim: still our lease, not already settled → in flight
+  const go = await adminDb.runTransaction(async txn => {
+    const s = (await txn.get(r)).data() as ADoc
+    if (s.leaseId !== leaseId) return 'lost' as const
+    if (s.delivered?.[key] === true || s.skipped?.[key] !== undefined) return 'settled' as const
+    txn.update(r, { ['inflight.' + key]: leaseId, leaseUntil: Timestamp.fromMillis(Math.max(now, Date.now()) + LEASE_MS) })
+    return 'send' as const
+  })
+  if (go === 'lost') return 'busy'
+  let outcome: AttendeeEmailOutcome | null = null
+  if (go === 'send') {
+    try {
+      const { deliverAttendeeNotification } = await import('./attendeeDelivery')
+      outcome = await deliverAttendeeNotification(audience)
+    } catch (e) {
+      outcome = { kind: 'failed', error: e instanceof Error ? e.message : 'send failed' }
+    }
+    const rec = outcome.kind === 'sent' ? { ['delivered.' + key]: true }
+      : outcome.kind === 'unknown' ? { ['skipped.' + key]: 'unconfirmed' }
+      : outcome.kind === 'suppressed' ? { ['skipped.' + key]: 'suppressed' }
+      : outcome.kind === 'skip' ? { ['skipped.' + key]: 'not_applicable' }
+      : {}
+    await r.update({ ...rec, ['inflight.' + key]: FieldValue.delete() })
+  }
+  const s = (await r.get()).data() as ADoc
+  if (s.delivered?.[key] === true) return settle(terminal('sent', { sentAt: FieldValue.serverTimestamp(), lastError: null }), 'sent')
+  const skipped = s.skipped?.[key]
+  if (skipped === 'not_applicable') {
+    return settle(terminal('skipped', { skipReason: outcome?.kind === 'skip' ? outcome.reason : 'not_applicable', lastError: null }), 'skipped')
+  }
+  if (skipped !== undefined) {
+    const why = skipped === 'suppressed' ? 'suppressed by the email provider (not sent)' : 'no definite answer from the email provider (not re-sent)'
+    console.warn('[notification-outbox] attendee message not confirmed', { id: r.id, why })
+    return settle(terminal('unconfirmed', { lastError: 'attendee: ' + why }), 'unconfirmed')
+  }
+  // a definite failure: retry with backoff, then 'failed' (observable, never dropped)
+  const err = scrubPersonalData(outcome && outcome.kind === 'failed' ? outcome.error : 'not sent')
+  const attempts = (s.attempts ?? 0) + 1
+  const final = attempts >= OUTBOX_MAX_ATTEMPTS
+  if (final) console.error('[notification-outbox] gave up (attendee)', { id: r.id, error: err })
+  return settle({
+    attempts, lastError: 'attendee: ' + err, status: final ? 'failed' : 'pending',
+    nextAttemptAt: final ? FieldValue.delete() : Timestamp.fromMillis(now + BACKOFF_MIN[Math.min(attempts, BACKOFF_MIN.length) - 1] * 60_000),
+    ...(final ? { failedAt: FieldValue.serverTimestamp() } : {}),
+  }, final ? 'failed' : 'retry')
 }
 
 /** Cron: delivers every message that is due (pending, or a lapsed lease). Bounded per run. */

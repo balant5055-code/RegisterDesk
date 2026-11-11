@@ -109,7 +109,7 @@ export const SECTION_FIELDS: Record<BusinessConfigSectionKey, FieldDef[]> = {
     { key: 'maximumDailySettlements',      label: 'Max daily settlements',    kind: 'number', hint: '0 = no cap; reserved' },
     { key: 'maximumSettlementsPerRun',     label: 'Max per run',              kind: 'number' },
     { key: 'allowPartialSettlement',       label: 'Allow partial settlement', kind: 'boolean', hint: 'reserved' },
-    { key: 'allowWeekendSettlement',       label: 'Allow weekend settlement', kind: 'boolean' },
+    { key: 'allowWeekendSettlement',       label: 'Allow weekend payout requests', kind: 'boolean', hint: 'organizer payout requests on Sat / Sun (IST); settlement release is unaffected' },
     { key: 'allowHolidaySettlement',       label: 'Allow holiday settlement', kind: 'boolean', hint: 'reserved' },
     { key: 'settlementFeePercent',         label: 'Settlement fee %',         kind: 'number', hint: 'reserved' },
     { key: 'settlementFeeFlatPaise',       label: 'Settlement fee flat (paise)', kind: 'number', hint: 'reserved' },

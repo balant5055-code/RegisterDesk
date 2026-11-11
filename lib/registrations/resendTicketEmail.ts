@@ -6,7 +6,7 @@
 // engine. The CALLER handles authorization and its own audit trail; this only performs
 // the guards + send + emailStatus persistence.
 
-import { FieldValue } from 'firebase-admin/firestore'
+import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { signTicketToken } from '@/lib/tickets/generate'
@@ -18,6 +18,14 @@ import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { meetingAccessForRegistration } from './meetingAccess'
 
 export type ResendResult = { ok: true } | { ok: false; error: string; status: number }
+
+/**
+ * PL-A9B · P2-2 — one resend per registration per window. A transactional claim on the registration
+ * (`ticketResendClaimedAt`) is taken BEFORE the send, so two clicks / two tabs / organizer + Super Admin at once send ONE
+ * email. A DEFINITE failure releases the claim (retry at once); an AMBIGUOUS outcome keeps it (never a blind re-send).
+ */
+export const RESEND_WINDOW_MS = 2 * 60_000
+export const RESEND_TOO_SOON = 'A ticket email for this registration was just sent. Wait two minutes before sending it again.'
 
 /**
  * Resends the ticket email for a registration. Enforces the same eligibility guards as
@@ -37,6 +45,16 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
   if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) {
     return { ok: false, error: 'Email provider is not configured. Set SES_FROM_EMAIL and AWS credentials.', status: 503 }
   }
+
+  // PL-A9B · P2-2 — claim this resend (transactional; see RESEND_WINDOW_MS)
+  const regRef = adminDb.collection('registrations').doc(registrationId)
+  const claimed = await adminDb.runTransaction(async tx => {
+    const at = (await tx.get(regRef)).get('ticketResendClaimedAt') as Timestamp | undefined
+    if (at && typeof at.toMillis === 'function' && Date.now() - at.toMillis() < RESEND_WINDOW_MS) return false
+    tx.update(regRef, { ticketResendClaimedAt: Timestamp.now() })
+    return true
+  }).catch(() => false)
+  if (!claimed) return { ok: false, error: RESEND_TOO_SOON, status: 429 }
 
   // Event date/venue details for the email body.
   const event    = await getEventBySlug(reg.eventSlug)
@@ -68,6 +86,7 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
 
   let emailStatus: 'sent' | 'failed' = 'failed'
   let emailFailureReason: string | undefined
+  let ambiguous = false
   try {
     const result = await notificationEngine.send(NotificationType.TICKET_RESENT, {
       to:             reg.attendee.email,
@@ -86,10 +105,14 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
     }, emailProviderName)
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) emailFailureReason = result.error
+    ambiguous = !result.success && result.deliveryUnknown === true
   } catch (err) {
     emailFailureReason = err instanceof Error ? err.message : 'Unknown error'
+    ambiguous = true                                     // an unexpected throw: the provider may have accepted it
     console.error(`[email] resend-ticket error for ${registrationId}:`, err)
   }
+  // a DEFINITE failure: release the claim so the organizer can retry straight away
+  if (emailStatus === 'failed' && !ambiguous) await regRef.update({ ticketResendClaimedAt: FieldValue.delete() }).catch(() => {})
 
   adminDb.collection('registrations').doc(registrationId).update({
     emailStatus,

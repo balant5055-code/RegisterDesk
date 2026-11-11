@@ -179,6 +179,10 @@ describe('wiring', () => {
   })
 
   it('no support code touches the R2 storage layer or the upload pipeline', () => {
-    for (const p of [...routes, ...walk('lib/support').filter(f => f.endsWith('.ts'))]) expect(read(p), p).not.toMatch(/platform-storage|lib\/uploads|@aws-sdk/)
+    // RD-B11 D9 — the platform File Uploads SWITCH (lib/uploads/uploadControlServer) now gates attached
+    // screenshots; nothing else from the upload pipeline / R2 layer is used.
+    for (const p of [...routes, ...walk('lib/support').filter(f => f.endsWith('.ts'))]) {
+      expect(read(p).replace("import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'", ''), p).not.toMatch(/platform-storage|lib\/uploads|@aws-sdk/)
+    }
   })
 })

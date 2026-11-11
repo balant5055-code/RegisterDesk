@@ -257,6 +257,8 @@ from immutable purchase snapshots — **no automatic credit until D6 is approved
 > (`lib/wallet/serviceRequestRules.ts`, `lib/wallet/serviceRequests.ts`); still **no automatic credit or refund**.
 > - Eligible: completed, archived or cancelled events; unused WhatsApp messages and certificates only.
 >   Registration capacity and extra-photo allowance are not refundable.
+>   *(Superseded 2026-10-02 by "Event-wise Wallet" below: registration capacity is refundable — never
+>   carried forward — and event photos are refundable / carryable. Kept here as the D6 record.)*
 > - Amount: verified unused units × the original paid service line incl. GST, capped at the verified
 >   refundable amount; the Super Admin approves the amount within the cap.
 > - **Coupons — Option A:** a licence coupon applies to the activation fee only; service lines are
@@ -272,8 +274,10 @@ from immutable purchase snapshots — **no automatic credit until D6 is approved
 >   registrations taken, valued from the capacity orders' snapshots (an activation coupon reduced exactly
 >   that part — the lot is what was collected). Approval lowers `events/{slug}.totalCapacity` (and the
 >   licence mirror) by the refunded units. Never carried forward.
-> - **Event photos** — every new media purchase line records the base photo limit it sits on
->   (`baseCapAtPurchase`); used = photos stored above that base. Lines bought before 2026-10-02 have no
+> - **Event photos** *(valuation superseded 2026-10-06 by RD-PHOTO-01: there is no free photo base —
+>   used = every photo the event holds, and `baseCapAtPurchase` is no longer read)* — every new media
+>   purchase line records the base photo limit it sits on (`baseCapAtPurchase`); used = photos stored
+>   above that base. Lines bought before 2026-10-02 have no
 >   such record → "requires Super Admin review", no calculated amount. Refund + carry-forward (the upload
 >   gate honours carried / refunded units). Organizer-wide media credits are a separate entitlement.
 > - **Valuation** — usage consumes the OLDEST purchase lines first; units that left (refunds,

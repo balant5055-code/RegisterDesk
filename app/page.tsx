@@ -5,8 +5,9 @@
 // anything, and only the search capsule hydrates.
 //
 // ONE CANONICAL SOURCE. Every event on this page comes from lib/firebase/firestore/publicEvents
-// — `listPublishedEvents` for the hero and the upcoming rail, `listRecentlyCompletedEvents` for
-// the completed rail. Both apply the SAME moderation-takedown, private-visibility and archive
+// — `listPublishedEvents` for the hero and the upcoming rail. (SEO-2, 2026-11-10, owner-approved: the
+// Recently Completed rail was removed — the home page lists upcoming events only; finished events keep
+// their URLs.) It applies the SAME moderation-takedown, private-visibility and archive
 // gates and the same registration-counter join. Reading `events` directly through adminDb here
 // would bypass all of that in a single step — so it is never done.
 //
@@ -39,38 +40,33 @@
 // throws is not cached, so the last good page keeps being served and the next request retries.
 
 import type { Metadata } from 'next'
-import { listPublishedEvents, listRecentlyCompletedEvents } from '@/lib/firebase/firestore/publicEvents'
-import { resolveCompletedDestinations } from '@/lib/firebase/firestore/completedEventDestinations'
-import type { CompletedDestinationMap } from '@/lib/discovery/completedDestinations'
+import { listPublishedEvents } from '@/lib/firebase/firestore/publicEvents'
 import { facetCounts } from '@/components/discovery/lib/collection'
-import { buildMetadata, organizationJsonLd, softwareAppJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
+import { buildMetadata, organizationJsonLd, websiteJsonLd, softwareAppJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
 import { HomeShell } from '@/components/discovery/home/HomeShell'
 import { HomeHero } from '@/components/discovery/home/HomeHero'
 import { UpcomingEvents } from '@/components/discovery/home/UpcomingEvents'
-import { RecentlyCompleted } from '@/components/discovery/home/RecentlyCompleted'
 
 export const revalidate = 60
 
 /** Enough to fill the collage and give the location pickers a genuine set of facets. */
 const HERO_POOL = 24
 
-/**
- * Cards in the Recently Completed rail — a teaser, not an archive.
- *
- * It needs its OWN query rather than a slice of HERO_POOL. `listPublishedEvents` filters
- * `lifecycleStatus == 'published'`, and a finished event has usually left that state:
- * closing registrations moves it to 'registration_closed', the "Complete" action to
- * 'completed'. No page size of the published listing can surface an event it structurally
- * excludes.
- */
-const COMPLETED_CARDS = 4
 
 // The canonical URL is `/` with no query string. Because the page renders identically
 // whatever the query string says, every `/?q=…` variant self-canonicalises here rather than
 // becoming a thin near-duplicate in the index.
+//
+// RD-SEO-A — the title and description say what RegisterDesk IS (the brand query's answer) as well
+// as what the page offers attendees. "Free" is scoped to creating and publishing an event.
+//
+// RD-SEO-REWORK — BRAND-FIRST. The title used to name "Event Registration & Ticketing", which made
+// the home page compete with /event-registration-platform and /event-ticketing-platform for their
+// own terms. The home page now owns the brand and the umbrella ("event management platform"); the
+// specific intents belong to the pages built for them.
 export const metadata: Metadata = buildMetadata({
-  title:       'RegisterDesk — Discover events across India',
-  description: 'Find conferences, workshops, sports events, cultural programmes and community meetups open for registration across India. Register in seconds.',
+  title:       'RegisterDesk – Event Management Platform & Events in India',
+  description: 'RegisterDesk is an event management platform for India. Organizers create, sell and run events; attendees discover and register for events across the country.',
   path:        '/',
 })
 
@@ -83,41 +79,14 @@ export default async function Home() {
     throw err
   }
 
-  // Deliberately NOT rethrown, unlike the query above.
-  //
-  // The hero and the search facets are the page; without them there is nothing to serve, so a
-  // failure there must not be cached as an empty landing (see the ISR note at the top of this
-  // file). The completed rail is a teaser at the foot of the page: if its one bounded query
-  // fails, the right outcome is a homepage without that section, not a 500 for everyone until
-  // the next revalidation.
-  let completed: Awaited<ReturnType<typeof listRecentlyCompletedEvents>> = []
-  try {
-    completed = await listRecentlyCompletedEvents({ take: COMPLETED_CARDS })
-  } catch (err) {
-    console.error('[/] recently-completed query failed (section omitted):', err)
-  }
-
-  // ═══ WHICH ARCHIVE LINKS ACTUALLY EXIST ══════════════════════════════════
-  // /results/<slug> and /events/<slug>/gallery both 404 when an event has no published
-  // results and no public gallery, so the completed cards cannot offer them blind. This
-  // resolves, per event, which destinations are real; the module never throws and degrades
-  // to details-only, and the try/catch here is a second floor under that.
-  //
-  // It reads only for events already on the page (at most four), and `/` is ISR with a
-  // 60-second revalidate, so the cost is once a minute for the whole site rather than per
-  // visitor. A failure costs the extra links, never the section and never the page.
-  let completedLinks: CompletedDestinationMap = {}
-  try {
-    completedLinks = await resolveCompletedDestinations(completed.map(e => e.slug))
-  } catch (err) {
-    console.error('[/] completed destination lookup failed (details links only):', err)
-  }
-
   const cityCounts  = facetCounts(data.events, 'city')
   const stateCounts = facetCounts(data.events, 'state')
 
   const jsonLd = [
     organizationJsonLd(),
+    // RD-SEO-A — the WebSite entity lives on the home page only: it is what search engines
+    // read for the site name, and it names "Register Desk" as the same site.
+    websiteJsonLd(),
     softwareAppJsonLd(),
     breadcrumbJsonLd([{ name: 'Home', path: '/' }]),
   ]
@@ -131,7 +100,6 @@ export default async function Home() {
         />
         {/* Reuses the events already fetched above — this section costs no extra reads. */}
         <UpcomingEvents events={data.events} />
-        <RecentlyCompleted events={completed} destinations={completedLinks} />
       </HomeShell>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
     </>

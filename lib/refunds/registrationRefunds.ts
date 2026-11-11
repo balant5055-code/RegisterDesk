@@ -1,9 +1,15 @@
 // RD-FIN-01 · Firestore I/O for registration refunds. Decisions live in `refundPolicy.ts`.
 
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
+import { attendeeOutboxRef, refundEmailOutboxId, scheduleAttendeeDelivery, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
 import { adminDb }    from '@/lib/firebase/admin'
 import { stageAdminAudit } from '@/lib/admin/audit'
-import { pendingRefundMatches, accumulateRefund, isCountedRefund, type RefundAccumulation } from '@/lib/refunds/refundPolicy'
+import { stageRefundedReservationRelease } from '@/lib/firebase/firestore/registrationCounters'
+import { pendingRefundMatches, accumulateRefund, isCountedRefund, isConfirmedRefundRecord, type RefundAccumulation } from '@/lib/refunds/refundPolicy'
+import { prepareGatewayPartialReversal, type GatewayPartialAccounting, type PreparedGatewayPartial } from '@/lib/refunds/gatewayPartialReversal'
+import { logClawbackEvent } from '@/lib/clawbacks/clawbackService'
+import { findOperation, readOperations, isInFlight, type RefundOperation } from '@/lib/refunds/refundOperations'
+import { walletBucketForRelease } from '@/lib/firebase/firestore/revenueWallets'
 import {
   initialStatusFor,
   validateRefundInput,
@@ -22,6 +28,13 @@ export const REGISTRATION_REFUNDS_COLLECTION = 'registrationRefunds'
 
 function refundsCol() {
   return adminDb.collection(REGISTRATION_REFUNDS_COLLECTION)
+}
+
+/** P1-B review · PURE — Σ of a payment's counted gateway refunds (gatewayRefundsPaise, one entry per refund id), less one. */
+function cumulativeCountedExcept(counted: unknown, exceptRefundId: string | null): number {
+  return Object.entries((counted ?? {}) as Record<string, unknown>)
+    .filter(([id, v]) => id !== exceptRefundId && typeof v === 'number' && Number.isSafeInteger(v) && v > 0)
+    .reduce((t, [, v]) => t + (v as number), 0)
 }
 
 /**
@@ -119,11 +132,16 @@ export async function claimRefundSideEffects(
 ): Promise<{ claimed: boolean; record: RegistrationRefundDocument | null }> {
   const ref = refundsCol().doc(razorpayRefundId)
   const mark = opts.markRegistration
-  return adminDb.runTransaction(async tx => {
+  // PL-A8B — the attendee's refund email, staged with the transition that marks the registration refunded
+  const emailId = refundEmailOutboxId(razorpayRefundId)
+  let emailStaged = false
+  const out = await adminDb.runTransaction(async tx => {
+    emailStaged = false
     const regRef = mark ? adminDb.collection('registrations').doc(mark.registrationId) : null
     const ptxRef = mark ? adminDb.collection('platformTransactions').doc(`ptx_${mark.registrationId}`) : null
-    const [snap, regSnap, ptxSnap] = await Promise.all([
+    const [snap, regSnap, ptxSnap, emailSnap] = await Promise.all([
       tx.get(ref), regRef ? tx.get(regRef) : Promise.resolve(null), ptxRef ? tx.get(ptxRef) : Promise.resolve(null),
+      mark ? tx.get(attendeeOutboxRef(emailId)) : Promise.resolve(null),
     ])
     if (!snap.exists) return { claimed: false, record: null }
     const record = snap.data() as RegistrationRefundDocument
@@ -138,10 +156,19 @@ export async function claimRefundSideEffects(
         paymentStatus: 'refunded', refundId: razorpayRefundId, refundAmount: mark.refundAmountPaise,
         refundedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
       })
+      // RD-B11 R1 — the completed full refund releases a pending paid registration's reserved seat,
+      // atomically with "refunded" and exactly once (lib/firebase/firestore/registrationCounters).
+      stageRefundedReservationRelease(tx, regRef, regSnap?.data())
       stageReversalOwed(tx, mark.registrationId, razorpayRefundId, ptxSnap, regSnap?.get('organizerUid'))
+      // PL-A8B — THIS refund's own amount (the record's), not the cumulative figure on the registration
+      const own = Number.isSafeInteger(record.amountPaise) && record.amountPaise > 0 ? record.amountPaise : mark.refundAmountPaise
+      if (emailSnap) emailStaged = stageAttendeeNotification(tx, emailId, emailSnap,
+        { kind: 'attendee', notification: 'refund_completed', registrationId: mark.registrationId, refundId: razorpayRefundId, refundAmountPaise: own, refundSource: 'gateway_full' })
     }
     return { claimed: true, record }
   })
+  if (emailStaged) scheduleAttendeeDelivery(emailId)
+  return out
 }
 
 // ─── RD-REFUND-RECOVER-01 · a refund's ledger reversal is OWED from the moment it is recorded ──────
@@ -207,6 +234,97 @@ export async function holdSettlementForPendingRefund(registrationId: string, ref
       updatedAt:     FieldValue.serverTimestamp(),
     })
     return true
+  })
+}
+
+/** S-02c — the source tag of a pending-refund hold placed from the gateway's refund.created webhook. */
+export const GATEWAY_REFUND_CREATED = 'gateway_refund_created'
+
+export type GatewayRefundCreatedHoldOutcome =
+  | 'held'              // the unreleased settlement is now held (or this refund was added to its existing hold)
+  | 'already_held'      // a redelivery: this refund is already on the hold — nothing changed
+  | 'already_released'  // released before this refund was seen: nothing to hold (the reversal / clawback applies later)
+  | 'not_holdable'      // the ledger row is reversed / disputed, or in an unknown release state
+  | 'refund_failed'     // the gateway already reported this refund FAILED (out of order): no hold
+  | 'refund_processed'  // already processed: its own (reversal / review) path owns the row
+  | 'unverified'        // payment, registration, ledger row, organizer, currency or amount do not all match
+
+/**
+ * S-02c — RD-REFUND-STATUS-01 for a refund the GATEWAY created (refund.created) after the payment was settled:
+ * the SAME hold — `releaseStatus: 'held'` + `releaseHold` (reason 'refund_review') — so the release job (which only
+ * takes 'pending' rows and refuses a held one in its own transaction) cannot release the organizer's net while the
+ * refund's outcome is unknown. Differences from holdSettlementForPendingRefund, which is unchanged:
+ *   • identity — ONE transaction reads the intent, the registration, the ledger row and the refund record, and holds
+ *     only when they agree: the intent's payment IS this refund's payment and its registration IS this one; the
+ *     registration and the row name the same payment and organizer; the currency is the charge's (an event that
+ *     carries NO currency is held too — fail closed, recorded `currencyVerified: false`, never inferred; a DIFFERENT
+ *     currency is never held); the amount is a
+ *     positive integer no larger than the charge. Anything else is 'unverified' (nothing written);
+ *   • an EXISTING hold (another refund's review, an earlier pending refund) is kept as it is — its reason, source and
+ *     refund ids — and this refund is ADDED (refundIds arrayUnion) with its evidence under
+ *     `releaseHold.gatewayRefundsCreated.{refundId}`; a new hold carries `source: 'gateway_refund_created'`;
+ *   • a row already HELD for another reason (approval, integrity, manual refund) is held by this refund too: every
+ *     other hold field is left untouched, and none of them can return the row to 'pending' while releaseHold exists;
+ *   • out of order — a refund the gateway already reported FAILED (its record) is never held; one already processed
+ *     belongs to the processed path;
+ *   • a row already RELEASED, reversed or disputed is never held (the existing reversal / clawback applies).
+ * A failed refund does NOT lift the hold: a Super Admin lifts it (refundHoldReview lift_hold_no_refund — every refund
+ * on the hold recorded failed, none counted, and the gateway showing no live refund). Moves no money.
+ */
+export async function holdSettlementForGatewayRefundCreated(input: {
+  registrationId: string; refundId: string; orderId: string; paymentId: string; amountPaise: number; currency: string | null
+}): Promise<GatewayRefundCreatedHoldOutcome> {
+  const ptxRef = adminDb.collection('platformTransactions').doc(`ptx_${input.registrationId}`)
+  const regRef = adminDb.collection('registrations').doc(input.registrationId)
+  const intentRef = adminDb.collection('paymentIntents').doc(input.orderId)
+  const recRef = refundsCol().doc(input.refundId)
+  return adminDb.runTransaction<GatewayRefundCreatedHoldOutcome>(async tx => {
+    const [ptxSnap, regSnap, intentSnap, recSnap] = await Promise.all([tx.get(ptxRef), tx.get(regRef), tx.get(intentRef), tx.get(recRef)])
+    const rec = recSnap.exists ? recSnap.data() as { status?: unknown } : null
+    if (rec?.status === 'failed') return 'refund_failed'
+    if (rec?.status === 'processed') return 'refund_processed'
+    if (!ptxSnap.exists || !regSnap.exists || !intentSnap.exists) return 'unverified'
+    const ptx = ptxSnap.data() as {
+      status?: unknown; releaseStatus?: unknown; sourceType?: unknown; sourceId?: unknown; gatewayPaymentId?: unknown; organizerUid?: unknown
+      releaseHold?: { refundIds?: unknown; gatewayRefundsCreated?: Record<string, unknown> }
+    }
+    const reg = regSnap.data() as { paymentId?: unknown; organizerUid?: unknown }
+    const intent = intentSnap.data() as { paymentId?: unknown; registrationId?: unknown; organizerUid?: unknown; amount?: unknown; currency?: unknown }
+    const charged = typeof intent.amount === 'number' && Number.isInteger(intent.amount) ? intent.amount : 0
+    const currency = typeof intent.currency === 'string' && intent.currency ? intent.currency : 'INR'
+    const owner = typeof ptx.organizerUid === 'string' && ptx.organizerUid ? ptx.organizerUid : null
+    // the event's own currency; absent ⇒ null (never inferred from the charge)
+    const refundCurrency = typeof input.currency === 'string' && input.currency ? input.currency : null
+    const verified = intent.paymentId === input.paymentId && intent.registrationId === input.registrationId
+      && (reg.paymentId === undefined || reg.paymentId === input.paymentId)
+      && ptx.sourceType === 'registration' && ptx.sourceId === input.registrationId
+      && (ptx.gatewayPaymentId === undefined || ptx.gatewayPaymentId === null || ptx.gatewayPaymentId === input.paymentId)
+      && !!owner && reg.organizerUid === owner && intent.organizerUid === owner
+      && (refundCurrency === null || refundCurrency === currency)        // missing: held, fail closed; different: never
+      && Number.isInteger(input.amountPaise) && input.amountPaise > 0 && input.amountPaise <= charged
+    if (!verified) return 'unverified'
+    if (ptx.status !== 'completed') return 'not_holdable'
+    if (ptx.releaseStatus === 'released') return 'already_released'
+    if (ptx.releaseStatus !== 'pending' && ptx.releaseStatus !== 'held') return 'not_holdable'
+    const hold = ptx.releaseHold
+    const ids = Array.isArray(hold?.refundIds) ? hold!.refundIds as unknown[] : []
+    if (ptx.releaseStatus === 'held' && ids.includes(input.refundId) && hold?.gatewayRefundsCreated?.[input.refundId]) return 'already_held'
+    const now = FieldValue.serverTimestamp()
+    tx.set(ptxRef, {
+      releaseStatus: 'held',
+      releaseHold: {
+        // a new hold is this refund's; an existing hold keeps its own reason, source, time and refund ids
+        ...(hold ? {} : { reason: 'refund_review', source: GATEWAY_REFUND_CREATED, heldAt: now }),
+        refundIds: FieldValue.arrayUnion(input.refundId),
+        gatewayRefundsCreated: { [input.refundId]: {
+          source: GATEWAY_REFUND_CREATED, amountPaise: input.amountPaise, currency: refundCurrency, currencyVerified: refundCurrency !== null,
+          chargeCurrency: currency, chargedPaise: charged,
+          paymentId: input.paymentId, orderId: input.orderId, recordedAt: now,
+        } },
+      },
+      updatedAt: now,
+    }, { merge: true })
+    return 'held'
   })
 }
 
@@ -398,8 +516,10 @@ export async function listOrganizerRefunds(
   // W1 — a FAILED refund moved no money: it is never part of a refund total. (`ownedCount` stays the
   // raw count — it only decides whether the read was capped.)
   // F5 — `recovered` must count the recovered records that are RETURNED (callers slice by it).
-  const ownedCounted = owned.records.filter(r => isCountedRefund(r.status))
-  const extraCounted = extra.filter(r => isCountedRefund(r.status))
+  // P1 final review — and a refund the gateway has only ACCEPTED (gateway-pending) is not yet money returned: refund
+  // totals count confirmed refunds only (isConfirmedRefundRecord; unchanged for every record without an operation id).
+  const ownedCounted = owned.records.filter(r => isCountedRefund(r.status) && isConfirmedRefundRecord(r))
+  const extraCounted = extra.filter(r => isCountedRefund(r.status) && isConfirmedRefundRecord(r))
   // RD-REFUND-MANUAL-01 — manual refunds sit BEFORE the recovered slice (callers slice it from the end). They are
   // left out while the gateway rows are withheld (over the cap), so that state still reads as 'rows withheld'.
   return {
@@ -429,13 +549,25 @@ export type FinalizeRefundOutcome = 'won' | 'already_refunded' | 'not_pending' |
 export async function finalizePendingRegistrationRefund(
   registrationId: string,
   refund: { refundId: string; amountPaise: number; gatewayPaymentId: string | null },
-  opts: { claimRecord?: boolean } = {},
+  /**
+   * P1-B review — `orderId`: the payment's intent, read in THIS transaction so `registration.refundAmount` is the
+   * CUMULATIVE amount refunded (the counted refunds of the payment + this one) — its established meaning (the webhook
+   * and lib/payments/registrationCreditGuard.ts read it as the total, equal to the charge). Without it (legacy callers)
+   * the amount of this refund is written, which is the same whenever it is the only refund of the payment.
+   */
+  opts: { claimRecord?: boolean; orderId?: string | null } = {},
 ): Promise<FinalizeRefundOutcome> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
   const recRef = refundsCol().doc(refund.refundId)
   const ptxRef = adminDb.collection('platformTransactions').doc(`ptx_${registrationId}`)
-  return adminDb.runTransaction(async tx => {
-    const [regSnap, recSnap, ptxSnap] = await Promise.all([tx.get(regRef), tx.get(recRef), tx.get(ptxRef)])
+  const intentRef = opts.orderId ? adminDb.collection('paymentIntents').doc(opts.orderId) : null
+  // PL-A8B — the attendee's refund email, staged with the evidence-checked transition (exactly once: route and webhook
+  // contend on this transaction, and the message id is the refund's)
+  const emailId = refundEmailOutboxId(refund.refundId)
+  let emailStaged = false
+  const out = await adminDb.runTransaction(async tx => {
+    emailStaged = false
+    const [regSnap, recSnap, ptxSnap, intentSnap, emailSnap] = await Promise.all([tx.get(regRef), tx.get(recRef), tx.get(ptxRef), intentRef ? tx.get(intentRef) : Promise.resolve(null), tx.get(attendeeOutboxRef(emailId))])
     const reg = regSnap.data() as Parameters<typeof pendingRefundMatches>[0] | undefined
     const rec = recSnap.exists ? recSnap.data() as RegistrationRefundDocument : null
     if (rec?.status === 'failed') return 'refund_failed'
@@ -447,16 +579,26 @@ export async function finalizePendingRegistrationRefund(
       if (!rec || !canApplySideEffects(rec.status)) return 'mismatch'   // already processed / unrecorded
       tx.update(recRef, { status: 'processed', processedAt: FieldValue.serverTimestamp() })
     }
+    const countedOthers = intentSnap?.exists ? cumulativeCountedExcept(intentSnap.get('gatewayRefundsPaise'), refund.refundId) : 0
+    const cumulative = countedOthers + refund.amountPaise
     tx.update(regRef, {
-      paymentStatus: 'refunded', refundId: refund.refundId, refundAmount: refund.amountPaise,
+      paymentStatus: 'refunded', refundId: refund.refundId, refundAmount: cumulative,
+      ...(intentSnap?.exists ? { gatewayRefundedPaise: cumulative } : {}),
       refundedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
     })
+    // RD-B11 R1 — the completed full refund releases a pending paid registration's reserved seat,
+    // atomically with "refunded" and exactly once (lib/firebase/firestore/registrationCounters).
+    stageRefundedReservationRelease(tx, regRef, regSnap.data())
     // RD-REFUND-RECOVER-01 — atomic with "refunded": hold the unreleased settlement and queue the
     // reversal, so a route / webhook dying before its reversal call can neither lose the reversal
     // nor let the release job pay the organizer the refunded money meanwhile.
     stageReversalOwed(tx, registrationId, refund.refundId, ptxSnap, (regSnap.data() as { organizerUid?: unknown }).organizerUid)
-    return 'won'
+    emailStaged = stageAttendeeNotification(tx, emailId, emailSnap,
+      { kind: 'attendee', notification: 'refund_completed', registrationId, refundId: refund.refundId, refundAmountPaise: refund.amountPaise, refundSource: 'gateway_full' })
+    return 'won' as const
   })
+  if (out === 'won' && emailStaged) scheduleAttendeeDelivery(emailId)
+  return out
 }
 
 // ─── W1 / F1–F3 · cumulative accounting, settlement holds, failures and review flags ──────────────
@@ -479,10 +621,55 @@ function reviewPatch(existing: { reviewRequired?: unknown } | null | undefined, 
 }
 
 export type PaymentRefundAccumulation =
-  | (RefundAccumulation & { fullBy: string | null; settlementHeld?: boolean; settlementAlreadyReleased?: boolean })
+  | (RefundAccumulation & {
+      fullBy: string | null; settlementHeld?: boolean; settlementAlreadyReleased?: boolean
+      /** F-09 — a partial refund of an already-released settlement: the organizer's share debited / recorded as a clawback. */
+      partialReversal?: GatewayPartialAccounting | null
+      /** F-09 — why a partial refund of a released settlement was NOT accounted (left to the review). */
+      partialReversalSkipped?: string | null
+      /** P1-B — a partial refund RegisterDesk initiated (a refund OPERATION): accounted, not an anomaly — no review. */
+      planned?: boolean
+      /** P1-B — the operation's settlement hold was lifted (every refund it protected is resolved, no other hold). */
+      holdLifted?: boolean
+    })
   | { kind: 'manual_conflict'; priorPaise: number; totalPaise: number; fullBy: string | null; settlementHeld?: boolean; settlementAlreadyReleased?: boolean }
   | { kind: 'refund_failed'; fullBy: null }
   | { kind: 'no_intent'; fullBy: null }
+
+/** P1-B — the ledger-row fields that block release independently of a refund operation's own hold. */
+const INDEPENDENT_HOLD_FIELDS = ['manualRefundHold', 'cancellationHold', 'approvalHold', 'integrityHold'] as const
+
+/**
+ * P1-B · PURE — the patch that lifts a settlement hold a refund OPERATION placed (releaseHold.placedBy
+ * 'refund_operation'), or null to keep it. Lifted only when, with this operation now processed: no refund operation of
+ * the payment is still in flight, every refund on the hold is a processed operation (a failed or external refund keeps
+ * it for the Super Admin review), and no other hold applies (then the row goes back to 'pending'; with an independent
+ * hold only the refund hold itself is removed and the row stays 'held'). A hold placed by anything else is never lifted.
+ */
+export function planOperationHoldLift(
+  ptx: Record<string, unknown>, ops: RefundOperation[], processedOpId: string, processedRefundId: string,
+): Record<string, unknown> | null {
+  const hold = ptx.releaseHold as { placedBy?: unknown; refundIds?: unknown; refundOperationIds?: unknown; reason?: unknown; heldAt?: unknown } | undefined
+  if (!hold || hold.placedBy !== 'refund_operation') return null
+  const after = ops.map(o => (o.operationId === processedOpId ? { ...o, status: 'processed' as const, refundId: processedRefundId } : o))
+  if (after.some(isInFlight)) return null
+  const processedRefundIds = new Set(after.filter(o => o.status === 'processed' && o.refundId).map(o => o.refundId as string))
+  const processedOpIds = new Set(after.filter(o => o.status === 'processed').map(o => o.operationId))
+  const refundIds = Array.isArray(hold.refundIds) ? hold.refundIds.map(String) : []
+  const opIds = Array.isArray(hold.refundOperationIds) ? hold.refundOperationIds.map(String) : []
+  if (!refundIds.every(id => processedRefundIds.has(id)) || !opIds.every(id => processedOpIds.has(id))) return null
+  const disputes = !!ptx.disputeHolds && typeof ptx.disputeHolds === 'object' && Object.keys(ptx.disputeHolds as object).length > 0
+  const independent = disputes || INDEPENDENT_HOLD_FIELDS.some(k => !!ptx[k])
+  return {
+    releaseHold: FieldValue.delete(),
+    ...(ptx.releaseStatus === 'held' && !independent ? { releaseStatus: 'pending' } : {}),
+    [`releaseHoldHistory.refund_operations_${processedOpId}`]: {
+      hold: { reason: hold.reason ?? 'refund_review', refundIds, refundOperationIds: opIds, heldAt: hold.heldAt ?? null },
+      outcome: 'lifted_refund_operations_processed', by: 'system:refund_operation', at: FieldValue.serverTimestamp(), independentHold: independent,
+    },
+    updatedAt: FieldValue.serverTimestamp(),
+  }
+}
 
 /**
  * Count ONE gateway refund against its payment's charged amount, exactly once — in a transaction on
@@ -501,15 +688,43 @@ export type PaymentRefundAccumulation =
  * settlements are untouched. A transaction already reversed (refunded/disputed) is not held; one
  * already RELEASED cannot be held — that is recorded on the hold and in the review evidence.
  */
-export async function accumulatePaymentRefund(orderId: string, refundId: string, amountPaise: number): Promise<PaymentRefundAccumulation> {
+export async function accumulatePaymentRefund(
+  orderId: string, refundId: string, amountPaise: number,
+  /** P1-B — the refund operation id the gateway refund carried in its notes (links a refund whose id was not yet recorded). */
+  opts: { noteOperationId?: string | null } = {},
+): Promise<PaymentRefundAccumulation> {
   const intentRef = adminDb.collection('paymentIntents').doc(orderId)
   const recordRef = refundsCol().doc(refundId)
-  return adminDb.runTransaction(async tx => {
-    const [intentSnap, recSnap] = await Promise.all([tx.get(intentRef), tx.get(recordRef)])
+  // PL-A8B — a PARTIAL refund newly counted here is complete money back to the attendee: its email is staged in this
+  // transaction (a full refund's is staged by the transition that marks the registration refunded, not here)
+  const emailId = refundEmailOutboxId(refundId)
+  let emailStaged = false
+  const out = await adminDb.runTransaction<PaymentRefundAccumulation>(async tx => {
+    emailStaged = false
+    const [intentSnap, recSnap, emailSnap] = await Promise.all([tx.get(intentRef), tx.get(recordRef), tx.get(attendeeOutboxRef(emailId))])
+    const stagePartialEmail = (regId: string) => {
+      emailStaged = stageAttendeeNotification(tx, emailId, emailSnap,
+        { kind: 'attendee', notification: 'refund_completed', registrationId: regId, refundId, refundAmountPaise: amountPaise, refundSource: 'gateway_partial' })
+    }
     if (!intentSnap.exists) return { kind: 'no_intent', fullBy: null } as const
     const rec = recSnap.exists ? recSnap.data() as RegistrationRefundDocument : null
     if (rec?.status === 'failed') return { kind: 'refund_failed', fullBy: null } as const
-    const intent = intentSnap.data() as { amount?: unknown; registrationId?: unknown; gatewayRefundsPaise?: Record<string, unknown>; gatewayRefundFullBy?: unknown; manualRefundsPaise?: Record<string, unknown> }
+    const intent = intentSnap.data() as { amount?: unknown; registrationId?: unknown; gatewayRefundsPaise?: Record<string, unknown>; gatewayRefundFullBy?: unknown; manualRefundsPaise?: Record<string, unknown>; refundOperations?: unknown }
+    // P1-B — the refund OPERATION this gateway refund belongs to (RegisterDesk initiated it), if any: it is marked
+    // processed — no longer reserved — in the SAME write that counts the refund, so nothing is counted twice.
+    const op = findOperation(intent.refundOperations, refundId, opts.noteOperationId ?? null)
+    const opPatch = op && op.status !== 'processed'
+      ? {
+          refundOperations: { [op.operationId]: { status: 'processed', refundId, processedAtMs: Date.now() } },
+          // PL-A5 · P2-02 — still in flight only if ANOTHER operation of this payment is
+          refundOpsInFlight: readOperations(intent.refundOperations).some(o => o.operationId !== op.operationId && isInFlight(o)),
+        } : {}
+    // P1-B review — the registration MIRRORS the payment's cumulative counted gateway refunds (gatewayRefundedPaise),
+    // written with the counter in this transaction (so a duplicate event, which counts nothing, changes nothing and an
+    // in-flight operation is never in it). Read before any write; a registration that no longer exists is not created.
+    const mirrorRef = typeof intent.registrationId === 'string' && intent.registrationId ? adminDb.collection('registrations').doc(intent.registrationId) : null
+    const mirrorExists = mirrorRef ? (await tx.get(mirrorRef)).exists : false
+    const mirror = (total: number) => { if (mirrorRef && mirrorExists) tx.update(mirrorRef, { gatewayRefundedPaise: total, updatedAt: FieldValue.serverTimestamp() }) }
     const charged = typeof intent.amount === 'number' && Number.isInteger(intent.amount) ? intent.amount : 0
     const fullBy = typeof intent.gatewayRefundFullBy === 'string' ? intent.gatewayRefundFullBy : null
     const acc = accumulateRefund(intent.gatewayRefundsPaise, refundId, amountPaise, charged)
@@ -520,18 +735,52 @@ export async function accumulatePaymentRefund(orderId: string, refundId: string,
     const manualConflict = acc.kind !== 'duplicate' && !!intent.manualRefundsPaise && Object.keys(intent.manualRefundsPaise).length > 0
     if (!manualConflict && (acc.kind === 'duplicate' || acc.kind === 'full')) {
       if (acc.kind === 'full') {
-        tx.set(intentRef, { gatewayRefundsPaise: { [refundId]: amountPaise }, gatewayRefundFullBy: refundId, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+        tx.set(intentRef, { gatewayRefundsPaise: { [refundId]: amountPaise }, gatewayRefundFullBy: refundId, ...opPatch, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+        mirror(acc.totalPaise)
         return { ...acc, fullBy: refundId }
       }
+      if (op && op.status !== 'processed') tx.set(intentRef, { ...opPatch, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
       return { ...acc, fullBy }
     }
     // partial | exceeds | already_full — recorded money out that is NOT applied as a full refund.
     const ptxRef = typeof intent.registrationId === 'string' && intent.registrationId
       ? adminDb.collection('platformTransactions').doc(`ptx_${intent.registrationId}`) : null
     const ptxSnap = ptxRef ? await tx.get(ptxRef) : null
-    const ptx = ptxSnap?.exists ? ptxSnap.data() as { status?: unknown; releaseStatus?: unknown } : null
+    const ptx = ptxSnap?.exists ? ptxSnap.data() as Record<string, unknown> & { status?: unknown; releaseStatus?: unknown } : null
     const reversed = ptx?.status === 'refunded' || ptx?.status === 'disputed'
     const alreadyReleased = ptx?.releaseStatus === 'released'
+
+    // P1-B — a PARTIAL refund RegisterDesk initiated through the protected route (a refund operation): the planned
+    // outcome, not an anomaly. Counted once; the organizer's proportional share of the ORIGINAL net (F-09's rule) is
+    // reversed from the bucket holding this settlement — available (released) or pending (unreleased, as a manual
+    // refund's) — with a clawback for any shortfall; no review is raised. Anything unusual (a manual refund on the
+    // payment, a reversed / disputed row, a missing registration) falls through to the existing review path below.
+    if (op && op.kind === 'partial' && acc.kind === 'partial' && !manualConflict && (!ptx || (ptx.status === 'completed' && walletBucketForRelease(ptx.releaseStatus)))) {
+      const bucket = ptx ? walletBucketForRelease(ptx.releaseStatus) : null
+      const prep = ptxRef && ptx && bucket
+        ? await prepareGatewayPartialReversal(tx, { ptxRef, ptx, registrationId: String(intent.registrationId), refundId, refundGrossPaise: amountPaise, chargedPaise: charged, bucket })
+        : null
+      if (!prep || prep.kind === 'apply') {
+        const lift = ptx ? planOperationHoldLift(ptx, readOperations(intent.refundOperations), op.operationId, refundId) : null
+        // ── writes ──
+        tx.set(intentRef, { gatewayRefundsPaise: { [refundId]: amountPaise }, ...opPatch, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+        mirror(acc.totalPaise)
+        const partialReversal = prep?.kind === 'apply' ? prep.stage(tx) : null
+        if (ptxRef && lift) tx.update(ptxRef, lift)
+        tx.set(recordRef, {
+          status: 'processed', processedAt: FieldValue.serverTimestamp(),
+          refundOperation: { operationId: op.operationId, kind: op.kind, partialReversal: partialReversal ?? null },
+        }, { merge: true })
+        if (mirrorExists) stagePartialEmail(String(intent.registrationId))
+        return { ...acc, fullBy, planned: true, partialReversal, partialReversalSkipped: null, holdLifted: !!lift, settlementHeld: false, settlementAlreadyReleased: alreadyReleased }
+      }
+    }
+    // F-09 — a NEW partial refund of a settlement already RELEASED to the organizer: the organizer's proportional share
+    // of the net is debited from available funds, the uncovered rest recorded as a clawback (lib/refunds/gatewayPartialReversal.ts).
+    // Reads happen here, before any write; the writes are staged below. Unreleased settlements keep the hold + review.
+    const partialPrep: PreparedGatewayPartial | null = ptxRef && ptx && ptx.status === 'completed' && alreadyReleased && acc.kind === 'partial' && !manualConflict
+      ? await prepareGatewayPartialReversal(tx, { ptxRef, ptx, registrationId: String(intent.registrationId), refundId, refundGrossPaise: amountPaise, chargedPaise: charged })
+      : null
     let settlementHeld = false
     if (ptxRef && ptx && !reversed) {
       tx.set(ptxRef, {
@@ -546,18 +795,33 @@ export async function accumulatePaymentRefund(orderId: string, refundId: string,
     }
     const counts = acc.kind === 'partial' || (manualConflict && acc.kind === 'full')
     if (counts) {
-      tx.set(intentRef, { gatewayRefundsPaise: { [refundId]: amountPaise }, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      tx.set(intentRef, { gatewayRefundsPaise: { [refundId]: amountPaise }, ...opPatch, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      mirror(acc.totalPaise)
+      // the money did go back to the attendee (a partial refund, counted once) — the review it raises is internal
+      if (acc.kind === 'partial' && mirrorExists) stagePartialEmail(String(intent.registrationId))
+    } else if (op && op.status !== 'processed') {
+      tx.set(intentRef, { ...opPatch, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
     }
+    const partialReversal = partialPrep?.kind === 'apply' ? partialPrep.stage(tx) : null
+    const partialReversalSkipped = partialPrep?.kind === 'skip' ? partialPrep.reason : null
     const reason: RefundReviewReason = manualConflict ? 'manual_refund_conflict'
       : acc.kind === 'partial' ? 'partial_refund' : acc.kind === 'exceeds' ? 'refund_exceeds_charge' : 'refund_after_full'
     tx.set(recordRef, reviewPatch(rec, reason, {
       priorPaise: acc.priorPaise, refundPaise: amountPaise, cumulativePaise: counts ? acc.totalPaise : acc.priorPaise,
       chargedPaise: charged, settlementHeld, settlementAlreadyReleased: alreadyReleased,
       ...(manualConflict ? { manualRefundIds: Object.keys(intent.manualRefundsPaise ?? {}) } : {}),
+      ...(partialReversal ? { partialReversal } : {}), ...(partialReversalSkipped ? { partialReversalSkipped } : {}),
     }), { merge: true })
     if (manualConflict) return { kind: 'manual_conflict', priorPaise: acc.priorPaise, totalPaise: acc.totalPaise, fullBy, settlementHeld, settlementAlreadyReleased: alreadyReleased }
-    return { ...acc, fullBy, settlementHeld, settlementAlreadyReleased: alreadyReleased }
+    return { ...acc, fullBy, settlementHeld, settlementAlreadyReleased: alreadyReleased, partialReversal, partialReversalSkipped }
   })
+  if (emailStaged) scheduleAttendeeDelivery(emailId)
+  // F-09 — audit the clawback (system actor) once the counting transaction has committed (never throws).
+  const pr = 'partialReversal' in out ? out.partialReversal : null
+  if (pr?.clawbackId) {
+    await logClawbackEvent('system', 'clawback.created', pr.clawbackId, { txId: pr.reversalRowId, outstandingPaise: pr.outstandingPaise, debited: pr.debitedPaise, refundId })
+  }
+  return out
 }
 
 /** W1 / F2 — flag a recorded refund for a human (no side effect was applied because of it). Transactional:
@@ -588,7 +852,7 @@ export type RefundFailureOutcome = 'created' | 'marked_failed' | 'duplicate' | '
  *       • the registration refund_pending on its payment → flagged `failed_while_pending`.
  * Never touches a ledger or a wallet, never reverses or re-credits, and never initiates anything.
  */
-export async function recordRefundFailure(input: RecordRefundInput & { failureReason: string | null }): Promise<{ outcome: RefundFailureOutcome; record: RegistrationRefundDocument; reasons: RefundReviewReason[] }> {
+export async function recordRefundFailure(input: RecordRefundInput & { failureReason: string | null; noteOperationId?: string | null }): Promise<{ outcome: RefundFailureOutcome; record: RegistrationRefundDocument; reasons: RefundReviewReason[] }> {
   const ref = refundsCol().doc(input.razorpayRefundId)
   const intentRef = input.gatewayOrderId ? adminDb.collection('paymentIntents').doc(input.gatewayOrderId) : null
   const regRef = input.registrationId ? adminDb.collection('registrations').doc(input.registrationId) : null
@@ -607,11 +871,26 @@ export async function recordRefundFailure(input: RecordRefundInput & { failureRe
     }
     const existing = snap.exists ? snap.data() as RegistrationRefundDocument : null
     // ── consequences, all decided from THIS transaction's reads ──
-    const intent = intentSnap?.exists ? intentSnap.data() as { gatewayRefundsPaise?: Record<string, unknown>; gatewayRefundFullBy?: unknown } : null
+    const intent = intentSnap?.exists ? intentSnap.data() as { gatewayRefundsPaise?: Record<string, unknown>; gatewayRefundFullBy?: unknown; refundOperations?: unknown } : null
     const counted = !!intent?.gatewayRefundsPaise && Object.prototype.hasOwnProperty.call(intent.gatewayRefundsPaise, input.razorpayRefundId)
     const reg = regSnap?.exists ? regSnap.data() as { paymentStatus?: string; refundId?: string; refundClaim?: { paymentId?: string } } : null
     const details: Record<string, Record<string, unknown>> = {}
+    // P1-B — the refund OPERATION this refund belongs to (RegisterDesk initiated it): it failed, so its amount is no
+    // longer reserved (no money left). Its settlement hold is KEPT, and a partial one is flagged so the Super Admin
+    // refund-hold review sees the held settlement (nothing is retried automatically).
+    const op = intent ? findOperation(intent.refundOperations, input.razorpayRefundId, input.noteOperationId ?? null) : null
+    if (op && intentRef && op.status !== 'failed' && op.status !== 'processed') {
+      tx.update(intentRef, {
+        [`refundOperations.${op.operationId}.status`]: 'failed',
+        [`refundOperations.${op.operationId}.refundId`]: input.razorpayRefundId,
+        [`refundOperations.${op.operationId}.failureReason`]: input.failureReason ?? 'refund.failed',
+        refundOpsInFlight: readOperations(intent?.refundOperations).some(o => o.operationId !== op.operationId && isInFlight(o)),   // PL-A5 · P2-02
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    }
     if (counted && intentRef) {
+      // P1-B review — the registration's mirror of the cumulative counted refunds follows the un-counting
+      if (regRef && regSnap?.exists) tx.update(regRef, { gatewayRefundedPaise: cumulativeCountedExcept(intent?.gatewayRefundsPaise, input.razorpayRefundId), updatedAt: FieldValue.serverTimestamp() })
       tx.update(intentRef, {
         [`gatewayRefundsPaise.${input.razorpayRefundId}`]: FieldValue.delete(),
         ...(intent?.gatewayRefundFullBy === input.razorpayRefundId ? { gatewayRefundFullBy: FieldValue.delete() } : {}),
@@ -623,6 +902,8 @@ export async function recordRefundFailure(input: RecordRefundInput & { failureRe
       reasons.push('failed_after_side_effects'); details.failed_after_side_effects = { paymentStatus: reg.paymentStatus ?? null, ledgerReversed: existing?.ledgerReversed === true }
     } else if (reg && reg.paymentStatus === 'refund_pending' && (reg.refundClaim?.paymentId ?? null) === input.gatewayPaymentId) {
       reasons.push('failed_while_pending'); details.failed_while_pending = { paymentStatus: 'refund_pending' }
+    } else if (op && op.kind === 'partial' && op.status !== 'processed') {
+      reasons.push('failed_while_pending'); details.failed_while_pending = { paymentStatus: reg?.paymentStatus ?? null, refundOperationId: op.operationId, partial: true }
     }
     const review = reasons.length ? {
       ...(existing?.reviewRequired ? {} : { reviewRequired: reasons[0] }),

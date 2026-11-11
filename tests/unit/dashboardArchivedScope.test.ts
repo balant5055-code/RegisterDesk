@@ -276,12 +276,13 @@ describe('the three surfaces use the shared predicate, not their own', () => {
 // tab groups FOUR terminal states, and both events were `unpublished`. Every archived-only
 // rule therefore correctly evaluated false for them.
 //
-// The invariant is now: eventInListingTab(e,'archived') ⇒ contributes nothing to the
-// dashboard. It is derived from `listingTabsForEvent`, so the tab and the dashboard cannot
-// drift apart again.
+// The invariant was: eventInListingTab(e,'archived') ⇒ contributes nothing to the dashboard.
+// RD-EVENTS-TABS-02 split that tab (Completed / Cancelled / Archived; unpublished → Drafts) but
+// did NOT change the dashboard scope: the same four states stay excluded, now named explicitly
+// in DASHBOARD_EXCLUDED_LIFECYCLES (lib/events/listingTabs.ts) instead of borrowed from a tab.
 
 import {
-  listingTabsForEvent, eventInListingTab, isArchivedTabEvent, effectiveLifecycleStatus,
+  eventInListingTab, isArchivedTabEvent, effectiveLifecycleStatus, DASHBOARD_EXCLUDED_LIFECYCLES,
 } from '@/lib/events/listingTabs'
 import type { EventLifecycleStatus } from '@/types/events'
 
@@ -291,13 +292,15 @@ const draft = (ls: EventLifecycleStatus, extra: Record<string, unknown> = {}) =>
 /** The route's canonical scope predicate. */
 const inDashboard = (d: Record<string, unknown>) => !!d.publishedAt && !isArchivedTabEvent(d)
 
-describe('the state matrix — tab membership drives dashboard scope', () => {
+describe('the state matrix — the dashboard scope (unchanged by the tab split)', () => {
   const EXCLUDED: EventLifecycleStatus[] = ['archived', 'unpublished', 'completed', 'cancelled']
   const INCLUDED: EventLifecycleStatus[] = ['published', 'registration_closed', 'pending_review']
 
-  it.each(EXCLUDED)('%s is in the Archived tab and is EXCLUDED', (ls) => {
-    expect(eventInListingTab(ls, 'archived')).toBe(true)
+  it.each(EXCLUDED)('%s is EXCLUDED from the dashboard', (ls) => {
+    expect(DASHBOARD_EXCLUDED_LIFECYCLES.has(ls)).toBe(true)
     expect(inDashboard(draft(ls))).toBe(false)
+    // …but only a genuinely archived event is under the Archived TAB now.
+    expect(eventInListingTab(ls, 'archived')).toBe(ls === 'archived')
   })
 
   it.each(INCLUDED)('%s is NOT in the Archived tab and stays INCLUDED', (ls) => {
@@ -311,9 +314,10 @@ describe('the state matrix — tab membership drives dashboard scope', () => {
       'registration_closed', 'completed', 'cancelled', 'archived', 'unpublished',
     ]
     for (const ls of all) {
-      const inArchivedTab = listingTabsForEvent(ls).includes('archived')
-      expect(inDashboard(draft(ls)), ls).toBe(!inArchivedTab)
+      expect(inDashboard(draft(ls)), ls).toBe(!DASHBOARD_EXCLUDED_LIFECYCLES.has(ls))
     }
+    // Exactly the four pre-split states — the tab redesign must not widen or narrow the scope.
+    expect([...DASHBOARD_EXCLUDED_LIFECYCLES].sort()).toEqual(['archived', 'cancelled', 'completed', 'unpublished'])
   })
 
   it('a legacy archived doc with no lifecycleStatus is still excluded', () => {

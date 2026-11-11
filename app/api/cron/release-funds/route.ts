@@ -1,8 +1,15 @@
 // GET/POST /api/cron/release-funds
 //
-// Hourly: automatically moves organizer revenue from pendingPaise → availablePaise
-// once the T+2 hold expires, eliminating manual release ops. Delegates to the
-// shared, exactly-once releaseEligibleFunds service.
+// F-10 — HOURLY (cron-cleanup.yml, Group C — the only scheduled release path): moves organizer revenue from
+// pendingPaise → availablePaise for every ledger row whose hold has expired — paidAt (the ledger-credit time) at
+// least settlements.holdHours (default 48) elapsed hours ago, absolute time (no calendar days, weekends or holidays)
+// — so an eligible row is released within about an hour of becoming eligible. Delegates to the shared, exactly-once
+// releaseEligibleFunds service (the same one the Super Admin manual release uses).
+//
+// F-10 — every run records WHAT it was on operationsMetrics/release-funds: `releaseHealth` (lib/settlements/
+// releaseRunHealth.ts — state, consecutive capped / budget-stopped / refused / failed / disabled runs, the oldest
+// overdue releasable row) and `lastRunInfo`. A run that releases nothing because automatic release is switched off is
+// recorded as `auto_release_disabled`, never as a release, and Operations health warns about it.
 //
 // Auth: fail-closed via isAuthorizedCron (CRON_SECRET required; see lib/cron/auth.ts).
 
@@ -14,6 +21,8 @@ import { getSettlementConfig } from '@/lib/settlements/resolveSettlementConfig'
 import { captureFinancialError, flushMonitoring } from '@/lib/monitoring/sentry'
 import { recordCronExecution } from '@/lib/monitoring/cronMetrics'
 import { logAdminActionOrRecord } from '@/lib/admin/audit'
+import { recordReleaseRunHealth, readOldestOverdueRelease, releaseRunState, type ReleaseRunState } from '@/lib/settlements/releaseRunHealth'
+import type { ReleaseFundsResult } from '@/lib/settlements/releaseFunds'
 
 export const dynamic     = 'force-dynamic'
 export const maxDuration = 60
@@ -25,17 +34,24 @@ async function handle(req: NextRequest): Promise<NextResponse> {
   if (!isAuthorizedCron(req)) return cronUnauthorized()
 
   let ok = false, detail = ''
+  // F-10 — what this run was (recorded in `finally`, whatever happened)
+  let runState: ReleaseRunState = 'failed'
+  let runResult: ReleaseFundsResult | null = null
+  let holdHours: number | null = null
   try {
     // Settlement policy (Business Configuration): the automatic (cron) release only
     // runs when auto-release is on. Manual admin release is unaffected.
     const settlements = await getSettlementConfig()
+    holdHours = settlements.holdHours
     if (!settlements.autoRelease) {
-      ok = true; detail = 'auto_release_disabled'
+      // F-10 — a DISTINCT skip state, not a release: recorded as such and warned by Operations health
+      ok = true; detail = 'skipped:auto_release_disabled'; runState = 'auto_release_disabled'
       return NextResponse.json({ processed: 0, releasedAmountPaise: 0, failures: 0, skipped: 'auto_release_disabled' })
     }
     // Phase 3.10C — a time budget below maxDuration: rows not started stay pending for the next run
     const jobStart = Date.now()
     const result = await releaseEligibleFunds({ limit: 500, budgetMs: RELEASE_RUN_BUDGET_MS })
+    runResult = result; runState = releaseRunState(settlements, result)
     // Phase 3.10C — AFTER every release has committed, and isolated: resolves open evidence of rows whose release
     // is definitively confirmed (writes evidence documents only; never throws; reports inconsistencies), under its
     // own deadline: release job + sweep start no new work after EVIDENCE_SWEEP_DEADLINE_MS from the job's start
@@ -68,7 +84,16 @@ async function handle(req: NextRequest): Promise<NextResponse> {
     captureFinancialError(err, { scope: 'settlement_release', area: 'settlement_release', detail: 'cron run failed' })
     return NextResponse.json({ error: 'cron_failed' }, { status: 500 })
   } finally {
-    await recordCronExecution('release-funds', { ok, detail }).catch(() => {})
+    // F-10 — the run's health (persistent backlog / cap / budget / refusal / failure / disabled streaks). The oldest
+    // overdue row is looked up only by a run that actually ran the release (read-only; a failed read records none).
+    const looked = runState === 'released' || runState === 'refused' || runState === 'nothing_due'
+    const oldest = looked && holdHours !== null ? await readOldestOverdueRelease(holdHours).catch(() => undefined) : undefined
+    const health = await recordReleaseRunHealth({ state: runState, result: runResult, ...(oldest !== undefined ? { oldest } : {}) })
+    await recordCronExecution('release-funds', { ok, detail, info: {
+      state: runState, processed: runResult?.processed ?? 0, failures: runResult?.failures ?? 0,
+      stoppedByRowCap: runResult?.stoppedByRowCap === true, stoppedByBudget: runResult?.stoppedByBudget === true,
+      oldestOverdueMs: health?.oldestOverdueMs ?? null,
+    } }).catch(() => {})
     await flushMonitoring()   // deliver any events captured during the run
   }
 }

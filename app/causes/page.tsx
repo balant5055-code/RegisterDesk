@@ -35,10 +35,18 @@ const causesBase = buildMetadata({
   path:        '/causes',
 })
 
-export const metadata: Metadata = {
-  ...causesBase,
-  openGraph: { ...causesBase.openGraph, description: CAUSES_SOCIAL_DESCRIPTION },
-  twitter:   { ...causesBase.twitter,   description: CAUSES_SOCIAL_DESCRIPTION },
+// RD-SEO-REWORK — with no active public campaign the page is an empty state ("No active
+// campaigns"): `noindex, follow` then, and app/sitemap.ts leaves it out. The first public
+// campaign makes it indexable again on the next ISR pass. The check is the page's own query
+// (listCampaigns); a failed read is NOT treated as empty, so an outage never de-indexes it.
+export async function generateMetadata(): Promise<Metadata> {
+  const hasCampaigns = await listCampaigns().then(c => c.length > 0).catch(() => true)
+  return {
+    ...causesBase,
+    robots:    hasCampaigns ? { index: true, follow: true } : { index: false, follow: true },
+    openGraph: { ...causesBase.openGraph, description: CAUSES_SOCIAL_DESCRIPTION },
+    twitter:   { ...causesBase.twitter,   description: CAUSES_SOCIAL_DESCRIPTION },
+  }
 }
 
 // ─── Index-error detection ────────────────────────────────────────────────────

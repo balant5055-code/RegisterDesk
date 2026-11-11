@@ -5,13 +5,19 @@
 // Sensitive fields are masked: accountNumber → last 4 digits, PAN → "ABCDE****F"
 //
 // Query params:
-//   page     — 1-based page number (default: 1)
+//   page     — 1-based page number, for display (default: 1); a page after the first needs its cursor
 //   pageSize — results per page (default: 20, max: 100)
 //   status   — 'all' | 'pending' | 'verified' (default: 'all')
+//   cursor   — P2.2 · G7: the uid of the last profile of the previous page (nextCursor of that page)
+//
+// P2.2 · G7 — bounded: ONE cursor page (createdAt desc, then document id) instead of reading the whole collection;
+// `total` is an exact count() aggregate of the same filter (no document read); organizer names come from ONE batched
+// getAll of the page's users (was one read per profile). Indexes: (isVerified, createdAt↓) for a status filter,
+// createdAt for all — both exist. Super Admin only (requireSuperAdmin — ADMIN_UIDS; P2.2 · G9).
 
 import { NextRequest, NextResponse }           from 'next/server'
 import { adminDb }                             from '@/lib/firebase/admin'
-import { resolveAdminUid }                     from '@/lib/admin/auth'
+import { requireSuperAdmin }                   from '@/lib/admin/financialGuard'
 import { readVendorPreparationStatus, readCashfreeVendorId } from '@/lib/payout/vendorStatus'
 import type { OrganizerPayoutProfileDoc }      from '@/lib/payout/types'
 import type {
@@ -47,45 +53,50 @@ function maskPan(pan: string | null): string | null {
 // ─── GET ──────────────────────────────────────────────────────────────────────
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const adminUid = await resolveAdminUid(req.headers.get('authorization'))
-  if (!adminUid) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  // P2.2 · G9 — the financial guard (ADMIN_UIDS only, as before; a legacy-claim caller gets the clearer 403)
+  const superGate = await requireSuperAdmin(req)
+  if (superGate.response) return superGate.response
 
   const { searchParams } = req.nextUrl
-  const page     = Math.max(1, parseInt(searchParams.get('page')     ?? '1',  10))
-  const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get('pageSize') ?? '20', 10)))
+  const page     = Math.max(1, parseInt(searchParams.get('page')     ?? '1',  10) || 1)
+  const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get('pageSize') ?? '20', 10) || 20))
   const status   = searchParams.get('status') ?? 'all'
+  const cursor   = searchParams.get('cursor')?.trim() || null
+  const bad = (error: string) => NextResponse.json({ error }, { status: 400, headers: { 'Cache-Control': 'no-store' } })
+  if (cursor && !/^[A-Za-z0-9_-]{1,128}$/.test(cursor)) return bad('The page cursor is not valid — reload the list.')
+  if (page > 1 && !cursor) return bad('A page after the first needs its cursor (nextCursor of the previous page).')
 
-  // Fetch all profiles (Firestore doesn't support offset-based pagination well without cursors;
-  // for admin dashboards with modest data sizes, fetch + slice is fine)
-  let query = adminDb.collection('organizerPayoutProfiles').orderBy('createdAt', 'desc')
+  let filtered: FirebaseFirestore.Query = adminDb.collection('organizerPayoutProfiles')
+  if (status === 'pending')  filtered = filtered.where('isVerified', '==', false)
+  if (status === 'verified') filtered = filtered.where('isVerified', '==', true)
+  let query = filtered.orderBy('createdAt', 'desc')
+  if (cursor) {
+    const c = await adminDb.collection('organizerPayoutProfiles').doc(cursor).get()
+    if (!c.exists) return bad('Unknown cursor — reload the list.')
+    query = query.startAfter(c)
+  }
 
-  if (status === 'pending')  query = query.where('isVerified', '==', false) as typeof query
-  if (status === 'verified') query = query.where('isVerified', '==', true)  as typeof query
+  const [snap, count] = await Promise.all([query.limit(pageSize + 1).get(), filtered.count().get()])
+  const total = count.data().count
+  const docs  = snap.docs.slice(0, pageSize)
+  const nextCursor = snap.size > pageSize ? docs[docs.length - 1].id : null
 
-  const allSnap = await query.get()
-  const total   = allSnap.size
+  // the page's organizer user records — ONE batched read (a missing / unreadable user falls back to the uid)
+  const users = new Map<string, { name?: string; email?: string }>()
+  if (docs.length) {
+    try {
+      for (const u of await adminDb.getAll(...docs.map(d => adminDb.doc(`users/${d.id}`)))) if (u.exists) users.set(u.id, u.data() as { name?: string; email?: string })
+    } catch {
+      // non-fatal: use fallback values
+    }
+  }
 
-  const start = (page - 1) * pageSize
-  const docs  = allSnap.docs.slice(start, start + pageSize)
-
-  // Fetch organizer user records in parallel
   const profiles: AdminPayoutProfileSummary[] = await Promise.all(
     docs.map(async (doc) => {
       const d   = doc.data() as OrganizerPayoutProfileDoc
       const uid = doc.id
-
-      let organizerName  = uid
-      let organizerEmail = ''
-      try {
-        const userSnap = await adminDb.doc(`users/${uid}`).get()
-        if (userSnap.exists) {
-          const userData = userSnap.data() as { name?: string; email?: string }
-          organizerName  = userData.name  ?? uid
-          organizerEmail = userData.email ?? ''
-        }
-      } catch {
-        // non-fatal: use fallback values
-      }
+      const organizerName  = users.get(uid)?.name  ?? uid
+      const organizerEmail = users.get(uid)?.email ?? ''
 
       return {
         uid,
@@ -122,5 +133,6 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     total,
     page,
     pageSize,
-  } satisfies AdminPayoutProfilesResponse)
+    nextCursor,
+  } satisfies AdminPayoutProfilesResponse, { headers: { 'Cache-Control': 'no-store' } })
 }

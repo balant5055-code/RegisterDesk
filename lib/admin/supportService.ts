@@ -70,7 +70,8 @@ export async function getSupportOverview(): Promise<SupportOverview> {
 
   const [
     organizers, evs, jobsFailed,
-    approvalsPending, moderationPending, expiredLicenses, suspended, banned, paymentIssues,
+    approvalsPending, moderationPending, expiredLicenses, suspended, banned, openFailedRefunds,
+    settlementHoldsReview, settlementHoldsOpen, settlementHoldsRetrying,
   ] = await Promise.all([
     recentOrganizers(),
     recentEvents(),
@@ -81,7 +82,13 @@ export async function getSupportOverview(): Promise<SupportOverview> {
     countOf(users.where('accountStatus', '==', 'suspended')),
     countOf(users.where('accountStatus', '==', 'banned')),
     countOf(adminDb.collection('failedRefunds').where('status', '==', 'open')),
+    // F-01 follow-up — settlement holds by state (equality-only filters: no composite index)
+    countOf(adminDb.collection('failedRefunds').where('status', '==', 'review').where('kind', '==', 'settlement_hold')),
+    countOf(adminDb.collection('failedRefunds').where('status', '==', 'open').where('kind', '==', 'settlement_hold')),
+    countOf(adminDb.collection('failedRefunds').where('status', '==', 'retrying').where('kind', '==', 'settlement_hold')),
   ])
+  // an approved settlement hold is 'open' too, but it is not a failed refund
+  const paymentIssues = Math.max(0, openFailedRefunds - settlementHoldsOpen)
 
   const health: SupportHealth = {
     approvalsPending,
@@ -90,6 +97,8 @@ export async function getSupportOverview(): Promise<SupportOverview> {
     expiredLicenses,
     suspendedOrganizers: suspended + banned,
     paymentIssues,
+    settlementHoldsAwaitingReview:    settlementHoldsReview,
+    settlementHoldsApprovedForRefund: settlementHoldsOpen + settlementHoldsRetrying,
   }
 
   return { recentOrganizers: organizers, recentEvents: evs, health }

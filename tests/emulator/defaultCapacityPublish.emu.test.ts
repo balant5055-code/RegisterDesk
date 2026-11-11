@@ -22,6 +22,7 @@ import { NextRequest } from 'next/server'
 import { withPublishAgreement } from '../helpers/publishAgreement'
 import { capacityIntentToPersist } from '@/lib/events/builder/capacityIntent'
 import { DEFAULT_COMMERCIAL_TERMS } from '@/lib/licensing/capacityCommercial'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -173,6 +174,20 @@ describeEmu('RD-CAPACITY-DEFAULT · the default 100 free registrations publish w
     }
     return intent
   }
+  /**
+   * OP-A3 · LIC-5 (policy change, 2026-11-10) — a PAID historical tier order is HELD before publish (orders carry no
+   * licence version; tier ids repeat across V1/V2). The first publish is refused and records an open review; a Super
+   * Admin `honour_current` decision then lets publish read the tier exactly as before.
+   */
+  async function heldThenHonoured(id: string) {
+    const held = await doPublish(id)
+    expect([held.status, held.body.reason]).toEqual([409, 'LEGACY_TIER_REVIEW_REQUIRED'])
+    expect((await adminDb.collection('events').where('draftId', '==', id).get()).empty).toBe(true)
+    expect((await adminDb.doc(`licenseOrders/lic_${id}`).get()).data()).toMatchObject({ status: 'paid', legacyTierReview: { state: 'open' } })
+    const { resolveLegacyTierReview } = await import('@/lib/licensing/legacyTierReview')
+    expect(await resolveLegacyTierReview({ orderId: `lic_${id}`, adminUid: 'lic5-super', decision: 'honour_current', reason: 'verified as a current-catalog purchase', requestId: `lic5_${id}`.slice(0, 80) }))
+      .toMatchObject({ ok: true, decision: 'honour_current' })
+  }
   async function doPublish(id: string) {
     const res  = await publish(req({ draftId: id }))
     const body = await res.json() as { canPublish?: boolean; reason?: string; error?: string; slug?: string }
@@ -213,7 +228,7 @@ describeEmu('RD-CAPACITY-DEFAULT · the default 100 free registrations publish w
     publish  = withPublishAgreement((await import('@/app/api/events/publish/route')).POST)
     purchase = withPublishAgreement((await import('@/app/api/licensing/purchase/route')).POST)
     ;({ POST: confirm } = await import('@/app/api/licensing/checkout/confirm/route'))
-    draftRoute = await import('@/app/api/organizer/drafts/[draftId]/route')
+    ;{ const m = await import('@/app/api/organizer/drafts/[draftId]/route'); draftRoute = { ...m, PATCH: withDraftVersion(m.PATCH) } }
     ;({ POST: quoteRoute } = await import('@/app/api/licensing/checkout/quote/route'))
     await adminDb.doc(`users/${UID}`).set({ uid: UID, role: 'organizer', accountStatus: 'active', emailVerified: true, workspaceOwner: true }, { merge: true })
   }, T)
@@ -268,6 +283,7 @@ describeEmu('RD-CAPACITY-DEFAULT · the default 100 free registrations publish w
     expect(await openLicenseStep(id)).toBeNull()
     expect(lastLegacy).toEqual({ tier: 'professional', totalCapacity: total })
     expect((await draftRef(id).get()).data()!.registrationCapacity).toBeUndefined()   // NOT overwritten with 100
+    await heldThenHonoured(id)
     const r = await doPublish(id)
     expect(r.status).toBe(200)
     const ev = (await adminDb.doc(`events/${r.body.slug}`).get()).data()!

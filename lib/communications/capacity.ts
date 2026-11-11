@@ -20,7 +20,8 @@
 //     License & Services. There is no other pay-as-you-go path.
 //
 // An allowance's stored `onExhausted: 'wallet_payg'` is honoured only through this same rule
-// (it no longer creates a NEW pay-as-you-go charge): exhausted ⇒ legacy drain, else block.
+// (it no longer creates a NEW pay-as-you-go charge). Since RD-WA-BLOCK-01 that rule never lets the
+// legacy balance fund a new message, so in effect: exhausted ⇒ blocked.
 
 /** Where more communication capacity is bought. */
 export const LICENSE_SERVICES_CTA = 'Manage in License & Services'

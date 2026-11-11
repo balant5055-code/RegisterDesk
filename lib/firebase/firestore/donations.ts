@@ -25,6 +25,9 @@ const countersCol  = () => adminDb.collection('donationCounters')
 export function generateDonationId():        string { return donationsCol().doc().id }
 export function generateDonationPaymentId(): string { return paymentsCol().doc().id  }
 export function generateDonationReceiptId(): string { return receiptsCol().doc().id  }
+/** PL-A4 — refs for the writes made inside the donation-completion transaction. */
+export const donationPaymentRef = (paymentId: string) => paymentsCol().doc(paymentId)
+export const donationReceiptRef = (receiptId: string) => receiptsCol().doc(receiptId)
 
 // ─── Donations ────────────────────────────────────────────────────────────────
 

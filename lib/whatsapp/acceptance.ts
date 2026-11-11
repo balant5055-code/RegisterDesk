@@ -34,7 +34,7 @@ import { WHATSAPP_HOLDS } from './funding'
 import type { WriteEmailLogInput } from '@/lib/email-logs/types'
 import { recipientPhoneKeyFields } from './recipientKey'
 import {
-  ledgerRef as serviceLedgerRef, ledgerLine, availableUnits, ALLOWANCE_USAGE_SUBCOLLECTION, draftIdForEventSlug, type ServiceLedgerDoc,
+  ledgerRef as serviceLedgerRef, spendableUnits, ALLOWANCE_USAGE_SUBCOLLECTION, draftIdForEventSlug, type ServiceLedgerDoc,
 } from '@/lib/licensing/serviceAllowanceLedger'
 
 export const WHATSAPP_BROADCAST_JOBS_COLLECTION = 'whatsappBroadcastJobs'
@@ -169,8 +169,9 @@ export async function recordMessageAcceptance(input: MessageAcceptanceInput): Pr
       chargedPaise = Math.max(0, Math.round(hold.amountPaise ?? 0))
       txn.set(holdRef, { holdState: 'accepted', metadata: { messageId: input.wamid }, acceptedAt: FieldValue.serverTimestamp() }, { merge: true })
     } else {
-      // No usable hold: fund it now, atomically, by the same rules as a send.
-      const available = f.draftId && ledgerSnap?.exists ? availableUnits(ledgerLine(ledgerSnap.data() as ServiceLedgerDoc, 'whatsapp')) : 0
+      // No usable hold: fund it now, atomically, by the same rules as a send — including P2-10: units
+      // an in-flight licence refund holds are not spendable (decideReserve applies the same rule).
+      const available = f.draftId && ledgerSnap?.exists ? spendableUnits(ledgerSnap.data() as ServiceLedgerDoc, 'whatsapp') : 0
       const balance = walletSnap.exists ? ((walletSnap.data() as OrganizerWallet).balancePaise ?? 0) : 0
       const takeUnitRef = unitRef && !unitSnap?.exists ? unitRef : altUnitRef && !altUnitSnap?.exists ? altUnitRef : null
       const chargeRef = !holdSnap.exists ? holdRef : !altRowSnap.exists ? altRowRef : null
@@ -294,7 +295,8 @@ function txnWriteChargeBack(
       amount = 0
     }
   } else if (allowanceDraftId && allowanceSnap?.exists && aUsageRef) {
-    if (availableUnits(ledgerLine(allowanceSnap.data() as ServiceLedgerDoc, 'whatsapp')) >= units) {
+    // P2-10 — never from units an in-flight licence refund holds (otherwise: recorded unbilled below).
+    if (spendableUnits(allowanceSnap.data() as ServiceLedgerDoc, 'whatsapp') >= units) {
       txn.set(serviceLedgerRef(allowanceDraftId), { whatsapp: { consumed: FieldValue.increment(units) }, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
       txn.set(aUsageRef, { service: 'whatsapp', quantity: FieldValue.increment(units), source: 'broadcast', updatedAt: FieldValue.serverTimestamp(), ...(aUsageSnap?.exists ? {} : { createdAt: FieldValue.serverTimestamp() }) }, { merge: true })
       txn.set(ledgerRef, { organizerUid: c.organizerUid, type: 'adjustment', amountPaise: 0, status: 'completed', referenceType: 'communication', referenceId: campaignId,

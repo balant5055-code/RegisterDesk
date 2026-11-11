@@ -177,7 +177,17 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
     // Sent: from here a persistence problem must not hand back the consumed unit. ONE acceptance
     // record (charge + usage + log), retried; the status webhook recovers it if every retry fails.
     releaseOnError = async () => undefined
-    if (result.messageId) {
+    if (!result.messageId) {
+      // RD-B6 Task 8 — "accepted" without a wamid: UNKNOWN, exactly like a timeout — the hold is kept
+      // for Meta's status webhook to settle, and the deterministic row records it (no automatic resend).
+      await adminDb.collection('emailLogs').doc(unknownLogId(unitKey)).set({
+        organizerUid: args.organizerUid, eventId: args.eventSlug, eventSlug: args.eventSlug, eventName: args.eventName,
+        templateKey: 'certificate_ready', recipientEmail: email, recipientName: args.attendeeName,
+        subject: `WhatsApp: Certificate ready — ${args.eventName}`, status: 'failed', provider: 'meta', channel: 'whatsapp',
+        recipientPhone: normalizedPhone, costPaise: 0, error: 'Delivery status unknown — Meta accepted the message but returned no message id', deliveryUnknown: true,
+        registrationId: args.registrationId, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true }).catch(err => console.error('[certificate] unknown-outcome log write failed', err))
+    } else {
       try {
         await acceptCertificateMessage({
           certificateId: args.certificateId, registrationId: args.registrationId, organizerUid: args.organizerUid,

@@ -27,7 +27,7 @@
 // subcollection holds them and is out of scope for a row-per-registration export).
 
 import type { ReportColumn, ReportRow, ReportCell } from '@/lib/reports/types'
-import { refundLabel } from './paymentDisplay'
+import { refundLabel, totalRefundedPaise, type PaymentDisplayInput } from './paymentDisplay'
 import { waiverStatusOf } from './waiverStatus'
 // Pure as well — it reaches only lib/payments/providers/types.ts, which has no imports at
 // all — so this module stays unit-testable in the `node` environment.
@@ -231,8 +231,9 @@ export function buildRegistrationExportRow(
     razorpayOrderId: str(resolveRegistrationOrderId(raw as RegistrationPaymentIdentifiers) ?? undefined),
     paymentMethod:   str(raw.paymentMethod),
     referenceNumber: str(raw.referenceNumber),
-    refundStatus:    refundLabel(raw as { paymentStatus?: string | null; refundId?: string | null }),
-    refundAmount:    num(raw.refundAmount),
+    refundStatus:    refundLabel(raw as PaymentDisplayInput),
+    // P1-B review — the TOTAL refunded so far (cumulative; partial refunds included), never one installment
+    refundAmount:    num(totalRefundedPaise(raw as PaymentDisplayInput) || undefined),
     refundId:        str(raw.refundId),
     refundedAt:      toISO(raw.refundedAt),
 

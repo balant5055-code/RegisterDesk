@@ -508,7 +508,8 @@ describeEmu('RD-WALLET-REQ · refund and carry-forward requests (real routes, re
     const sub = await orgPost(U, { kind: 'refund', draftId: id, service: 'whatsapp' })
     expect(sub.status).toBe(201)
     await lifecycle(U, id, { completedAt: closedDaysAgo(40) })
-    const ok = await decide(SUPER, (sub.body.request as Body).id as string, { action: 'approve', reason: REASON, approvedAmountPaise: 11_800 })
+    // UCR-1 — WhatsApp refunds carry the 2% deduction: ₹118.00 gross − ₹2.36 = ₹115.64 net is the approval limit
+    const ok = await decide(SUPER, (sub.body.request as Body).id as string, { action: 'approve', reason: REASON, approvedAmountPaise: 11_564 })
     expect(ok.status).toBe(200)
     expect(await line(id)).toMatchObject({ refunded: 10 })
   }, T)
@@ -531,8 +532,9 @@ describeEmu('RD-WALLET-REQ · refund and carry-forward requests (real routes, re
     const sub = await orgPost(U, { kind: 'refund', draftId: id, service: 'whatsapp' })
     const rid = (sub.body.request as Body).id as string
     expect((await adminGet(SUPER, rid)).body.current).toMatchObject({ currentUpperBoundPaise: 11_800 })
-    expect((await decide(SUPER, rid, { action: 'approve', reason: REASON, approvedAmountPaise: 11_801 })).body.code).toBe('AMOUNT_ABOVE_LIMIT')
-    const results = await Promise.all([1, 2].map(() => decide(SUPER, rid, { action: 'approve', reason: REASON, approvedAmountPaise: 11_800 })))
+    // UCR-1 — the full line (₹118.00, incl. GST) is the gross; the approval limit is its net after the 2% deduction (₹115.64)
+    expect((await decide(SUPER, rid, { action: 'approve', reason: REASON, approvedAmountPaise: 11_565 })).body.code).toBe('AMOUNT_ABOVE_LIMIT')
+    const results = await Promise.all([1, 2].map(() => decide(SUPER, rid, { action: 'approve', reason: REASON, approvedAmountPaise: 11_564 })))
     expect(results.every(r => r.status === 200)).toBe(true)
     expect(results.filter(r => r.body.already === false)).toHaveLength(1)
     expect(await line(id)).toMatchObject({ refunded: 10 })

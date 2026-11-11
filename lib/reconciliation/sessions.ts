@@ -75,8 +75,19 @@ export async function reconcileSessions(opts?: ReconcileOptions): Promise<Reconc
       if ((data.registeredCount ?? 0) !== expectedReg) { all.push(mismatch('session', id, 'registeredCount', expectedReg, data.registeredCount ?? 0, repair)); if (repair) repairs.registeredCount = expectedReg }
       if ((data.checkedInCount ?? 0) !== expectedCi) { all.push(mismatch('session', id, 'checkedInCount', expectedCi, data.checkedInCount ?? 0, repair)); if (repair) repairs.checkedInCount = expectedCi }
       if (repair && Object.keys(repairs).length > 0) {
-        repairs.updatedAt = FieldValue.serverTimestamp()
-        await adminDb.collection(SESSIONS).doc(id).set(repairs, { merge: true })
+        // F-06 — guarded: written only if the session's counters are still exactly as in this page's snapshot (read
+        // before the registrations were counted). registeredCount gates SESSION_FULL (lib/sessions/allocation.ts); a
+        // concurrent allocation / release changes it in its own transaction, so a changed value ⇒ skip, report
+        // 'concurrent_change', and let the next quiet run repair. Reads the session doc ⇒ serializes with allocations.
+        const ref = adminDb.collection(SESSIONS).doc(id)
+        const applied = await adminDb.runTransaction(async txn => {
+          const now = await txn.get(ref)
+          const d = now.exists ? now.data() as EventSessionDoc : undefined
+          if (!d || (d.registeredCount ?? 0) !== (data.registeredCount ?? 0) || (d.checkedInCount ?? 0) !== (data.checkedInCount ?? 0)) return false
+          txn.set(ref, { ...repairs, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+          return true
+        })
+        if (!applied) for (const m of all) if (m.entityId === id && m.repaired) { m.repaired = false; m.skipped = 'concurrent_change' }
       }
     } catch (err) {
       captureError(err, { scope: 'global_reconciliation', entityType: 'session', eventSlug: data.eventSlug })

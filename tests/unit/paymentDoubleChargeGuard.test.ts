@@ -285,7 +285,10 @@ describe('8–11 · webhook and client callback are idempotent in any order', ()
     // Email + ledger live AFTER that early return, so a replay cannot reach them.
     const post = settle.slice(settle.indexOf("return { kind: 'already_settled', registrationId: settledId }"))
     expect(post).toMatch(/recordPlatformTransactionAndCredit/)
-    expect(post).toMatch(/sendConfirmationEmail/)
+    // SUPERSEDED BY PL-A8B — the confirmation is delivered through the outbox message staged in the settlement
+    // transaction; the delivery still lives AFTER the early return (a replay never reaches it), and the staging is a
+    // read-then-create on reg_confirm_{registrationId} that a replay never reaches either (it returns before any write).
+    expect(post).toMatch(/deliverAttendeeNow\(confirmationOutboxId\(registrationId\)\)/)
   })
 })
 

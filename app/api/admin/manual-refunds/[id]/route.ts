@@ -1,15 +1,15 @@
 // POST /api/admin/manual-refunds/[id] — Super Admin only.
 //
 //   { action: 'complete', reference, transferredOn: 'YYYY-MM-DD', reason }
-//       CHECKER: records that the money WAS returned (the transfer reference / UTR / receipt). Must be a
-//       different Super Admin from the one who requested it — no bypass. Applies the refund's accounting.
+//       records that the money WAS returned (the transfer reference / UTR / receipt) and applies the refund's
+//       accounting. PL-A5B — single Super Admin model: the Super Admin who requested it may record it (audited).
 //   { action: 'cancel', reason }
 //       withdraws a pending request (lifts its claim and settlement hold). A completed refund cannot be cancelled.
 //
 // Idempotent: repeating a completion with the same reference, or a cancellation, returns the recorded outcome.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { requireSuperAdmin, parseFinancialReason, reasonErrorResponse, configuredSuperAdminCount } from '@/lib/admin/financialGuard'
+import { requireSuperAdmin, parseFinancialReason, reasonErrorResponse } from '@/lib/admin/financialGuard'
 import { completeManualRefund, cancelManualRefund } from '@/lib/refunds/manualRefunds'
 import { isIsoDate } from '@/lib/refunds/manualRefundRules'
 
@@ -35,9 +35,6 @@ export async function POST(req: NextRequest, ctx: Ctx): Promise<NextResponse> {
       return NextResponse.json({ error: 'transferredOn must be the date the money was returned (YYYY-MM-DD, not in the future).', code: 'INVALID_DATE' }, { status: 422, headers: NO_STORE })
     }
     r = await completeManualRefund({ id, adminUid: guard.uid, reference: body.reference, transferredOn: body.transferredOn, note: reason.reason })
-    if (!r.ok && r.code === 'MAKER_CHECKER_REQUIRED' && configuredSuperAdminCount() < 2) {
-      r = { ...r, error: `${r.error} Only one Super Admin is configured: add a second Super Admin to ADMIN_UIDS before this refund can be recorded.` }
-    }
   } else if (body.action === 'cancel') {
     r = await cancelManualRefund({ id, adminUid: guard.uid, reason: reason.reason })
   } else {

@@ -11,7 +11,7 @@
 // status, so re-runs, emails, downloads, regeneration and verification never need capacity.
 
 import { adminDb } from '@/lib/firebase/admin'
-import { readServiceAllowances, decideReserve, ledgerLine, availableUnits, heldRefundUnits } from '@/lib/licensing/serviceAllowanceLedger'
+import { readServiceAllowances, decideReserve, ledgerLine, availableUnits, unavailableUnits } from '@/lib/licensing/serviceAllowanceLedger'
 import { increaseLimitHref, certificatesTabHrefFor } from '@/lib/wallet/purchaseIntent'
 import { COLLECTIONS } from './constants'
 import type { CertificateJob, CertificateType } from './types'
@@ -40,7 +40,8 @@ export async function readCertificateCapacity(draftId: string): Promise<Certific
     state:      mode === 'allowance' ? 'available' : l.purchased + l.carriedIn <= 0 ? 'none' : 'exhausted',
     purchased:  l.purchased + l.carriedIn,
     used:       l.consumed,
-    available:  Math.max(0, availableUnits(l) - heldRefundUnits(ledger, 'certificates')),
+    // OP-A3 · LIC-1 — minus units held by a licence refund OR an external payment reversal
+    available:  Math.max(0, availableUnits(l) - unavailableUnits(ledger, 'certificates')),
     // RD-PURCHASE-RETURN-01 — after the purchase, back to this event's Certificates tab.
     manageHref: increaseLimitHref(draftId, 'certificates', certificatesTabHrefFor(draftId)),
   }

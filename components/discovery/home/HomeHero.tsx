@@ -38,6 +38,7 @@ import { BrowseShortcuts } from './BrowseShortcuts'
 import { HeroBackdrop } from './HeroBackdrop'
 import { HeroStage } from './HeroStage'
 import { HERO_SLIDES } from './heroSlides'
+import { SITE } from '@/lib/marketing/seo'
 
 export interface HomeHeroProps {
   cityCounts:  { name: string; count: number }[]
@@ -90,7 +91,16 @@ export function HomeHero({ cityCounts, stateCounts }: HomeHeroProps) {
           <ActiveFilterChips />
         </Suspense>
 
-        <div className="mt-6 pb-8 lg:mt-7 lg:pb-10">
+        {/* RD-SEO-A — the page's ONE h1: what RegisterDesk is, in words a search engine and a
+            first-time visitor can both read. Server-rendered and static (the rotating slogan
+            above is display copy), quiet by design, and in normal flow — the stage's pinned
+            geometry is untouched. */}
+        <h1 className="mx-auto mt-6 max-w-3xl text-balance text-center text-fs-sm font-medium tracking-[0.01em] text-hero-ink-soft lg:mt-7">
+          {/* The explicit {' '}: the compiled output dropped the bare space after </span>. */}
+          <span className="font-semibold text-hero-ink">{SITE.name}</span>{' '}– Event Management, Registration &amp; Ticketing Platform
+        </h1>
+
+        <div className="mt-5 pb-8 lg:mt-6 lg:pb-10">
           <BrowseShortcuts />
         </div>
       </div>

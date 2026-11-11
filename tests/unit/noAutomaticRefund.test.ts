@@ -60,7 +60,8 @@ vi.mock('@/lib/firebase/admin', () => {
         if (fail.throwInTxn) fail.throwInTxn()
         return fn({
           get: async () => ({ exists: false, data: () => ({}) }),
-          set: () => {}, update: () => {}, create: () => {},
+          // F-01 follow-up — the hold is created INSIDE the park transaction now: recorded like the plain create above.
+          set: () => {}, update: () => {}, create: (_ref: unknown, d: Record<string, unknown>) => { gw.holds.push(d) },
         })
       },
     },

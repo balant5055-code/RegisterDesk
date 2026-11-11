@@ -6,9 +6,12 @@ import {
   createEventDraft,
   loadEventDraft,
   saveEventDraft,
+  DraftSaveRefused,
   type EventDraftDocument,
   type DraftPayload,
 } from '@/lib/firebase/firestore/drafts'
+import { contentEditLock, asEditLock, DRAFT_CONTENT_FIELDS, EDIT_LOCKED_CODE, type EditLock } from '@/lib/events/editing/editEligibility'
+import { DRAFT_CONFLICT_CODE } from '@/lib/events/draftVersion'
 import {
   createSnapshotScheduler, type SnapshotScheduler, type ScheduleHandle,
 } from './snapshotScheduler'
@@ -28,6 +31,20 @@ export type { EventDraftDocument, DraftPayload }
 //   • cross-device / concurrent-edit conflict detection on load
 //
 // It never throws, never blocks typing, and never writes server-controlled fields.
+//
+// RD-EDIT-04 — concurrency DURING a session, not only on load. Every save carries the draft VERSION
+// it was made on (lib/events/draftVersion.ts: the server's updatedAt) and the server refuses it when
+// the draft moved since — another tab, device or teammate, a Settings edit. Nothing is written then:
+// the unsaved edits stay queued (and in the crash snapshot), saving pauses, and the organizer chooses
+// in the recovery prompt — load the latest version, or explicitly keep their own. The version the
+// server returns after each save is the next baseline (it used to become "unknown" after the first
+// save, which is why a long-open tab could overwrite newer data). A save the server refuses for a
+// reason retrying cannot fix (conflict, lifecycle lock, invalid data) is no longer retried six times;
+// it is reported (`saveError`) and kept.
+//
+// An event whose lifecycle locks its content (completed, cancelled, archived, closed during review —
+// lib/events/editing/editEligibility.ts) still opens and can be stepped through; its content fields
+// are simply not sent (`editLock` tells the page why). The server enforces the same rule.
 
 const DRAFT_KEY    = 'rd_event_draft_id'          // active draftId for this browser
 const SNAPSHOT_KEY = 'rd_event_draft_snapshot'    // crash-recovery snapshot
@@ -139,6 +156,8 @@ export function useDraft() {
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null)
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
   const [conflict, setConflict] = useState<DraftConflict | null>(null)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [editLock, setEditLock] = useState<EditLock | null>(null)
 
   const uidRef      = useRef<string | null>(null)
   const draftIdRef  = useRef<string | null>(null)
@@ -152,6 +171,9 @@ export function useDraft() {
   const draftRef    = useRef<EventDraftDocument | null>(null)
   const baseMsRef   = useRef<number | null>(null)   // server updatedAt we branched from
   const flushRef    = useRef<(() => Promise<void>) | null>(null)   // latest flush, for self-scheduled retries
+  const conflictRef = useRef(false)                 // RD-EDIT-04 — saving paused until the organizer chooses
+  const lockRef     = useRef<EditLock | null>(null) // RD-EDIT-04 — content cannot be saved (lifecycle)
+  const refusedRef  = useRef(false)                 // RD-EDIT-04 — the last save was refused (not retried)
 
   useEffect(() => { draftRef.current = draft }, [draft])
 
@@ -221,6 +243,8 @@ export function useDraft() {
     const payload = pendingRef.current
     const keys = Object.keys(payload)
     if (!uid || !draftId || keys.length === 0 || savingRef.current) return
+    // RD-EDIT-04 — a detected conflict pauses saving until the organizer chooses a version.
+    if (conflictRef.current) { setSaveState('error'); recomputeUnsaved(); return }
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setSaveState('offline'); recomputeUnsaved(); return   // queued; flushed on reconnect
@@ -234,16 +258,23 @@ export function useDraft() {
     pendingRef.current = {}   // new edits during the write accumulate separately
 
     try {
-      await saveEventDraft(uid, draftId, inFlight)
+      // RD-EDIT-04 — an UNKNOWN baseline (a draft just created, or just published / saved through a
+      // route that did not return its version) is read from the server first, so this save is still
+      // checked against everything written after that moment.
+      if (baseMsRef.current === null) {
+        const fresh = await loadEventDraft(uid, draftId).catch(() => null)
+        baseMsRef.current = fresh ? tsToMillis(fresh.updatedAt) : null
+      }
+      const { version } = await saveEventDraft(uid, draftId, inFlight, { baseVersion: baseMsRef.current })
       retryRef.current = 0
       savingRef.current = false
-      // M2: baseMsRef is the SERVER updatedAt we branched from — it is later compared
-      // against the server's updatedAt on the next load (line ~229). The server's
-      // post-save timestamp is unknown here (updatedAt resolves via serverTimestamp on
-      // the server), so mark the baseline UNKNOWN rather than stamping client Date.now().
-      // The null guard at load then avoids a client-vs-server clock comparison. Client
-      // time is never treated as authoritative.
-      baseMsRef.current = null
+      // M2: baseMsRef is the SERVER updatedAt we branched from — it is later compared against the
+      // server's updatedAt on the next load and, RD-EDIT-04, sent with every save. The server now
+      // RETURNS the version it wrote, so the baseline stays known; an older server that does not
+      // return one leaves it unknown (null) — client time is never treated as authoritative.
+      baseMsRef.current = version
+      refusedRef.current = false
+      setSaveError(null)
       setLastSavedAt(Date.now())
       // Audited sync point: saveSuccess. The write landed, so render state should show what
       // was persisted. Because the debounce timer restarts on every keystroke, this cannot
@@ -267,6 +298,37 @@ export function useDraft() {
       // pending idle write cannot fire again for the same dirty period.
       snapshot.cancel()
       writeSnapshot(Object.keys(pendingRef.current))
+      // RD-EDIT-04 — refusals retrying cannot fix: report them, keep the edits, stop retrying.
+      if (err instanceof DraftSaveRefused) {
+        retryRef.current = 0
+        refusedRef.current = true
+        setSaveError(err.message)
+        if (err.code === DRAFT_CONFLICT_CODE) {
+          conflictRef.current = true
+          const serverDraft = await loadEventDraft(uid, draftId).catch(() => null)
+          const local = draftRef.current
+          if (serverDraft && local) {
+            setConflict({
+              kind: 'server-changed',
+              snapshot: {
+                draftId, draft: local, pendingKeys: Object.keys(pendingRef.current),
+                clientUpdatedAt: Date.now(), baseUpdatedAtMs: baseMsRef.current,
+                device: deviceLabel(), updatedBy: uidRef.current,
+              },
+              serverDraft,
+            })
+          }
+        } else if (err.code === EDIT_LOCKED_CODE) {
+          const lock = asEditLock(err.detail.lock) ?? lockRef.current ?? 'cancelled'
+          lockRef.current = lock
+          setEditLock(lock)
+          // Content cannot be saved on this event any more; it stays in the crash snapshot (written
+          // above). Only what is still saveable — navigation — stays queued.
+          for (const k of DRAFT_CONTENT_FIELDS) delete (pendingRef.current as Record<string, unknown>)[k]
+        }
+        setSaveState('error'); recomputeUnsaved()
+        return
+      }
       if (retryRef.current >= MAX_RETRIES) {
         setSaveState('error'); recomputeUnsaved()
         console.error('[useDraft] save failed after retries:', err)
@@ -299,9 +361,19 @@ export function useDraft() {
   // Keep the self-scheduled retry/coalesce path pointed at the latest flush.
   useEffect(() => { flushRef.current = flush }, [flush])
 
-  const queue = useCallback((payload: DraftPayload, immediate: boolean) => {
+  const queue = useCallback((input: DraftPayload, immediate: boolean) => {
     if (!draftIdRef.current) return
+    // RD-EDIT-04 — a locked event's content is never sent (the server would refuse it anyway); its
+    // navigation still is, so the organizer can step through and read every section.
+    let payload = input
+    if (lockRef.current) {
+      const navOnly = { ...input } as Record<string, unknown>
+      for (const k of DRAFT_CONTENT_FIELDS) delete navOnly[k]
+      payload = navOnly as DraftPayload
+      if (Object.keys(payload).length === 0) return
+    }
     pendingRef.current = { ...pendingRef.current, ...payload }
+    refusedRef.current = false   // new input may be what fixes a refused save
     // RD-EVENT-12 — PERSISTENCE advances here; RENDER state deliberately does not.
     //
     // This line used to be accompanied by `setDraft(prev => ({ ...prev, ...payload }))`,
@@ -317,6 +389,8 @@ export function useDraft() {
     snapshot.markDirty(() => writeSnapshot(Object.keys(pendingRef.current)))
     setHasUnsavedChanges(true)
     if (timerRef.current) clearTimeout(timerRef.current)
+    // While a conflict waits for the organizer's choice, edits are kept (queue + snapshot), not sent.
+    if (conflictRef.current) return
     if (immediate) { void flush() }
     else { setSaveState('saving'); timerRef.current = setTimeout(() => { void flush() }, DEBOUNCE_MS) }
   }, [flush, snapshot, writeSnapshot])
@@ -350,6 +424,9 @@ export function useDraft() {
             draftIdRef.current = storedId
             const serverMs = tsToMillis(existing.updatedAt)
             baseMsRef.current = serverMs
+            // RD-EDIT-04 — the same lifecycle rule the server applies to every content save.
+            lockRef.current = contentEditLock(existing as unknown as Record<string, unknown>)
+            setEditLock(lockRef.current)
             const snap = readSnapshot()
             if (snap && snap.draftId === storedId && snap.pendingKeys.length > 0) {
               // Unsynced local edits exist. If the server also moved since we branched,
@@ -443,6 +520,8 @@ export function useDraft() {
     while (Date.now() < deadline) {
       const pending = Object.keys(pendingRef.current).length > 0
       if (!pending && !savingRef.current) return true
+      // RD-EDIT-04 — a conflict or a refusal will not resolve by waiting: report "not settled" now.
+      if (conflictRef.current || (pending && !savingRef.current && refusedRef.current)) return false
       if (pending && !savingRef.current) { retryRef.current = 0; await flush() }
       await new Promise(r => setTimeout(r, 120))
     }
@@ -458,8 +537,10 @@ export function useDraft() {
    * the next load re-reads the server `updatedAt` as the single authoritative baseline)
    * and clear the snapshot's pending keys so no stale baseline is compared on reopen.
    */
-  const markPublished = useCallback(() => {
-    baseMsRef.current = null
+  const markPublished = useCallback((version?: number | null) => {
+    // RD-EDIT-04 — a route that returns the draft's new version (Save Changes) hands it over, so the
+    // next save is checked against it; otherwise the next save reads the server's version first.
+    baseMsRef.current = typeof version === 'number' ? version : null
     try {
       const snap = readSnapshot()
       if (snap && snap.draftId === draftIdRef.current) {
@@ -473,6 +554,10 @@ export function useDraft() {
     const c = conflict
     setConflict(null)
     if (!c) return
+    // RD-EDIT-04 — either choice re-bases on the version the organizer has now SEEN, so saving resumes.
+    conflictRef.current = false
+    baseMsRef.current = tsToMillis(c.serverDraft.updatedAt)
+    setSaveError(null)
     if (keepLocal) {
       setDraft(c.snapshot.draft); draftRef.current = c.snapshot.draft
       // Re-queue the unsynced fields so they persist to the server.
@@ -485,12 +570,52 @@ export function useDraft() {
       flushNow()
     } else {
       setDraft(c.serverDraft); draftRef.current = c.serverDraft
+      // The organizer chose the saved version: the edits they set aside are no longer queued.
+      pendingRef.current = {}
+      lockRef.current = contentEditLock(c.serverDraft as unknown as Record<string, unknown>)
+      setEditLock(lockRef.current)
+      setSaveState('saved'); recomputeUnsaved()
       try { const s = readSnapshot(); if (s) localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({ ...s, pendingKeys: [] })) } catch { /* ignore */ }
     }
-  }, [conflict, flushNow])
+  }, [conflict, flushNow, recomputeUnsaved])
+
+  /** RD-EDIT-04 — the draft version the open session is based on (null = not known yet). */
+  const getVersion = useCallback(() => baseMsRef.current, [])
+
+  /**
+   * RD-SETTINGS-06 — the server reported that the draft moved (Save Changes 409 DRAFT_CONFLICT).
+   * With unsaved edits the organizer chooses in the recovery prompt (nothing is discarded silently);
+   * without any, this session adopts the latest version so a retry copies what the organizer now sees.
+   */
+  const syncWithServer = useCallback(async (): Promise<'prompt' | 'reloaded' | 'failed'> => {
+    const uid = uidRef.current, draftId = draftIdRef.current
+    if (!uid || !draftId) return 'failed'
+    const server = await loadEventDraft(uid, draftId).catch(() => null)
+    if (!server) return 'failed'
+    const local = draftRef.current
+    if (Object.keys(pendingRef.current).length > 0 && local) {
+      conflictRef.current = true
+      setConflict({
+        kind: 'server-changed',
+        snapshot: {
+          draftId, draft: local, pendingKeys: Object.keys(pendingRef.current),
+          clientUpdatedAt: Date.now(), baseUpdatedAtMs: baseMsRef.current,
+          device: deviceLabel(), updatedBy: uidRef.current,
+        },
+        serverDraft: server,
+      })
+      return 'prompt'
+    }
+    baseMsRef.current = tsToMillis(server.updatedAt)
+    lockRef.current = contentEditLock(server as unknown as Record<string, unknown>)
+    setEditLock(lockRef.current)
+    setDraft(server); draftRef.current = server
+    return 'reloaded'
+  }, [])
 
   return {
     draft, isLoading, createDraft, updateDraft, autosaveDraft, flushNow, settle, markPublished, syncRenderState,
     saveState, lastSavedAt, hasUnsavedChanges, conflict, resolveConflict,
+    saveError, editLock, getVersion, syncWithServer,
   }
 }

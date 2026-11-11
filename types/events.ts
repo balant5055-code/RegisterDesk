@@ -199,6 +199,8 @@ export type PublishValidationResult =
 export type PublishBlockReason =
   | 'COMMUNICATION_PAYMENT_REQUIRED'   // deprecated — kept for backward compat
   | 'AGREEMENT_REQUIRED'               // RD-EVENT-COMMERCE-05F — the Publish Agreement was not accepted
+  | 'LEGACY_TIER_REVIEW_REQUIRED'      // OP-A3 · LIC-5 — a paid historical tier order awaits a Super Admin decision
+  | 'AGREEMENT_VERSION_STALE'          // RD-B7 Task 9 — accepted an earlier agreement version (reload, re-accept)
   | 'ENTITLEMENT_ALREADY_USED'         // RD-HIGH-1 — this draft's capacity was already applied to its event
   | 'ENTITLEMENT_INVALID'              // RD-HIGH-1 — the paid activation is not this organizer's / this draft's
   | 'INCOMPLETE_REQUIRED_FIELDS'

@@ -215,11 +215,12 @@ describe('rendered — contact fallbacks and empty fields', () => {
 describe('JSON-LD follows "Show organizer info"', () => {
   beforeEach(() => { h.event = null })
   it('on → Organization with the organizer name and email', async () => {
-    expect((await jsonLd(saved())).organizer).toEqual({ '@type': 'Organization', name: 'Lotus Arts Trust', email: 'hello@lotus.invalid' })
+    // RD-SEO-C — the organizer's website (public whenever the block is shown) is its schema.org url.
+    expect((await jsonLd(saved())).organizer).toEqual({ '@type': 'Organization', name: 'Lotus Arts Trust', url: 'https://lotus.invalid', email: 'hello@lotus.invalid' })
   })
   it('off → no organizer in the structured data at all', async () => {
     const ld = await jsonLd(saved({ publicPage: { showOrganizerInfo: false } }))
     expect(ld.organizer).toBeUndefined()
-    expect(JSON.stringify(ld)).not.toMatch(/Lotus Arts Trust|hello@lotus\.invalid/)
+    expect(JSON.stringify(ld)).not.toMatch(/Lotus Arts Trust|hello@lotus\.invalid|lotus\.invalid/)
   })
 })

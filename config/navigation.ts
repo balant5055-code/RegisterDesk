@@ -7,6 +7,11 @@ import {
   AlertTriangle, ClipboardCheck, ShieldAlert, PlusCircle, Undo2,
   Globe, SlidersHorizontal, ArrowRightLeft, ScrollText, KeyRound, Bell, Radio,
   Gauge, LifeBuoy, Search, Boxes, FileText, Receipt, Inbox, Lightbulb, Headset, MessageSquareText,
+  Landmark,
+  ListOrdered,
+  Scale,
+  Rocket,
+  Banknote, GitCompareArrows,
 } from 'lucide-react'
 
 // ─── Route constants ─────────────────────────────────────────────────────────
@@ -33,6 +38,17 @@ export const ROUTES = {
   ADMIN_OPERATIONS:            '/admin/operations',
   ADMIN_INCIDENTS:             '/admin/incidents',
   ADMIN_FINANCE:               '/admin/finance',
+  /** P2.1B · Super Admin platform-wide financial overview (read-only). */
+  ADMIN_FINANCE_OPERATIONS:    '/admin/finance/operations',
+  /** P2.1C · Super Admin settlement register — one row per ledger settlement (read-only). */
+  ADMIN_SETTLEMENT_QUEUE:      '/admin/finance/settlement-queue',
+  /** P2.1D · Super Admin settlement holds and outstanding liabilities (read-only). */
+  ADMIN_HOLDS_LIABILITIES:     '/admin/finance/holds-liabilities',
+  /** P2.1E · Super Admin release preview, run history, release records and failed attempts (read-only). */
+  ADMIN_RELEASE_MANAGEMENT:    '/admin/finance/release-management',
+  /** P2.1F · Super Admin payout requests, recorded transfers and reconciliation exceptions (read-only). */
+  ADMIN_PAYOUT_MANAGEMENT:     '/admin/finance/payout-management',
+  ADMIN_FINANCE_RECONCILIATION: '/admin/finance/reconciliation',
   ADMIN_FINANCE_REPORTS:       '/admin/finance-reports',
   ADMIN_ORGANIZERS:            '/admin/organizers',
   /** RD-ADMIN-CLOSURE-01 · the list that makes `/admin/events/{slug}` (Event 360) reachable. */
@@ -211,6 +227,24 @@ export const ADMIN_SIDEBAR_NAV: AdminNavGroup[] = [
     items: [
       { label: 'Finance',         href: ROUTES.ADMIN_FINANCE,         icon: Wallet, exact: true,
         description: "Settlements, payouts and transactions", keywords: "settlement payout revenue release transaction" },
+      // P2.1B · read-only platform-wide figures (pending, held, eligible, released, paid out, exceptions)
+      { label: 'Financial Operations', href: ROUTES.ADMIN_FINANCE_OPERATIONS, icon: Landmark,
+        description: "Platform-wide settlement, release, payout and exception overview", keywords: "financial operations overview pending held eligible released paid payout exception" },
+      // P2.1C · read-only settlement register (one row per ledger settlement; filters, cursor pages, detail drawer)
+      { label: 'Settlement Queue', href: ROUTES.ADMIN_SETTLEMENT_QUEUE, icon: ListOrdered,
+        description: "Every payment settlement, filterable, with its full breakdown", keywords: "settlement queue register ledger held released dispute payment" },
+      // P2.1D · read-only: restricted settlement amounts (holds) and outstanding obligations (liabilities), kept apart
+      { label: 'Holds & Liabilities', href: ROUTES.ADMIN_HOLDS_LIABILITIES, icon: Scale,
+        description: "Settlement holds and outstanding refunds, clawbacks and disputes", keywords: "hold liability cancellation refund clawback dispute outstanding owed" },
+      // P2.1E · read-only: what the release job would release, its runs, release records and failed attempts
+      { label: 'Release Management', href: ROUTES.ADMIN_RELEASE_MANAGEMENT, icon: Rocket,
+        description: "Release preview, run history, release records and failed attempts", keywords: "release preview run history settlement released failed attempt eligible" },
+      // P2.1F · read-only: payout requests by lifecycle stage, recorded transfers and reconciliation exceptions
+      { label: 'Payout Management', href: ROUTES.ADMIN_PAYOUT_MANAGEMENT, icon: Banknote,
+        description: "Payout requests, recorded transfers and reconciliation exceptions", keywords: "payout request approved paid rejected utr transfer reconciliation wallet" },
+      // P2.1G · read-only: cross-record reconciliation, exception queue and CSV exports
+      { label: 'Reconciliation', href: ROUTES.ADMIN_FINANCE_RECONCILIATION, icon: GitCompareArrows,
+        description: "Payment, settlement, payout, refund, wallet and liability reconciliation; financial CSV exports", keywords: "reconciliation mismatch exception export csv ledger payments refunds wallet" },
       { label: 'Finance Reports', href: ROUTES.ADMIN_FINANCE_REPORTS, icon: FileText,
         description: "Financial reporting and exports", keywords: "report export gst tax statement" },
       { label: 'Top-ups',         href: ROUTES.ADMIN_WALLET_TOPUPS,   icon: PlusCircle,

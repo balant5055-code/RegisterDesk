@@ -24,30 +24,67 @@
 // Also writes a change-log entry when schedule or venue fields changed,
 // identical to the behaviour of the PATCH /edit endpoint.
 
+//
+// RD-EDIT-04 — parity with PATCH /edit (Settings):
+//   • LIFECYCLE: the shared content-edit rule (lib/events/editing/editEligibility) is applied to the
+//     transactional draft — a completed / cancelled / archived / in-review event is refused (409
+//     EDIT_LOCKED), although completed and cancelled drafts keep `status: 'published'`.
+//   • CONCURRENCY: the wizard sends the draft version it last saw (the x-draft-base-version header,
+//     the draft's updatedAt in epoch ms — the same header the draft save uses; the body is never read). If the draft moved since — another tab, a teammate, a Settings edit —
+//     nothing is copied (409 DRAFT_CONFLICT): the organizer reviews the latest version first.
+//   • HISTORY: the copy's before/after is recorded in events/{slug}/editHistory IN the transaction —
+//     the Settings vocabulary (so rollback works unchanged) plus the event-specific sections it moved.
+//     A save that changes nothing records nothing, so a repeated click never duplicates an entry.
+//   • NOTIFICATION SIGNAL: the response carries notificationRequired / impactfulFields exactly as
+//     PATCH /edit does, and the legacy changeLog entry is unchanged. Nothing is sent from here: the
+//     organizer sends an update through the existing broadcast flow.
+
 import { NextRequest, NextResponse } from 'next/server'
-import { FieldValue }                from 'firebase-admin/firestore'
+import { FieldValue, Timestamp }     from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import {
   resolveLiveEventRef, liveEventLookupMessage, liveEventLookupStatus,
 } from '@/lib/events/liveEventRef'
 import { buildLiveContentSync } from '@/lib/events/editing/liveContentSync'
+import { contentEditLock, editLockMessage, EDIT_LOCKED_CODE } from '@/lib/events/editing/editEligibility'
+import { describeLiveContentChange, isEmptyChange, type LiveContentChange } from '@/lib/events/editing/liveContentHistory'
+import { editHistoryCollection, stageEditHistory } from '@/lib/events/editing/editHistory'
+import { relevantImpactfulFields } from '@/lib/events/editing/fieldClassification'
+import { DRAFT_CONFLICT_CODE, DRAFT_CONFLICT_MESSAGE, DRAFT_VERSION_HEADER, draftVersionOf, parseDraftVersion } from '@/lib/events/draftVersion'
 
 /** A refusal decided inside the transaction — carried out so no write is committed. */
 class SaveRefusal extends Error {
-  constructor(message: string, readonly status: number) { super(message) }
+  constructor(message: string, readonly status: number, readonly code?: string, readonly extra?: Record<string, unknown>) { super(message) }
+}
+
+interface SaveChangesResponse {
+  success: boolean
+  error?: string
+  code?: string
+  notificationRequired?: boolean
+  impactfulFields?: string[]
+  changedFields?: string[]
+  contentSections?: string[]
+  historyId?: string | null
+  /** The draft's new version (epoch ms) — the wizard's baseline for its next save. */
+  version?: number
 }
 
 export async function POST(
   req:     NextRequest,
   context: { params: Promise<{ eventId: string }> },
-): Promise<NextResponse<{ success: boolean; error?: string }>> {
+): Promise<NextResponse<SaveChangesResponse>> {
   const { eventId } = await context.params
 
   // ── 1. Auth ────────────────────────────────────────────────────────────────
   const authz = await authorizeWorkspace(req, 'events')
   if (!authz.ok) return NextResponse.json({ success: false, error: authz.error }, { status: authz.status })
   const uid = authz.workspaceUid
+
+  // RD-EDIT-04 — the version this copy is based on; absent (an older client) ⇒ no check, as before.
+  // A header, so the request body is still never read: nothing a client sends widens what is allowed.
+  const baseVersion = parseDraftVersion(req.headers.get(DRAFT_VERSION_HEADER))
 
   // ── 2. Load draft ──────────────────────────────────────────────────────────
   const draftRef  = adminDb.doc(`users/${uid}/eventDrafts/${eventId}`)
@@ -98,10 +135,14 @@ export async function POST(
   // concurrent edit of any of them makes Firestore retry the whole body, so a stale read can
   // never slip a price change or a below-sold capacity past the checks.
   const counterRef = adminDb.collection('registrationCounters').doc(slug)
+  const historyRef = editHistoryCollection(slug).doc()
   let impactful: string[] = []
+  let recorded: LiveContentChange | null = null
+  let version = 0
 
   try {
     await adminDb.runTransaction(async (txn) => {
+      recorded = null
       const [draftNow, liveNow, counterNow] = await Promise.all([
         txn.get(draftRef), txn.get(eventRef), txn.get(counterRef),
       ])
@@ -116,6 +157,14 @@ export async function POST(
       if (typeof live.draftId === 'string' && live.draftId !== eventId) {
         throw new SaveRefusal('This event’s live page belongs to a different draft.', 409)
       }
+      // RD-EDIT-04 — the shared lifecycle rule, on the snapshot being copied.
+      const lock = contentEditLock(dn)
+      if (lock) throw new SaveRefusal(editLockMessage(lock), 409, EDIT_LOCKED_CODE, { lock })
+      // RD-EDIT-04 — the organizer copies what THEY last saw, or nothing.
+      const current = draftVersionOf(dn)
+      if (baseVersion !== null && current !== baseVersion) {
+        throw new SaveRefusal(DRAFT_CONFLICT_MESSAGE, 409, DRAFT_CONFLICT_CODE, { serverVersion: current })
+      }
 
       // ── 4a–4d. The copy rule — commercial + identity freeze, value rules, sold-count floor,
       // change-log fields, and exactly which content fields move — lives in ONE place, shared
@@ -123,14 +172,36 @@ export async function POST(
       const sync = buildLiveContentSync(dn, live, slug, (counterNow.data()?.passCounts ?? {}) as Record<string, number>)
       if (!sync.ok) throw new SaveRefusal(sync.message, sync.status)
 
+      // A concrete stamp (not serverTimestamp) on the DRAFT, so its new version can be returned.
+      const draftStamp = Timestamp.now()
       const ts = FieldValue.serverTimestamp()
-      txn.update(draftRef, { updatedAt: ts, updatedBy: uid })
+      txn.update(draftRef, { updatedAt: draftStamp, updatedBy: uid })
       txn.update(eventRef, { ...sync.update, updatedAt: ts, updatedBy: uid })
-      impactful = sync.changed
+      // RD-SETTINGS-06 · the change log carries only venue fields the venue type uses (editor defaults are not news).
+      const venueType = (x: unknown) => ((x as Record<string, unknown> | null)?.venue as Record<string, unknown> | undefined)?.type as string | undefined
+      impactful = relevantImpactfulFields(sync.changed, [venueType(live.eventDetails), venueType(sync.update.eventDetails)])
+      version = draftStamp.toMillis()
+
+      // RD-EDIT-04 — the edit-history record, committed with the copy (or not at all).
+      const described = describeLiveContentChange(live, sync.update as unknown as Record<string, unknown>)
+      if (!isEmptyChange(described)) {
+        stageEditHistory(txn, historyRef, {
+          editorUid: authz.callerUid, editorName: authz.callerUid,
+          changedFields: described.changedFields, impactfulFields: described.impactfulFields,
+          reason: null, attendeesNotified: false, isRollback: false,
+          before: described.before, after: described.after,
+          source: 'wizard',
+          contentSections: described.contentSections, sectionValues: described.sectionValues,
+        })
+        recorded = described
+      }
     })
   } catch (err) {
     if (err instanceof SaveRefusal) {
-      return NextResponse.json({ success: false, error: err.message }, { status: err.status })
+      return NextResponse.json(
+        { success: false, error: err.message, ...(err.code ? { code: err.code } : {}), ...(err.extra ?? {}) },
+        { status: err.status },
+      )
     }
     console.error('[save-changes] Transaction failed:', err)
     return NextResponse.json({ success: false, error: 'Failed to save changes.' }, { status: 500 })
@@ -148,5 +219,17 @@ export async function POST(
       .catch(err => console.error('[save-changes] Change-log write failed:', err))
   }
 
-  return NextResponse.json({ success: true })
+  // Assigned inside the transaction callback; read back through a cast (TS narrows it to null here).
+  const change = recorded as LiveContentChange | null
+  const changedFields = change?.changedFields ?? []
+  return NextResponse.json({
+    success: true,
+    // The same signal PATCH /edit returns — computed from the attendee-relevant impactful fields.
+    notificationRequired: (change?.impactfulFields ?? []).length > 0,
+    impactfulFields: change?.impactfulFields ?? [],
+    changedFields,
+    contentSections: change?.contentSections ?? [],
+    historyId: change ? historyRef.id : null,
+    version,
+  })
 }

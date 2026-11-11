@@ -20,10 +20,11 @@ import {
   Send, Activity, ScrollText, RefreshCw, PlayCircle, PauseCircle, XCircle,
   BadgeCheck, Undo2,
   Gift, CalendarPlus, CalendarMinus, CalendarX, Unlock, Fingerprint, ShieldAlert,
-  Zap, RotateCcw, CheckCircle2, Ban, Clock, TicketPercent,
+  Zap, RotateCcw, CheckCircle2, Ban, Clock, TicketPercent, FileUp,
 } from 'lucide-react'
 import { StatusPill, ErrorBanner } from '@/components/admin'
 import type { AdminEventCouponSwitchResponse as CouponSwitchView } from '@/app/api/admin/events/[slug]/coupons/route'
+import type { AdminEventParticipantUploadsResponse as DocUploadsView } from '@/app/api/admin/events/[slug]/participant-uploads/route'
 // RD-ADMIN-CLOSURE-01 · the EXISTING breadcrumb component. No second breadcrumb system.
 import { Breadcrumbs } from '@/components/ui'
 import { ROUTES } from '@/config/navigation'
@@ -565,6 +566,8 @@ function GovernanceWorkspace({ slug, o, onChanged }: {
   const [reloadKey, setReloadKey] = useState(0)
   // RD-COUPON-SWITCH-01 — the event's coupon switch (Super Admin only). null = not loaded / unavailable.
   const [couponSwitch, setCouponSwitch] = useState<CouponSwitchView | null>(null)
+  // RD-REG-DOCS-01 — this event's participant-document switch (Super Admin only). null = not loaded / unavailable.
+  const [docUploads, setDocUploads] = useState<DocUploadsView | null>(null)
   const { confirm, prompt } = useConfirm()
 
   // Inline async IIFE (setState only after await) — re-runs when reloadKey bumps.
@@ -581,6 +584,8 @@ function GovernanceWorkspace({ slug, o, onChanged }: {
         // Separate and non-fatal: the page works without it; the card then says 'unavailable'.
         const cs = await authedGet<CouponSwitchView>(`/api/admin/events/${slug}/coupons`).catch(() => null)
         if (alive) setCouponSwitch(cs)
+        const du = await authedGet<DocUploadsView>(`/api/admin/events/${slug}/participant-uploads`).catch(() => null)
+        if (alive) setDocUploads(du)
       } catch (e) {
         if (alive) setErr(e instanceof Error ? e.message : 'Failed to load governance')
       }
@@ -707,6 +712,34 @@ function GovernanceWorkspace({ slug, o, onChanged }: {
 
   // ── RD-COUPON-SWITCH-01 — switch this event's coupons off / back on (POST …/coupons, reason required) ──
   // Not optimistic: the card only changes after the server confirms (afterMutation re-reads it).
+  async function setEventDocumentUploads(enabled: boolean) {
+    const reason = (await prompt({
+      title: enabled ? 'Allow participant document uploads for this event' : 'Stop participant document uploads for this event',
+      message: enabled
+        ? 'Reason (5–500 characters). The organizer can then choose to turn File Uploads on for this event’s form; nothing is switched on for them:'
+        : 'Reason (5–500 characters). Participants of this event can no longer upload documents. Documents already attached stay available, and the organizer’s own setting is kept:',
+      required: true,
+    }))?.trim()
+    if (!reason) return
+    if (reason.length < 5 || reason.length > 500) { setErr('Give a reason of 5–500 characters.'); return }
+    setBusy('docUploads'); setErr(null)
+    try {
+      const token = await getToken()
+      const res = await fetch(`/api/admin/events/${slug}/participant-uploads`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled, reason }),
+      })
+      if (!res.ok) {
+        const b = await res.json().catch(() => null) as { error?: string } | null
+        throw new Error(b?.error ?? `Request failed (${res.status})`)
+      }
+      afterMutation()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Could not change the document upload setting')
+    } finally { setBusy(null) }
+  }
+
   async function setEventCoupons(enabled: boolean) {
     const reason = (await prompt({
       title: enabled ? 'Allow coupons again' : 'Turn coupons off for this event',
@@ -822,6 +855,46 @@ function GovernanceWorkspace({ slug, o, onChanged }: {
                 <Act icon={CheckCircle2} label="Allow coupons" tone="emerald"
                   disabled={!couponSwitch.couponsDisabled} busy={busy === 'coupons'}
                   onClick={() => void setEventCoupons(true)} />
+              </div>
+            </>
+          )}
+        </div>
+      </Card>
+
+      {/* Participant documents — SUPER ADMIN switch for THIS event (RD-REG-DOCS-01, control 2 of 3). */}
+      <Card title="Participant document uploads" icon={FileUp}>
+        <div className="space-y-3 p-4">
+          {docUploads === null ? (
+            <p className="text-[12.5px] text-muted-foreground">Document upload setting unavailable.</p>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[12.5px] text-muted-foreground">This event:</span>
+                <StatusPill tone={docUploads.enabled ? 'success' : 'neutral'}>
+                  {docUploads.enabled ? 'Allowed' : 'Not allowed'}
+                </StatusPill>
+                {!docUploads.platformEnabled && (
+                  <StatusPill tone="warning">{docUploads.platformStatus === 'unreadable' ? 'Platform setting unreadable' : 'Off across the platform'}</StatusPill>
+                )}
+                <StatusPill tone={docUploads.organizerAllows ? 'success' : 'neutral'}>
+                  {docUploads.organizerAllows ? 'Organizer: on' : 'Organizer: off'}
+                </StatusPill>
+              </div>
+              {docUploads.reason && (
+                <p className="text-[12.5px] text-muted-foreground">Last reason: {docUploads.reason}</p>
+              )}
+              <p className="text-[12.5px] text-muted-foreground">
+                Participants can upload documents only when this is allowed, the platform switch is on, and the
+                organizer turns on File Uploads in the event&rsquo;s form. Changing this never changes the
+                organizer&rsquo;s setting or any other event.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Act icon={CheckCircle2} label="Allow document uploads" tone="emerald"
+                  disabled={docUploads.enabled} busy={busy === 'docUploads'}
+                  onClick={() => void setEventDocumentUploads(true)} />
+                <Act icon={Ban} label="Stop document uploads" tone="amber"
+                  disabled={!docUploads.enabled} busy={busy === 'docUploads'}
+                  onClick={() => void setEventDocumentUploads(false)} />
               </div>
             </>
           )}

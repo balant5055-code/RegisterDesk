@@ -307,7 +307,7 @@ describe('H · RD-PRINT-BILL-P4.4 — sweep progress, analytics fail-closed, sus
 
 describe('F · source contracts', () => {
   it('the webhook settles a print_badges order through settleBadgePayment, BEFORE the generic licence branches', () => {
-    const src = read('app/api/webhooks/razorpay/route.ts')
+    const src = read('lib/licensing/licencePaymentRecovery.ts')   // F-05 — the licence recovery (with its print_badges branch first) moved to the shared module
     const at = src.indexOf("if (persisted.purpose === 'print_badges')")
     expect(at).toBeGreaterThan(0)
     expect(at).toBeLessThan(src.indexOf("if (persisted.status === 'paid')"))

@@ -6,6 +6,11 @@
 //   • Record review — a note; the hold stays.
 //   • Lift hold (no refund) — enabled only when RegisterDesk's own records show no refund money left;
 //     the server also checks Razorpay (read-only) and re-checks everything in one transaction.
+//   • Apply partial refund & release (PL-A5B) — ONE external partial refund, processed and counted: the
+//     organizer bears its proportional share (the owner-approved policy, the same calculation as every other
+//     partial refund), reversed from the pending balance; the settlement returns to the normal release. Enabled
+//     only when the server's own verdict (partialApplicable — the decision's rule) allows it; Razorpay is checked,
+//     and everything re-read, on submit. A refusal shows the server's reason.
 // Every decision needs a reason and an explicit confirmation; the server enforces both, and the
 // Super Admin role, independently of this screen.
 
@@ -17,6 +22,27 @@ import type { RefundHoldView } from '@/lib/settlements/refundHoldReview'
 
 const rupees = (p: number | null) => (p === null ? '—' : `₹${(p / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`)
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '—')
+/** PL-A5B — the server's refusal codes for apply_partial_refund_and_release, in words. */
+const PARTIAL_WHY: Record<string, string> = {
+  donation_not_supported: 'donation settlements use the donation refund workflow',
+  manual_refund_hold: 'a manual refund also holds this settlement',
+  dispute_hold: 'a payment dispute is open on this settlement',
+  settlement_already_released: 'the settlement was released before the refund (review only)',
+  not_held: 'the settlement is not held',
+  ledger_not_completed: 'the ledger entry is not in a completed state',
+  refund_in_flight: 'another refund of this payment is still in progress',
+  fully_refunded: 'the payment is fully refunded (the full-refund path applies)',
+  not_exactly_one_refund: 'exactly one partial refund must be on the hold',
+  refund_record_missing: 'the refund record is missing',
+  refund_already_applied: 'this refund was already applied',
+  refund_not_linked: 'the refund failed or is not linked to this payment',
+  refund_not_counted: 'the refund is not confirmed and counted against the payment',
+  review_reason_not_partial: 'the refund is under review for a reason other than a partial refund',
+  other_refund_unsettled: 'another refund of this payment is not concluded',
+  gateway_disagrees: 'Razorpay\'s refunds of this payment do not match RegisterDesk\'s records',
+}
+const partialWhy = (why: string | null | undefined) => (why ? PARTIAL_WHY[why] ?? why : '')
+
 const newRequestId = () => `rh_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`.slice(0, 40)
 
 async function authed(input: string, init?: RequestInit) {
@@ -35,14 +61,18 @@ export function RefundHoldsPanel() {
   const [msg, setMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
 
   const [reloadKey, setReloadKey] = useState(0)
+  // PL-A8 · P3-6 — a failed load is an explicit state (it used to leave "Loading…" up forever)
+  const [loadError, setLoadError] = useState<string | null>(null)
   useEffect(() => {
     let alive = true
     void (async () => {
-      const r = await authed('/api/admin/finance/refund-holds')
-      if (!alive) return
-      if (!r.ok) { setMsg({ kind: 'error', text: 'Could not load refund holds.' }); return }
-      const d = await r.json() as RefundHoldsListResponse
-      if (alive) { setItems(d.items); setNextCursor(d.nextCursor) }
+      try {
+        const r = await authed('/api/admin/finance/refund-holds')
+        if (!alive) return
+        if (!r.ok) { setLoadError(`HTTP ${r.status}`); return }
+        const d = await r.json() as RefundHoldsListResponse
+        if (alive) { setItems(d.items); setNextCursor(d.nextCursor); setLoadError(null) }
+      } catch (e) { if (alive) setLoadError(e instanceof Error ? e.message : 'network error') }
     })()
     return () => { alive = false }
   }, [reloadKey])
@@ -52,8 +82,8 @@ export function RefundHoldsPanel() {
     if (!nextCursor || loadingMore) return
     setLoadingMore(true)
     try {
-      const r = await authed(`/api/admin/finance/refund-holds?cursor=${encodeURIComponent(nextCursor)}`)
-      if (!r.ok) { setMsg({ kind: 'error', text: 'Could not load more refund holds.' }); return }
+      const r = await authed(`/api/admin/finance/refund-holds?cursor=${encodeURIComponent(nextCursor)}`).catch(() => null)
+      if (!r || !r.ok) { setMsg({ kind: 'error', text: 'Could not load more refund holds. Retry with "Load more".' }); return }
       const d = await r.json() as RefundHoldsListResponse
       setItems(prev => [...(prev ?? []), ...d.items.filter(x => !(prev ?? []).some(p => p.ptxId === x.ptxId))])
       setNextCursor(d.nextCursor)
@@ -68,14 +98,18 @@ export function RefundHoldsPanel() {
     else setMsg({ kind: 'error', text: 'Could not load this hold.' })
   }
 
-  const decide = async (h: RefundHoldView, outcome: 'record_review' | 'lift_hold_no_refund') => {
-    const reason = (await prompt({ title: 'Reason required', message: outcome === 'record_review' ? 'Review note (3–500 characters):' : 'Why is lifting this hold correct? (3–500 characters)', required: true, multiline: true }))?.trim()
+  const decide = async (h: RefundHoldView, outcome: 'record_review' | 'lift_hold_no_refund' | 'apply_partial_refund_and_release') => {
+    const reason = (await prompt({ title: 'Reason required', message: outcome === 'record_review' ? 'Review note (3–500 characters):'
+      : outcome === 'apply_partial_refund_and_release' ? 'Why is applying this partial refund correct? (3–500 characters)'
+      : 'Why is lifting this hold correct? (3–500 characters)', required: true, multiline: true }))?.trim()
     if (!reason) return
     const ok = await confirm({
       message: outcome === 'record_review'
         ? 'Record this review? The settlement stays held.'
-        : 'Lift this hold? The settlement returns to the normal T+2 release. Only possible when no refund money left (the server re-checks Razorpay and every record).',
-      tone: outcome === 'lift_hold_no_refund' ? 'danger' : undefined,
+        : outcome === 'apply_partial_refund_and_release'
+          ? `Apply the ${rupees(h.partialApplicable.amountPaise)} partial refund? The organizer's proportional share of the net is reversed from their pending balance (a clawback records any shortfall) and the settlement returns to the normal release. The server re-checks Razorpay and every record first.`
+          : 'Lift this hold? The settlement returns to the normal T+2 release. Only possible when no refund money left (the server re-checks Razorpay and every record).',
+      tone: outcome === 'record_review' ? undefined : 'danger',
     })
     if (!ok) return
     setBusy(`${h.ptxId}:${outcome}`); setMsg(null)
@@ -83,8 +117,10 @@ export function RefundHoldsPanel() {
       const r = await authed('/api/admin/finance/refund-holds', { method: 'POST', body: JSON.stringify({
         ptxId: h.ptxId, outcome, reason, confirm: true, expectedRefundIds: h.hold.refundIds, requestId: newRequestId(),
       }) })
-      const d = await r.json() as { error?: string }
-      setMsg(r.ok ? { kind: 'ok', text: outcome === 'record_review' ? 'Review recorded. The hold stays.' : 'Hold lifted. The settlement will be released by the normal schedule.' }
+      const d = await r.json() as { error?: string; reversalNetPaise?: number | null }
+      setMsg(r.ok ? { kind: 'ok', text: outcome === 'record_review' ? 'Review recorded. The hold stays.'
+          : outcome === 'apply_partial_refund_and_release' ? `Partial refund applied: ${rupees(d.reversalNetPaise ?? null)} reversed from the organizer's pending balance. The rest of the settlement will be released by the normal schedule.`
+          : 'Hold lifted. The settlement will be released by the normal schedule.' }
         : { kind: 'error', text: d.error ?? 'The decision failed.' })
       setReloadKey(k => k + 1)
       if (open === h.ptxId) { setOpen(null); setDetail(null) }
@@ -95,10 +131,15 @@ export function RefundHoldsPanel() {
     <div className="space-y-4" data-testid="refund-holds-panel">
       <p className="text-[13px] text-muted-foreground">
         Settlements held because a refund of the payment could not be applied in full (partial, exceeding, or contradictory).
-        Held funds stay in the organizer&apos;s pending balance. A partially refunded settlement cannot be released here — that needs a business decision on who bears the refund.
+        Held funds stay in the organizer&apos;s pending balance. A settlement held by ONE external partial refund can be resolved by applying the organizer&apos;s proportional share; anything else stays held for review.
       </p>
       {msg && <p className={msg.kind === 'ok' ? 'text-[13px] text-emerald-700' : 'text-[13px] text-destructive'}>{msg.text}</p>}
-      {items === null ? <p className="text-[13px] text-muted-foreground">Loading…</p>
+      {loadError ? (
+        <div role="alert" data-testid="panel-load-error" className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/[0.05] px-3 py-2 text-[13px] text-destructive">
+          <span>Refund holds could not be loaded ({loadError}). This is an error, not an empty list.</span>
+          <button type="button" onClick={() => { setLoadError(null); setReloadKey(k => k + 1) }} className="rounded-md border border-border bg-card px-2.5 py-1 font-medium text-foreground hover:bg-muted">Retry</button>
+        </div>
+      ) : items === null ? <p className="text-[13px] text-muted-foreground">Loading…</p>
         : items.length === 0 ? <p className="text-[13px] text-muted-foreground">No settlements are held for refund review.</p>
         : (
           <div className="divide-y divide-border rounded-lg border border-border">
@@ -153,8 +194,14 @@ export function RefundHoldsPanel() {
                       <button type="button" disabled={busy !== null || !h.liftable.ok} onClick={() => void decide(h, 'lift_hold_no_refund')}
                         title={h.liftable.ok ? undefined : `Not liftable: ${h.liftable.why ?? ''}`}
                         className="rounded-md border border-border px-2.5 py-1.5 text-[12.5px] font-medium hover:bg-muted disabled:opacity-50">Lift hold (no refund)</button>
+                      <button type="button" data-testid="apply-partial-refund" disabled={busy !== null || !h.partialApplicable.ok} onClick={() => void decide(h, 'apply_partial_refund_and_release')}
+                        title={h.partialApplicable.ok ? undefined : `Not applicable: ${partialWhy(h.partialApplicable.why)}`}
+                        className="rounded-md border border-border px-2.5 py-1.5 text-[12.5px] font-medium hover:bg-muted disabled:opacity-50">Apply partial refund &amp; release</button>
                     </div>
                     {!h.liftable.ok && <p className="text-[12px] text-muted-foreground">Cannot be lifted: {h.liftable.why}. The hold stays until the refund outcome is resolved.</p>}
+                    {h.partialApplicable.ok
+                      ? <p className="text-[12px] text-muted-foreground">Partial refund {rupees(h.partialApplicable.amountPaise)} can be applied: the organizer bears its proportional share (Razorpay is re-checked on submit).</p>
+                      : <p className="text-[12px] text-muted-foreground">Partial refund cannot be applied: {partialWhy(h.partialApplicable.why)}.</p>}
                   </div>
                 )}
               </div>

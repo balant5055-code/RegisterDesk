@@ -77,6 +77,9 @@ describeEmu('M1.3 · one UTR, one payout — and maker-checker without bypass', 
   const changeDestination = (uid: string) => db.doc(`organizerPayoutProfiles/${uid}`).update({ verifiedVersion: PROFILE_MS + 77_000 })
   async function released(uid: string, net: number) {
     const id = `m13-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `m13-ev-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: 'event_registration', category: 'ticketed', organizerUid: uid, entityId: `m13-ev-${P}`, entityType: 'event', sourceId: id, sourceType: 'registration',
       payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net, platformFeeBasePaise: 0, platformFeeGstPaise: 0, platformFeeTotalPaise: 0,

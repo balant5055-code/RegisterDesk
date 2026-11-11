@@ -62,13 +62,16 @@ describe('the gate refund is lifted for timing only', () => {
     // sat inside the non-recovery guard. There is no refund branch any more; the same
     // position now holds a hold, and the structural point is unchanged.
     const guard = SETTLE.indexOf('if (!(isRecovery && gate.reason && TIMING_ONLY.has(gate.reason)))')
-    const hold  = SETTLE.indexOf('await recordCapturedHold(orderId, paymentId, intent.amount, `gate_blocked:')
+    const hold  = SETTLE.indexOf('await parkOrDefer(orderId, paymentId, intent.amount, `gate_blocked:')
     expect(guard).toBeGreaterThan(-1)
     expect(hold).toBeGreaterThan(guard)
   })
 
   it('the non-recovery path marks the intent terminal and HOLDS the captured payment', () => {
-    expect(SETTLE).toContain('await markPaymentIntentFailed(orderId, gateReason)')
+    // F-01 follow-up — the terminal state is written with the hold, in one transaction (parkCapturedPayment)
+    expect(SETTLE).toContain("`gate_blocked:${gateReason}`, 'settlement_hold', {")
+    expect(SETTLE).toContain('organizerUid: intent.organizerUid, failureReason: gateReason')
+    expect(SETTLE).toContain("status: 'registration_failed', failureReason: ctx.failureReason")
     expect(SETTLE).toContain("return { kind: 'held', reason: gateReason, gateBlocked: true }")
     // And the outcome it used to return no longer exists anywhere in the module.
     expect(SETTLE).not.toContain("kind: 'refunded'")

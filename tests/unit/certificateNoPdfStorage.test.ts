@@ -61,6 +61,9 @@ vi.mock('@/lib/certificates/firestore', () => ({
   findCertificate:      async () => null,
   reserveCertificateId: async () => ({ certificateId: 'RDC-2026-AB12CD', owned: true }),
   createCertificate:    async (input: Record<string, unknown>) => { created.push(input); return { ...input, status: 'generated' } },
+  // Financial remediation P2-5 — issuance writes through the claim gate; a failure is settled.
+  issueCertificateUnderClaim: async (input: Record<string, unknown>) => { created.push(input); return { ...input, status: 'generated' } },
+  settleFailedIssuance: async () => 'released',
   getCertificate:       async () => null,
   getActiveTemplate:    async () => null,
   getTemplateById:      async () => null,

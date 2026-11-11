@@ -29,6 +29,7 @@ import type { StepViewProps } from '@/lib/events/builder/types'
 import { useAutosaveEmit } from '@/lib/events/builder/useAutosaveEmit'
 import { auth } from '@/lib/firebase/auth'
 import { makeBlankEventDetailsDraft, normalizeEventDetailsDraft, type EventDetailsDraft, calcStepHealth } from '@/components/wizard/eventDetailsConfig'
+import type { DetailsTab } from '@/lib/events/editorPath'
 import type { EventPassFull } from '@/components/wizard/AddPassEditor'
 import { ROUTES } from '@/config/navigation'
 import { detailsIssues, publishIssuesFor, requirementFindings, valueFindings, mergeIssues, healthReport } from '@/lib/events/builder/stepHealth'
@@ -108,6 +109,8 @@ export function Step6View({ currentStep, completedValues, onNext, onBack, onSave
           focusHint={focusHint}
           slugLocked={slugLocked}
           healthCounts={{ blockers: health.blockers.length, warnings: health.warnings.length }}
+          // RD-EDIT-04 — a deep link's tab (lib/events/editorPath); absent ⇒ the first tab, as before.
+          initialTab={(initialData?.initialTab as DetailsTab | null | undefined) ?? undefined}
         />
       </div>
       </StepIssuesProvider>

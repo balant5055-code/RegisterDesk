@@ -28,6 +28,8 @@ export const ORGANIZER_RETAINED_COLLECTIONS = [
   'platformTransactions', 'walletTransactions', 'walletTopups', 'walletClawbacks',
   'settlementRequests', 'settlementReleases', 'organizerRevenueWallets',
   'eventLicenses', 'licenseOrders', 'failedRefunds', 'suspiciousPayments',
+  // Financial remediation Phase 4 — gateway refunds made outside RegisterDesk and their per-payment totals.
+  'gatewayRefunds', 'gatewayRefundPayments',
   'adminAuditLogs', 'payoutProfileHistory', 'paymentEvents', 'paymentIntents',
   'donations', 'donationPayments', 'donationReceipts', 'donationRefunds',
   // RD-PRINT-BILL-P7 — ID-badge billing evidence: attendee billing claims (registration ids kept as

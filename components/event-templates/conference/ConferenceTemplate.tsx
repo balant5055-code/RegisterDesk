@@ -1,46 +1,26 @@
 'use client'
 
 import { motion } from 'framer-motion'
-import { Calendar, MapPin, Globe, Ticket, Clock, AlarmClock, Languages, Shirt } from 'lucide-react'
+import { cn } from '@/lib/utils/cn'
 import type { EventDetailProps } from '@/components/event-templates/types'
 import { LinkedCampaignSection } from '@/components/event-templates/shared/donation/LinkedCampaignSection'
-import { EventInfoSection } from '@/components/event-templates/shared/ui/EventInfoSection'
+import { languageLabel, timezoneLabel, refundLines } from '@/components/event-templates/shared/ui/EventInfoSection'
+import { getVideoEmbed } from '@/components/event-templates/shared/utils/format'
 import type { ConferenceDetails } from '@/components/wizard/eventDetailsConfig'
 import { EventDetailsFramework } from '@/components/event-templates/EventDetailsFramework'
-import { AddToCalendarButton }   from '@/components/event-templates/shared/ui/AddToCalendarButton'
+import { RichText } from '@/components/event-templates/shared/ui/RichText'
 import { ConferenceHero }        from './ConferenceHero'
-import { TicketsPreviewBar }     from '@/components/event-templates/shared/registration/TicketsPreviewBar'
-import { ConferenceHighlights }  from './ConferenceHighlights'
+import { ConferenceSectionNav, type ConfNavItem } from './ConferenceSectionNav'
 import { ConferenceSpeakers }    from './ConferenceSpeakers'
-import { ConferenceNetworking }  from './ConferenceNetworking'
 import { ConferenceAgenda }      from './ConferenceAgenda'
 import { ConferenceTickets }     from './ConferenceTickets'
-import { ConferenceSponsors }    from './ConferenceSponsors'
+import { ConferenceNetworking }  from './ConferenceNetworking'
+import { ConferenceGallery }     from './ConferenceGallery'
 import { ConferenceVenue }       from './ConferenceVenue'
+import { ConferenceSponsors }    from './ConferenceSponsors'
 import { ConferenceOrganizer }   from './ConferenceOrganizer'
 import { ConferenceFAQ }         from './ConferenceFAQ'
-import { PromoVideoSection }     from '@/components/event-templates/shared/media/PromoVideoSection'
-import { SharedGallery }        from '@/components/event-templates/shared/media/SharedGallery'
-import { passDisplayPrice }     from '@/components/event-templates/shared/utils/format'
-import { RichText }             from '@/components/event-templates/shared/ui/RichText'
-
-// ─── Helpers ───────────────────────────────────────────────────────────────────
-
-function fmtDate(d: string) {
-  if (!d) return ''
-  const [y, mo, day] = d.split('-').map(Number)
-  return new Date(y!, mo! - 1, day!).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
-}
-
-function fmtTime(t: string) {
-  if (!t) return ''
-  const [h, m] = t.split(':').map(Number)
-  return `${h! % 12 || 12}:${String(m ?? 0).padStart(2, '0')} ${h! < 12 ? 'AM' : 'PM'}`
-}
-
-function fmtINR(n: number) {
-  return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(n)
-}
+import { ConfSection, SectionHead, CARD, FIELD, HEAD_GAP, type Tone } from './editorial/primitives'
 
 // ─── Template ──────────────────────────────────────────────────────────────────
 
@@ -51,7 +31,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
     registrationOpen, regClosedMessage,
     title, tagline, description,
     bannerUrl, promoVideoUrl,
-    startDate, startTime, endDate, doorsOpenTime,
+    startDate, startTime, endDate, endTime, doorsOpenTime,
     venueType, physical, online, venueName, mapsLink, venueMaps,
     showVenueMap,
     organizer, showOrg, showSocial,
@@ -61,35 +41,76 @@ export function ConferenceTemplate(props: EventDetailProps) {
     showSpeakers, showSponsors, showAgenda, showGallery, showAttendeeCount,
     agenda,
     typeDetails,
-    language, dressCode,
     faqUrl, supportEmail, supportPhone, termsUrl, refundPolicyUrl, privacyPolicyUrl,
   } = props
 
   const td     = typeDetails as ConferenceDetails | null
   const tracks = td?.tracks ?? []
 
-  const activePasses   = passes.filter(p => p.status !== 'inactive')
-  const minPrice       = activePasses.length > 0 ? Math.min(...activePasses.map(p => passDisplayPrice(p))) : 0
   const totalAttendees = Object.values(availability)[0]?.eventTotalCount ?? 0
 
-  const locationLabel = venueType === 'online'
-    ? 'Online Event'
-    : physical?.city ? `${venueName}, ${physical.city}` : venueName
-  const venueLabel    = venueType === 'physical' ? 'In-person'
-    : venueType === 'online' ? 'Online' : 'Hybrid'
+  // ═══ 2026-10-31 · page order + rhythm (owner: "sections and spacing not aligned, not in
+  // proper order"). The order now follows how an attendee decides:
+  //   Passes (owner, 2026-10-31: the first section) → Overview (+ promo video + at-a-glance
+  //   essentials) → Speakers → Programme → Who you will meet → Gallery → Venue → Partners → Organiser → FAQ.
+  // Light bands ALTERNATE white / paper by their rendered position (the dark Speakers band
+  // is outside the alternation), so two same-coloured bands never touch whatever is hidden.
+  // Every numbered band gets its position among the bands that actually RENDER, so the
+  // numerals never skip. Each condition is the one the band itself uses to decide.
+  const embedUrl     = promoVideoUrl?.trim() ? getVideoEmbed(promoVideoUrl) : null
+  const showLanguage = !!props.language?.trim() && props.language.trim() !== 'en'
+  const tzLabel      = props.timezone?.trim() ? timezoneLabel(props.timezone.trim()) : null
+  const rw           = props.refundWindow
+  const refundText   = rw && !rw.useExternalPolicyUrl ? refundLines(rw) : []
+  const refundHref   = (rw?.useExternalPolicyUrl || refundText.length === 0) ? (refundPolicyUrl?.trim() || null) : null
+  const essentials   = [
+    showLanguage    && { label: 'Language',   value: languageLabel(props.language!.trim()) },
+    props.dressCode?.trim() && { label: 'Dress code', value: props.dressCode!.trim() },
+    tzLabel         && { label: 'Timezone',   value: tzLabel },
+  ].filter(Boolean) as { label: string; value: string }[]
+  const hasRefund    = refundText.length > 0 || !!refundHref
+  const showGlance   = tracks.length > 0 || essentials.length > 0 || hasRefund
+
+  const showAbout    = !!description?.trim() || !!embedUrl || showGlance
+  const showSpeakerB = showSpeakers && speakers.length > 0
+  const showAgendaB  = showAgenda && agenda.some(s => s.title?.trim())
+  const showGalleryB = showGallery && gallery.some(a => a.value?.trim())
+  const showSponsorB = showSponsors && sponsors.length > 0
+  const showVenueB   = ((venueType === 'physical' || venueType === 'hybrid') && !!venueName?.trim())
+    || ((venueType === 'online' || venueType === 'hybrid') && !!online?.platform)
+  const showOrgB     = showOrg && !!organizer?.name?.trim()
+  const showFaqB     = !!(faqUrl || supportEmail || supportPhone || termsUrl || refundPolicyUrl || privacyPolicyUrl)
+
+  const order = [
+    'tickets', showSpeakerB && 'speakers', showAbout && 'about', showAgendaB && 'schedule', 'networking',
+    showGalleryB && 'gallery', showVenueB && 'venue', showSponsorB && 'sponsors', showOrgB && 'organizer',
+    showFaqB && 'faq',
+  ].filter(Boolean) as string[]
+  const n = (key: string) => { const i = order.indexOf(key); return i < 0 ? undefined : i }
+  // 2026-10-31: every band is light now (Speakers left the dark stage), so all of them alternate.
+  const light = order
+  const tone  = (key: string): Tone => (light.indexOf(key) % 2 === 0 ? 'white' : 'paper')
+
+  // The sticky section bar lists only the bands that render.
+  const NAV_LABEL: Record<string, string> = {
+    about: 'Overview', speakers: 'Speakers', schedule: 'Programme', tickets: 'Passes',
+    venue: 'Venue', sponsors: 'Partners', faq: 'FAQ',
+  }
+  const navItems: ConfNavItem[] = order.filter(k => NAV_LABEL[k]).map(k => ({ id: k, label: NAV_LABEL[k]! }))
+  const activePassCount = passes.filter(p => p.status !== 'inactive').length
 
   return (
     <EventDetailsFramework
       props={props}
       eventType={props.eventType}
-      shell="page-layout"
+      // The plain shell — the breadcrumb is drawn INSIDE the dark stage by the hero.
+      shell="marketing"
       lifecycleTone="light"
       completedMessage="This event has concluded. Thank you to all our attendees!"
       registrationTargetId="tickets"
     >
-
-      {/* ── 1. Hero ─────────────────────────────────────────────────────────── */}
       <ConferenceHero
+        eventType={props.eventType}
         title={title}
         tagline={tagline}
         eventSubtype={props.eventSubtype}
@@ -97,6 +118,10 @@ export function ConferenceTemplate(props: EventDetailProps) {
         startDate={startDate}
         startTime={startTime}
         endDate={endDate}
+        endTime={endTime}
+        doorsOpenTime={doorsOpenTime}
+        description={description}
+        slug={slug}
         venueName={venueName}
         venueType={venueType}
         physical={physical}
@@ -110,105 +135,9 @@ export function ConferenceTemplate(props: EventDetailProps) {
         showAttendeeCount={showAttendeeCount}
       />
 
-      {/* Compact registration preview (03B.3 additive) — early tickets visibility, no reorder. */}
-      <TicketsPreviewBar passes={passes} isFreeEvent={isFreeEvent} registrationOpen={registrationOpen} targetId="tickets" />
+      <ConferenceSectionNav items={navItems} showCta={registrationOpen && activePassCount > 0} />
 
-      {/* ── 2. Quick facts strip ────────────────────────────────────────────── */}
-      <div className="border-b border-gray-100 bg-gray-50">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          <div className="flex flex-wrap items-center gap-y-2.5 py-3.5">
-            {[
-              { Icon: Calendar, label: `${fmtDate(startDate)}${startTime ? ` · ${fmtTime(startTime)}` : ''}` },
-              { Icon: MapPin,   label: locationLabel },
-              { Icon: Globe,    label: venueLabel    },
-              { Icon: Ticket,   label: isFreeEvent ? 'Free Entry' : `From ${fmtINR(minPrice)}` },
-              ...(endDate && endDate !== startDate ? [{ Icon: Clock, label: `Until ${fmtDate(endDate)}` }] : []),
-              ...(doorsOpenTime ? [{ Icon: AlarmClock, label: `Doors open ${fmtTime(doorsOpenTime)}` }] : []),
-              ...(language && language !== 'en' ? [{ Icon: Languages, label: language }] : []),
-              ...(dressCode ? [{ Icon: Shirt, label: dressCode }] : []),
-            ].map(({ Icon, label }, i, arr) => (
-              <span key={i} className="flex items-center">
-                <span className="flex items-center gap-1.5 text-[0.8125rem] font-medium text-gray-500">
-                  <Icon className="size-3.5 shrink-0 text-gray-400" aria-hidden />
-                  {label}
-                </span>
-                {i < arr.length - 1 && (
-                  <span className="mx-4 text-gray-200" aria-hidden>·</span>
-                )}
-              </span>
-            ))}
-            <span className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-[0.6875rem] font-bold tracking-wide ${
-              registrationOpen
-                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
-                : 'bg-gray-100 text-gray-500 ring-1 ring-gray-200'
-            }`}>
-              <span className={`size-1.5 rounded-full ${registrationOpen ? 'bg-emerald-500' : 'bg-gray-400'}`} aria-hidden />
-              {registrationOpen ? 'Registration Open' : 'Closed'}
-            </span>
-            {startDate && (
-              <span className="ml-auto">
-                <AddToCalendarButton
-                  title={title}
-                  startDate={startDate}
-                  endDate={endDate || startDate}
-                  startTime={startTime}
-                  endTime={props.endTime}
-                  location={locationLabel}
-                  description={props.description}
-                  slug={slug}
-                />
-              </span>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* ── 3. Conference Highlights ────────────────────────────────────────── */}
-      <ConferenceHighlights
-        speakerCount={speakers.length}
-        sessionCount={agenda.filter(s => !s.isBreak).length}
-        trackCount={tracks.length}
-        attendeeCount={totalAttendees}
-        showAttendees={showAttendeeCount}
-      />
-
-      {/* ── 3b. Promo Video ─────────────────────────────────────────────────── */}
-      <PromoVideoSection promoVideoUrl={promoVideoUrl} className="bg-white py-8 sm:py-10" />
-
-      {/* ── 4. About ────────────────────────────────────────────────────────── */}
-      {description?.trim() && (
-        <section className="bg-white py-16 sm:py-20">
-          <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
-            <motion.div
-              initial={{ opacity: 0, y: 18 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true, amount: 0.1 }}
-              transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
-            >
-              <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.22em] text-action">About</p>
-              <h2 className="mb-6 text-2xl font-black tracking-tight text-gray-950 sm:text-[2rem]">
-                About This Conference
-              </h2>
-              <RichText text={description} className="text-[1.0625rem] leading-[1.8] text-gray-600" />
-            </motion.div>
-          </div>
-        </section>
-      )}
-
-      {/* ── 5. Speakers ─────────────────────────────────────────────────────── */}
-      {showSpeakers && speakers.length > 0 && (
-        <ConferenceSpeakers speakers={speakers} agenda={agenda} />
-      )}
-
-      {/* ── 6. Agenda ───────────────────────────────────────────────────────── */}
-      {showAgenda && agenda.length > 0 && (
-        <ConferenceAgenda agenda={agenda} speakers={speakers} tracks={tracks} />
-      )}
-
-      {/* ── 7. Networking ───────────────────────────────────────────────────── */}
-      <ConferenceNetworking />
-
-      {/* ── 8. Tickets ──────────────────────────────────────────────────────── */}
+      {/* ── Passes — the first section (owner, 2026-10-31) ── */}
       <ConferenceTickets
         passes={passes}
         isFreeEvent={isFreeEvent}
@@ -218,19 +147,100 @@ export function ConferenceTemplate(props: EventDetailProps) {
         eventMilestoneAlert={eventMilestoneAlert}
         registrationOpen={registrationOpen}
         closedMessage={regClosedMessage}
+        index={n('tickets')}
+        tone={tone('tickets')}
       />
 
-      {/* ── 9. Sponsors ─────────────────────────────────────────────────────── */}
-      {showSponsors && sponsors.length > 0 && (
-        <ConferenceSponsors sponsors={sponsors} />
+      {/* ── Speakers, on stage — the second section (owner, 2026-10-31) ── */}
+      {showSpeakerB && (
+        <ConferenceSpeakers speakers={speakers} agenda={agenda} index={n('speakers')} tone={tone('speakers')} />
       )}
 
-      {/* ── 9b. Gallery ─────────────────────────────────────────────────────── */}
-      {showGallery && gallery.length > 0 && (
-        <SharedGallery gallery={gallery} title="Event Highlights" accentColor="#7c3aed" />
+      {/* ── Overview: description + promo video | at a glance ── */}
+      {showAbout && (
+        <ConfSection id="about" tone={tone('about')}>
+          <SectionHead index={n('about')} kicker="Overview" title="About the conference" />
+          <div className={cn(HEAD_GAP, 'grid gap-8', showGlance && 'lg:grid-cols-[minmax(0,7fr)_minmax(0,4fr)] lg:gap-12')}>
+            <motion.div
+              initial={{ opacity: 0, y: 14 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.1 }}
+              transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
+              className="min-w-0"
+            >
+              {description?.trim() && (
+                <RichText text={description} className="max-w-[70ch] text-fs-base leading-[1.8] text-hero-ink-soft" />
+              )}
+              {embedUrl && (
+                <div className={cn('overflow-hidden rounded-panel border border-border/70 bg-black', description?.trim() && 'mt-8')}>
+                  <div className="relative aspect-video">
+                    <iframe
+                      src={embedUrl}
+                      title="Conference video"
+                      loading="lazy"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                      className="absolute inset-0 size-full border-0"
+                    />
+                  </div>
+                </div>
+              )}
+            </motion.div>
+
+            {showGlance && (
+              <aside className={cn(CARD, 'relative self-start overflow-hidden p-6 sm:p-7 lg:sticky lg:top-[calc(var(--disc-nav-h,4.5rem)+4.5rem)]')}>
+                <span aria-hidden className="absolute inset-x-0 top-0 h-1" style={{ backgroundImage: 'var(--action-gradient)' }} />
+                <p className={FIELD}>At a glance</p>
+                {tracks.length > 0 && (
+                  <>
+                    <p className="mt-4 text-fs-md font-semibold text-hero-ink">{tracks.length} {tracks.length === 1 ? 'track' : 'parallel tracks'}</p>
+                    <ul className="mt-3 space-y-2">
+                      {tracks.map(t => (
+                        <li key={t.id} className="flex items-center gap-3 rounded-[var(--radius-control)] border border-border/70 px-3 py-2.5 text-fs-sm font-medium text-hero-ink">
+                          <span aria-hidden className="h-6 w-1 shrink-0 rounded-full" style={{ backgroundColor: t.color || 'var(--action)' }} />
+                          {t.name}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+                {(essentials.length > 0 || hasRefund) && (
+                  <dl className={cn('space-y-3', tracks.length > 0 && 'mt-5 border-t border-border/70 pt-5', tracks.length === 0 && 'mt-4')}>
+                    {essentials.map(e => (
+                      <div key={e.label} className="flex items-baseline justify-between gap-4">
+                        <dt className={FIELD}>{e.label}</dt>
+                        <dd className="text-right text-fs-sm font-semibold text-hero-ink">{e.value}</dd>
+                      </div>
+                    ))}
+                    {hasRefund && (
+                      <div className="flex items-baseline justify-between gap-4">
+                        <dt className={FIELD}>Refunds</dt>
+                        <dd className="text-right text-fs-sm font-semibold text-hero-ink">
+                          {refundText.length > 0 ? refundText.join(' · ') : (
+                            <a href={refundHref!} target="_blank" rel="noopener noreferrer" className="text-action hover:underline">Refund policy</a>
+                          )}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                )}
+              </aside>
+            )}
+          </div>
+        </ConfSection>
       )}
 
-      {/* ── 10. Venue ───────────────────────────────────────────────────────── */}
+      {showAgendaB && (
+        <ConferenceAgenda agenda={agenda} speakers={speakers} tracks={tracks} index={n('schedule')} tone={tone('schedule')} />
+      )}
+
+
+      <ConferenceNetworking index={n('networking')} tone={tone('networking')} />
+
+      {showGalleryB && (
+        <ConferenceGallery gallery={gallery} index={n('gallery')} tone={tone('gallery')} />
+      )}
+
       <ConferenceVenue
         venueType={venueType}
         venueName={venueName}
@@ -238,14 +248,18 @@ export function ConferenceTemplate(props: EventDetailProps) {
         online={online}
         mapsLink={mapsLink}
         venueMaps={showVenueMap ? venueMaps : null}
+        index={n('venue')}
+        tone={tone('venue')}
       />
 
-      {/* ── 11. Organiser ───────────────────────────────────────────────────── */}
-      {showOrg && organizer?.name && (
-        <ConferenceOrganizer organizer={organizer} showSocial={showSocial} />
+      {showSponsorB && (
+        <ConferenceSponsors sponsors={sponsors} index={n('sponsors')} tone={tone('sponsors')} />
       )}
 
-      {/* ── 12. FAQ ─────────────────────────────────────────────────────────── */}
+      {showOrgB && organizer && (
+        <ConferenceOrganizer organizer={organizer} showSocial={showSocial} index={n('organizer')} tone={tone('organizer')} />
+      )}
+
       <ConferenceFAQ
         faqUrl={faqUrl}
         supportEmail={supportEmail}
@@ -253,23 +267,13 @@ export function ConferenceTemplate(props: EventDetailProps) {
         termsUrl={termsUrl}
         refundPolicyUrl={refundPolicyUrl}
         privacyPolicyUrl={privacyPolicyUrl}
-      />
-
-      {/* ── Sticky mobile CTA ─────────────────────────────────────────────── */}
-      {/* RD-ST15.0: venueType/online deliberately NOT passed — ConferenceVenue above already
-          renders the online block, so passing it here would print it twice. */}
-      <EventInfoSection
-        language={props.language}
-        dressCode={props.dressCode}
-        timezone={props.timezone}
-        refundWindow={props.refundWindow}
-        refundPolicyUrl={props.refundPolicyUrl}
+        index={n('faq')}
+        tone={tone('faq')}
       />
 
       {props.linkedCampaign && (
         <LinkedCampaignSection campaign={props.linkedCampaign} eventSlug={slug} />
       )}
-
     </EventDetailsFramework>
   )
 }

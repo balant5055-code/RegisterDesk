@@ -12,6 +12,8 @@ import {
   listRecentResultEvents, searchByNamePrefix,
 } from '@/features/race-operations/repositories/snapshotRepo'
 import { toPublicRace } from '@/features/race-operations/utils/publicProjection'
+import { getEventBySlug } from '@/lib/firebase/firestore/events'
+import { eventResultsArePublic } from '@/lib/events/publicResultsGate'
 import { isPlausibleBib, type LeaderboardCursor } from '@/features/race-operations/utils/publicKeys'
 import type {
   PublicRaceSummary, PublicResultRow, PublicRunnerResult,
@@ -23,11 +25,28 @@ export const LEADERBOARD_PAGE_SIZE = 50
 /** Cap on search results — a search is a lookup, not a second leaderboard. */
 export const SEARCH_RESULT_LIMIT = 20
 
+// ─── Event visibility (RBC release prep, 2026-11-10) ──────────────────────────
+//
+// Every function below answers ONLY for an event whose results the public may see (lib/events/publicResultsGate):
+// publicly viewable (lifecycle allow-list, not taken down) AND not private. Otherwise it answers exactly as if
+// nothing were published — so no page, banner or list built on this module can show a private or non-public
+// event's runners. getEventBySlug is React-cached: the page's own gate and this one cost one read per request.
+
+/** True when the public may see this event's results. A failed read is treated as NOT public (fails closed). */
+export async function resultsArePublicFor(eventSlug: string): Promise<boolean> {
+  const event = await getEventBySlug(eventSlug).catch(() => null)
+  return eventResultsArePublic(event)
+}
+
 // ─── Landing ──────────────────────────────────────────────────────────────────
 
 /** Races with published results, newest first. */
 export async function getRecentResults(limit = 24): Promise<PublicRaceSummary[]> {
-  return listRecentResultEvents(limit)
+  const races = await listRecentResultEvents(limit)
+  // One gate read per distinct event (≤ limit), in parallel.
+  const slugs = [...new Set(races.map(r => r.eventSlug))]
+  const allowed = new Set((await Promise.all(slugs.map(async s => (await resultsArePublicFor(s)) ? s : null))).filter((s): s is string => s !== null))
+  return races.filter(r => allowed.has(r.eventSlug))
 }
 
 /** Groups live races by event, for the landing page and the event page. */
@@ -39,6 +58,7 @@ export interface PublicEventResults {
 }
 
 export async function getEventResults(eventSlug: string): Promise<PublicEventResults | null> {
+  if (!(await resultsArePublicFor(eventSlug))) return null
   const snapshots = await listLiveRacesForEvent(eventSlug)
   if (snapshots.length === 0) return null
 
@@ -84,6 +104,7 @@ export async function getLeaderboard(
   eventSlug: string, passSlugParam: string,
   cursor?: LeaderboardCursor | null, direction: 'after' | 'before' = 'after',
 ): Promise<PublicLeaderboard | null> {
+  if (!(await resultsArePublicFor(eventSlug))) return null
   const snapshot = await getLiveSnapshot(eventSlug, passSlugParam)
   if (!snapshot) return null
 
@@ -112,6 +133,7 @@ export interface PublicSearchOutcome {
 export async function searchRace(
   eventSlug: string, passSlugParam: string, query: string,
 ): Promise<PublicSearchOutcome | null> {
+  if (!(await resultsArePublicFor(eventSlug))) return null
   const snapshot = await getLiveSnapshot(eventSlug, passSlugParam)
   if (!snapshot) return null
 
@@ -136,6 +158,7 @@ export async function getRunnerResult(
   eventSlug: string, passSlugParam: string, bib: string,
 ): Promise<PublicRunnerResult | null> {
   if (!isPlausibleBib(bib)) return null
+  if (!(await resultsArePublicFor(eventSlug))) return null
 
   const snapshot = await getLiveSnapshot(eventSlug, passSlugParam)
   if (!snapshot) return null

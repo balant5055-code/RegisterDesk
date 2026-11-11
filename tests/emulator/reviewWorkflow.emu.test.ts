@@ -10,6 +10,8 @@
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { FULL_PUBLISH_AGREEMENT } from '../helpers/publishAgreement'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 const afterQueue: Promise<unknown>[] = []
 vi.mock('next/server', async orig => ({
@@ -106,6 +108,8 @@ describeEmu('event review workflow: changes requested → resubmission → appro
       slug, uid: ORG, draftId, eventType: content.eventType, eventSubtype: null, campaignType: null, visibility: 'public',
       pricing: content.pricing, eventDetails: ed, registrationForm: content.registrationForm, accessControl: null,
       planType: 'free_event', totalCapacity: 100, lifecycleStatus: 'pending_review', publishedAt: new Date(), updatedAt: new Date(),
+      // RD-B7 Task 9 — what /api/events/publish leaves: the organizer's recorded acceptance (approval requires it).
+      publishAgreement: { items: { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }, acceptedBy: ORG },
     })
     created.push({ draftId, slug })
     return { draftId, slug }
@@ -127,7 +131,7 @@ describeEmu('event review workflow: changes requested → resubmission → appro
     return res
   }
   const doResubmit = async (draftId: string, who = ORG) => {
-    const res = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[who], 'POST', {}), ctxEvent(draftId))
+    const res = await resubmit(req(`http://localhost/api/organizer/events/${draftId}/resubmit`, tokens[who], 'POST', { agreement: FULL_PUBLISH_AGREEMENT }), ctxEvent(draftId))
     await flush()
     return res
   }
@@ -149,6 +153,7 @@ describeEmu('event review workflow: changes requested → resubmission → appro
     ;({ GET: timeline }   = await import('@/app/api/admin/events/[slug]/timeline/route') as never)
     ;({ POST: resubmit }  = await import('@/app/api/organizer/events/[eventId]/resubmit/route') as never)
     ;({ PATCH: saveDraft } = await import('@/app/api/organizer/drafts/[draftId]/route') as never)
+    saveDraft = withDraftVersion(saveDraft as never) as never
     ;({ GET: approvals }  = await import('@/app/api/admin/event-approvals/route') as never)
     ;({ GET: stats }      = await import('@/app/api/admin/event-approvals/stats/route') as never)
 

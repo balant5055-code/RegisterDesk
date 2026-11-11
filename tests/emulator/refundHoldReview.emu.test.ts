@@ -67,6 +67,9 @@ describeEmu('F1 follow-up · Super Admin settlement refund-hold review (real Fir
   /** A credited ₹10 registration payment (ledger + wallet via the real credit path) with its intent. */
   async function payment() {
     const id = `rhr-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    await db.doc(`registrations/${id}`).set({ organizerUid: ORG, eventSlug: `rhr-ev-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: 1_000 })
     await credit({ id: `ptx_${id}`, type: 'event_registration', category: 'ticketed', organizerUid: ORG, entityId: `rhr-ev-${P}`, entityType: 'event',
       sourceId: id, sourceType: 'registration', payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: 1_000, platformFeeBasePaise: 0, platformFeeGstPaise: 0,
       platformFeeTotalPaise: 0, gatewayFeeEstimatePaise: 0, netSettlementPaise: 1_000, feeModel: 'organizer_pays', planTier: 'starter', feeConfigId: 'x',
@@ -298,10 +301,20 @@ describeEmu('F1 follow-up · Super Admin settlement refund-hold review (real Fir
   }, T)
 
   it('14 · list view: every hold is listed with its refunds; the workflow never called the gateway refund endpoint', async () => {
-    const r = await GET(new NextRequest('http://x/api/admin/finance/refund-holds', { headers: { authorization: 'Bearer super' } }))
-    expect(r.status).toBe(200)
-    const d = await r.json() as { items: Array<{ ptxId: string; refunds: unknown[]; hold: { refundIds: string[] } }> }
-    const mine = d.items.filter(i => i.ptxId.startsWith(`ptx_rhr-${P}-`))
+    // RD-B11 · isolation — the list is PAGED, and the shared emulator holds other suites' refund holds
+    // too, so this suite's may sit beyond the first page. Follow the route's own cursor (bounded).
+    type Page = { items: Array<{ ptxId: string; refunds: unknown[]; hold: { refundIds: string[] } }>; nextCursor: string | null }
+    const mine: Page['items'] = []
+    let cursor: string | null = null
+    for (let page = 0; page < 50; page++) {
+      const qs = `limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`
+      const r = await GET(new NextRequest(`http://x/api/admin/finance/refund-holds?${qs}`, { headers: { authorization: 'Bearer super' } }))
+      expect(r.status).toBe(200)
+      const d = await r.json() as Page
+      mine.push(...d.items.filter(i => i.ptxId.startsWith(`ptx_rhr-${P}-`)))
+      cursor = d.nextCursor
+      if (!cursor) break
+    }
     expect(mine.length).toBeGreaterThan(0)
     expect(mine.every(i => i.hold.refundIds.length > 0 && i.refunds.length > 0)).toBe(true)
     expect(h.refundCalls).toBe(0)

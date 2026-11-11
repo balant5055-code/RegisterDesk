@@ -1,7 +1,7 @@
 // POST /api/admin/finance/release-funds
 //
 // Manual admin trigger for T+2 settlement release. Delegates to the shared
-// releaseEligibleFunds service (the SAME exactly-once money movement the hourly
+// releaseEligibleFunds service (the SAME exactly-once money movement the hourly (F-10: cron-cleanup.yml)
 // /api/cron/release-funds job uses) and records an admin audit entry. The release
 // logic itself lives in lib/settlements/releaseFunds.ts.
 

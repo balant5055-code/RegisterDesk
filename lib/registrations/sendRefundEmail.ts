@@ -1,6 +1,7 @@
 // Shared refund confirmation email sender.
-// Triggered fire-and-forget from /api/organizer/registrations/[registrationId]/refund
-// after the Razorpay refund is persisted (step 7).
+// PL-A8B — the refund route and webhook no longer call sendRefundEmail fire-and-forget: every completed refund stages a
+// durable outbox message (refund_email_{refundId}) in its authoritative transaction, delivered through
+// sendRefundEmailForRefund below. sendRefundEmail (the legacy, registration-level form) is kept for compatibility.
 //
 // Reads refundAmount and refundId from the registration doc which has already been
 // updated before this function is called.
@@ -13,6 +14,43 @@ import { resolveEventEmailProvider } from '@/lib/email/resolveEventProvider'
 import { writeEmailLog }             from '@/lib/email-logs/write'
 import { loadOrganizerEmailBranding, resolveEmailBranding } from '@/lib/email/branding'
 import type { RegistrationDocument } from './types'
+import type { AttendeeEmailOutcome } from './sendConfirmationEmail'
+
+/**
+ * PL-A8B — the refund email for ONE completed refund: its own reference and amount (a partial refund, or one of several
+ * manual refunds, is reported as itself — never the registration's cumulative figure). Called by the durable outbox
+ * worker only, after the refund's authoritative transaction committed. Same template, branding, provider and log.
+ */
+export async function sendRefundEmailForRefund(a: { registrationId: string; refundId: string; amountPaise: number }): Promise<AttendeeEmailOutcome> {
+  const regSnap = await adminDb.collection('registrations').doc(a.registrationId).get()
+  if (!regSnap.exists) return { kind: 'skip', reason: 'registration_missing' }
+  const reg = regSnap.data() as RegistrationDocument
+  if (!reg.attendee?.email) return { kind: 'skip', reason: 'no_recipient' }
+  const emailProviderName = await resolveEventEmailProvider(reg.eventSlug)
+  if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) return { kind: 'skip', reason: 'email_not_configured' }
+  const branding = resolveEmailBranding(await loadOrganizerEmailBranding(reg.organizerUid))
+  let outcome: AttendeeEmailOutcome
+  try {
+    const result = await notificationEngine.send(NotificationType.REFUND_SUCCESS, {
+      to: reg.attendee.email, attendeeName: reg.attendee.name, eventName: reg.eventName, ticketCode: reg.ticketCode,
+      passName: reg.passName, refundAmount: a.amountPaise, refundId: a.refundId, branding,
+    }, emailProviderName)
+    outcome = result.success ? { kind: 'sent' }
+      : result.suppressed ? { kind: 'suppressed' }
+      : result.deliveryUnknown ? { kind: 'unknown' }
+      : { kind: 'failed', error: result.error ?? 'not sent' }
+  } catch (err) {
+    outcome = { kind: 'failed', error: err instanceof Error ? err.message : 'send failed' }
+  }
+  void writeEmailLog({
+    organizerUid: reg.organizerUid, eventId: reg.eventSlug, eventSlug: reg.eventSlug, eventName: reg.eventName,
+    templateKey: 'refund_confirmed', recipientEmail: reg.attendee.email, recipientName: reg.attendee.name,
+    subject: `Refund confirmed for ${reg.eventName}`, status: outcome.kind === 'sent' ? 'sent' : 'failed',
+    provider: emailProviderName, registrationId: a.registrationId,
+    ...(outcome.kind === 'unknown' ? { deliveryUnknown: true } : {}),
+  })
+  return outcome
+}
 
 export async function sendRefundEmail(registrationId: string): Promise<void> {
   const regSnap = await adminDb.collection('registrations').doc(registrationId).get()

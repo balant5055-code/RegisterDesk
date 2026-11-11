@@ -9,16 +9,16 @@ import {
   ChevronRight, Heart, RefreshCw, Users, Activity,
 } from 'lucide-react'
 import type { AdminStats } from '@/app/api/admin/stats/route'
+import { formatCompactINR } from '@/lib/finance/format'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 // RD-CLOSE — a withheld (null) amount (Super Admin only) reads '—', never ₹0.
+// PL-A7 · P2-14 — the shared integer-paise formatter (K / L = ₹1,00,000 / Cr). This local copy used ₹10,00,000 as the
+// lakh, so ₹10 lakh read "₹1.00L" — ten times too low.
 function paise(n: number | null | undefined) {
   if (typeof n !== 'number') return '—'
-  const r = n / 100
-  if (r >= 10_00_000) return `₹${(r / 10_00_000).toFixed(2)}L`
-  if (r >= 1_000)     return `₹${(r / 1_000).toFixed(2)}K`
-  return `₹${r.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return formatCompactINR(n)
 }
 
 function fmt(n: number) {
@@ -160,9 +160,11 @@ export default function AdminDashboardPage() {
           href:   '/admin/finance',
         },
         {
-          label:  'Lifetime Platform Revenue',
+          // PL-A7 · P2-15 — this is ORGANIZER gross (Σ wallet lifetimeGrossPaise, increment-only: refunds never reduce it),
+          // not platform revenue. Relabelled; the figure is unchanged until the owner defines platform revenue.
+          label:  'Organizer Gross Collections',
           value:  paise(stats.lifetimeGrossPaise),
-          sub:    'Gross across all organizers',
+          sub:    'All organizers, lifetime, before refunds — not platform revenue',
           icon:   BarChart3,
           accent: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300',
           href:   '/admin/finance',

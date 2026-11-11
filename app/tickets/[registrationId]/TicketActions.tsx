@@ -93,10 +93,13 @@ export function TicketActions({
               Contact Organizer
             </a>
           )}
-          <button type="button" onClick={() => void share()} className={cn(secondaryAction, 'w-full')}>
-            <Share2 className="size-4 text-muted-foreground" aria-hidden />
-            {shared ? 'Link copied!' : 'Share Ticket'}
-          </button>
+          {/* PL-A9B · P3-2 — a void (refunded / cancelled) ticket is not offered for sharing */}
+          {!cancelled && (
+            <button type="button" onClick={() => void share()} className={cn(secondaryAction, 'w-full')}>
+              <Share2 className="size-4 text-muted-foreground" aria-hidden />
+              {shared ? 'Link copied!' : 'Share Ticket'}
+            </button>
+          )}
           {receiptUrl && !cancelled && (
             <a href={receiptUrl} target="_blank" rel="noopener noreferrer" className={secondaryAction}>
               <Download className="size-4 text-muted-foreground" aria-hidden />

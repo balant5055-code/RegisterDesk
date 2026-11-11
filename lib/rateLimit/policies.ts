@@ -2,8 +2,9 @@
 //
 // This is the SINGLE place per-category request quotas live. It deliberately does
 // NOT introduce a new limiter — it composes the existing in-process limiter
-// (lib/rateLimit.ts). The financial / OTP chokepoints keep using the distributed
-// (Redis) limiter (lib/rateLimit/redis.ts); these policies cover authenticated
+// (lib/rateLimit.ts). PL-A8 · P3-10: there is NO distributed limiter — Redis was removed (RD-REDIS-REMOVE); the
+// financial / OTP chokepoints call lib/rateLimit/redis.ts, which is the SAME per-instance limiter under a legacy
+// name. Cross-instance protection comes from Firestore (payment idempotency, per-email OTP counters). These policies cover authenticated
 // low-frequency mutations and expensive public generation endpoints, where a
 // per-instance counter is appropriate defense-in-depth against abuse/automation.
 //

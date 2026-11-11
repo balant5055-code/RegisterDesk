@@ -1,6 +1,7 @@
 import { auth } from '@/lib/firebase/auth'
 import type { CommunicationBilling } from '@/types/events'
 import type { LinkedCampaignDraft }  from '@/lib/campaigns/linkedCampaignConfig'
+import { DRAFT_VERSION_HEADER }      from '@/lib/events/draftVersion'
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -112,12 +113,40 @@ export async function loadEventDraft(
   return draft
 }
 
-/** Merges partial data into the draft; the server bumps updatedAt. */
+/**
+ * RD-EDIT-04 — a save the server REFUSED for a reason retrying cannot fix: the draft changed elsewhere
+ * (`DRAFT_CONFLICT`), the event's lifecycle locks its content (`EDIT_LOCKED`), or the data is invalid
+ * (400 / 403 / 413 / 422). Network errors and 5xx stay ordinary Errors and are retried.
+ */
+export class DraftSaveRefused extends Error {
+  constructor(message: string, readonly status: number, readonly code: string | null, readonly detail: Record<string, unknown>) {
+    super(message)
+    this.name = 'DraftSaveRefused'
+  }
+}
+
+/**
+ * Merges partial data into the draft; the server bumps updatedAt and returns the new VERSION.
+ * `baseVersion` (the version this edit was made on) asks the server to refuse the save when the
+ * draft has moved since — see lib/events/draftVersion.ts.
+ */
 export async function saveEventDraft(
   _uid:    string,
   draftId: string,
   data:    DraftPayload,
-): Promise<void> {
-  const res = await draftApi(`/${encodeURIComponent(draftId)}`, { method: 'PATCH', body: JSON.stringify(data) })
-  if (!res.ok) throw await failure(res, 'Saving the draft')
+  opts:    { baseVersion?: number | null } = {},
+): Promise<{ version: number | null }> {
+  const headers: Record<string, string> = {}
+  if (typeof opts.baseVersion === 'number') headers[DRAFT_VERSION_HEADER] = String(opts.baseVersion)
+  const res = await draftApi(`/${encodeURIComponent(draftId)}`, { method: 'PATCH', body: JSON.stringify(data), headers })
+  if (!res.ok) {
+    if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 408 && res.status !== 429) {
+      const body = await res.json().catch(() => ({})) as Record<string, unknown>
+      const message = typeof body.error === 'string' && body.error ? body.error : `Saving the draft failed (${res.status})`
+      throw new DraftSaveRefused(message, res.status, typeof body.code === 'string' ? body.code : null, body)
+    }
+    throw await failure(res, 'Saving the draft')
+  }
+  const body = await res.json().catch(() => ({})) as { version?: unknown }
+  return { version: typeof body.version === 'number' ? body.version : null }
 }

@@ -74,6 +74,9 @@ describeEmu('Phase 2.1 · donation refund outcome safety', () => {
 
   async function payment(uid: string, net: number, kind: 'donation' | 'registration') {
     const id = `dro-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `dro-camp-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed',
       organizerUid: uid, entityId: `dro-camp-${P}`, entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind,
@@ -92,12 +95,12 @@ describeEmu('Phase 2.1 · donation refund outcome safety', () => {
     return p
   }
   function refundEvent(event: 'refund.processed' | 'refund.failed', eventId: string, d: { id: string; paymentId: string; orderId: string }, refundId: string, amount: number) {
-    const body = JSON.stringify({ id: eventId, event, payload: {
+    const body = JSON.stringify({ entity: 'event', event, payload: {
       refund:  { entity: { id: refundId, payment_id: d.paymentId, amount, status: event === 'refund.failed' ? 'failed' : 'processed', ...(event === 'refund.failed' ? { error_description: 'bank rejected' } : {}) } },
       payment: { entity: { id: d.paymentId, order_id: d.orderId, amount, currency: 'INR', status: 'captured', notes: { donationId: d.id } } },
     } })
     const sig = crypto.createHmac('sha256', WHSEC).update(body).digest('hex')
-    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig }, body }))
+    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId }, body }))
   }
   const organizerRefund = async (donationId: string, amountPaise: number) => {
     const res = await orgRefund(

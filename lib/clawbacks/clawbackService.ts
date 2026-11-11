@@ -10,7 +10,7 @@
 // lib/settlements/releaseFunds.ts and lib/clawbacks/recoveryPlan.ts). It is never
 // recovered from pendingPaise at credit time.
 
-import { FieldValue }   from 'firebase-admin/firestore'
+import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb }      from '@/lib/firebase/admin'
 import { logAdminActionOrRecord, stageAdminAudit } from '@/lib/admin/audit'
 import type {
@@ -129,23 +129,38 @@ export function toClawbackView(d: ClawbackDocument): ClawbackView {
 export interface ListClawbacksFilters {
   status?:       ClawbackStatus
   organizerUid?: string
-  startDate?:    string   // ISO
-  endDate?:      string   // ISO
+  startDate?:    string   // ISO instant — inclusive lower bound on createdAt
+  endDate?:      string   // ISO instant — inclusive upper bound on createdAt
   limit?:        number
+  /** P2.2 — the id of the last clawback of the previous page (newest first) */
+  cursor?:       string | null
 }
 
-export async function listClawbacks(f: ListClawbacksFilters): Promise<ClawbackView[]> {
+export const CLAWBACK_PAGE_MAX = 200
+
+/**
+ * P2.2 · G6 — one page of clawbacks, newest first. The date range is part of the QUERY (createdAt ≥ start, ≤ end —
+ * inclusive, as before), so a page is never emptied by an in-memory filter applied after the limit, and a cursor
+ * continues exactly where the previous page stopped (createdAt desc, then document id — no duplicate, nothing skipped).
+ * Indexes: (organizerUid, status, createdAt↓), (organizerUid, createdAt↓), (status, createdAt↓), createdAt — all exist.
+ * Throws 'INVALID_CURSOR' for a cursor that names no clawback.
+ */
+export async function listClawbacks(f: ListClawbacksFilters): Promise<{ rows: ClawbackView[]; nextCursor: string | null }> {
+  const limit = Math.min(Math.max(Math.trunc(f.limit ?? 100), 1), CLAWBACK_PAGE_MAX)
   let q = adminDb.collection(COLLECTION) as FirebaseFirestore.Query
   if (f.organizerUid) q = q.where('organizerUid', '==', f.organizerUid)
   if (f.status)       q = q.where('status', '==', f.status)
-  q = q.orderBy('createdAt', 'desc').limit(Math.min(f.limit ?? 100, 200))
-
-  const snap = await q.get()
-  let rows = snap.docs.map(doc => toClawbackView(doc.data() as ClawbackDocument))
-  // Date filtering in memory (avoids extra composite indexes for an admin tool).
-  if (f.startDate) rows = rows.filter(r => r.createdAt && r.createdAt >= f.startDate!)
-  if (f.endDate)   rows = rows.filter(r => r.createdAt && r.createdAt <= f.endDate!)
-  return rows
+  if (f.startDate)    q = q.where('createdAt', '>=', Timestamp.fromDate(new Date(f.startDate)))
+  if (f.endDate)      q = q.where('createdAt', '<=', Timestamp.fromDate(new Date(f.endDate)))
+  q = q.orderBy('createdAt', 'desc')
+  if (f.cursor) {
+    const c = await clawbackRef(f.cursor).get()
+    if (!c.exists) throw new Error('INVALID_CURSOR')
+    q = q.startAfter(c)
+  }
+  const snap = await q.limit(limit + 1).get()
+  const docs = snap.docs.slice(0, limit)
+  return { rows: docs.map(doc => toClawbackView(doc.data() as ClawbackDocument)), nextCursor: snap.size > limit ? docs[docs.length - 1].id : null }
 }
 
 export async function getClawback(id: string): Promise<ClawbackView | null> {

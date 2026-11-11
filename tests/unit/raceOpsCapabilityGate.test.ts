@@ -136,7 +136,8 @@ describe('navItemAvailableForEvent — the sidebar decision, pure', () => {
     const src = read('components/dashboard/Sidebar.tsx')
     expect(src).toContain(".filter(item => !item.permission || perms.has(item.permission))")
     expect(src).toContain('.filter(item => navItemAvailableForEvent(item, selectedEvent, events))')
-    expect(src).toContain('const { selectedEventId, selectedEvent, events } = useEventContext()')
+    // RD-B1 — the Sidebar also reads the Action Required count from the same context.
+    expect(src).toContain('const { selectedEventId, selectedEvent, events, actionRequiredCount } = useEventContext()')
     expect(src).toMatch(/\[flags, perms, selectedEventId, selectedEvent, events, activeItem\]/)
   })
 })

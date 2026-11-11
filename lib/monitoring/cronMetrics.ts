@@ -13,6 +13,8 @@ export interface CronExecutionInput {
   ok:          boolean
   durationMs?: number
   detail?:     string   // short summary of the run (e.g. JSON of the result)
+  /** F-08 E — a small structured summary (fixed keys per cron), stored as lastRunInfo. */
+  info?:       Record<string, unknown>
 }
 
 export interface CronMetricDoc {
@@ -25,6 +27,8 @@ export interface CronMetricDoc {
   lastOk:         boolean
   lastDurationMs?: number
   lastDetail?:    string
+  /** F-08 E — the last run's structured summary (e.g. effective sweep modes, report completeness). */
+  lastRunInfo?:   Record<string, unknown>
   updatedAt:      unknown
 }
 
@@ -41,6 +45,7 @@ export async function recordCronExecution(cronName: string, input: CronExecution
     }
     if (input.durationMs !== undefined) update.lastDurationMs = input.durationMs
     if (input.detail !== undefined)     update.lastDetail = input.detail.slice(0, 500)
+    if (input.info !== undefined)       update.lastRunInfo = input.info
     if (input.ok) {
       update.lastSuccessAt = now
     } else {

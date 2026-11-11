@@ -121,7 +121,7 @@ describe('1 · NO refusal branch refunds — the duplicate case is now the rule,
 
   it('the gate-blocked path records a hold instead of refunding', () => {
     expect(SRC).toMatch(/gate_blocked/)
-    expect(SRC).toMatch(/recordCapturedHold\(orderId, paymentId, intent\.amount, `gate_blocked/)
+    expect(SRC).toMatch(/parkOrDefer\(orderId, paymentId, intent\.amount, `gate_blocked/)
   })
 })
 
@@ -143,11 +143,19 @@ describe('2 · the refund machinery is GONE from settlement, not merely unused',
     expect(code).not.toMatch(/payments\.refund\s*\(/)
   })
 
-  it('holdForReview marks the intent terminal and writes the hold, and touches no gateway', () => {
+  it('holdForReview marks the intent terminal and writes the hold — ONE transaction — and touches no gateway', () => {
     const body = SRC.slice(SRC.indexOf('async function holdForReview('))
-    expect(body).toMatch(/await markPaymentIntentFailed\(orderId, reason\)/)
-    expect(body).toMatch(/await recordCapturedHold\(/)
+    expect(body).toMatch(/await parkOrDefer\(orderId, paymentId, intent\.amount, reason, kind,/)
     expect(body).not.toMatch(/razorpay/)
+    // F-01 follow-up — the terminal state and the review record are written by the SAME transaction (both or neither)
+    const park = SRC.slice(SRC.indexOf('async function parkCapturedPayment('), SRC.indexOf('async function parkOrDefer('))
+    expect(park).toMatch(/return adminDb\.runTransaction\(async tx => \{/)
+    expect(park).toMatch(/tx\.update\(intentRef, \{\n\s+status: 'registration_failed'/)
+    expect(park).toMatch(/tx\.create\(ref, \{/)
+    const code = SRC.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').filter(l => !l.trim().startsWith('//')).join('\n')
+    expect(code).not.toMatch(/markPaymentIntentFailed/)         // the separate, non-atomic intent write is gone
+    // a park that cannot commit DEFERS (nothing written; the replay / sweep re-runs it) — never a silent loss
+    expect(SRC).toMatch(/return \{ kind: 'deferred', reason: 'hold_not_recorded' \}/)
   })
 })
 
@@ -166,11 +174,11 @@ describe('3 · the hold record is unmistakable and idempotent', () => {
     // instead of being hard-coded. `status: 'review'` is the part that must never move —
     // the admin retry endpoint only accepts 'open', which is what keeps a hold out of the
     // refund path.
-    const body = SRC.slice(SRC.indexOf('async function recordCapturedHold('))
+    const body = SRC.slice(SRC.indexOf('async function parkCapturedPayment('))
     expect(body).toMatch(/\bkind,/)
     expect(body).toMatch(/status:\s+'review'/)
     expect(body).toMatch(/orderId, paymentId, amountPaise: amount, reason,/)
-    expect(body).toMatch(/eventSlug: ctx\.eventSlug, attendeeEmail: ctx\.attendeeEmail/)
+    expect(body).toMatch(/eventSlug: ctx\.eventSlug, attendeeEmail: ctx\.attendeeEmail, organizerUid: ctx\.organizerUid/)
   })
 
   it('uses a DETERMINISTIC id so a replay cannot open a second hold', async () => {
@@ -180,14 +188,18 @@ describe('3 · the hold record is unmistakable and idempotent', () => {
   })
 
   it('uses create(), not add() — add() would mint a new doc on every replay', () => {
-    const body = SRC.slice(SRC.indexOf('async function recordCapturedHold('))
-    expect(body).toMatch(/await ref\.create\(/)
+    const body = SRC.slice(SRC.indexOf('async function parkCapturedPayment('), SRC.indexOf('async function parkOrDefer('))
+    expect(body).toMatch(/tx\.create\(ref, \{/)
     expect(body).not.toMatch(/\.add\(/)
   })
 
-  it('swallows ALREADY_EXISTS quietly — a replay is expected, not an incident', () => {
-    const body = SRC.slice(SRC.indexOf('async function recordCapturedHold('))
-    expect(body).toMatch(/code === 6 \|\| code === 'already-exists'/)
+  it('a replay is expected, not an incident: an existing record is read and never overwritten', () => {
+    // F-01 follow-up — the record is read IN the transaction; create runs only when it is absent, so a replay (or a
+    // concurrent refusal) neither fails nor rewrites the record, its createdAt or any decision taken on it.
+    const body = SRC.slice(SRC.indexOf('async function parkCapturedPayment('), SRC.indexOf('async function parkOrDefer('))
+    expect(body).toMatch(/const \[intentSnap, holdSnap\] = await Promise\.all\(\[tx\.get\(intentRef\), tx\.get\(ref\)\]\)/)
+    expect(body).toMatch(/if \(!holdSnap\.exists\) \{\n\s+tx\.create\(ref,/)
+    expect(body).not.toMatch(/tx\.set\(ref/)
   })
 })
 
@@ -219,7 +231,7 @@ describe('5 · the attendee is not told a refund was initiated', () => {
   const VERIFY = readFileSync(join(process.cwd(), 'app/api/registrations/verify-payment/route.ts'), 'utf8')
 
   it('the held response never promises a refund', () => {
-    const held = VERIFY.slice(VERIFY.indexOf("outcome.kind === 'held'"), VERIFY.indexOf("outcome.kind === 'deferred'"))
+    const held = VERIFY.slice(VERIFY.indexOf("if (outcome.kind === 'held') {"), VERIFY.indexOf("if (outcome.kind === 'deferred') {"))
     expect(held).toMatch(/under review/i)
     expect(held).not.toMatch(/refund has been initiated/i)
   })

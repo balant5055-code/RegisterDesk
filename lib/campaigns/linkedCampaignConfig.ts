@@ -49,6 +49,26 @@ export function makeBlankLinkedCampaignDraft(): LinkedCampaignDraft {
   }
 }
 
+/**
+ * RD-SETTINGS-06 · a STORED linked campaign in the step's current shape. The step read
+ * `initialData.linkedCampaign` as-is, so a stored object missing a nested group (an older or partial
+ * write with no `taxConfig`, `goal` or `donationSettings`) crashed the Fundraising step on open
+ * ("Cannot read properties of undefined (reading 'enabled')"). Stored values always win; only what is
+ * missing (or of the wrong kind) takes the blank default. Pure; nothing is written by normalising.
+ */
+export function normalizeLinkedCampaignDraft(raw: unknown): LinkedCampaignDraft {
+  const blank = makeBlankLinkedCampaignDraft()
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+  const merge = (base: unknown, over: unknown): unknown => {
+    if (!isObj(base)) return over === undefined || (Array.isArray(base) && !Array.isArray(over)) ? base : over
+    if (!isObj(over)) return base
+    const out: Record<string, unknown> = { ...over }
+    for (const [k, v] of Object.entries(base)) out[k] = k in over ? merge(v, over[k]) : v
+    return out
+  }
+  return (isObj(raw) ? merge(blank, raw) : blank) as LinkedCampaignDraft
+}
+
 export function makeLinkedCampaignDraftWithDefaults(eventEndDate: string): LinkedCampaignDraft {
   const d = makeBlankLinkedCampaignDraft()
   const minEnd = new Date()
@@ -103,7 +123,8 @@ export function validateLinkedCampaignCore(d: LinkedCampaignDraft): LinkedCampai
 }
 
 // Full validation — includes 80G compliance fields.
-// Used only for publish gating, never for step navigation.
+// Never a navigation gate. RD-B2 Task 4 — nor a publish gate today: POST /api/events/publish does
+// not run it, so the wizard's Step Health lists the 80G findings as advice (warnings), not blockers.
 export function validateLinkedCampaign(d: LinkedCampaignDraft): LinkedCampaignError {
   const errs = validateLinkedCampaignCore(d)
   if (!d.enabled) return errs
@@ -129,7 +150,7 @@ export function isLinkedCampaignNavigationValid(d: LinkedCampaignDraft): boolean
   return Object.keys(validateLinkedCampaignCore(d)).length === 0
 }
 
-// Publish gate — true only when ALL fields including 80G are valid.
+// True only when ALL fields including 80G are valid. (Not wired to the publish route — see above.)
 export function isLinkedCampaignValid(d: LinkedCampaignDraft): boolean {
   return Object.keys(validateLinkedCampaign(d)).length === 0
 }

@@ -11,16 +11,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { Plus, Search, X, ChevronLeft, ChevronRight, TrendingUp, FileText, Archive, AlertTriangle } from 'lucide-react'
+import { Plus, Search, X, ChevronLeft, ChevronRight, TrendingUp, FileText, Archive, AlertTriangle, CalendarRange, CheckCircle2, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { auth } from '@/lib/firebase/auth'
 import { useAuth } from '@/components/auth/AuthProvider'
+import { useOptionalEventContext } from '@/components/dashboard/EventContextProvider'
 import { cn } from '@/lib/utils/cn'
 import { EmptyState, ErrorState, PageHeader, buttonVariants, useToast, useConfirm } from '@/components/ui'
 import { PERMANENT_DELETE_TITLE, PERMANENT_DELETE_DESCRIPTION } from '@/lib/events/permanentDeleteCopy'
 import type { EventListItem, EventsListResponse } from '@/app/api/organizer/events/route'
+import type { EventsCountsResponse } from '@/app/api/organizer/events/counts/route'
 import type { EventListingTabKey } from '@/lib/events/listingTabs'
 import { CLOSURE_SERVICES_DETAIL } from '@/lib/notifications/reviewDeadlineAlerts'
+import { PublishAgreementDialog } from '@/components/legal/PublishAgreementDialog'
 import { EventCard, EventCardSkeleton, EVENTS_GRID_CLASS, type PendingAction } from './EventCard'
 import { EventsTabs, tabId, tabPanelId, type EventsTab } from './EventsTabs'
 import {
@@ -28,23 +31,30 @@ import {
   type EventsUrlState,
 } from './urlState'
 
+// RD-EVENTS-TABS-02 — seven mutually exclusive tabs (lib/events/listingTabs.ts owns which event
+// belongs where); All is the union and the landing tab. The old Active tab is gone.
 const TABS: readonly EventsTab[] = [
-  { key: 'active',    label: 'Active'    },
+  { key: 'all',       label: 'All'       },
   { key: 'published', label: 'Published' },
   { key: 'drafts',    label: 'Drafts'    },
-  // RD-REVIEW-03 — events the Super Admin returned for changes (with the request and time left).
+  // RD-REVIEW-03 — the review workflow: events in admin review, and events the Super Admin
+  // returned for changes (with the request and time left).
   { key: 'action_required', label: 'Action Required' },
+  { key: 'completed', label: 'Completed' },
+  { key: 'cancelled', label: 'Cancelled' },
   { key: 'archived',  label: 'Archived'  },
 ]
 
 const EMPTY: Record<EventListingTabKey, {
   icon: LucideIcon; title: string; desc: string; action?: boolean
 }> = {
-  active:    { icon: TrendingUp, title: 'No active events',    desc: 'Publish an event to start accepting registrations.' },
-  published: { icon: TrendingUp, title: 'No published events', desc: 'Published events with open registration appear here.' },
-  drafts:    { icon: FileText,   title: 'No draft events',     desc: "Events you're working on appear here.", action: true },
-  action_required: { icon: AlertTriangle, title: 'Nothing needs action', desc: 'Events returned to you for changes appear here, with the Super Admin’s request and the time left to resubmit.' },
-  archived:  { icon: Archive,    title: 'No archived events',  desc: 'Completed, cancelled, and archived events appear here.' },
+  all:       { icon: CalendarRange, title: 'No events yet',     desc: 'Create your first event to start taking registrations.', action: true },
+  published: { icon: TrendingUp, title: 'No published events', desc: 'Live events — upcoming or under way — appear here once they are published.' },
+  drafts:    { icon: FileText,   title: 'No draft events',     desc: "Events you're working on, and events you've taken offline, appear here.", action: true },
+  action_required: { icon: AlertTriangle, title: 'Nothing needs action', desc: 'Events in admin review, and events returned to you for changes with the Super Admin’s request and the time left to resubmit, appear here.' },
+  completed: { icon: CheckCircle2, title: 'No completed events', desc: 'Events you mark as completed appear here.' },
+  cancelled: { icon: XCircle,    title: 'No cancelled events', desc: 'Events you cancel, or that are closed during review, appear here.' },
+  archived:  { icon: Archive,    title: 'No archived events',  desc: 'Events you archive appear here — only events you archive yourself.' },
 }
 
 const SEARCH_DEBOUNCE_MS = 350
@@ -85,7 +95,12 @@ export default function EventsClient() {
   // Bumped to force a refetch of the current query after a mutation, WITHOUT touching the
   // URL — which is exactly how the tab, search and page survive an archive or a duplicate.
   const [reloadKey, setReloadKey] = useState(0)
-  const autoSwitchedRef = useRef(false)
+  // RD-EVENTS-TABS-02 · per-tab TOTALS over the whole dataset (/api/organizer/events/counts) —
+  // never derived from the loaded window. null = not known (loading or failed): no badge is
+  // shown and the pager falls back to its loaded-window wording, so a count is never guessed.
+  const [countsRes,  setCountsRes]  = useState<EventsCountsResponse | null>(null)
+  // A draft delete removes the card locally instead of refetching the list; this still re-totals.
+  const [countsKey,  setCountsKey]  = useState(0)
 
   const navigate = useCallback((patch: Partial<EventsUrlState>) => {
     router.push(eventsHref(nextUrlState(urlState, patch)), { scroll: false })
@@ -146,16 +161,8 @@ export default function EventsClient() {
         setEvents(all)
         setCursor(next)
         setHasMore(Boolean(next))
-
-        // Existing first-load behaviour, preserved: a brand-new organizer whose Active tab
-        // is authoritatively empty is shown their Drafts instead of a dead end. `replace`,
-        // not `push` — the redirect is not a step the organizer took, so Back must not
-        // land them back on the empty tab they never chose.
-        if (!autoSwitchedRef.current && activeTab === 'active' && !urlSearch
-            && all.length === 0 && !next) {
-          autoSwitchedRef.current = true
-          router.replace(eventsHref({ ...urlState, tab: 'drafts', page: 1 }), { scroll: false })
-        }
+        // RD-EVENTS-TABS-02 · the former "empty Active tab → jump to Drafts" redirect is gone:
+        // the landing tab is now All, which shows drafts already, so there is no dead end.
       } catch (e) {
         // The message is for us, not the organizer: the scoped error below shows fixed
         // human copy so a Firestore/HTTP detail can never reach the screen.
@@ -166,13 +173,68 @@ export default function EventsClient() {
     }
     run()
     return () => { cancelled = true }
-  }, [user, getToken, activeTab, urlSearch, pageSize, urlPage, reloadKey, router, urlState])
+  }, [user, getToken, activeTab, urlSearch, pageSize, urlPage, reloadKey])
+
+  // ── Per-tab totals (RD-EVENTS-TABS-02) ─────────────────────────────────────
+  // Deliberately NOT keyed on tab, page or page size: totals do not change when the organizer
+  // switches tabs or pages, so neither triggers a recount. They re-total on a lifecycle change
+  // (reloadKey / countsKey) and when the search term changes (for the matching totals only).
+  useEffect(() => {
+    if (!user) return
+    let cancelled = false
+    const run = async () => {
+      try {
+        const token = await getToken()
+        if (cancelled || !token) return
+        const qs  = urlSearch ? `?search=${encodeURIComponent(urlSearch)}` : ''
+        const res = await fetch(`/api/organizer/events/counts${qs}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache:   'no-store',
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const json = await res.json() as EventsCountsResponse
+        if (!cancelled) setCountsRes(json)
+      } catch {
+        // Unknown, not zero: hide the badges rather than assert a count we could not read.
+        if (!cancelled) setCountsRes(null)
+      }
+    }
+    run()
+    return () => { cancelled = true }
+  }, [user, getToken, urlSearch, reloadKey, countsKey])
 
   const refetch = useCallback(() => setReloadKey(k => k + 1), [])
+  // The shell's Event Selector / Action Required cue read their own copy of the list: refresh it
+  // after a change here, or an archived, deleted or resubmitted event stays stale there until reload.
+  const shell        = useOptionalEventContext()
+  const refreshShell = shell?.refresh
+  // RD-B1 Task 2 — the Action Required tab carries the same quiet cue as the sidebar Events row,
+  // from the list the shell already holds (no extra request); it clears when the count is 0.
+  const actionRequired = shell?.actionRequiredCount ?? 0
+  // The badge is the tab's overall total — it does NOT shrink while searching (the pager reports
+  // the matching total instead), so typing never silently rewrites what a tab contains.
+  const tabCounts = countsRes?.counts ?? null
+  const countsAreLowerBounds = countsRes ? !countsRes.complete : false
+  const tabs = useMemo<readonly EventsTab[]>(
+    () => TABS
+      .map(t => (t.key === 'action_required' ? { ...t, attention: actionRequired } : t))
+      .map(t => (tabCounts ? { ...t, count: tabCounts[t.key], countIsLowerBound: countsAreLowerBounds } : t)),
+    [actionRequired, tabCounts, countsAreLowerBounds],
+  )
+
+  // The authoritative total for what is being listed: the tab's total, or — while searching —
+  // the tab's MATCHING total. null when unknown (the pager then describes the loaded window).
+  const listTotal: number | null = countsRes
+    ? (urlSearch ? countsRes.matches?.[activeTab] ?? null : countsRes.counts[activeTab])
+    : null
 
   // ── Pagination over the loaded window ──────────────────────────────────────
-  const pageCount  = Math.max(1, Math.ceil(events.length / pageSize))
-  const safePage   = Math.min(Math.max(urlPage, 1), pageCount) - 1   // 0-based, clamped
+  // The page is clamped to the LOADED window (cursor pagination cannot jump), while the page
+  // COUNT comes from the authoritative total when it is known.
+  const loadedPages = Math.max(1, Math.ceil(events.length / pageSize))
+  const pageCount   = listTotal !== null ? Math.max(Math.ceil(listTotal / pageSize), loadedPages) : loadedPages
+  const totalKnown  = listTotal !== null && !countsAreLowerBounds
+  const safePage    = Math.min(Math.max(urlPage, 1), loadedPages) - 1   // 0-based, clamped
   const pageStart  = safePage * pageSize
   const pageItems  = events.slice(pageStart, pageStart + pageSize)
   const showingFrom = events.length === 0 ? 0 : pageStart + 1
@@ -262,12 +324,13 @@ export default function EventsClient() {
       }
       showToast(successMessage, 'success')
       refetch()
+      refreshShell?.()
     } catch (e) {
       showToast(e instanceof Error ? e.message : failureMessage, 'error')
     } finally {
       setPending(event.draftId, null)
     }
-  }, [pendingByEvent, showToast, refetch])
+  }, [pendingByEvent, showToast, refetch, refreshShell])
 
   const onDuplicate = useCallback((event: EventListItem) => {
     void runMutation(event, 'duplicate',
@@ -324,18 +387,20 @@ export default function EventsClient() {
         throw new Error(body.message ?? body.error ?? 'Delete failed')
       }
       setEvents(prev => prev.filter(e => e.draftId !== event.draftId))
+      setCountsKey(k => k + 1)   // the card left locally; the per-tab totals re-read
       try {
         if (localStorage.getItem('rd_event_draft_id') === event.draftId) {
           localStorage.removeItem('rd_event_draft_id')
         }
       } catch { /* private mode / storage disabled — nothing to clean up */ }
       showToast(`“${event.name}” deleted.`, 'success')
+      refreshShell?.()
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Could not delete this draft.', 'error')
     } finally {
       setPending(event.draftId, null)
     }
-  }, [confirm, pendingByEvent, authedFetch, showToast])
+  }, [confirm, pendingByEvent, authedFetch, showToast, refreshShell])
 
   const onDeleteForever = useCallback(async (event: EventListItem) => {
     const ok = await confirm({
@@ -352,13 +417,20 @@ export default function EventsClient() {
     )
   }, [confirm, runMutation, authedFetch])
 
-  const onResubmit = useCallback((event: EventListItem) => {
+  // RD-B7 Task 9 — resubmitting is a new act of submission: the Publish Agreement is accepted again
+  // (dialog) and travels with the request; the server re-checks every item and the version.
+  const [resubmitTarget, setResubmitTarget] = useState<EventListItem | null>(null)
+  const onResubmit = useCallback((event: EventListItem) => { setResubmitTarget(event) }, [setResubmitTarget])
+  const confirmResubmit = useCallback((event: EventListItem, agreement: unknown) => {
+    setResubmitTarget(null)
     void runMutation(event, 'resubmit',
-      () => authedFetch(`/api/organizer/events/${event.draftId}/resubmit`, { method: 'POST' }),
+      () => authedFetch(`/api/organizer/events/${event.draftId}/resubmit`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ agreement }),
+      }),
       `“${event.name}” resubmitted for review.`,
       'Could not resubmit this event.',
     )
-  }, [runMutation, authedFetch])
+  }, [runMutation, authedFetch, setResubmitTarget])
 
   // RD-REVIEW-02 — closing ends the event for ordinary operations, so it is confirmed first; a
   // cancelled dialog sends nothing. The request names the review cycle this card was loaded with.
@@ -447,6 +519,15 @@ export default function EventsClient() {
 
   return (
     <div className="space-y-5 p-4 sm:p-6">
+      <PublishAgreementDialog
+        open={resubmitTarget !== null}
+        title="Submit for review"
+        description={resubmitTarget ? `“${resubmitTarget.name}” will be sent to admin review again.` : undefined}
+        confirmLabel="Accept and submit"
+        paidEvent={resubmitTarget?.feePolicyApplies ?? true}   // RD-B10 / RD-B11 D3 — the server's shared rule (paid tickets or a linked donation campaign)
+        onCancel={() => setResubmitTarget(null)}
+        onConfirm={agreement => { if (resubmitTarget) confirmResubmit(resubmitTarget, agreement) }}
+      />
       <PageHeader
         title="Events"
         subtitle="Create, manage, and grow your events"
@@ -463,12 +544,15 @@ export default function EventsClient() {
         }
       />
 
-      {/* 2026-09-29: ONE toolbar row — lifecycle tabs left, search right — on a hairline,
-          instead of a search band stacked over a tab band. Search leads on a phone. */}
-      <div className="flex flex-col-reverse gap-3 border-b border-border/70 pb-4 md:flex-row md:items-center md:justify-between">
-      <EventsTabs tabs={TABS} active={activeTab} onChange={key => navigate({ tab: key })} />
+      {/* 2026-09-29: ONE toolbar row — lifecycle tabs left, search right — on a hairline.
+          RD-EVENTS-TABS-02: the row starts at lg (seven tabs need the width); below it the
+          search leads and the tab strip, full width, scrolls. */}
+      <div className="flex flex-col-reverse gap-3 border-b border-border/70 pb-4 lg:flex-row lg:items-center lg:justify-between lg:gap-4">
+      <EventsTabs tabs={tabs} active={activeTab} onChange={key => navigate({ tab: key })} />
 
-      <div className="relative w-full md:max-w-xs">
+      {/* RD-B1 Task 3, revised by RD-EVENTS-TABS-02 — a fixed-width search from lg; the TAB
+          strip is what gives way (it scrolls inside itself), so nothing is ever clipped. */}
+      <div className="relative w-full lg:w-56 lg:shrink-0 xl:w-64">
         <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
         <input
           ref={searchInputRef}
@@ -520,8 +604,21 @@ export default function EventsClient() {
             Showing{' '}
             <span className="font-semibold tabular-nums text-foreground">{showingFrom}–{showingTo}</span>
             {' '}of{' '}
-            <span className="font-semibold tabular-nums text-foreground">{events.length}</span>
-            {' '}loaded{hasMore ? '+' : ''}
+            {/* The authoritative total when known (RD-EVENTS-TABS-02) — matching results while
+                searching; otherwise the honest loaded-window wording it replaced. */}
+            {listTotal !== null ? (
+              <>
+                <span className="font-semibold tabular-nums text-foreground">
+                  {Math.max(listTotal, events.length).toLocaleString('en-IN')}{totalKnown ? '' : '+'}
+                </span>
+                {' '}{searching ? 'matching ' : ''}{Math.max(listTotal, events.length) === 1 ? 'event' : 'events'}
+              </>
+            ) : (
+              <>
+                <span className="font-semibold tabular-nums text-foreground">{events.length}</span>
+                {' '}loaded{hasMore ? '+' : ''}
+              </>
+            )}
           </p>
 
           <div className="flex items-center gap-3">
@@ -553,7 +650,7 @@ export default function EventsClient() {
                 <ChevronLeft className="size-4" aria-hidden />
               </button>
               <span className="px-2 text-fs-xs font-medium tabular-nums text-foreground">
-                Page {safePage + 1} of {pageCount}{hasMore ? '+' : ''}
+                Page {safePage + 1} of {pageCount}{!totalKnown && hasMore ? '+' : ''}
               </span>
               <button
                 type="button"

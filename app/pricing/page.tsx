@@ -26,22 +26,23 @@
 import type { Metadata } from 'next'
 import Link from 'next/link'
 import {
-  ArrowRight, Award, BarChart3, Check, CreditCard, Layers3, Medal, MessageSquare, ReceiptText, Rocket,
-  ScanLine, ShieldCheck, Ticket, Users, type LucideIcon,
+  ArrowRight, Award, BarChart3, Check, CreditCard, Layers3, Mail, Medal, MessageSquare, ReceiptText, Rocket,
+  ScanLine, ShieldCheck, Sparkles, Ticket, Users, type LucideIcon,
 } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
 import { getCta } from '@/lib/marketing/cta'
 import { MarketingPageLayout } from '@/components/marketing/layout/MarketingPageLayout'
 import { EditorialOverline } from '@/components/marketing/EditorialOverline'
-import { buildPricingPlans, PLATFORM_FEE_PREFIX } from '@/content/marketing/pricing'
+import { buildPricingPlans, buildPricingFaqs, PLATFORM_FEE_PREFIX } from '@/content/marketing/pricing'
+import { FAQItem } from '@/components/marketing/sections/FAQSection'
 import { PricingCalculator, PRICING_UNAVAILABLE_MESSAGE } from '@/components/marketing/pricing/PricingCalculator'
 import { getPublicPricing } from '@/lib/licensing/publicPricingServer'
-import type { PublicPricingConfig } from '@/lib/licensing/publicPricing'
+import { registrationOffer, type PublicPricingConfig } from '@/lib/licensing/publicPricing'
 import { formatPaise } from '@/lib/licensing/capacityPricing'
 import { MARKETING_CONTAINER } from '@/lib/marketing/layout'
 import type { PricingTier } from '@/lib/marketing/types'
-import { buildMetadata, organizationJsonLd, softwareAppJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
+import { buildMetadata, organizationJsonLd, softwareAppJsonLd, breadcrumbJsonLd, faqJsonLd } from '@/lib/marketing/seo'
 import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
 
 /**
@@ -51,15 +52,25 @@ import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
  */
 export const revalidate = 60
 
-/** The description names the CONFIGURED free allowance — or no number at all if pricing is unavailable. */
+/**
+ * The title and description name the CONFIGURED free allowance and rate — or no number at all if
+ * pricing is unavailable. RD-SEO-P1: the title now states the model (it was "Pricing | RegisterDesk"),
+ * because search results and AI summaries still quote the retired plans and this is the snippet that
+ * replaces them.
+ */
 export async function generateMetadata(): Promise<Metadata> {
   const pricing = await getPublicPricing()
-  const lead = pricing
-    ? `Start free up to ${pricing.terms.freeRegistrationCapacity.toLocaleString('en-IN')} registrations. Above that, pay once per event`
-    : 'Pay once per event'
+  if (!pricing) {
+    return buildMetadata({
+      title:       'RegisterDesk Pricing – Pay per Event, No Plans or Subscriptions',
+      description: 'Pay once per event for the registration capacity you need — no feature plans, no subscriptions. Optional services are priced per event.',
+      path:        '/pricing',
+    })
+  }
+  const free = pricing.terms.freeRegistrationCapacity.toLocaleString('en-IN')
   return buildMetadata({
-    title:       'Pricing | RegisterDesk',
-    description: `${lead} for the capacity you need — no feature plans, no subscriptions.`,
+    title:       `RegisterDesk Pricing – Free up to ${free} Registrations per Event`,
+    description: `Start free up to ${free} registrations. Above that, pay ${formatPaise(pricing.terms.activationRatePaise)} per registration, once per event — no plans or subscriptions. Optional services are priced per event.`,
     path:        '/pricing',
   })
 }
@@ -72,14 +83,16 @@ const OUTLINED = 'border-hero-ink/25 bg-transparent text-hero-ink shadow-none ho
  * The ribbon under the title. The first two are fixed product statements (no figure); the third
  * is configuration and is built from the live pricing, or says it is unavailable — never a default.
  */
-function heroFacts(pricing: PublicPricingConfig | null): { icon: LucideIcon; label: string; value: string }[] {
+function heroFacts(pricing: PublicPricingConfig | null): { icon: LucideIcon; label: string; value: string; was?: string }[] {
   const t = pricing?.terms
+  const offer = pricing ? registrationOffer(pricing) : null
   return [
     { icon: Layers3,     label: 'Model',    value: 'Pay once per event, for capacity' },
     { icon: ShieldCheck, label: 'Included', value: 'Same features on every event' },
     { icon: ReceiptText, label: 'Free',     value: t
         ? `First ${t.freeRegistrationCapacity.toLocaleString('en-IN')} registrations, then ${formatPaise(t.activationRatePaise)} each`
-        : 'Current pricing is temporarily unavailable' },
+        : 'Current pricing is temporarily unavailable',
+      was: offer ? formatPaise(offer.regularPaise) : undefined },
   ]
 }
 
@@ -135,8 +148,15 @@ function PricingCard({ tier, index }: { tier: PricingTier; index: number }) {
             <p className={cn('mt-1 text-fs-sm leading-snug', soft)}>{tier.tagline}</p>
           </div>
           <div className="shrink-0 text-right">
+            {/* 2026-11-02 (owner): the launch offer — the regular rate struck through above the
+                charged rate, and the saving as a pill. Both from the live configuration. */}
             {tier.regularPriceLabel && (
-              <span className={cn('block text-fs-sm font-semibold line-through', soft)}>{tier.regularPriceLabel}</span>
+              <span className={cn('mb-1 flex items-center justify-end gap-1.5 text-fs-xs font-semibold', soft)}>
+                <span className="uppercase tracking-[0.14em] text-fs-2xs">Regular</span>
+                <s className={cn('text-fs-md tabular-nums decoration-2', dark ? 'decoration-ink-on-media/70' : 'decoration-hero-ink-soft/70')}>
+                  <span className="sr-only">Regular price </span>{tier.regularPriceLabel}
+                </s>
+              </span>
             )}
             <span className={cn('block text-fs-3xl font-semibold leading-none tabular-nums tracking-[-0.04em]', ink)}>
               {tier.priceLabel}
@@ -144,6 +164,13 @@ function PricingCard({ tier, index }: { tier: PricingTier; index: number }) {
             {tier.period && <span className={cn('mt-1 block text-fs-xs font-semibold', soft)}>{tier.period}</span>}
           </div>
         </div>
+
+        {tier.offerNote && (
+          <p className="mt-3 inline-flex w-fit items-center gap-1.5 rounded-pill px-3 py-1 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-white shadow-[0_8px_20px_-10px_rgb(var(--action-rgb)_/_0.9)]" style={{ backgroundImage: 'var(--action-gradient)' }}>
+            <Sparkles className="size-3.5" aria-hidden />
+            {tier.offerNote}
+          </p>
+        )}
 
         {/* capacity · fee */}
         <dl className={cn('mt-4 grid grid-cols-2 border-y', hairline, dark ? 'divide-x divide-ink-on-media/15' : 'divide-x divide-border/70')}>
@@ -270,16 +297,20 @@ function FeatureGroup({ group, index }: { group: (typeof FEATURE_GROUPS)[number]
 }
 
 export default async function PricingPage() {
-  const jsonLd = [
-    organizationJsonLd(),
-    softwareAppJsonLd(),
-    breadcrumbJsonLd([{ name: 'Home', path: '/' }, { name: 'Pricing', path: '/pricing' }]),
-  ]
   // RD-PRICING-CALC · ONE snapshot of the public pricing for the whole render — facts, cards and
   // calculator all read it, so they cannot disagree. Null ⇒ the configuration could not be
   // resolved: every figure is withheld (fail closed), never replaced by a default.
   const pricing = await getPublicPricing()
-  const PRICING_TIERS = pricing ? buildPricingPlans(pricing.terms, pricing.ticketFee) : []
+  const PRICING_TIERS = pricing ? buildPricingPlans(pricing.terms, pricing.ticketFee, pricing) : []
+  // RD-SEO-P1 · the questions are built from the same snapshot, and the FAQPage markup below is the
+  // same array the page renders — never a second wording.
+  const PRICING_FAQS = buildPricingFaqs(pricing)
+  const jsonLd = [
+    organizationJsonLd(),
+    softwareAppJsonLd(),
+    breadcrumbJsonLd([{ name: 'Home', path: '/' }, { name: 'Pricing', path: '/pricing' }]),
+    faqJsonLd(PRICING_FAQS),
+  ]
   const HERO_FACTS = heroFacts(pricing)
   const startFree = getCta('startFree')
   const bookDemo = getCta('bookDemo')
@@ -295,8 +326,12 @@ export default async function PricingPage() {
                 as one ribbon: the terms first, then the two ways to buy them. */}
             <div className="mx-auto max-w-2xl text-center">
               <EditorialOverline>Pricing</EditorialOverline>
+              {/* RD-SEO-P1 — the h1 states the model (was "Two ways to run an event"), from the live
+                  allowance; with no configuration it says the model in words and quotes no figure. */}
               <h1 id="pricing-plans-heading" className={`mt-4 ${PAGE_TITLE}`}>
-                Two ways to run an event
+                {pricing
+                  ? `Free up to ${pricing.terms.freeRegistrationCapacity.toLocaleString('en-IN')} registrations, then pay per registration`
+                  : 'Pay per event, only for the capacity you need'}
               </h1>
               <span aria-hidden className="mx-auto mt-4 block h-px w-10 bg-hero-accent-rule" />
               <p className="mt-4 text-fs-base leading-relaxed text-hero-ink-soft sm:text-fs-md">
@@ -313,10 +348,37 @@ export default async function PricingPage() {
                   <div className="min-w-0">
                     <dt className="text-fs-2xs font-semibold uppercase tracking-[0.16em] text-hero-accent-rule">{item.label}</dt>
                     <dd className="mt-1 text-fs-sm font-semibold leading-snug text-hero-ink sm:text-fs-md">{item.value}</dd>
+                    {item.was && (
+                      <dd className="mt-1.5 inline-flex items-center gap-1.5 rounded-pill bg-success/10 px-2 py-0.5 text-fs-2xs font-semibold text-success">
+                        <span className="sr-only">Regular price </span>
+                        <s className="font-medium text-hero-ink-soft decoration-hero-ink-soft/70">{item.was}</s>
+                        Launch offer
+                      </dd>
+                    )}
                   </div>
                 </div>
               ))}
             </dl>
+
+            {/* 2026-11-02 (owner: "highlight email is free"). Only when the email settings say so. */}
+            {pricing?.emailFree && (
+              <div className="mx-auto mt-5 flex max-w-5xl flex-col items-start gap-3 overflow-hidden rounded-[var(--radius-panel)] border border-success/30 bg-success/[0.06] px-5 py-4 sm:flex-row sm:items-center sm:gap-4 sm:px-6">
+                <span aria-hidden className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-success text-white shadow-[0_10px_22px_-12px_rgb(22_163_74_/_0.9)]">
+                  <Mail className="size-5" strokeWidth={1.75} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="font-display text-fs-lg font-light leading-snug text-hero-ink sm:text-fs-xl">
+                    Email is <span className="font-semibold text-success">free</span> — unlimited, on every event.
+                  </p>
+                  <p className="mt-0.5 text-fs-sm leading-snug text-hero-ink-soft">
+                    Confirmations, tickets, reminders and updates to your attendees — no per-email charge, ever.
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-pill border border-success/40 bg-card px-3 py-1 text-fs-2xs font-semibold uppercase tracking-[0.16em] text-success">
+                  Free · Unlimited
+                </span>
+              </div>
+            )}
 
             {pricing ? (
               <ul className="mx-auto mt-8 grid max-w-5xl gap-5 md:grid-cols-2">
@@ -369,6 +431,24 @@ export default async function PricingPage() {
                 <FeatureGroup key={group.title} group={group} index={index} />
               ))}
             </ul>
+          </div>
+        </section>
+
+        {/* ══ 2c · PRICING QUESTIONS (RD-SEO-P1) — visible, and the source of the FAQPage markup ══ */}
+        <section id="pricing-faq" aria-labelledby="pricing-faq-heading" className="border-t border-border/60 bg-background">
+          <div className={cn(MARKETING_CONTAINER.page, 'py-12 sm:py-16')}>
+            <div className="mx-auto max-w-2xl text-center">
+              <EditorialOverline>Questions</EditorialOverline>
+              <h2 id="pricing-faq-heading" className="mt-4 font-display text-fs-3xl font-light tracking-[-0.015em] text-hero-ink sm:text-fs-display-sm">
+                Pricing questions
+              </h2>
+              <span aria-hidden className="mx-auto mt-4 block h-px w-10 bg-hero-accent-rule" />
+            </div>
+            <div className="mx-auto mt-8 max-w-3xl">
+              {PRICING_FAQS.map((f, i) => (
+                <FAQItem key={f.question} item={{ ...f, category: 'pricing', order: i }} />
+              ))}
+            </div>
           </div>
         </section>
 

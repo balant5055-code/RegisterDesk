@@ -132,7 +132,7 @@ describeEmu('RD-MS-PROD-VALIDATION-01 · the organizer journey, end to end', () 
     for (const col of [
       'mediaCreditLedger', 'mediaCreditPurchases', 'mediaCreditGrants', 'mediaCreditRefunds',
       'mediaCreditReservations', 'mediaCreditSessions', 'mediaCreditReconciliations',
-      'mediaAssets',
+      'mediaAssets', 'photoDeliveries',
     ]) {
       const snap = await adminDb.collection(col).where('organizerUid', '==', UID).get()
       snap.docs.forEach(d => batch.delete(d.ref))

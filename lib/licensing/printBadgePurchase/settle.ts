@@ -291,9 +291,10 @@ export async function settleBadgePayment(input: {
     if (a.kind === 'superseded') {
       const h = await holdSupersededPayment({
         orderDocId: pre.orderId, razorpayOrderId: input.razorpayOrderId, paymentId: input.paymentId, amountPaise: expected,
-        eventId: pre.eventId, organizerUid: pre.organizerUid, source: 'license',
+        eventId: pre.eventId, organizerUid: pre.organizerUid, source: 'license', detectedBy: input.via,
       })
       if (h.skipped) continue
+      if (h.duplicate) return { kind: 'duplicate_held', holdId: h.holdId }   // F-05b follow-up — recorded by holdSupersededPayment (same answer as dup())
       return h.created ? { kind: 'held', holdId: h.holdId, reason: 'superseded_paid' } : existingHold(h.holdId)
     }
     // refused — T2: the hold and the order's failed marker, together, only while still unpaid + unheld.

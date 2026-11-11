@@ -22,6 +22,8 @@ export interface PricingTier {
   // RD-LICENSE-01B Phase 3B — the strike-through REGULAR price, present only when a real
   // discount applies (regular > offer and not free). null → render no strike-through.
   regularPriceLabel?: string | null
+  /** A short offer line shown with a strike-through price, e.g. "Launch offer · Save 25%". */
+  offerNote?: string | null
   period:      string | null   // e.g. "/event", null for free/custom
   tagline:     string
   highlighted: boolean

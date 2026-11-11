@@ -27,7 +27,9 @@ export const FAQ_CATEGORIES: FaqCategory[] = [
 export const FAQ_ITEMS: FaqItem[] = [
   // ── Events & registration ──
   { category: 'events', order: 1, question: 'What types of events can I manage?',
-    answer: 'Marathons and sports, conferences, workshops, exhibitions, award ceremonies, fundraisers, corporate, and school or college events.' },
+    // RD-SEO-P1 — matches the event types organizers can create in production (sports, conference,
+    // fundraising, custom); other formats are custom events, not types of their own.
+    answer: 'Sports events and marathons, conferences and fundraisers each have their own event type. Workshops, exhibitions, award ceremonies, corporate, and school or college events run as custom events, with a fully customisable page.' },
   { category: 'events', order: 2, id: 'multiple-events', question: 'Can I manage multiple events?',
     answer: 'Yes. Run and switch between many events from one workspace, each with its own registrations, participants, and finances.' },
   { category: 'events', order: 3, id: 'customize-forms', question: 'Can I customize registration forms?',

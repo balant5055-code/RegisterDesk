@@ -30,7 +30,7 @@
 import { adminDb } from '@/lib/firebase/admin'
 import { PAID_PAYMENT_STATUSES } from '@/lib/registrations/types'
 import { registrationRevenueBasisPaise } from '@/lib/registrations/revenueBasis'
-import { isInPlaceReversal, IN_PLACE_REVERSAL_STATUSES } from '@/lib/finance/ledgerReversal'
+import { isInPlaceReversal, IN_PLACE_REVERSAL_STATUSES, partialReversedNet } from '@/lib/finance/ledgerReversal'
 import {
   money, gone, resolveGatewayFee, resolveGatewayVariance,
   type MaybeMoney, type GatewayResolution, type GatewayVariance, type CoveredGatewayRows,
@@ -306,7 +306,7 @@ async function readReversalSums(
     try {
       const snap = await ptx().where('organizerUid', '==', scope.organizerUid).where('status', '==', status)
         .orderBy('paidAt', 'desc')
-        .select('netSettlementPaise', 'sourceType', 'parentTransactionId', 'entityId', 'status', 'grossAmountPaise', 'refundMethod')
+        .select('netSettlementPaise', 'sourceType', 'parentTransactionId', 'entityId', 'status', 'grossAmountPaise', 'refundMethod', 'gatewayPartialRefund', 'disputePartialLoss')
         .limit(cap + 1).get()
       if (snap.size > cap) return { net: gone('out_of_budget'), manualGross: 0 }
       let p = 0, manualGross = 0
@@ -315,7 +315,9 @@ async function readReversalSums(
         if (scope.eventSlug && x.entityId !== scope.eventSlug) continue
         if (x.refundMethod === 'manual' && typeof x.parentTransactionId === 'string' && x.parentTransactionId) manualGross -= int(x.grossAmountPaise)
         if (!isInPlaceReversal(x)) continue
-        p += int(x.netSettlementPaise)
+        // F-09 — what partial gateway refunds already reversed sits in their own negative rows (already in Σ net);
+        // WS4-C — likewise dispute partial losses (their own negative rows): the shared helper counts both
+        p += int(x.netSettlementPaise) - partialReversedNet(x)
       }
       return { net: money(p), manualGross }
     } catch { return { net: gone('query_failed'), manualGross: 0 } }

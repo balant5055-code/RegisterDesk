@@ -164,6 +164,43 @@ export function resumeStepFor(flow: WizardFlow, persisted: unknown): number {
   return Math.min(raw, steps.length - 1)
 }
 
+/** The flow an event TYPE selection opens (the same rule the wizard reads off the draft). */
+export function flowForType(t: { eventType?: string | null; campaignType?: string | null } | null | undefined): WizardFlow {
+  if (t?.eventType === 'fundraising' && t.campaignType === 'event_plus_donation') return 'fundraising'
+  if (t?.eventType === 'fundraising' && t.campaignType === 'donation_only') return 'campaign'
+  return 'standard'
+}
+
+/**
+ * RD-B2 Task 4 · the wizard's progress after an event-TYPE change.
+ *
+ * `currentStep` and `completedValues` are POSITIONAL, and 'Fundraising' sits at index 6 in one flow
+ * and nowhere in the other — so after standard ↔ event + donations the old positions named other
+ * steps: Review's "Reviewed" label showed on Fundraising, Fundraising's on Review, and a draft saved
+ * on Step 1 reopened on whatever step its old index now meant.
+ *
+ * Here each completed label follows its step BY ID; a step the new flow lacks is dropped, a step it
+ * adds starts incomplete, and a step whose data the type change reset (`clearedStepIds`) loses its
+ * label. The donation-only campaign wizard keeps its own indexing and is returned untouched.
+ */
+export function remapProgressForFlow(
+  from: WizardFlow,
+  to: WizardFlow,
+  completed: readonly (string | null | undefined)[],
+  clearedStepIds: readonly string[] = [],
+): (string | undefined)[] {
+  if (from === 'campaign' || to === 'campaign') return completed.map(v => v ?? undefined)
+  const fromSteps = STEP_REGISTRY[from]
+  const toSteps   = STEP_REGISTRY[to]
+  const out: (string | undefined)[] = Array(Math.max(completed.length, toSteps.length)).fill(undefined)
+  fromSteps.forEach((s, i) => {
+    if (clearedStepIds.includes(s.id)) return
+    const j = toSteps.findIndex(t => t.id === s.id)
+    if (j >= 0) out[j] = completed[i] ?? undefined
+  })
+  return out
+}
+
 /**
  * RD-EVENT-COMMERCE-02 · has this draft been SUBMITTED? The publish route writes the draft's
  * `status` (clients cannot — firestore.rules) as 'published' for auto-approved events and

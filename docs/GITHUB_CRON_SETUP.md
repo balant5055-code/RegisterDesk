@@ -35,8 +35,8 @@ and a `--max-time` matched to the endpoint's server budget.
 |---|---|---|---|---|---|
 | `.github/workflows/cron-runners.yml` | A | `*/5 * * * *` (every 5 min) | broadcasts → email-broadcasts → whatsapp-broadcasts → print-generation → print-packaging → certificate-jobs → registration-import → registration-bulk → report-exports | 12 min | `cron-runners` |
 | `.github/workflows/cron-recovery.yml` | B | `*/10 * * * *` (every 10 min) | registration-reconciliation → donation-reconciliation → wallet-reconciliation → webhooks → reminders → ops-alerts | 10 min | `cron-recovery` |
-| `.github/workflows/cron-cleanup.yml` | C | `0 * * * *` (hourly) | certificate-claims | 5 min | `cron-cleanup` |
-| `.github/workflows/cron-maintenance.yml` | D | `0 2 * * *` (daily 02:00) | global-reconciliation → session-reconciliation → release-funds → storage-cleanup | 25 min | `cron-maintenance` |
+| `.github/workflows/cron-cleanup.yml` | C | `0 * * * *` (hourly) | release-funds → certificate-claims → whatsapp-templates | 12 min | `cron-cleanup` |
+| `.github/workflows/cron-maintenance.yml` | D | `0 2 * * *` (daily 02:00) | global-reconciliation → session-reconciliation → storage-cleanup → print-runs-reconcile | 25 min | `cron-maintenance` |
 
 All four set `cancel-in-progress: false` — a slow run is never cancelled; the next
 scheduled run queues behind it. This is what guarantees the Group D reconcilers run

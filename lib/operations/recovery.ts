@@ -51,21 +51,30 @@ async function getBackupHealth(): Promise<BackupHealth> {
 
 export interface DeadLetterEntry { key: string; label: string; count: number; oldestAt: string | null; retry: string }
 
-interface DlqSpec { collection: string; field: string; value: string }
+interface DlqSpec {
+  collection: string; field: string; value: string
+  /** F-01 follow-up — a second equality filter (equality-only: single-field index merging, no composite index). */
+  and?:   { field: string; value: string }
+  /** F-01 follow-up — records that ALSO match this equality are NOT this queue's (subtracted, and skipped for "oldest"). */
+  minus?: { field: string; value: string }
+}
 
 async function dlq(label: string, key: string, retry: string, specs: DlqSpec[]): Promise<DeadLetterEntry> {
   let count = 0, oldest = 0
   for (const s of specs) {
-    const base = adminDb.collection(s.collection).where(s.field, '==', s.value)
+    const first = adminDb.collection(s.collection).where(s.field, '==', s.value)
+    const base = s.and ? first.where(s.and.field, '==', s.and.value) : first
     try {
       const c = await base.count().get()
-      count += c.data().count
+      const excluded = s.minus ? (await base.where(s.minus.field, '==', s.minus.value).count().get()).data().count : 0
+      if (count >= 0) count += c.data().count - excluded
     } catch { count = -1 }
     // Oldest from a bounded sample (failures should be few; single-equality auto-index, no orderBy).
     try {
       const sample = await base.limit(200).get()
       for (const doc of sample.docs) {
-        const data = doc.data() as { createdAt?: unknown; firstSeenAt?: unknown }
+        const data = doc.data() as { createdAt?: unknown; firstSeenAt?: unknown } & Record<string, unknown>
+        if (s.minus && data[s.minus.field] === s.minus.value) continue
         const t = ms(data.createdAt ?? data.firstSeenAt)
         if (t > 0 && (oldest === 0 || t < oldest)) oldest = t
       }
@@ -78,6 +87,10 @@ export interface DeadLetterHealth {
   webhooks: DeadLetterEntry; refunds: DeadLetterEntry; reconciliations: DeadLetterEntry; settlements: DeadLetterEntry; broadcasts: DeadLetterEntry
   /** RD-WALLET-W2.g — held wallet top-ups: NOT auto-drained (unlike `reconciliations`), Super Admin review only. */
   walletTopupsHeld: DeadLetterEntry
+  /** F-01 follow-up — captured payments whose settlement was refused, awaiting a Super Admin decision (never a failed refund). */
+  settlementHoldsReview?: DeadLetterEntry
+  /** F-01 follow-up — settlement holds a Super Admin approved for refund whose refund is not issued yet. */
+  settlementHoldsApproved?: DeadLetterEntry
 }
 
 // ─── Deployment health ──────────────────────────────────────────────────────────
@@ -110,10 +123,11 @@ export interface RecoveryHealth {
 }
 
 export async function getRecoveryHealth(): Promise<RecoveryHealth> {
-  const [backup, webhooks, refunds, reconciliations, settlements, broadcasts, walletTopupsHeld, openIncidents] = await Promise.all([
+  const [backup, webhooks, refunds, reconciliations, settlements, broadcasts, walletTopupsHeld, settlementHoldsReview, settlementHoldsApproved, openIncidents] = await Promise.all([
     getBackupHealth(),
     dlq('Failed webhook deliveries', 'webhooks', 'Auto-retries via webhooks cron; exhausted are terminal', [{ collection: 'webhookDeliveries', field: 'status', value: 'failed' }]),
-    dlq('Failed refunds', 'refunds', 'Manual retry — admin failed-refunds', [{ collection: 'failedRefunds', field: 'status', value: 'open' }]),
+    // F-01 follow-up — an approved settlement hold is 'open' too, but it is not a failed refund: its own entry below.
+    dlq('Failed refunds', 'refunds', 'Manual retry — admin failed-refunds', [{ collection: 'failedRefunds', field: 'status', value: 'open', minus: { field: 'kind', value: 'settlement_hold' } }]),
     dlq('Failed reconciliations', 'reconciliations', 'Auto-drains via reconciliation crons', [
       { collection: 'registrationFinancialReconciliation', field: 'status', value: 'pending' },
       { collection: 'donationFinancialReconciliation', field: 'status', value: 'pending' },
@@ -128,12 +142,20 @@ export async function getRecoveryHealth(): Promise<RecoveryHealth> {
       { collection: 'walletTopupReconciliation', field: 'status', value: 'exhausted' },
       { collection: 'walletTopupReconciliation', field: 'status', value: 'duplicate_payment' },
     ]),
+    // F-01 follow-up — captured payments deliberately NOT refunded; each record has one status, so none is counted twice.
+    dlq('Payments awaiting settlement review', 'settlement_holds_review', 'Manual — Super Admin review (Admin › Finance › Failed refunds)', [
+      { collection: 'failedRefunds', field: 'status', value: 'review', and: { field: 'kind', value: 'settlement_hold' } },
+    ]),
+    dlq('Settlement holds approved for refund', 'settlement_holds_approved', 'Manual retry — Super Admin (Admin › Finance › Failed refunds)', [
+      { collection: 'failedRefunds', field: 'status', value: 'open', and: { field: 'kind', value: 'settlement_hold' } },
+      { collection: 'failedRefunds', field: 'status', value: 'retrying', and: { field: 'kind', value: 'settlement_hold' } },
+    ]),
     countOpenIncidents(),
   ])
 
   return {
     backup,
-    deadLetter: { webhooks, refunds, reconciliations, settlements, broadcasts, walletTopupsHeld },
+    deadLetter: { webhooks, refunds, reconciliations, settlements, broadcasts, walletTopupsHeld, settlementHoldsReview, settlementHoldsApproved },
     deployment: getDeploymentHealth(),
     openIncidents,
     generatedAt: new Date().toISOString(),

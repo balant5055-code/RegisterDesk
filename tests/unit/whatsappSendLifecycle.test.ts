@@ -218,11 +218,13 @@ describe('buying WhatsApp capacity does not send anything', () => {
     })
   }
 
-  it('the only caller of the live confirmation sender is the registration confirmation email', () => {
+  // RD-B6 Task 8 — the approval of a manually-approved registration is the second, deliberate
+  // caller: the confirmation is SENT on approval (lib/registrations/approvalWhatsApp.ts).
+  it('the only callers of the live confirmation sender are the confirmation email and the approval', () => {
     const callers = [...tsFiles('lib'), ...tsFiles('app')]
       .filter(f => !f.endsWith('sendWhatsAppConfirmation.ts'))
       .filter(f => /sendWhatsAppConfirmation\s*\(/.test(codeOnly(readFileSync(f, 'utf8'))))
       .map(f => f.split('\\').join('/'))
-    expect(callers).toEqual(['lib/registrations/sendConfirmationEmail.ts'])
+    expect(callers.sort()).toEqual(['lib/registrations/approvalWhatsApp.ts', 'lib/registrations/sendConfirmationEmail.ts'])
   })
 })

@@ -119,6 +119,9 @@ describeEmu('Phase 4.0A · refunds vs open payout requests (current behaviour)',
   /** A credited payment (real atomic credit path), released through the real job. */
   async function released(uid: string, net: number, kind: 'registration' | 'donation' = 'registration') {
     const id = `p40a-${P}-${++n}`
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `p40a-ev-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed',
       organizerUid: uid, entityId: `p40a-ev-${P}`, entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind,
@@ -131,14 +134,15 @@ describeEmu('Phase 4.0A · refunds vs open payout requests (current behaviour)',
     expect((await db.doc(`platformTransactions/ptx_${id}`).get()).get('releaseStatus')).toBe('released')
     if (kind === 'donation') {
       const slug = `p40a-camp-${P}-${n}`
-      await db.doc(`donations/${id}`).set({ amountPaise: net, campaignSlug: slug, donorEmail: `d${n}@x.test`, donorName: 'D', isAnonymous: false, status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${id}`, organizerUid: uid })
+      await db.doc(`donations/${id}`).set({ amountPaise: net, campaignSlug: slug, donorEmail: `d${n}@x.test`, donorName: 'D', isAnonymous: false, status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${id}`, razorpayPaymentId: `pay_${id}`, organizerUid: uid })
       return { id, ptxId: `ptx_${id}`, slug }
     }
     return { id, ptxId: `ptx_${id}`, slug: '' }
   }
   async function donationRefund(d: { id: string; slug: string }, uid: string, amount: number) {
     const refundId = `rfnd_p40a_${P}_${++n}`
-    await db.doc(`donationRefunds/${refundId}`).set({ id: refundId, donationId: d.id, campaignId: d.slug, campaignSlug: d.slug, organizerUid: uid, razorpayRefundId: refundId, razorpayPaymentId: `p_${d.id}`, amountPaise: amount, reason: 'test', status: 'pending', initiatedBy: 'webhook', createdAt: new Date() })
+    // OP-A2 · PAY-4 — a refund binds only to the donation's OWN stored Razorpay payment id (pay_…).
+    await db.doc(`donationRefunds/${refundId}`).set({ id: refundId, donationId: d.id, campaignId: d.slug, campaignSlug: d.slug, organizerUid: uid, razorpayRefundId: refundId, razorpayPaymentId: `pay_${d.id}`, amountPaise: amount, reason: 'test', status: 'pending', initiatedBy: 'webhook', createdAt: new Date() })
     return refundId
   }
   const request = async (uid: string, amountPaise: number) => {

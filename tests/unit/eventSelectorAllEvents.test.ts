@@ -104,7 +104,10 @@ const PAGE = strip(read('app/(dashboard)/dashboard/page.tsx'))
 describe('4–5 · specific selection and default behaviour are preserved', () => {
   it('4 · a specific event still produces its own id', () => {
     expect(resolve({ urlEventId: 'done' })).toMatchObject({ eventId: 'done', source: 'url' })
-    expect(resolve({ storedEventId: 'draft' })).toMatchObject({ eventId: 'draft', source: 'stored' })
+    expect(resolve({ storedEventId: 'done' })).toMatchObject({ eventId: 'done', source: 'stored' })
+    // RD-B1 Task 1 — a remembered DRAFT is no longer restored (drafts are not offered); the
+    // ranked default applies instead.
+    expect(resolve({ storedEventId: 'draft' })).toMatchObject({ eventId: 'live', source: 'default' })
   })
 
   it('5 · the DEFAULT is still the ranked event — All events never becomes it', () => {
@@ -139,14 +142,19 @@ describe('4–5 · specific selection and default behaviour are preserved', () =
 
   it('5e · only a VALIDATED selection is remembered', () => {
     expect(PROVIDER).toMatch(/if \(isAllEvents\) writeStoredEventId\(ALL_EVENTS_SELECTION\)/)
-    expect(PROVIDER).toMatch(/else if \(selectedEventId\) writeStoredEventId\(selectedEventId\)/)
+    // RD-B1 — and only an event the selector OFFERS, never the wizard's page hint.
+    expect(PROVIDER).toMatch(/else if \(selectedEventId && rememberable\) writeStoredEventId\(selectedEventId\)/)
+    expect(PROVIDER).toMatch(/const rememberable = selection\.source !== 'page' && selectedEvent !== null && isSelectorEligible\(selectedEvent\)/)
   })
 })
 
-// ═══ 6–7 · EVERY EVENT STATE REMAINS SELECTABLE ═════════════════════════════
+// ═══ 6–7 · EVERY EVENT STATE REMAINS REACHABLE ══════════════════════════════
+// RD-B1 Task 1: drafts / pending / changes-requested events are no longer OFFERED in the selector
+// (they live on the Events page), but an event named by the URL — its own workspace — still
+// resolves, so nothing the organizer owns becomes unreachable.
 
-describe('6–7 · no event state was excluded', () => {
-  it('6 · a draft is still resolvable', () => {
+describe('6–7 · no event state became unreachable', () => {
+  it('6 · a draft named by the URL is still resolvable', () => {
     expect(resolve({ urlEventId: 'draft' })).toMatchObject({ eventId: 'draft' })
   })
 
@@ -157,10 +165,10 @@ describe('6–7 · no event state was excluded', () => {
     expect(resolve({ urlEventId: 'archive' })).toMatchObject({ eventId: 'archive' })
   })
 
-  it('7b · the selector filters ONLY by the search box, never by state', () => {
-    // The single filter in this component is the name search. A state filter here would
-    // silently hide events the organizer owns.
-    expect(SELECTOR).toMatch(/events\.filter\(e => e\.name\.toLowerCase\(\)\.includes\(q\)\)/)
+  it('7b · the selector lists ONLY the offered events (selectorEvents), then filters by the search box', () => {
+    // The eligibility rule lives in ONE place (lib/events/eventContext selectorEvents); the
+    // component adds only the name search — no second, divergent state filter here.
+    expect(SELECTOR).toMatch(/selectorEvents\.filter\(e => e\.name\.toLowerCase\(\)\.includes\(q\)\)/)
     expect(SELECTOR).not.toMatch(/\.filter\([^)]*lifecycleStatus/)
     expect(SELECTOR).not.toMatch(/\.filter\([^)]*status === 'published'/)
   })

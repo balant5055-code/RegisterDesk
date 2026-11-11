@@ -31,10 +31,14 @@ import { EVENT_PARAM } from '@/lib/events/eventContext'
 import type { EventDetailResponse } from '@/app/api/organizer/events/[eventId]/route'
 import type { SetupSignalsResponse } from '@/app/api/organizer/events/[eventId]/setup-signals/route'
 import {
-  readiness, SECTION_ORDER, STATE_LABEL, STATE_RANK, STATE_TONE,
-  type ItemState, type ResolvedItem,
+  readiness, setupStatus, SECTION_ORDER, STATE_LABEL, STATE_RANK, STATE_TONE,
+  type ItemLink, type ItemState, type ResolvedItem,
 } from '@/lib/eventSetup/readiness'
 import { resolveItems, UNRESOLVED_SIGNALS, type SetupSignals } from '@/lib/eventSetup/items'
+// RD-SETUP-05 · Setup links INTO the existing event editor; it never edits content itself.
+import { editorHref, editorHomeHref, eventSpecificTabTitle, setupEditLock } from '@/lib/eventSetup/editorLinks'
+import { editLockMessage } from '@/lib/events/editing/editEligibility'
+import type { EditorSection } from '@/lib/events/editorPath'
 
 // ─── Status chip ──────────────────────────────────────────────────────────────
 
@@ -63,10 +67,34 @@ function StatusChip({ state }: { state: ItemState }) {
 // A row, not a card. Twenty-two equal-weight boxes is how a control centre turns into
 // a wall of decoration; rows let the eye run down the status column in one pass.
 
+function ActionLink({ link, itemLabel, primary }: { link: ItemLink; itemLabel: string; primary: boolean }) {
+  return (
+    <Link
+      href={link.href}
+      target={link.external ? '_blank' : undefined}
+      rel={link.external ? 'noopener noreferrer' : undefined}
+      aria-label={`${link.label} — ${itemLabel}`}
+      data-setup-action={primary ? 'primary' : 'secondary'}
+      className={cn(
+        'inline-flex h-11 shrink-0 items-center gap-1 rounded-control px-2.5 text-fs-xs font-medium',
+        'transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
+        primary ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
+      )}
+    >
+      {link.label}
+      {link.external
+        ? <ExternalLink className="size-3.5" aria-hidden />
+        : primary ? <ArrowRight className="size-3.5" aria-hidden /> : null}
+    </Link>
+  )
+}
+
 function ItemRow({ item }: { item: ResolvedItem }) {
   const muted = item.state === 'not_applicable'
   return (
     <div
+      data-setup-item={item.key}
+      data-setup-state={item.state}
       className={cn(
         'flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:gap-4',
         muted && 'opacity-60',
@@ -79,26 +107,10 @@ function ItemRow({ item }: { item: ResolvedItem }) {
         </p>
       </div>
 
-      <div className="flex shrink-0 items-center gap-3">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-1 sm:flex-nowrap sm:gap-3">
         <StatusChip state={item.state} />
-        {item.action && (
-          <Link
-            href={item.action.href}
-            target={item.action.external ? '_blank' : undefined}
-            rel={item.action.external ? 'noopener noreferrer' : undefined}
-            aria-label={`${item.action.label} — ${item.label}`}
-            className={cn(
-              'inline-flex h-11 shrink-0 items-center gap-1 rounded-control px-2.5 text-fs-xs font-medium',
-              'text-muted-foreground transition-colors hover:bg-muted hover:text-foreground',
-              'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
-            )}
-          >
-            {item.action.label}
-            {item.action.external
-              ? <ExternalLink className="size-3.5" aria-hidden />
-              : <ArrowRight className="size-3.5" aria-hidden />}
-          </Link>
-        )}
+        {item.secondary && <ActionLink link={item.secondary} itemLabel={item.label} primary={false} />}
+        {item.action && <ActionLink link={item.action} itemLabel={item.label} primary />}
       </div>
     </div>
   )
@@ -192,14 +204,23 @@ export default function SetupCenterTab({
     [eventId],
   )
 
+  // RD-SETUP-05 · content actions open the existing editor at their section (or nowhere).
+  const editor = useCallback((section: EditorSection) => editorHref(event, section), [event])
+  const typeTabTitle = useMemo(() => eventSpecificTabTitle(event), [event])
+
   const items = useMemo(() => resolveItems({
     event, signals,
     gate: { flags, has: perms.has },
     eventHref: `/dashboard/events/${encodeURIComponent(eventId)}`,
-    tab, scoped,
-  }), [event, signals, flags, perms, eventId, tab, scoped])
+    tab, scoped, editor, typeTabTitle,
+  }), [event, signals, flags, perms, eventId, tab, scoped, editor, typeTabTitle])
 
-  const ready = useMemo(() => readiness(event), [event])
+  const ready  = useMemo(() => readiness(event), [event])
+  const lock   = setupEditLock(event)
+  const status = useMemo(() => setupStatus(event, lock ? editLockMessage(lock) : null), [event, lock])
+  const editorHome = editorHomeHref(event)
+  // Blockers are listed only while they actually block (the event can still be published).
+  const showBlockers = status.tone === 'blocked' || status.tone === 'changes' || status.tone === 'review'
 
   // Loading covers the FIRST resolution only. After that a refetch leaves the page
   // standing — a page that blanks itself on every retry is worse than a stale number.
@@ -210,26 +231,41 @@ export default function SetupCenterTab({
       {/* ── READINESS ───────────────────────────────────────────────────────── */}
       <section
         aria-labelledby="setup-readiness"
+        data-setup-status={status.tone}
         className={cn(
           'rounded-surface border p-4 sm:p-5',
-          ready.known && ready.canPublish ? 'border-border bg-card'
-            : ready.known ? 'border-destructive/30 bg-destructive/[0.04]'
-            : 'border-border bg-muted/30',
+          status.tone === 'blocked' ? 'border-destructive/30 bg-destructive/[0.04]'
+            : status.tone === 'unknown' || status.tone === 'locked' ? 'border-border bg-muted/30'
+            : 'border-border bg-card',
         )}
       >
-        <h2 id="setup-readiness" className="text-fs-lg font-semibold text-foreground">
-          {ready.headline}
-        </h2>
-        <p className="mt-1 text-fs-sm text-muted-foreground">
-          {ready.known
-            // A literal tally from the evaluator — never a manufactured percentage.
-            ? <>{ready.criticalPassed} of {ready.criticalTotal} required checks ready
-                {ready.warningOpen > 0 && <> · {ready.warningOpen} recommended {ready.warningOpen === 1 ? 'item' : 'items'} open</>}</>
-            : 'Some setup checks could not be run, so readiness is unknown. Nothing here is claimed as ready.'}
-        </p>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0">
+            {/* RD-SETUP-05 · lifecycle-aware: approval, live state and locks are said as such — never
+                confused with configuration. The tally is the evaluator's literal count. */}
+            <h2 id="setup-readiness" className="text-fs-lg font-semibold text-foreground">
+              {status.headline}
+            </h2>
+            <p className="mt-1 break-words text-fs-sm text-muted-foreground [overflow-wrap:anywhere]">
+              {status.detail}
+            </p>
+          </div>
+          {editorHome && (
+            <Link
+              href={editorHome}
+              data-setup-action="open-editor"
+              className={cn(
+                'inline-flex h-11 shrink-0 items-center gap-1.5 self-start rounded-control border border-border bg-card px-3 text-fs-xs font-semibold text-foreground',
+                'transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
+              )}
+            >
+              Open event editor <ArrowRight className="size-3.5" aria-hidden />
+            </Link>
+          )}
+        </div>
 
         {/* Blockers, listed once and only once — the rows below are not repeated here. */}
-        {ready.blockers.length > 0 && (
+        {showBlockers && ready.blockers.length > 0 && (
           <ul className="mt-3 space-y-1.5">
             {ready.blockers.map(b => (
               <li key={b.id} className="flex items-start gap-2 text-fs-sm">

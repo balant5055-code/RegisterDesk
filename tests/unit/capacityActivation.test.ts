@@ -179,7 +179,7 @@ describe('the shared activation transaction', () => {
 // ═══ 4 · the webhook backstop prices a capacity order correctly ═══════════════
 
 describe('the webhook backstop', () => {
-  const src = code(WEBHOOK)
+  const src = code(WEBHOOK) + code('lib/licensing/licencePaymentRecovery.ts')   // F-05 — the recovery now lives in the shared module the webhook calls
 
   it('prices a capacity order from its snapshot, not from a tier', () => {
     // Settling a captured capacity payment against the free tier's ₹0 would record a ₹0

@@ -1,6 +1,8 @@
 // Shared registration types.
 // Safe to import from both client and server — no SDK dependencies.
 
+import type { RegistrationDocumentRecord } from './participantUploads'
+
 // ─── Capacity Plan ────────────────────────────────────────────────────────────
 
 // RD-LICENSE-01B: pack_200 + pack_2500 added additively for the V2 catalog's Free (200)
@@ -60,6 +62,9 @@ export interface RegistrationDocument {
   status:        RegistrationStatus
   paymentStatus: PaymentStatus
   amount:        number        // paise; 0 for free events
+  /** RD-REG-DOCS-01 — participant documents attached at registration (absent on every older record).
+   *  No storage key or URL: access goes through the organizer documents route. */
+  documents?:    RegistrationDocumentRecord[]
   // ── Razorpay identifiers ────────────────────────────────────────────────────
   // TYPE-MODEL CORRECTION (RD-REGISTRATIONS-DATA-AND-EXPORT): both fields have been
   // written by app/api/registrations/verify-payment since the paid path shipped, but
@@ -151,9 +156,16 @@ export interface RegistrationDocument {
   whatsappSentAt?:        unknown  // Firestore Timestamp — set when successfully sent
   whatsappMessageId?:     string   // Meta wamid when sent
   whatsappFailureReason?: string   // normalized reason when failed / skipped
+  /** RD-B11 R1 — a paid registration awaiting approval HOLDS a seat (registrationCounters.reservedCount). */
+  capacityReserved?:      boolean
+  /** RD-B11 D2 — the approval WhatsApp: queued with the approval, 'sending' while dispatched, then 'done'. */
+  approvalWhatsAppState?: 'queued' | 'sending' | 'done'
+  approvalWhatsAppAt?:    unknown
   // Refund fields — populated when organizer issues a refund
   refundId?:     string   // Razorpay refund ID
-  refundAmount?: number   // paise — equals amount for full refunds
+  refundAmount?: number   // paise — the CUMULATIVE amount refunded once refunded (equals amount for a full gateway refund)
+  /** P1-B review — mirror of the payment's cumulative COUNTED gateway refunds (partial refunds included; never in-flight ones) */
+  gatewayRefundedPaise?: number
   refundedAt?:   unknown  // Firestore Timestamp
   // Coupon fields — populated when a promo code was applied at registration
   couponCode?:      string  // normalized uppercase code
@@ -225,6 +237,8 @@ export interface RegistrationCounter {
   statsVersion?:   number                  // present + >= EVENT_STATS_VERSION ⇒ fields below are complete
   revenuePaise?:   number                  // Σ amount over CONFIRMED registrations (refund-stable)
   pendingCount?:   number                  // registrations awaiting manual approval
+  reservedCount?:  number                  // RD-B11 R1 — seats held by PAID registrations awaiting approval
+  reservedPassCounts?: Record<string, number>
   cancelledCount?: number                  // cancelled registrations
   rejectedCount?:  number                  // rejected (manual-approval) registrations
   // ── EA-2 S2: per-pass attendance (event-level checkedInCount already exists) ─
@@ -273,6 +287,8 @@ export type AuditAction =
   | 'rejected'
   | 'updated'
   | 'walkin_created'
+  // RD-REG-DOCS-01 — an organizer opened one of the participant's documents.
+  | 'document_viewed'
 
 // RD-PHASE4-S4 · F4 — 'super_admin': a platform Super Admin acted (e.g. a refund), never an organizer.
 export type AuditActorType = 'system' | 'organizer' | 'attendee' | 'super_admin'

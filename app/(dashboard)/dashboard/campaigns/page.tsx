@@ -1,6 +1,7 @@
 'use client'
 
 import { Suspense, useEffect, useState } from 'react'
+import { formatCompactINR } from '@/lib/finance/format'
 import Link                              from 'next/link'
 import { useAuth }                       from '@/components/auth/AuthProvider'
 import { ExternalLink, Heart, Loader2 }  from 'lucide-react'
@@ -19,10 +20,9 @@ interface CampaignSummary {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+// PL-A7 · P2-14 — the shared integer-paise formatter (this copy used ₹10,00,000 as the lakh: ₹10 lakh read "₹1.0L")
 function fmtINR(rupees: number): string {
-  if (rupees >= 10_00_000) return `₹${(rupees / 10_00_000).toFixed(1)}L`
-  if (rupees >= 1_000)     return `₹${(rupees / 1_000).toFixed(1)}K`
-  return `₹${Math.round(rupees).toLocaleString('en-IN')}`
+  return formatCompactINR(Math.round(rupees * 100))
 }
 
 const STATUS_COLOR: Record<string, string> = {

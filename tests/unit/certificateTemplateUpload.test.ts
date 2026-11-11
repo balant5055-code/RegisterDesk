@@ -50,6 +50,10 @@ vi.mock('@/lib/firebase/admin', () => ({
   adminDb: { doc: () => ({ get: async () => ({ exists: eventExists }) }) },
 }))
 
+// RD-B5 Task 7 — both template routes now consult the platform File Uploads switch first. This suite
+// is about the template flow with uploads ON; the switch itself is covered by batch5UploadControl.
+vi.mock('@/lib/uploads/uploadControlServer', () => ({ uploadsRefusal: async () => null }))
+
 vi.mock('@/features/platform-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/platform-storage')>()
   return {

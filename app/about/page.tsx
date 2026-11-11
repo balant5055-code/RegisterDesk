@@ -12,8 +12,10 @@ import { OWNERSHIP_SENTENCE } from '@/lib/marketing/ownership'
 import { buildMetadata, organizationJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
 
 export const metadata: Metadata = buildMetadata({
-  title:       'About | RegisterDesk',
-  description: 'RegisterDesk is the event operations platform — one connected system for registration, payments, identifiers, check-in, certificates, and settlements.',
+  // SEO-1 — the brand page names the entity plainly: what RegisterDesk is, where, and that "Register
+  // Desk" (two words) is the same platform. One natural mention, in visible copy below — not a list.
+  title:       'About RegisterDesk – Event Management, Registration & Ticketing in India',
+  description: 'RegisterDesk (Register Desk) is an Indian event platform: organizers create and manage events, sell registrations and tickets, and run check-in, certificates and payouts in one connected system.',
   path:        '/about',
 })
 
@@ -38,6 +40,7 @@ export default function AboutPage() {
 
         <PlatformSection id="mission" eyebrow="Why we built it" title="Events deserve one connected system" subtitle="Not a registration form bolted to a spreadsheet bolted to a payment tool." background="muted">
           <div className={`${typography.body} mx-auto max-w-2xl space-y-4 text-center text-muted-foreground`}>
+            <p>RegisterDesk — sometimes written as Register Desk — is an event platform built in India for creating, managing and discovering events, with registration and ticketing at its core, at registerdesk.in.</p>
             <p>Most teams run events by stitching together a registration form, a payment tool, a spreadsheet, and a check-in app — re-keying the same data at every step and hoping nothing falls through the cracks.</p>
             <p>RegisterDesk replaces that with one platform where every capability shares the same data: registrations flow into participants, participants carry identifiers, identifiers drive check-in, and every payment is tracked through to payout — with nothing to export or reconcile by hand.</p>
           </div>

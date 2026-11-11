@@ -17,6 +17,7 @@
 // native module is needed.
 
 import { NextRequest, NextResponse }   from 'next/server'
+import { ticketValidity } from '@/lib/registrations/ticketValidity'
 import { adminDb, adminAuth }           from '@/lib/firebase/admin'
 import { getClientIp }                  from '@/lib/rateLimit'
 import { RATE_POLICY, checkPolicy }     from '@/lib/rateLimit/policies'
@@ -132,7 +133,9 @@ export async function GET(
     ...(registeredAt ? { registeredOn: new Date(registeredAt).toLocaleDateString('en-IN', {
       day: 'numeric', month: 'short', year: 'numeric',
     }) } : {}),
-    status:         reg.status,
+    // PL-A7 · P2-13 — the gate's verdict: a refunded / cancelled ticket prints its status and NO scannable QR
+    status:         ticketValidity(reg).pdfStatus,
+    voided:         ticketValidity(reg).voided,
   })
 
   return new NextResponse(Buffer.from(pdfBytes), {

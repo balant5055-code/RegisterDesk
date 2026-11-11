@@ -12,7 +12,7 @@
 
 import { FieldValue, type Transaction } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
-import { ledgerRef, heldRefundUnits, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
+import { ledgerRef, unavailableUnits, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
 import {
   paidPhotoCapacity, photoCapacityFigures, PHOTO_CAPACITY_REQUIRED_MESSAGE,
   type PhotoCapacityFigures,
@@ -22,6 +22,7 @@ import {
   photoCapacityUsageQuery, reservationData, type ReserveAssetInput,
 } from '@/features/media-studio/repositories/assetRepo'
 import { heldOf, photoUsageLockRef } from '@/features/media-studio/repositories/photoUsageLock'
+import { txnAnyAssetEver, txnDeliveryInit } from '@/features/media-studio/repositories/photoDeliveryLedger'
 
 export { EVENT_PHOTO_USAGE, photoUsageLockRef } from '@/features/media-studio/repositories/photoUsageLock'
 
@@ -40,28 +41,36 @@ function ownedMediaLine(snap: FirebaseFirestore.DocumentSnapshot, organizerUid: 
 function usablePhotoCapacity(snap: FirebaseFirestore.DocumentSnapshot, organizerUid: string): number {
   const line = ownedMediaLine(snap, organizerUid)
   if (!line) return 0
-  return Math.max(0, paidPhotoCapacity(line) - heldRefundUnits(snap.data() as ServiceLedgerDoc, 'media'))
+  // OP-A3 · LIC-1 — minus photo units held by a licence refund OR an external payment reversal
+  return Math.max(0, paidPhotoCapacity(line) - unavailableUnits(snap.data() as ServiceLedgerDoc, 'media'))
 }
 
 /**
  * Inside a transaction (reads only): the event's paid capacity and the photos holding it. The
  * counter is used when initialised; otherwise (first use) it is counted once from the assets.
+ * Financial remediation Phase 8 — with no counter document yet, ONE query first asks whether the event
+ * has any asset record at all (`anyAssetEver`, which also decides its delivery history's origin); none ⇒
+ * nothing is held and the usage count is skipped, so a brand-new event still costs one query.
  */
 export async function txnReadPhotoCapacity(
   txn: Transaction, organizerUid: string, draftId: string,
-): Promise<{ capacity: number; used: number }> {
+): Promise<{ capacity: number; used: number; lockSnap: FirebaseFirestore.DocumentSnapshot; anyAssetEver: boolean | null }> {
   const [ledgerSnap, lockSnap] = await Promise.all([txn.get(ledgerRef(draftId)), txn.get(photoUsageLockRef(draftId))])
   const held = heldOf(lockSnap)
-  const used = held ?? (await txn.get(photoCapacityUsageQuery(organizerUid, draftId).count())).data().count
-  return { capacity: usablePhotoCapacity(ledgerSnap, organizerUid), used }
+  const anyAssetEver = held === null && !lockSnap.exists ? await txnAnyAssetEver(txn, organizerUid, draftId) : null
+  const used = held ?? (anyAssetEver === false ? 0 : (await txn.get(photoCapacityUsageQuery(organizerUid, draftId).count())).data().count)
+  return { capacity: usablePhotoCapacity(ledgerSnap, organizerUid), used, lockSnap, anyAssetEver }
 }
 
 /** The counter write every capacity-changing transaction makes (serialises them). */
 export function txnTouchPhotoLock(
   txn: Transaction, organizerUid: string, draftId: string, reason: 'upload' | 'refund' | 'carry_forward', held: number,
+  /** Financial remediation Phase 8 — the delivery-history fields to stamp (txnDeliveryInit), if any. */
+  deliveryInit?: Record<string, unknown> | null,
 ): void {
   txn.set(photoUsageLockRef(draftId), {
     draftId, organizerUid, held, lastReason: reason, writes: FieldValue.increment(1), updatedAt: FieldValue.serverTimestamp(),
+    ...(deliveryInit ?? {}),
   }, { merge: true })
 }
 
@@ -91,7 +100,9 @@ export async function reservePhotoUpload(input: ReserveAssetInput): Promise<Phot
 async function reserveOnce(input: ReserveAssetInput): Promise<PhotoReservation> {
   const assetRef = adminDb.collection(MEDIA_ASSETS).doc(input.assetId)
   return adminDb.runTransaction<PhotoReservation>(async txn => {
-    const { capacity, used } = await txnReadPhotoCapacity(txn, input.organizerUid, input.eventId)
+    const { capacity, used, lockSnap, anyAssetEver } = await txnReadPhotoCapacity(txn, input.organizerUid, input.eventId)
+    // Financial remediation Phase 8 — the event's first reservation starts its delivered-photo history.
+    const deliveryInit = await txnDeliveryInit(txn, input.organizerUid, input.eventId, lockSnap, anyAssetEver)
     const figures = photoCapacityFigures(capacity, used)
     if (capacity <= 0) {
       return { ok: false, status: 402, code: 'PHOTO_CAPACITY_REQUIRED', error: `Photo capacity required. ${PHOTO_CAPACITY_REQUIRED_MESSAGE}`, figures }
@@ -102,7 +113,7 @@ async function reserveOnce(input: ReserveAssetInput): Promise<PhotoReservation> 
         error: `This event's paid photo capacity (${capacity.toLocaleString('en-IN')}) is fully used. Purchase more photo capacity from License & Services.`,
       }
     }
-    txnTouchPhotoLock(txn, input.organizerUid, input.eventId, 'upload', used + 1)
+    txnTouchPhotoLock(txn, input.organizerUid, input.eventId, 'upload', used + 1, deliveryInit)
     txn.set(assetRef, reservationData(input))
     return { ok: true, figures: photoCapacityFigures(capacity, used + 1) }
   })

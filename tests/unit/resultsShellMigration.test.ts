@@ -136,7 +136,8 @@ describe('the shell RENDERS one header, one footer and one main', () => {
 describe('results functionality is untouched', () => {
   it('every page keeps its data fetching, params and metadata', () => {
     const expectations: Record<string, string[]> = {
-      'app/results/page.tsx': ['getRecentResults', 'groupRacesByEvent', 'export const metadata'],
+      // RD-SEO-REWORK — metadata became generateMetadata so the index is noindex while empty.
+      'app/results/page.tsx': ['getRecentResults', 'groupRacesByEvent', 'export async function generateMetadata'],
       'app/results/[eventSlug]/page.tsx': ['notFound()', 'robots: { index: false, follow: true }', 'generateMetadata'],
       'app/results/[eventSlug]/[passSlug]/page.tsx': ['notFound()', 'LeaderboardTable', 'generateMetadata'],
       'app/results/[eventSlug]/[passSlug]/[bibNumber]/page.tsx': ['notFound()', 'generateMetadata'],

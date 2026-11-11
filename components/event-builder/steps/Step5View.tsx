@@ -138,6 +138,7 @@ export function Step5View({ currentStep, completedValues, onNext, onBack, onSave
           onChange={f => { setForm(f); if (step5Error) setStep5Error(null) }}
           eventTypeId={eventTypeId}
           eventSubtype={eventSubtype}
+          eventId={(initialData?.draftId as string | null | undefined) ?? null}
           passes={passes}
           syncedApprovalMode={
             accessCtrl?.confirmationMode === 'manual' || accessCtrl?.confirmationMode === 'auto'

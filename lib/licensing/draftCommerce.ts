@@ -33,9 +33,13 @@ import { checkPhotoPurchase, mediaUnitsIn, paidPhotoCapacity } from './photoCapa
 import { quoteAddon, type DraftCoverage } from './draftCoverage'
 import { licenceRegistrationBlock } from './licenceRegistrationBlock'
 import { isReviewClosed } from '@/lib/events/lifecycleStateMachine'
-import { recordManualRefundHold, recordDuplicateLicensePayment } from './manualRefundHold'
+import { isPurchaseEligibleLifecycle } from './capacityChange'
+import { isLicenceCheckoutReusable } from './licenceOrderExpiry'
+import { readDraftCommerceStage, DRAFT_ALREADY_SUBMITTED_MESSAGE } from './draftSubmission'
+import { recordManualRefundHold, recordDuplicateLicensePayment, manualRefundHoldDoc } from './manualRefundHold'
 export { readDraftCoverage, quoteAddon, type DraftCoverage } from './draftCoverage'
 import type { AnyEventLicenseTier } from './eventLicense'
+import { txnAssertNotRefundedBeforeSettlement } from './refundBeforeSettlement'
 
 const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.Timestamp
 
@@ -66,11 +70,14 @@ async function addonLicenceBlocked(draftId: string, organizerUid: string): Promi
   return lics.some(l => licenceRegistrationBlock(l.exists ? l.data() : undefined))
 }
 
+const ADDON_DRAFT_SUBMITTED = { kind: 'error', message: DRAFT_ALREADY_SUBMITTED_MESSAGE, submitted: true } as const
+
 export type AddonPurchaseResult =
   | { kind: 'covered' }
   | { kind: 'checkout'; orderId: string; razorpayOrderId: string; amountPaise: number; reused: boolean; order: LicenseOrderDoc }
   | { kind: 'processing' }
-  | { kind: 'error'; message: string }
+  /** F-04 — `submitted`: a `draftOnly` caller's draft was submitted (or deleted); no order was created or reused. */
+  | { kind: 'error'; message: string; submitted?: true }
 
 /**
  * Creates (or reuses) the single payable add-on order for a draft whose activation is PAID.
@@ -82,11 +89,19 @@ export async function purchaseAddon(args: {
   coverage: DraftCoverage
   /** 2026-10-02 — the event's base photo limit now, recorded on any media line (withMediaBaseCap). */
   mediaBaseCap?: number | null
+  /**
+   * F-04 — the DRAFT purchase route (/api/licensing/purchase): only a never-submitted draft may open or reuse an
+   * add-on here, re-checked inside the slot transaction (draftSubmission.ts). The event-dashboard route
+   * (/api/licensing/published/purchase) applies its own lifecycle rule and does not pass this — unchanged.
+   */
+  draftOnly?: boolean
 }): Promise<AddonPurchaseResult> {
   const { draftId, organizerUid, capacity, services, coverage } = args
   const quote = quoteAddon({ coverage, capacity, services, catalog: args.catalog })
   if (!quote.ok) return { kind: 'error', message: quote.message }
   if (quote.totalPaise <= 0) return { kind: 'covered' }
+  // F-04 — before any reuse or Razorpay order (the slot transaction below re-checks it authoritatively).
+  if (args.draftOnly && (await readDraftCommerceStage(draftId, organizerUid)).stage !== 'never_submitted') return ADDON_DRAFT_SUBMITTED
   // RD-SA-COMMERCE-P1 — never open a checkout for a published event whose licence is inactive
   // (settlement re-checks in its transaction and holds any payment that still arrives).
   if (await addonLicenceBlocked(draftId, organizerUid)) {
@@ -107,7 +122,8 @@ export async function purchaseAddon(args: {
 
   const pending = coverage.pendingAddon
   if (pending?.razorpayOrderId) {
-    if (sameSelection(pending.selection, capacity, services) && pending.amountPaise === quote.totalPaise) {
+    // OP-A3 · LIC-8 — reused only inside its 30-minute window; an older one is superseded below like a changed selection.
+    if (sameSelection(pending.selection, capacity, services) && pending.amountPaise === quote.totalPaise && isLicenceCheckoutReusable(pending.createdAt, Date.now())) {
       return { kind: 'checkout', orderId: pending.orderId, razorpayOrderId: pending.razorpayOrderId, amountPaise: pending.amountPaise, reused: true, order: pending }
     }
     // A different selection: supersede the unpaid order — unless money may already be on it.
@@ -149,8 +165,10 @@ export async function purchaseAddon(args: {
   }
   // The pointer and the order are written together; a racing request that already set a
   // different pointer wins, and this order is left unreferenced (unpayable through the UI).
-  const lost = await adminDb.runTransaction(async txn => {
+  const lost = await adminDb.runTransaction<boolean | 'submitted'>(async txn => {
     const l = await txn.get(ledgerRef(draftId))
+    // F-04 — the authoritative check, in the transaction that reserves the slot and writes the order.
+    if (args.draftOnly && (await readDraftCommerceStage(draftId, organizerUid, txn)).stage !== 'never_submitted') return 'submitted'
     const current = l.exists ? (l.data() as ServiceLedgerDoc).pendingAddonOrderId ?? null : null
     if (current && current !== (pending?.orderId ?? null)) return true
     const fits = photoFits(l.exists ? l.data() as ServiceLedgerDoc : undefined)
@@ -159,6 +177,7 @@ export async function purchaseAddon(args: {
     txn.set(ledgerRef(draftId), { draftId, organizerUid, pendingAddonOrderId: orderId, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
     return false
   })
+  if (lost === 'submitted') return ADDON_DRAFT_SUBMITTED
   if (lost) return { kind: 'processing' }
   return { kind: 'checkout', orderId, razorpayOrderId, amountPaise: quote.totalPaise, reused: false, order }
 }
@@ -169,6 +188,65 @@ export async function purchaseAddon(args: {
  * superseded in the same transaction so the caller records the standard manual-refund hold.
  */
 export type AddonActivationKind = 'ok' | 'already' | 'not_payable' | 'inconsistent' | 'over_capacity' | 'licence_inactive'
+  | 'capacity_after_publish' | 'event_deleted'
+
+/**
+ * F-03 · 'capacity_after_publish' — a CAPACITY add-on (priced against the draft's paid coverage) whose
+ * payment arrived after the draft was published. Publish turned the draft's PAID coverage into
+ * events/{slug}.totalCapacity and nothing reads that coverage afterwards, so marking the order paid
+ * would report success while the live limit stayed unchanged. The live capacity changes only through
+ * the capacity-change flow (cap_ orders: own live price, stale / lifecycle / sold-floor guards).
+ * Refused in the settlement transaction itself: the order is failed with this reason, THE manual-refund
+ * hold (failedRefunds/license_hold_{orderId}, reason 'addon_capacity_after_publish') is created and the
+ * add-on slot is released — one atomic write, so order and hold can never disagree. Never refunded
+ * automatically; a Super Admin refunds or resolves it from the Failed Refunds queue.
+ */
+export const ADDON_CAPACITY_AFTER_PUBLISH = 'capacity_after_publish'
+export const ADDON_CAPACITY_AFTER_PUBLISH_HOLD_REASON = 'addon_capacity_after_publish' as const
+
+/**
+ * F-04 · 'event_deleted' — an add-on (capacity or services) whose payment was captured while its event is being
+ * deleted (an `in_progress` eventDeletionGates/{slug} on the event bound to the draft) or after the deletion
+ * completed (the draft and events/{slug} are gone; licenseOrders and the services ledger are RETAINED by deletion, so the
+ * Razorpay order stays payable). Nothing can use the purchase: refused in the settlement transaction — order
+ * failed, THE hold created (reason 'addon_event_deleted'), add-on slot released — atomically. Never refunded
+ * automatically. Deletion itself is unchanged (F-01): it is never blocked by a pending order.
+ */
+export const ADDON_EVENT_DELETED = 'event_deleted'
+export const ADDON_EVENT_DELETED_HOLD_REASON = 'addon_event_deleted' as const
+
+/**
+ * F-03 — the answer for a captured payment on an add-on refused as 'capacity_after_publish'. THE hold was
+ * written by the refusing transaction: for THIS payment it is the answer; a different captured payment on
+ * the same order is real money nothing else records — the payment-keyed duplicate hold. (A hold missing
+ * for an order that names it is re-created, re-checked in its transaction.) Never granted, never refunded.
+ */
+export async function resolveCapacityAfterPublishHold(input: {
+  orderId: string; razorpayOrderId: string; paymentId: string; amountPaise: number; eventId: string; organizerUid: string
+  detectedBy: 'webhook' | 'confirm' | 'sweep'
+}): Promise<{ holdId: string; duplicate: boolean; created: boolean }> {
+  const holdId = `license_hold_${input.orderId}`
+  let h = await adminDb.collection('failedRefunds').doc(holdId).get()
+  if (!h.exists) {
+    await recordManualRefundHold({
+      orderDocId: input.orderId, razorpayOrderId: input.razorpayOrderId, paymentId: input.paymentId,
+      amountPaise: input.amountPaise, eventId: input.eventId, organizerUid: input.organizerUid,
+      reason: ADDON_CAPACITY_AFTER_PUBLISH_HOLD_REASON, source: 'license', failReason: ADDON_CAPACITY_AFTER_PUBLISH,
+      details: { currency: 'INR', purpose: 'addon', failDetail: 'hold_recreated', detectedBy: input.detectedBy },
+      onlyIfOrder: (o, id) => o?.purpose === 'addon' && o?.status === 'failed' && o?.failReason === ADDON_CAPACITY_AFTER_PUBLISH
+        && (o?.manualRefundHoldId == null || o?.manualRefundHoldId === id) && o?.razorpayOrderId === input.razorpayOrderId,
+    })
+    h = await adminDb.collection('failedRefunds').doc(holdId).get()
+  }
+  const heldPayment = h.exists ? (h.data() as { paymentId?: unknown }).paymentId : null
+  if (heldPayment === input.paymentId) return { holdId, duplicate: false, created: false }
+  const dup = await recordDuplicateLicensePayment({
+    orderDocId: input.orderId, razorpayOrderId: input.razorpayOrderId, paymentId: input.paymentId,
+    creditedPaymentId: typeof heldPayment === 'string' ? heldPayment : null, amountPaise: input.amountPaise,
+    eventId: input.eventId, organizerUid: input.organizerUid, detectedBy: input.detectedBy,
+  })
+  return { holdId: dup.holdId, duplicate: true, created: dup.created }
+}
 
 /**
  * RD-SA-COMMERCE-P1 · 'licence_inactive' — the published event's licence is suspended, cancelled,
@@ -180,6 +258,12 @@ export type AddonActivationKind = 'ok' | 'already' | 'not_payable' | 'inconsiste
 export const ADDON_LICENCE_INACTIVE = 'licence_inactive'
 /** RD-REVIEW-02 — `failDetail` on an add-on refused because its event was closed during review. */
 export const ADDON_EVENT_REVIEW_CLOSED = 'event_review_closed'
+/**
+ * OP-A3 · LIC-6 — `failDetail` on an add-on refused because its live event is no longer live (cancelled, archived,
+ * completed, rejected, unpublished — the SAME rule capacity changes and the published purchase route already apply:
+ * capacityChange.isPurchaseEligibleLifecycle). Same refusal and hold as an inactive licence.
+ */
+export const ADDON_EVENT_NOT_LIVE = 'event_not_live'
 
 export async function holdLicenceInactiveAddon(input: {
   orderId: string; razorpayOrderId: string; paymentId: string; amountPaise: number; eventId: string; organizerUid: string
@@ -213,9 +297,12 @@ export async function holdLicenceInactiveAddon(input: {
  */
 export async function activateAddonOrder(input: {
   orderId: string; razorpayOrderId: string | null; razorpayPaymentId: string | null
+  /** F-03 — recorded on a 'capacity_after_publish' hold (who found the payment). Optional. */
+  detectedBy?: string
 }): Promise<AddonActivationKind> {
   const orderRef = adminDb.collection(LICENSE_ORDERS_COLLECTION).withConverter(licenseOrderConverter).doc(input.orderId)
   const historyRef = adminDb.collection(LICENSE_HISTORY_COLLECTION).withConverter(licenseHistoryConverter).doc()
+  const holdRef = adminDb.collection('failedRefunds').doc(`license_hold_${input.orderId}`)
   return adminDb.runTransaction<AddonActivationKind>(async txn => {
     const snap = await txn.get(orderRef)
     const o = snap.exists ? snap.data() : undefined
@@ -223,32 +310,102 @@ export async function activateAddonOrder(input: {
     if (o.status === 'paid') return 'already'
     // Refused earlier for an inactive licence: report it again so the caller (re)completes the hold.
     if (o.status === 'failed' && (o as { failReason?: unknown }).failReason === ADDON_LICENCE_INACTIVE) return 'licence_inactive'
+    // F-03 — refused (and held, atomically) because the draft went live first: the same answer on every retry.
+    if (o.status === 'failed' && (o as { failReason?: unknown }).failReason === ADDON_CAPACITY_AFTER_PUBLISH) return 'capacity_after_publish'
+    // F-04 — refused (and held, atomically) because its event is being / was deleted: the same answer on every retry.
+    if (o.status === 'failed' && (o as { failReason?: unknown }).failReason === ADDON_EVENT_DELETED) return 'event_deleted'
     if (o.status !== 'created') return 'not_payable'
     const items = o.serviceItems ?? []
     const cap = o.capacityChange ?? null
     const capOk = !cap || (cap.basePaise + cap.gstPaise === cap.totalPaise && cap.chargeableCapacity * cap.activationRatePaise === cap.basePaise)
     const total = (cap?.totalPaise ?? 0) + sumServiceItems(items)
     if (!capOk || !items.every(isConsistentServiceItem) || total !== o.amountPaise || o.razorpayAmountPaise !== o.amountPaise) return 'inconsistent'
+    // OP-A3 · PAY-9 — a payment fully refunded (or about to be) BEFORE this activation commits never grants units or
+    // capacity: read in THIS transaction, serialised with the refund recorder's write. Throws ⇒ nothing written.
+    await txnAssertNotRefundedBeforeSettlement(txn, input.razorpayPaymentId, typeof o.razorpayAmountPaise === 'number' ? o.razorpayAmountPaise : null)
     const ledgerSnap = await txn.get(ledgerRef(o.eventId))
     // RD-SA-COMMERCE-P1 — the licence of this workspace's live event for the draft (events/{slug}.draftId
     // is server-written by publish). A draft that was never published has no live event and no licence.
     const live = (await txn.get(liveEventsForDraft(o.eventId))).docs.filter(d => d.get('uid') === o.organizerUid)
     const lics = await Promise.all(live.map(d => txn.get(adminDb.collection(EVENT_LICENSES_COLLECTION).doc(d.id))))
+    // F-04 — being deleted or deleted: an owned eventDeletionGates record for this draft, in progress or completed
+    // (draftSubmission.ts), read in this transaction.
+    const deletion = (await readDraftCommerceStage(o.eventId, o.organizerUid, txn)).deletion
+    const eventDeleted = deletion !== null
+    // F-03 — read before any write: a capacity add-on on a live draft is held below, in this transaction.
+    const holdSnap = (cap && live.length > 0) || eventDeleted ? await txn.get(holdRef) : null
     // RD-REVIEW-02 — an event closed during review (owner closure or expired deadlines) is permanently
     // closed: a checkout opened before the closure but paid after it grants nothing. It takes the SAME
     // refusal as an inactive licence (order failed, slot released, the caller holds the captured
     // payment for a Super Admin decision — never an automatic refund); `failDetail` only lets the
     // organizer-facing message say why.
     const reviewClosed = live.some(d => isReviewClosed(d.data()))
-    if (reviewClosed || lics.some(l => licenceRegistrationBlock(l.exists ? l.data() : undefined))) {
+    // OP-A3 · LIC-6 — the live event was cancelled / archived / completed (… ) after this checkout opened: the event
+    // documents are read in THIS transaction (the lifecycle transition writes them), so a cancellation that commits
+    // first is always seen here and one that commits second re-runs nothing granted before it. A services-only add-on
+    // used to be granted here (only licence state, review closure and deletion were checked). Units already granted
+    // and consumed are never touched.
+    // A deletion (archived first, then deleted) keeps its own, more specific refusal below (F-04 event_deleted).
+    const notLive = !eventDeleted && live.some(d => !isPurchaseEligibleLifecycle(d.data()))
+    if (reviewClosed || notLive || lics.some(l => licenceRegistrationBlock(l.exists ? l.data() : undefined))) {
       txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(o.orderId), {
         status: 'failed', failReason: ADDON_LICENCE_INACTIVE, updatedAt: now(),
         ...(reviewClosed ? { failDetail: ADDON_EVENT_REVIEW_CLOSED } : {}),
+        ...(!reviewClosed && notLive ? { failDetail: ADDON_EVENT_NOT_LIVE } : {}),
       }, { merge: true })
       if ((ledgerSnap.data() as ServiceLedgerDoc | undefined)?.pendingAddonOrderId === o.orderId) {
         txn.set(ledgerRef(o.eventId), { pendingAddonOrderId: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
       }
       return 'licence_inactive'
+    }
+    // F-03 — a capacity add-on paid after the draft went live (see ADDON_CAPACITY_AFTER_PUBLISH): nothing is
+    // granted — no paid order, no service lines, no events/{slug}.totalCapacity or eventLicenses capacity
+    // write. The order is failed, THE hold created and the slot released in this one transaction. Race with
+    // publish: publish re-reads AND writes this draft's ledger in its own transaction (publish/route.ts), so
+    // whichever of the two commits second re-runs and sees the other — this one then finds the live event.
+    if (cap && live.length > 0) {
+      if (!input.razorpayPaymentId) return 'not_payable'   // fail closed: never granted without a payment to hold
+      const liveEvent = live[0]
+      const failDetail = `live_event:${liveEvent.id} live_capacity:${String(liveEvent.get('totalCapacity') ?? 'unset')} addon_capacity:${cap.previousCapacity ?? '?'}->${cap.capacity}`
+      if (!holdSnap?.exists) {
+        txn.create(holdRef, manualRefundHoldDoc({
+          orderDocId: o.orderId, razorpayOrderId: input.razorpayOrderId ?? o.razorpayOrderId ?? null, paymentId: input.razorpayPaymentId,
+          amountPaise: o.razorpayAmountPaise ?? o.amountPaise, eventId: o.eventId, organizerUid: o.organizerUid,
+          reason: ADDON_CAPACITY_AFTER_PUBLISH_HOLD_REASON, source: 'license', failReason: ADDON_CAPACITY_AFTER_PUBLISH,
+          details: { currency: 'INR', purpose: 'addon', failDetail, eventSlug: liveEvent.id, ...(input.detectedBy ? { detectedBy: input.detectedBy } : {}) },
+        }))
+      }
+      // An existing hold under this id is never overwritten — the order is linked to it (the caller then
+      // records a different payment as a duplicate).
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(o.orderId), {
+        status: 'failed', failReason: ADDON_CAPACITY_AFTER_PUBLISH, failDetail, manualRefundHoldId: holdRef.id, updatedAt: now(),
+      }, { merge: true })
+      if ((ledgerSnap.data() as ServiceLedgerDoc | undefined)?.pendingAddonOrderId === o.orderId) {
+        txn.set(ledgerRef(o.eventId), { pendingAddonOrderId: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      }
+      return 'capacity_after_publish'
+    }
+    // F-04 — the event is being / has been deleted: nothing is granted (no paid order, no service lines). The order is
+    // failed, THE hold created and the slot released in this one transaction (F-03's branch above is unchanged and
+    // still answers a capacity add-on whose live event exists).
+    if (eventDeleted) {
+      if (!input.razorpayPaymentId) return 'not_payable'   // fail closed: never granted without a payment to hold
+      const failDetail = deletion === 'completed' ? 'deletion_completed' : `deletion_in_progress live_events:${live.map(d => d.id).join(',') || 'none'}`
+      if (!holdSnap?.exists) {
+        txn.create(holdRef, manualRefundHoldDoc({
+          orderDocId: o.orderId, razorpayOrderId: input.razorpayOrderId ?? o.razorpayOrderId ?? null, paymentId: input.razorpayPaymentId,
+          amountPaise: o.razorpayAmountPaise ?? o.amountPaise, eventId: o.eventId, organizerUid: o.organizerUid,
+          reason: ADDON_EVENT_DELETED_HOLD_REASON, source: 'license', failReason: ADDON_EVENT_DELETED,
+          details: { currency: 'INR', purpose: 'addon', failDetail, ...(live[0] ? { eventSlug: live[0].id } : {}), ...(input.detectedBy ? { detectedBy: input.detectedBy } : {}) },
+        }))
+      }
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(o.orderId), {
+        status: 'failed', failReason: ADDON_EVENT_DELETED, failDetail, manualRefundHoldId: holdRef.id, updatedAt: now(),
+      }, { merge: true })
+      if ((ledgerSnap.data() as ServiceLedgerDoc | undefined)?.pendingAddonOrderId === o.orderId) {
+        txn.set(ledgerRef(o.eventId), { pendingAddonOrderId: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      }
+      return 'event_deleted'
     }
     const mediaAdding = mediaUnitsIn(items)
     if (mediaAdding > 0) {

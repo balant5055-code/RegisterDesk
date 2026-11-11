@@ -8,7 +8,7 @@ import {
   nextDeadlineAt, finalDueAt, reviewDeadlinePassed, currentDueAt, readReviewDeadline, deadlineTone,
   formatRemaining, reviewPhaseOf, toMillis,
 } from '@/lib/events/reviewDeadline'
-import { listingTabsForDoc, eventDocInListingTab, EVENT_LISTING_TAB_KEYS } from '@/lib/events/listingTabs'
+import { listingTabForDoc, eventDocInListingTab, EVENT_LISTING_TAB_KEYS } from '@/lib/events/listingTabs'
 
 const T0 = Date.parse('2026-10-28T06:00:00.000Z')
 const first = newChangesDeadline('cyc-1', T0)
@@ -127,15 +127,16 @@ describe('Action Required listing tab', () => {
     expect(EVENT_LISTING_TAB_KEYS).toContain('action_required')
   })
   it('RD-REVIEW-03 — a changes-requested event is under Action Required in BOTH windows, never Drafts', () => {
-    expect(listingTabsForDoc(doc({ reviewDeadline: first }))).toEqual(['action_required'])
-    expect(listingTabsForDoc(doc({ reviewDeadline: second }))).toEqual(['action_required'])
+    expect(listingTabForDoc(doc({ reviewDeadline: first }))).toBe('action_required')
+    expect(listingTabForDoc(doc({ reviewDeadline: second }))).toBe('action_required')
     for (const dl of [first, second]) expect(eventDocInListingTab(doc({ reviewDeadline: dl }), 'drafts')).toBe(false)
   })
   it('RD-REVIEW-03 — legacy changes-requested events (no deadline) are under Action Required too; other statuses are unaffected', () => {
-    expect(listingTabsForDoc(doc({}))).toEqual(['action_required'])
-    expect(listingTabsForDoc({ lifecycleStatus: 'draft', status: 'draft' })).toEqual(['drafts'])
-    expect(listingTabsForDoc({ lifecycleStatus: 'pending_review', status: 'pending_review' })).toEqual(['active'])
+    expect(listingTabForDoc(doc({}))).toBe('action_required')
+    expect(listingTabForDoc({ lifecycleStatus: 'draft', status: 'draft' })).toBe('drafts')
+    // RD-EVENTS-TABS-02 — in admin review is part of the review workflow too (owner decision 2026-11-11).
+    expect(listingTabForDoc({ lifecycleStatus: 'pending_review', status: 'pending_review' })).toBe('action_required')
     expect(reviewPhaseOf('published', second)).toBeNull()
-    expect(listingTabsForDoc({ lifecycleStatus: 'cancelled', reviewDeadline: second })).toEqual(['archived'])
+    expect(listingTabForDoc({ lifecycleStatus: 'cancelled', reviewDeadline: second })).toBe('cancelled')
   })
 })

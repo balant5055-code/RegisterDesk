@@ -1,6 +1,7 @@
 'use client'
 
-// Wizard step 6 (for event_plus_donation events) — fundraising campaign setup.
+// The Fundraising step of the event + donations wizard (step 7 of 9, index 6: after Details,
+// before Review) — fundraising campaign setup.
 // Collects: story, goal amount, end date, 80G config, donation amounts.
 // Title, organizer info, and cover image are auto-derived from the event at publish time.
 
@@ -15,10 +16,13 @@ import {
   type LinkedCampaignDraft,
   type LinkedCampaignError,
   makeBlankLinkedCampaignDraft,
+  normalizeLinkedCampaignDraft,
   validateLinkedCampaign,
   validateLinkedCampaignCore,
 } from '@/lib/campaigns/linkedCampaignConfig'
 import { validateStep } from '@/lib/events/builder/stepValidation'
+import { fundraisingIssues, healthReport, isFieldRequired, FIELD, type StepIssue } from '@/lib/events/builder/stepHealth'
+import { StepHealthPanel, StepIssuesProvider, InlineIssue, RequiredMark } from '@/components/event-builder/StepHealth'
 
 // Mirrors WizardStep in page.tsx (not exported from there)
 interface WizardStep { name: string }
@@ -33,6 +37,8 @@ interface LinkedCampaignStepProps {
   onSaveDraft?:    (data?: unknown) => void
   initialData?:    Record<string, unknown> | null
   wizardSteps?:    WizardStep[]
+  /** RD-B2 Task 4 — Step Health navigation (the wizard maps the step id to its index). */
+  onNavigateIssue?: (issue: StepIssue) => void
 }
 
 const DEFAULT_SUGGESTIONS = [100, 500, 1000, 5000]
@@ -102,9 +108,11 @@ export function LinkedCampaignStep({
   onSaveDraft,
   initialData,
   wizardSteps = [],
+  onNavigateIssue,
 }: LinkedCampaignStepProps) {
-  const raw  = initialData?.linkedCampaign as LinkedCampaignDraft | null | undefined
-  const init: LinkedCampaignDraft = raw ?? makeBlankLinkedCampaignDraft()
+  // RD-SETTINGS-06 · a stored campaign is normalised into the current shape (a partial one crashed here).
+  const raw  = initialData?.linkedCampaign
+  const init: LinkedCampaignDraft = raw == null ? makeBlankLinkedCampaignDraft() : normalizeLinkedCampaignDraft(raw)
 
   const [draft,      setDraft]      = useState<LinkedCampaignDraft>(init)
   const [errors,     setErrors]     = useState<LinkedCampaignError>({})
@@ -167,6 +175,11 @@ export function LinkedCampaignStep({
     onSaveDraft?.(draft)
   }
 
+  // RD-B2 Task 4 — Step Health: the same rules as this step's Continue (story, goal, end date), plus
+  // the 80G details as advice (the publish route does not check them).
+  const health   = healthReport('fundraising', fundraisingIssues(draft))
+  const required = (field: string) => isFieldRequired(field, { fundraising: { enabled: draft.enabled } })
+
   const minGoalDate = minDateFromToday(7)
   const maxDate     = eventEndDate && eventEndDate >= minGoalDate ? eventEndDate : ''
 
@@ -198,12 +211,16 @@ export function LinkedCampaignStep({
         </div>
       </div>
 
+      <StepHealthPanel report={health} onNavigate={i => onNavigateIssue?.(i)} />
+      <StepIssuesProvider issues={health.issues}>
+
       {/* Story */}
       <div className="rounded-xl border border-border bg-card p-4 shadow-sm">
-        <label className="mb-2 block text-[14px] font-semibold text-foreground">
-          How will donations be used? <span className="text-destructive">*</span>
+        <label htmlFor={FIELD.fundraisingStory} className="mb-2 block text-[14px] font-semibold text-foreground">
+          How will donations be used?{required(FIELD.fundraisingStory) && <RequiredMark />}
         </label>
         <textarea
+          id={FIELD.fundraisingStory}
           rows={5}
           maxLength={2000}
           value={draft.story}
@@ -222,6 +239,7 @@ export function LinkedCampaignStep({
           )}
           <p className="shrink-0 text-[12px] text-muted-foreground">{draft.story.length} / 2000</p>
         </div>
+        <InlineIssue field={FIELD.fundraisingStory} />
       </div>
 
       {/* Goal */}
@@ -230,12 +248,13 @@ export function LinkedCampaignStep({
         <div className="grid gap-3 sm:grid-cols-2">
           {/* Target amount */}
           <div>
-            <label className="mb-1.5 block text-[13px] font-medium text-foreground">
-              Target Amount <span className="text-destructive">*</span>
+            <label htmlFor={FIELD.fundraisingGoal} className="mb-1.5 block text-[13px] font-medium text-foreground">
+              Target Amount{required(FIELD.fundraisingGoal) && <RequiredMark />}
             </label>
             <div className="relative">
               <IndianRupee className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
               <input
+                id={FIELD.fundraisingGoal}
                 type="number"
                 min={1000}
                 value={draft.goal.targetAmountRupees ?? ''}
@@ -250,16 +269,18 @@ export function LinkedCampaignStep({
             {errors['goal.targetAmountRupees'] && (
               <p className="mt-1 text-[12px] text-destructive">{errors['goal.targetAmountRupees']}</p>
             )}
+            <InlineIssue field={FIELD.fundraisingGoal} />
           </div>
 
           {/* End date */}
           <div>
-            <label className="mb-1.5 block text-[13px] font-medium text-foreground">
-              Campaign End Date <span className="text-destructive">*</span>
+            <label htmlFor={FIELD.fundraisingEnd} className="mb-1.5 block text-[13px] font-medium text-foreground">
+              Campaign End Date{required(FIELD.fundraisingEnd) && <RequiredMark />}
             </label>
             <div className="relative">
               <Calendar className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
               <input
+                id={FIELD.fundraisingEnd}
                 type="date"
                 min={minGoalDate}
                 max={maxDate || undefined}
@@ -276,6 +297,7 @@ export function LinkedCampaignStep({
             ) : (
               <p className="mt-1 text-[12px] text-muted-foreground">Defaults to event end date</p>
             )}
+            <InlineIssue field={FIELD.fundraisingEnd} />
           </div>
         </div>
 
@@ -369,7 +391,7 @@ export function LinkedCampaignStep({
       </div>
 
       {/* 80G Tax Config — collapsible */}
-      <div className="rounded-xl border border-border bg-card shadow-sm">
+      <div id={FIELD.fundraising80g} className="rounded-xl border border-border bg-card shadow-sm">
         <button
           type="button"
           onClick={() => setShowTax(v => !v)}
@@ -474,6 +496,8 @@ export function LinkedCampaignStep({
           <span>Complete 80G compliance details before publishing (PAN, registration number, certificate).</span>
         </div>
       )}
+
+      </StepIssuesProvider>
 
       <WizardFooter
         onBack={onBack}

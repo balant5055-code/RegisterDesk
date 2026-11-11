@@ -7,6 +7,7 @@ import { captureFinancialError } from '@/lib/monitoring/sentry'
 import { computeReversalDebit, walletBucketForRelease, buildRevenueCreditUpdate } from '@/lib/firebase/firestore/revenueWallets'
 import { readOpenPayoutRequests, planPayoutRefit, stagePayoutReviews } from '@/lib/settlements/payoutReview'
 import { writeClawbackOnShortfall, logClawbackEvent } from '@/lib/clawbacks/clawbackService'
+import { partialReversedNet } from '@/lib/finance/ledgerReversal'
 import {
   resolveWalletSettlementPure,
   recordWalletSettlementMetric,
@@ -18,6 +19,10 @@ import type {
   PlatformTransactionStatus,
   OrganizerRevenueWallet,
 } from '@/lib/fees/types'
+import { decideRegistrationCredit } from '@/lib/payments/registrationCreditGuard'
+import { registrationAwaitsApproval, integrityHoldAtCredit, type ApprovalHold, type IntegrityHold } from '@/lib/settlements/approvalHold'
+import { deletionGateRef, creditRefusedByDeletionGate, EventDeletionCreditRefusedError } from '@/lib/events/eventDeletionGate'
+import { cancellationHoldAtCredit, liabilityRef, stageLiabilityForHeldCredit } from '@/lib/registrations/cancellationLiability'
 
 function txnsCol() {
   return adminDb.collection('platformTransactions')
@@ -30,6 +35,9 @@ export type PlatformTransactionData = Omit<
   PlatformTransactionDocument,
   'status' | 'releaseStatus' | 'releasedAt' | 'gatewayFeeActualPaise' | 'settlementId' | 'paidAt' | 'createdAt' | 'updatedAt'
 >
+
+/** F-02 — refund records read per registration credit; more than this is held, never guessed. */
+const REFUND_EVIDENCE_CAP = 50
 
 export interface RevenueCreditInput {
   organizerUid:       string
@@ -49,22 +57,116 @@ export interface RevenueCreditInput {
  * credit without a ledger row (or vice-versa) on partial failure.
  *
  * Returns `{ created }` — false when the entry already existed (already credited).
+ *
+ * F-02 — for a REGISTRATION, the refund evidence (the registration, its payment intent and its
+ * registrationRefunds records) is read INSIDE this transaction (decideRegistrationCredit): a refund
+ * already accounted is never credited (`skipped`), and any other refund evidence credits the row HELD
+ * for the existing refund review (`held`). Every refund path writes the registration and/or the intent,
+ * so a refund and this credit serialize. Donations are unchanged.
+ *
+ * F-01 — the same in-transaction registration read decides the APPROVAL hold: a registration still
+ * awaiting approval ('pending') is credited to pending as usual but its row is written 'held' +
+ * `approvalHold` (lib/settlements/approvalHold.ts). approveRegistration writes the registration and
+ * reads this row, so a credit and an approval serialize: a credit after the approval sees 'confirmed'.
+ * When the registration is MISSING, the intent read here (F-02) decides: only approvalMode 'auto' keeps the
+ * row ordinary; anything else writes it 'held' + `integrityHold` (never overwriting the other holds).
+ *
+ * Event deletion — the same transaction reads `eventDeletionGates/{entityId}`. When its event's deletion has
+ * started (or completed) and the registration is gone, NOTHING is written and EventDeletionCreditRefusedError is
+ * thrown; every caller records it as a pending registrationFinancialReconciliation (lib/events/eventDeletionGate.ts).
  */
 export async function recordPlatformTransactionAndCredit(
   data:   PlatformTransactionData,
   credit: RevenueCreditInput,
-): Promise<{ created: boolean }> {
+): Promise<{ created: boolean; skipped?: 'registration_refunded'; held?: boolean; approvalHeld?: boolean; integrityHeld?: boolean; cancellationHeld?: boolean }> {
   const txRef     = txnsCol().doc(data.id)
   const walletRef = adminDb.collection('organizerRevenueWallets').doc(credit.organizerUid)
+  const isRegistration = data.sourceType === 'registration' && !!data.sourceId
 
   const result = await adminDb.runTransaction(async tx => {
     const existing = await tx.get(txRef)
     if (existing.exists) return { created: false }
 
+    // F-02 — the registration's refund evidence, read before any write: the registration, its payment
+    // intent and its refund records (one more than the cap, so an overflowing set is detected and held).
+    let hold: { reason: string; refundIds: string[] } | null = null
+    // F-01 — a registration still awaiting organizer approval is credited to pending but written
+    // approval-held: never released until approveRegistration removes the hold (same rule on every
+    // credit path — settlement, the reconciliation drain and the uncredited sweep all come through here).
+    let awaitingApproval = false
+    let integrity: ReturnType<typeof integrityHoldAtCredit> = null
+    // F-07 — a paid registration that is cancelled, carries an open cancellation liability, or whose event is cancelled
+    // is credited HELD (cancellationHold), never as releasable money; its liability records the ledger row.
+    let cancelHold: ReturnType<typeof cancellationHoldAtCredit> = { hold: false }
+    let liabilityStage: Parameters<typeof stageLiabilityForHeldCredit>[1] | null = null
+    if (isRegistration) {
+      const orderId = typeof data.gatewayOrderId === 'string' && data.gatewayOrderId ? data.gatewayOrderId : null
+      const gateRef = deletionGateRef(data.entityId)
+      // S-02 — also the refund records of the ledger row's PAYMENT: a refund processed before settlement is recorded
+      // unlinked (registrationId null), so the registrationId query alone never sees it. Same cap; merged by id below.
+      const ledgerPaymentId = typeof data.gatewayPaymentId === 'string' && data.gatewayPaymentId ? data.gatewayPaymentId : null
+      const [regSnap, intentSnap, refundSnap, gateSnap, paymentRefundSnap, liabilitySnap, eventSnap] = await Promise.all([
+        tx.get(adminDb.collection('registrations').doc(data.sourceId)),
+        orderId ? tx.get(adminDb.collection('paymentIntents').doc(orderId)) : Promise.resolve(null),
+        tx.get(adminDb.collection('registrationRefunds').where('registrationId', '==', data.sourceId).limit(REFUND_EVIDENCE_CAP + 1)),
+        gateRef ? tx.get(gateRef) : Promise.resolve(null),
+        ledgerPaymentId ? tx.get(adminDb.collection('registrationRefunds').where('gatewayPaymentId', '==', ledgerPaymentId).limit(REFUND_EVIDENCE_CAP + 1)) : Promise.resolve(null),
+        tx.get(liabilityRef(data.sourceId)),
+        typeof data.entityId === 'string' && data.entityId ? tx.get(adminDb.collection('events').doc(data.entityId)) : Promise.resolve(null),
+      ])
+      const refundDocs = [...refundSnap.docs]
+      for (const d of paymentRefundSnap?.docs ?? []) if (!refundDocs.some(x => x.id === d.id)) refundDocs.push(d)
+      const decision = decideRegistrationCredit({
+        paymentId: typeof data.gatewayPaymentId === 'string' ? data.gatewayPaymentId : null,
+        registration: regSnap.exists ? {
+          exists: true, paymentStatus: regSnap.get('paymentStatus'), refundId: regSnap.get('refundId'),
+          refundAmount: regSnap.get('refundAmount'), refundMethod: regSnap.get('refundMethod'), manualRefunds: regSnap.get('manualRefunds'),
+        } : { exists: false },
+        intent: intentSnap?.exists ? { exists: true, ...(intentSnap.data() as Record<string, unknown>) } : null,
+        refundRecords: refundDocs.slice(0, REFUND_EVIDENCE_CAP).map(d => ({
+          id: d.id, status: d.get('status'), amountPaise: d.get('amountPaise'), gatewayPaymentId: d.get('gatewayPaymentId'),
+        })),
+        refundRecordsComplete: refundSnap.size <= REFUND_EVIDENCE_CAP && (paymentRefundSnap?.size ?? 0) <= REFUND_EVIDENCE_CAP && refundDocs.length <= REFUND_EVIDENCE_CAP,
+      })
+      if (decision.action === 'skip') return { created: false, skipped: decision.reason }
+      // F-01 follow-up — the event-deletion gate (lib/events/eventDeletionGate.ts): a registration its event's
+      // deletion removed is never credited (nothing is written; the caller records a pending reconciliation).
+      // A registration that still exists is credited as usual: the deletion's verified page reads this
+      // registration and this ledger row, so the two serialize on those documents.
+      if (creditRefusedByDeletionGate(gateSnap?.data(), regSnap.exists)) {
+        throw new EventDeletionCreditRefusedError(String(data.entityId), data.sourceId)
+      }
+      if (decision.action === 'hold') hold = { reason: decision.reason, refundIds: decision.refundIds }
+      awaitingApproval = registrationAwaitsApproval({ exists: regSnap.exists, status: regSnap.get('status') })
+      // F-01 follow-up — the registration is MISSING (e.g. a deferred credit replayed after its event was deleted):
+      // the approval state is unknown, so only the intent's 'auto' snapshot keeps the row ordinary (approvalHold.ts).
+      integrity = integrityHoldAtCredit({
+        docId: data.id, row: data as unknown as Record<string, unknown>, registrationExists: regSnap.exists,
+        intent: intentSnap ? { exists: intentSnap.exists, data: intentSnap.data() } : null,
+      })
+      cancelHold = cancellationHoldAtCredit({
+        registration: regSnap.exists ? regSnap.data() as Record<string, unknown> : null,
+        liability: liabilitySnap.exists ? liabilitySnap.data() as Record<string, unknown> : null,
+        event: eventSnap?.exists ? eventSnap.data() as Record<string, unknown> : null,
+      })
+      if (cancelHold.hold) {
+        liabilityStage = {
+          registrationId: data.sourceId, liabilitySnap, reg: regSnap.data() as Record<string, unknown>,
+          intent: intentSnap?.exists ? intentSnap.data() as Record<string, unknown> : null,
+          ledger: data as unknown as Record<string, unknown>, source: cancelHold.source, why: cancelHold.why,
+        }
+      }
+    }
+
     tx.set(txRef, {
       ...data,
       status:        'completed' as PlatformTransactionStatus,
-      releaseStatus: 'pending',
+      releaseStatus: hold || awaitingApproval || integrity ? 'held' : 'pending',
+      ...(hold ? { releaseHold: { reason: 'refund_review', refundIds: hold.refundIds, heldAt: FieldValue.serverTimestamp(), creditHoldReason: hold.reason } } : {}),
+      ...(awaitingApproval ? { approvalHold: { registrationId: data.sourceId, heldAt: FieldValue.serverTimestamp() } satisfies ApprovalHold } : {}),
+      ...(integrity ? { integrityHold: { ...integrity, detectedAt: FieldValue.serverTimestamp(), detectedBy: 'credit' } satisfies IntegrityHold } : {}),
+      // F-07 — a cancellation hold (overrides the release state above: the row is never written releasable)
+      ...(cancelHold.hold ? { releaseStatus: 'held', cancellationHold: { liabilityId: data.sourceId, source: cancelHold.source, reason: null, why: cancelHold.why, heldAt: FieldValue.serverTimestamp() } } : {}),
       paidAt:        FieldValue.serverTimestamp(),
       createdAt:     FieldValue.serverTimestamp(),
       updatedAt:     FieldValue.serverTimestamp(),
@@ -74,7 +176,14 @@ export async function recordPlatformTransactionAndCredit(
       buildRevenueCreditUpdate(credit.organizerUid, credit.grossAmountPaise, credit.feesTotalPaise, credit.netSettlementPaise) as unknown as OrganizerRevenueWallet,
       { merge: true },
     )
-    return { created: true }
+    if (liabilityStage) stageLiabilityForHeldCredit(tx, liabilityStage)
+    return {
+      created: true,
+      ...(hold ? { held: true } : {}),
+      ...(awaitingApproval ? { approvalHeld: true } : {}),
+      ...(integrity ? { integrityHeld: true } : {}),
+      ...(cancelHold.hold ? { cancellationHeld: true } : {}),
+    }
   })
 
   // Phase 3 (Option C) — clawback debt is NOT recovered here any more: recovering from pendingPaise at
@@ -123,6 +232,17 @@ export interface ReverseAndDebitResult {
   insolvent: boolean   // wallet could not fully cover the debit (flag for reconciliation)
 }
 
+/** P2.3 · WS4-B — what an execution fence may do inside the reversal transaction: READ only (no write method exists). */
+export type ReversalFenceReader = Pick<FirebaseFirestore.Transaction, 'get' | 'getAll'>
+/**
+ * P2.3 · WS4-B — an optional EXECUTION FENCE, run INSIDE the reversal transaction right after the ledger row is read and
+ * before any other read or any write. It reads whatever it needs through `reader` and THROWS to abort the whole transaction
+ * (nothing is written). It must have no side effects: a transaction retry runs it again. Only the Super Admin dispute-loss
+ * resume supplies one; every other caller passes nothing and this function behaves exactly as before.
+ */
+export type ReversalFence = (reader: ReversalFenceReader) => Promise<void>
+export interface ReverseAndDebitOptions { fence?: ReversalFence }
+
 /**
  * Atomically reverses a platform-transaction ledger entry AND debits the
  * organizer's revenue wallet in a SINGLE Firestore transaction.
@@ -146,6 +266,7 @@ export interface ReverseAndDebitResult {
 export async function reversePlatformTransactionAndDebit(
   txId:      string,
   newStatus: Extract<PlatformTransactionStatus, 'refunded' | 'disputed'> = 'refunded',
+  opts?:     ReverseAndDebitOptions,
 ): Promise<ReverseAndDebitResult> {
   const txRef = txnsCol().doc(txId)
 
@@ -162,6 +283,12 @@ export async function reversePlatformTransactionAndDebit(
     settlementSource = 'fallback'
 
     const snap = await tx.get(txRef)
+    // P2.3 · WS4-B — the caller's execution fence (absent for every caller but the dispute-loss resume): reads only; a
+    // throw aborts this transaction before ANY write. Read-only by type: the reader exposes get / getAll and nothing else.
+    if (opts?.fence) {
+      const reader: ReversalFenceReader = { get: tx.get.bind(tx) as ReversalFenceReader['get'], getAll: tx.getAll.bind(tx) as ReversalFenceReader['getAll'] }
+      await opts.fence(reader)
+    }
     if (!snap.exists) {
       return { found: false, reversed: false, debited: 0, insolvent: false }
     }
@@ -188,7 +315,10 @@ export async function reversePlatformTransactionAndDebit(
     // came from. Pure (metric-free) so a transaction retry cannot double-count.
     const settlement    = resolveWalletSettlementPure(data)
     settlementSource    = settlement.source
-    const reversalNetPaise = settlement.netSettlementPaise
+    // F-09 — partial gateway refunds already reversed part of this net (negative rows ptx_{id}_partial_{refundId});
+    // WS4-C — and dispute PARTIAL losses (negative rows ptx_{id}_dsppartial_{disputeId}): the ONE shared cap.
+    // only the remainder is reversed here, so a later full refund / lost dispute never debits a paise twice.
+    const reversalNetPaise = Math.max(0, settlement.netSettlementPaise - partialReversedNet(data as { gatewayPartialRefund?: unknown; disputePartialLoss?: unknown }))
 
     // The bucket holding THIS transaction's net, from its releaseStatus read in this transaction (the
     // release job flips it in the same transaction that moves the net, so the two cannot disagree). An

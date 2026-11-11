@@ -38,6 +38,9 @@ vi.mock('@/features/media-studio/services/uploadService', async orig => ({
   }),
   resolveRenditionUrl: async () => null,
 }))
+// RD-B5 Task 7 — /uploads/complete now verifies the stored bytes ARE an image (lib/uploads/contentCheck).
+// Object storage is stubbed in this suite, so its leading bytes are stubbed too: a JPEG header.
+vi.mock('@/lib/uploads/readObjectHead', () => ({ readObjectHead: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xe0]) }))
 vi.mock('@/features/platform-storage', async orig => ({
   ...(await orig<typeof import('@/features/platform-storage')>()),
   storage: {

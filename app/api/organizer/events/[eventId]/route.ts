@@ -11,11 +11,15 @@ import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { deriveLifecycleStatus, isArchivedEvent } from '@/lib/events/lifecycle'
 import { isReviewClosed }            from '@/lib/events/lifecycleStateMachine'
 import { runEventDeletion }          from '@/lib/events/eventDeletion'
+import { checkEventDeletionFinancials, deletionFinancialRefusal } from '@/lib/events/eventDeletionFinancialGuard'
+import { openDeletionGate, abandonUnstartedDeletionGate, markDeletionDestructionStarted } from '@/lib/events/eventDeletionGate'
 import { revenueStateFrom, toConfirmedRevenueFields } from '@/lib/finance/revenueState'
 import { resolveIdentifierConfig }   from '@/lib/identifiers/config'
 import { resolveLiveEventRef, resolveOwnedEventSlug } from '@/lib/events/liveEventRef'
 import { deriveStoredEventCapacity, resolveEventCapacitySummary } from '@/lib/registrations/capacity'
 import type { EventLifecycleStatus } from '@/types/events'
+import { feePolicyApplies } from '@/lib/legal/organizerAgreement'
+import { resolveEventPeople, resolveSponsors, type SponsorSource } from '@/lib/events/eventPeople'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -110,6 +114,16 @@ export interface SponsorDetail {
   order:   number
 }
 
+/** RD-PEOPLE-01 Phase 3 · an event's people by role (read-only summary for the organizer). */
+export interface EventPeopleSummary {
+  speakers:      SpeakerDetail[]
+  trainers:      SpeakerDetail[]
+  artists:       SpeakerDetail[]
+  judges:        SpeakerDetail[]
+  /** Corporate-meetup guest speakers — plain strings, exactly as stored. */
+  guestSpeakers: string[]
+}
+
 export interface EventDetailResponse {
   draftId:          string
   status:           'draft' | 'published'
@@ -172,6 +186,8 @@ export interface EventDetailResponse {
    */
   confirmedRevenuePaise: number | null
   isFreeEvent:      boolean
+  /** RD-B11 D3 — the Publish Agreement's settlement & fee-policy item applies (paid tickets or a linked donation campaign). */
+  feePolicyApplies: boolean
   passes:           PassDetail[]
   publishedAt:      string | null
   updatedAt:        string
@@ -221,6 +237,18 @@ export interface EventDetailResponse {
   // Content arrays
   speakers:         SpeakerDetail[]
   sponsors:         SponsorDetail[]
+  /**
+   * RD-PEOPLE-01 Phase 2 · which stored list `sponsors` came from (lib/events/eventPeople):
+   * 'canonical' = eventDetails.sponsors, 'legacy' = typeDetails.sponsors, 'none' = neither.
+   * Additive; the Settings editor uses it to keep canonical sponsors read-only until its writer moves.
+   */
+  sponsorsSource:   SponsorSource
+  /**
+   * RD-PEOPLE-01 Phase 3 · the event's people, role by role (lib/events/eventPeople). Additive and
+   * read-only — people are edited in the event editor, never through this tab. `speakers` repeats
+   * the top-level field (kept for backward compatibility).
+   */
+  people:           EventPeopleSummary
   galleryImages:    string[]
   /**
    * RD-EVENT-16 · `eventDetails.applications` — whether this event invites speaker or
@@ -297,7 +325,6 @@ export async function GET(
   const phys       = (venue.physical    as Record<string, unknown>) ?? {}
   const online     = (venue.online      as Record<string, unknown>) ?? {}
   const orgInfo    = (details.organizer as Record<string, unknown>) ?? {}
-  const typeDet    = (details.typeDetails as Record<string, unknown>) ?? {}
   const regForm    = (d.registrationForm as Record<string, unknown>) ?? {}
   const pricing    = (d.pricing as Record<string, unknown>) ?? {}
   const coverBanner = (media.coverBanner as Record<string, unknown>) ?? {}
@@ -454,16 +481,13 @@ export async function GET(
 
   // Revenue is resolved canonically above (revenuePaise); no Σ(pass.price × pass.sold).
 
-  // ── Speakers — live at eventDetails.typeDetails.speakers ─────────────────────
-  const rawSpeakers = Array.isArray(typeDet.speakers)
-    ? (typeDet.speakers as Record<string, unknown>[])
-    : Array.isArray(typeDet.trainers)   // workshop fallback
-      ? (typeDet.trainers as Record<string, unknown>[])
-      : Array.isArray(typeDet.artists)  // cultural fallback
-        ? (typeDet.artists as Record<string, unknown>[])
-        : []
-
-  const speakers: SpeakerDetail[] = rawSpeakers.map((s, i) => ({
+  // ── Speakers — eventDetails.typeDetails.speakers, ROLE-STRICT ─────────────────
+  // RD-PEOPLE-01 Phase 2 · from the shared resolver. This used to fall back to a workshop's
+  // trainers or a cultural event's artists, which the Settings editor then saved back as
+  // `speakers` — a second copy of the same people. Read and write now name the same list;
+  // trainers / artists / judges are edited in the event editor.
+  const resolvedPeople = resolveEventPeople(details)
+  const toSpeakerDetail = (list: unknown[]): SpeakerDetail[] => (list as Record<string, unknown>[]).map((s, i) => ({
     id:       str(s.id)      ?? `spk_${i}`,
     name:     str(s.name)    ?? '',
     title:    str(s.title)   ?? '',
@@ -472,6 +496,18 @@ export async function GET(
     photoUrl: str(s.photoUrl) ?? '',
     order:    typeof s.order === 'number' ? s.order : i,
   }))
+
+  const speakers: SpeakerDetail[] = toSpeakerDetail(resolvedPeople.speakers)
+
+  // RD-PEOPLE-01 Phase 3 · every people role, kept apart, for the Settings read-only summary.
+  // Guest speakers stay plain strings, as stored. Session speakers (eventSpeakers) are not here.
+  const people: EventPeopleSummary = {
+    speakers,
+    trainers:      toSpeakerDetail(resolvedPeople.trainers),
+    artists:       toSpeakerDetail(resolvedPeople.artists),
+    judges:        toSpeakerDetail(resolvedPeople.judges),
+    guestSpeakers: [...resolvedPeople.guestSpeakers],
+  }
 
   // ── Applications ───────────────────────────────────────────────────────────
   // RD-EVENT-16 · read from `eventDetails.applications`, the same place the public event
@@ -486,9 +522,13 @@ export async function GET(
     : null
 
   // ── Sponsors ───────────────────────────────────────────────────────────────
-  const rawSponsors = Array.isArray(typeDet.sponsors)
-    ? (typeDet.sponsors as Record<string, unknown>[])
-    : []
+  // RD-PEOPLE-01 Phase 2 · the shared resolver: canonical `eventDetails.sponsors`, else the legacy
+  // `typeDetails.sponsors` — never both. This used to read ONLY the legacy list, so sponsors entered
+  // in the event editor showed as "No sponsors" here. `sponsorsSource` tells the Settings editor which
+  // list it is looking at (it may only edit the legacy one until its writer moves — Phase 3).
+  const resolvedSponsors = resolveSponsors(details)
+  const sponsorsSource   = resolvedSponsors.source
+  const rawSponsors      = resolvedSponsors.sponsors as unknown as Record<string, unknown>[]
 
   const sponsors: SponsorDetail[] = rawSponsors.map((s, i) => ({
     id:      str(s.id)      ?? `spo_${i}`,
@@ -608,6 +648,7 @@ export async function GET(
      */
     ...toConfirmedRevenueFields(revenueStateFrom({ financeAllowed, unavailable: revenueUnavailable, paise: revenuePaise })),
     isFreeEvent:      isFree,
+    feePolicyApplies: feePolicyApplies(d),
     passes,
     publishedAt:      toIso(d.publishedAt),
     statsUnavailable,
@@ -629,6 +670,8 @@ export async function GET(
     organizerWebsite: str(orgInfo.website),
     speakers,
     sponsors,
+    sponsorsSource,
+    people,
     galleryImages,
     applications,
     metaTitle:        str(seo.metaTitle),
@@ -711,7 +754,73 @@ export async function DELETE(
     )
   }
 
-  const { summary, finished } = await runEventDeletion({ eventSlug: slug, eventId, organizerUid: uid })
+  // F-01 follow-up — never while registration money is unsettled (paid registrations awaiting approval, unreleased
+  // registration settlements, deferred credits): deletion removes the registrations those need. Checked before
+  // anything is deleted, and again before the event record itself (the same gate; a retry re-runs both).
+  const financial = await checkEventDeletionFinancials({ eventSlug: slug, organizerUid: uid })
+  if (!financial.ok) {
+    return NextResponse.json({ error: financial.error, code: financial.code, ...('blockers' in financial ? { blockers: financial.blockers } : {}) }, { status: financial.status })
+  }
+
+  // F-01 follow-up — the deletion GATE (lib/events/eventDeletionGate.ts): committed before the authoritative check
+  // below and before anything is deleted. From here no settlement creates a registration for this event, and no
+  // credit is applied to a registration this deletion removes; the money paths read the gate in their own
+  // transactions. A gate under which nothing was destroyed is closed again when the check refuses.
+  const target = { eventSlug: slug, eventId, organizerUid: uid }
+  const gateFailure = (error: string, status: number, code: string) => NextResponse.json({ error, code }, { status })
+  let gate: Awaited<ReturnType<typeof openDeletionGate>>
+  try {
+    gate = await openDeletionGate(target)
+  } catch {
+    return gateFailure('The event could not be prepared for deletion. Nothing was deleted. Try again in a few minutes.', 503, 'DELETION_GATE_UNAVAILABLE')
+  }
+  if (!gate.ok && gate.code === 'ALREADY_DELETED') {
+    return NextResponse.json({ success: true, alreadyDeleted: true, deleted: 0, failures: [] })
+  }
+  if (!gate.ok) {
+    return gateFailure('This event\'s deletion record does not match this event. Nothing was deleted. Contact RegisterDesk support.', 409, gate.code)
+  }
+  const gated = await checkEventDeletionFinancials({ eventSlug: slug, organizerUid: uid })
+  if (!gated.ok) {
+    // Nothing destroyed yet ⇒ the gate closes (a failure to close leaves it for the next attempt to resume).
+    if (!gate.destructionStarted) await abandonUnstartedDeletionGate(target).catch(() => false)
+    return NextResponse.json({
+      error: gate.destructionStarted ? `${gated.error} Part of the event's data was already removed; the event itself was kept, so you can retry once this is resolved.` : gated.error,
+      code: gated.code, ...('blockers' in gated ? { blockers: gated.blockers } : {}),
+    }, { status: gated.status })
+  }
+  let started = false
+  try {
+    started = await markDeletionDestructionStarted(target)
+  } catch {
+    started = false
+  }
+  if (!started) {
+    return gateFailure('The event could not be prepared for deletion. Nothing more was deleted. Try again.', 409, 'DELETION_GATE_CONFLICT')
+  }
+
+  const { summary, finished, blocked, registrationsBlocked } = await runEventDeletion(target, undefined, undefined, {
+    beforeAnchor: async () => {
+      const recheck = await checkEventDeletionFinancials({ eventSlug: slug, organizerUid: uid })
+      return recheck.ok ? null : recheck
+    },
+  })
+  if (registrationsBlocked) {
+    const refusal = deletionFinancialRefusal(registrationsBlocked)
+    return NextResponse.json({
+      success: false, finished: false, deleted: summary.deleted, code: refusal.code, blockers: refusal.blockers,
+      error: summary.deleted > 0
+        ? `${refusal.error} Part of the event's data was already removed; the event itself was kept, so you can retry once this is resolved.`
+        : refusal.error,
+    }, { status: refusal.status })
+  }
+  if (blocked) {
+    return NextResponse.json({
+      success: false, finished: false, deleted: summary.deleted, code: blocked.code,
+      ...('blockers' in blocked ? { blockers: blocked.blockers } : {}),
+      error: `${blocked.error} Part of the event's data was already removed; the event itself was kept, so you can retry once this is resolved.`,
+    }, { status: blocked.status })
+  }
 
   // Partial work is NEVER reported as success: the operator must be able to trust that a
   // green result means the event is gone.

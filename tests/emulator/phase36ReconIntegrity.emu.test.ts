@@ -34,22 +34,25 @@ describeEmu('Phase 3.6A · reconciliation integrity (report-only)', () => {
 
   const walletDoc = async (uid: string) => (await db.doc(`organizerRevenueWallets/${uid}`).get()).data()!
   async function payment(uid: string, gross: number, net: number, kind: 'registration' | 'donation', id = `p36-${P}-${++n}`) {
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: 'e', status: 'confirmed', paymentStatus: 'paid', amount: gross })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed', organizerUid: uid,
       entityId: 'e', entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind, payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: gross,
       platformFeeBasePaise: gross - net, platformFeeGstPaise: 0, platformFeeTotalPaise: gross - net, gatewayFeeEstimatePaise: 0, netSettlementPaise: net, feeModel: 'organizer_pays',
-      planTier: 'starter', feeConfigId: 'x', currency: 'INR', gateway: 'razorpay', gatewayPaymentId: `p_${id}`, gatewayOrderId: `o_${id}`,
+      planTier: 'starter', feeConfigId: 'x', currency: 'INR', gateway: 'razorpay', gatewayPaymentId: `pay_${id}`, gatewayOrderId: `o_${id}`,
     } as never, { organizerUid: uid, grossAmountPaise: gross, feesTotalPaise: gross - net, netSettlementPaise: net } as never)
     if (kind === 'donation') {
       await db.doc(`donations/${id}`).set({ amountPaise: gross, campaignId: 'c', campaignSlug: `p36-camp-${P}`, organizerUid: uid, donorEmail: `d${n}@x.test`, donorName: 'D', isAnonymous: false,
-        status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${id}`, razorpayPaymentId: `p_${id}` })
+        status: 'successful', refundedAmountPaise: 0, pendingRefundPaise: 0, razorpayOrderId: `o_${id}`, razorpayPaymentId: `pay_${id}` })
     }
     return { id, ptxId: `ptx_${id}` }
   }
   const releaseNow = async (ptxId: string) => { await db.doc(`platformTransactions/${ptxId}`).update({ paidAt: new Date(Date.now() - 40 * DAY) }); await release({ limit: 500 }) }
   /** A refund accounted by the REAL accounting (record + applyDonationRefundAccounting). */
   async function accounted(donationId: string, uid: string, refundId: string, amount: number) {
-    await svc.ensureRefundRecord({ refundId, donationId, campaignId: 'c', campaignSlug: `p36-camp-${P}`, organizerUid: uid, razorpayPaymentId: `p_${donationId}`, amountPaise: amount, reason: 'test', initiatedBy: 'webhook' })
+    await svc.ensureRefundRecord({ refundId, donationId, campaignId: 'c', campaignSlug: `p36-camp-${P}`, organizerUid: uid, razorpayPaymentId: `pay_${donationId}`, amountPaise: amount, reason: 'test', initiatedBy: 'webhook' })
     await svc.applyDonationRefundAccounting(refundId)
   }
   const fields = (v: { mismatches: Array<{ field: string }> }) => v.mismatches.map(m => m.field)
@@ -160,7 +163,7 @@ describeEmu('Phase 3.6A · reconciliation integrity (report-only)', () => {
     // an organizer request in flight: reserved + open attempt
     const d2 = await payment(uid, 5_000, 5_000, 'donation', `p36don-${P}-b1x`)
     expect(await svc.reserveRefund(d2.id, 1_200)).toMatchObject({ ok: true })
-    expect(await svc.beginDonationRefundAttempt({ donationId: d2.id, attemptId: `att_p36b1${P}xxxx`, amountPaise: 1_200, paymentId: `p_${d2.id}`, by: 'org' })).toMatchObject({ ok: true })
+    expect(await svc.beginDonationRefundAttempt({ donationId: d2.id, attemptId: `att_p36b1${P}xxxx`, amountPaise: 1_200, paymentId: `pay_${d2.id}`, by: 'org' })).toMatchObject({ ok: true })
     expect(await dons.verifyDonationRefunds(d2.id)).toMatchObject({ status: 'clean', amounts: { reservedPaise: 1_200 } })
   }, T)
 
@@ -179,7 +182,7 @@ describeEmu('Phase 3.6A · reconciliation integrity (report-only)', () => {
     const L = await payment(uid, 999, 950, 'donation', `p36don-${P}-lg`)
     for (const s of ['a', 'b', 'c']) {
       const id = `rfnd_p36_lg${s}_${P}`
-      await svc.ensureRefundRecord({ refundId: id, donationId: L.id, campaignId: 'c', campaignSlug: `p36-camp-${P}`, organizerUid: uid, razorpayPaymentId: `p_${L.id}`, amountPaise: 333, reason: 'legacy', initiatedBy: 'webhook' })
+      await svc.ensureRefundRecord({ refundId: id, donationId: L.id, campaignId: 'c', campaignSlug: `p36-camp-${P}`, organizerUid: uid, razorpayPaymentId: `pay_${L.id}`, amountPaise: 333, reason: 'legacy', initiatedBy: 'webhook' })
       await db.doc(`donationRefunds/${id}`).update({ status: 'processed', ledgerReversedPaise: 317 })
       await db.doc(`platformTransactions/ptx_refund_${id}`).set({ organizerUid: uid, parentTransactionId: L.ptxId, refundId: id, status: 'refunded', grossAmountPaise: -333, netSettlementPaise: -317, sourceType: 'donation' })
     }

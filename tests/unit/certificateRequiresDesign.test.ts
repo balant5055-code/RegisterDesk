@@ -39,6 +39,14 @@ vi.mock('@/lib/firebase/admin', () => ({
   adminAuth: {},
 }))
 
+// Financial remediation P2-5 — issuance resolves the event's allowance ledger BEFORE taking the claim
+// (the claim records where its unit lives). No ledger here: the claim is still reached, which is all
+// this guard test needs.
+vi.mock('@/lib/licensing/serviceAllowanceLedger', async orig => ({
+  ...(await orig<typeof import('@/lib/licensing/serviceAllowanceLedger')>()),
+  draftIdForEventSlug: async () => null,
+}))
+
 vi.mock('@/lib/certificates/firestore', () => ({
   findCertificate:      async () => existingCertificate,
   getCertificate:       async () => existingRecord,
@@ -49,6 +57,8 @@ vi.mock('@/lib/certificates/firestore', () => ({
     return { certificateId: 'RDC-2026-CLAIM', owned: true }
   },
   createCertificate:            async (c: Doc) => c,
+  issueCertificateUnderClaim:   async (c: Doc) => c,           // P2-5 — the claim-gated write
+  settleFailedIssuance:         async () => 'released',
   releaseCertificateClaim:      async () => {},
   recordCertificateRegeneration: async () => {},
   recordTemplateUsage:          async () => {},

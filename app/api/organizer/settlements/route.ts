@@ -1,4 +1,6 @@
 // GET  /api/organizer/settlements — list settlement requests for this organizer
+//      P2.2 · G8: newest first, one page (limit 1–100, default 100 — the old hard cap) + nextCursor; ?cursor= continues
+//      with older requests. A cursor must name one of THIS workspace's requests (never another organizer's).
 // POST /api/organizer/settlements — submit a new settlement request
 //
 // Composite indexes required in Firestore:
@@ -28,6 +30,8 @@ import { stageAdminAudit } from '@/lib/admin/audit'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { settlementRequestAlert } from '@/lib/notifications/actionAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
+import { readPayoutExposure, withdrawableAfterExposure, exposureMessage } from '@/lib/settlements/payoutExposure'
+import { isIstWeekend } from '@/lib/settlements/payoutCalendar'
 
 // ─── Timestamp helpers ────────────────────────────────────────────────────────
 
@@ -49,14 +53,26 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
   const uid = authz.workspaceUid
 
-  const snap = await adminDb
+  const sp = req.nextUrl.searchParams
+  const limRaw = sp.get('limit')
+  const limit = limRaw ? Number(limRaw) : 100
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) return NextResponse.json({ error: 'limit must be 1–100.' }, { status: 400 })
+  const cursor = sp.get('cursor')?.trim() || null
+  let query = adminDb
     .collection('settlementRequests')
     .where('organizerUid', '==', uid)
     .orderBy('requestedAt', 'desc')
-    .limit(100)
-    .get()
+  if (cursor) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(cursor)) return NextResponse.json({ error: 'The page cursor is not valid — reload the list.' }, { status: 400 })
+    const c = await adminDb.collection('settlementRequests').doc(cursor).get()
+    // isolation: a cursor naming another workspace's (or no) request is refused — it would position the read on foreign data
+    if (!c.exists || c.get('organizerUid') !== uid) return NextResponse.json({ error: 'Unknown cursor — reload the list.' }, { status: 400 })
+    query = query.startAfter(c)
+  }
+  const page = await query.limit(limit + 1).get()
+  const docs = page.docs.slice(0, limit)
 
-  const requests: SettlementRequestSummary[] = snap.docs.map(doc => {
+  const requests: SettlementRequestSummary[] = docs.map(doc => {
     const d = doc.data() as SettlementRequestDoc
     return {
       id:          doc.id,
@@ -74,8 +90,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
   })
 
-  const response: SettlementsApiResponse = { requests }
-  return NextResponse.json(response)
+  const response: SettlementsApiResponse = { requests, nextCursor: page.size > limit ? docs[docs.length - 1].id : null }
+  return NextResponse.json(response, { headers: { 'Cache-Control': 'no-store' } })
 }
 
 // ─── POST ─────────────────────────────────────────────────────────────────────
@@ -126,9 +142,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       { status: 422 },
     )
   }
+  // F-10 — payout REQUESTS only (never the settlement release); the INDIA weekend (IST), not the server's UTC day
   if (!settlements.allowWeekendSettlement) {
-    const day = new Date().getDay()   // 0 = Sun, 6 = Sat
-    if (day === 0 || day === 6) {
+    if (isIstWeekend(Date.now())) {
       return NextResponse.json({ error: 'Settlement requests are not accepted on weekends.' }, { status: 422 })
     }
   }
@@ -153,7 +169,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   type TxnResult =
     | { ok: true }
-    | { ok: false; status: number; error: string; availablePaise?: number }
+    | { ok: false; status: number; error: string; availablePaise?: number; code?: string }
 
   const result = await adminDb.runTransaction<TxnResult>(async tx => {
     // ── reads ──
@@ -163,7 +179,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
     const wallet = walletSnap.data() as OrganizerRevenueWallet
     const held   = wallet.inTransitPaise ?? 0
-    const free   = wallet.availablePaise - held
+    // F-09 — outstanding clawbacks, open already-released cancellation liabilities and open disputes are held back
+    // (lib/settlements/payoutExposure.ts), read in THIS transaction (their writers write the wallet read above).
+    const exposureRead = await readPayoutExposure(uid, tx)
+    if (!exposureRead.ok) {
+      return { ok: false, status: 409, code: 'EXPOSURE_UNVERIFIABLE', error: 'Your balance cannot be verified right now. Please contact support before requesting a payout.' }
+    }
+    const exposure = exposureRead.exposure
+    const free   = withdrawableAfterExposure(wallet.availablePaise, held, exposure)
 
     // M1 — the organizer's OPEN requests (pending / approved): a pending one blocks a new request (as before), and
     // so does one held for payout review (it may already have been transferred; its balance must not be re-claimed).
@@ -201,7 +224,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return { ok: false, status: 409, error: 'You already have a pending settlement request. Wait for it to be processed before submitting another.' }
     }
     if (amountPaise > free) {
-      return { ok: false, status: 422, error: `Amount exceeds available balance of ₹${(free / 100).toFixed(2)}.`, availablePaise: free }
+      const why = exposure.totalPaise > 0 ? ` (held back: ${exposureMessage(exposure)})` : ''
+      return { ok: false, status: 422, error: `Amount exceeds available balance of ₹${(free / 100).toFixed(2)}${why}.`, availablePaise: free, ...(exposure.totalPaise > 0 ? { code: 'EXPOSURE_HELD' } : {}) }
     }
 
     // ── reserve (hold) + create, atomically ──
@@ -229,7 +253,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       entityType:  'settlement',
       entityId:    newRef.id,
       after:       { status: 'pending', amountPaise, reserved: true },
-      metadata:    { organizerUid: uid, amountPaise, destination: label, destinationVersion: bindVersion },
+      metadata:    { organizerUid: uid, amountPaise, destination: label, destinationVersion: bindVersion, heldBackPaise: exposure.totalPaise },
       correlation: { settlementId: newRef.id, organizerUid: uid },
     })
     stageOutboxMessage(tx, payoutAlert)
@@ -238,7 +262,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   if (!result.ok) {
     return NextResponse.json(
-      { error: result.error, ...(result.availablePaise !== undefined ? { availablePaise: result.availablePaise } : {}) },
+      { error: result.error, ...(result.availablePaise !== undefined ? { availablePaise: result.availablePaise } : {}), ...(result.code ? { code: result.code } : {}) },
       { status: result.status },
     )
   }

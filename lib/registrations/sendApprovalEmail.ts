@@ -16,19 +16,28 @@ import { generateIcs }                    from '@/lib/calendar/ics'
 import type { RegistrationDocument }      from './types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { meetingAccessForRegistration } from './meetingAccess'
+import type { AttendeeEmailOutcome } from './sendConfirmationEmail'
 
 export async function sendApprovalEmail(registrationId: string): Promise<void> {
+  await sendApprovalEmailOutcome(registrationId)
+}
+
+/**
+ * PL-A8C — the approval email, reporting what the attempt came to (sent / failed / unknown / suppressed / skip) so the
+ * durable outbox worker knows whether to retry. Same template (REGISTRATION_APPROVED), same status + log writes.
+ */
+export async function sendApprovalEmailOutcome(registrationId: string): Promise<AttendeeEmailOutcome> {
   const regSnap = await adminDb.collection('registrations').doc(registrationId).get()
-  if (!regSnap.exists) return
+  if (!regSnap.exists) return { kind: 'skip', reason: 'registration_missing' }
   const reg = regSnap.data() as RegistrationDocument
 
   // RD-EMAIL-PROVIDER — resolved once: the transport used AND the transport logged.
   const emailProviderName = await resolveEventEmailProvider(reg.eventSlug)
-  if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) return
+  if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) return { kind: 'skip', reason: 'email_not_configured' }
 
   const eventSnap = await adminDb.collection('events').doc(reg.eventSlug).get()
   const event     = eventSnap.exists ? (eventSnap.data() as Record<string, unknown>) : null
-  if (!event) return
+  if (!event) return { kind: 'skip', reason: 'event_missing' }
 
   const rawDetails  = event.eventDetails as Record<string, unknown> | null
   const rawSchedule = rawDetails?.schedule as Record<string, unknown> | null
@@ -100,6 +109,8 @@ export async function sendApprovalEmail(registrationId: string): Promise<void> {
 
   let emailStatus: 'sent' | 'failed' = 'failed'
   let emailFailureReason: string | undefined
+  let emailDeliveryUnknown = false
+  let emailSuppressed = false
 
   try {
     const result = await notificationEngine.send(NotificationType.REGISTRATION_APPROVED, {
@@ -122,6 +133,8 @@ export async function sendApprovalEmail(registrationId: string): Promise<void> {
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) {
       emailFailureReason = result.error
+      emailDeliveryUnknown = result.deliveryUnknown === true
+      emailSuppressed = result.suppressed === true
       console.error(`[approve-email] Failed for ${registrationId}:`, result.error)
     }
   } catch (err) {
@@ -149,5 +162,10 @@ export async function sendApprovalEmail(registrationId: string): Promise<void> {
     provider:       emailProviderName,
     error:          emailFailureReason,
     registrationId,
+    ...(emailDeliveryUnknown ? { deliveryUnknown: true } : {}),
   })
+  return emailStatus === 'sent' ? { kind: 'sent' }
+    : emailSuppressed ? { kind: 'suppressed' }
+    : emailDeliveryUnknown ? { kind: 'unknown' }
+    : { kind: 'failed', error: emailFailureReason ?? 'not sent' }
 }

@@ -4,7 +4,9 @@ import { canExposePublicEvent } from '@/lib/events/publicVisibility'
 import { HomeShell }     from '@/components/discovery/home/HomeShell'
 import SponsorApplyClient from './SponsorApplyClient'
 import { canonical }      from '@/lib/marketing/seo'
+import { isApplicationOpen } from '@/lib/events/applicationAvailability'
 import type { Metadata }  from 'next'
+import { isIndexableLiveEvent } from '@/lib/events/eventIndexability'
 
 type Props = { params: Promise<{ slug: string }> }
 
@@ -26,7 +28,12 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return {
     title:      `Become a Sponsor – ${name}`,
     alternates: { canonical: canonical(`/events/${slug}/sponsor`) },
-    robots:     event?.visibility === 'private' ? { index: false, follow: false } : undefined,
+    // RD-SEO-E2 — while the form is not open the page is only a "Not Open" / "Closed" notice carrying
+    // the event's name: `noindex, follow` then, indexable again as soon as applications open.
+    // The private-parent rule above it still wins (noindex, nofollow).
+    // SEO-1 — and an event that is no longer live (ended, completed, cancelled) is noindex, follow.
+    robots:     event?.visibility === 'private' ? { index: false, follow: false }
+              : !isIndexableLiveEvent(event) || !isApplicationOpen(ed, 'sponsor') ? { index: false, follow: true } : undefined,
   }
 }
 

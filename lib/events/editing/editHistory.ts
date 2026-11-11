@@ -26,6 +26,36 @@ export interface EditHistoryRecord {
   isRollback:        boolean
   before:            Partial<EventEditPayload>
   after:             Partial<EventEditPayload>
+  /** RD-EDIT-04 — which editor produced the record. Absent on records written before it existed. */
+  source?:           EditHistorySource
+  /**
+   * RD-EDIT-04 — every content area a wizard Save Changes changed (`eventDetails.typeDetails.judges`,
+   * `registrationForm`, `pricing.passes`…), beyond the Settings fields in before/after. Audit only:
+   * rollback replays `before`, exactly as for a Settings edit.
+   */
+  contentSections?:  string[]
+  /** RD-EDIT-04 — before/after of the changed type-specific sections, when small (null otherwise). */
+  sectionValues?:    { before: Record<string, unknown>; after: Record<string, unknown> } | null
+}
+
+export type EditHistorySource = 'settings' | 'wizard' | 'rollback'
+
+/** The events/{slug}/editHistory collection. */
+export function editHistoryCollection(slug: string): FirebaseFirestore.CollectionReference {
+  return adminDb.collection('events').doc(slug).collection('editHistory')
+}
+
+/**
+ * RD-EDIT-04 — stage one record INSIDE the caller's transaction, so the record and the edit it
+ * describes commit together (or neither does). `ref` is a fresh doc of editHistoryCollection(slug),
+ * created OUTSIDE the transaction callback so a retried attempt reuses the same id (never a duplicate).
+ */
+export function stageEditHistory(
+  txn: FirebaseFirestore.Transaction,
+  ref: FirebaseFirestore.DocumentReference,
+  record: Omit<EditHistoryRecord, 'editedAt' | 'id'>,
+): void {
+  txn.set(ref, { ...record, editedAt: FieldValue.serverTimestamp() })
 }
 
 const HISTORY_LIMIT_DEFAULT = 50
@@ -36,7 +66,7 @@ export async function writeEditHistory(
   record: Omit<EditHistoryRecord, 'editedAt' | 'id'>,
 ): Promise<string | null> {
   try {
-    const ref = await adminDb.collection('events').doc(slug).collection('editHistory').add({
+    const ref = await editHistoryCollection(slug).add({
       ...record,
       editedAt: FieldValue.serverTimestamp(),
     })

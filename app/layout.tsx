@@ -3,9 +3,11 @@ import { Geist, Fraunces } from 'next/font/google'
 import { BASE_URL } from '@/lib/env'
 import { BUSINESS_CONFIG_DEFAULTS } from '@/lib/config/businessConfig'
 import { AuthProvider } from '@/components/auth/AuthProvider'
+import { SITE } from '@/lib/marketing/seo'
 import './globals.css'
-import 'swiper/css'
-import 'swiper/css/pagination'
+// RD-SEO-G — `swiper/css` and `swiper/css/pagination` were imported here for every route,
+// but no component imports Swiper any more: the stylesheet shipped on every page and styled
+// nothing. Removed; re-add it beside the component if a carousel ever uses Swiper again.
 
 // Geist is a variable font — all weights (100–900) ship in one file, so no `weight`
 // array is passed (unlike Poppins). Exposed as --font-geist → --font-sans → font-sans.
@@ -69,21 +71,24 @@ export const metadata: Metadata = {
   url: BASE_URL,
   title: TITLE,
   description: DESC,
+  // RD-SEO-G — the one OG image definition (lib/marketing/seo SITE.ogImage), with the
+  // served file's real dimensions instead of a hard-coded 1200×630.
   images: [
     {
-      url: '/og-image.png',
-      width: 1200,
-      height: 630,
+      url: SITE.ogImage.url,
+      width: SITE.ogImage.width,
+      height: SITE.ogImage.height,
       alt: `${NAME} - Event Registration Platform`,
     },
   ],
+  locale: 'en_IN',
 },
 
   twitter: {
   card: 'summary_large_image',
   title: NAME,
   description: DESC,
-  images: ['/og-image.png'],
+  images: [SITE.ogImage.url],
 },
 }
 

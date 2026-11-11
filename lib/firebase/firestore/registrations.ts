@@ -6,7 +6,8 @@ import {
   generateTicketCode,
   TicketCodeCollisionError,
 }                             from '@/lib/registrations/ticketCode'
-import { buildCounterIncrement, writeCheckinDelta } from '@/lib/firebase/firestore/registrationCounters'
+import { buildCounterIncrement, writeCheckinDelta, buildReservationDelta, buildReservationDeltaForUpdate } from '@/lib/firebase/firestore/registrationCounters'
+import { seatsTaken, type CapacityCounter } from '@/lib/registrations/capacityReservation'
 // RD-DASHBOARD-02 — organizer daily rollups, written in the SAME transactions as the
 // counters above so the dashboard trend can never drift from the counting SSOT.
 import { stageDailyStatsIncrement } from '@/lib/dashboard/dailyStatsAdmin'
@@ -14,6 +15,7 @@ import { registrationRevenueBasisPaise } from '@/lib/registrations/revenueBasis'
 import { deriveStoredEventCapacity } from '@/lib/registrations/capacity'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock, LICENCE_INACTIVE } from '@/lib/licensing/licenceRegistrationBlock'
+import { deletionGateRef, settlementRefusedByDeletionGate, EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import { buildQrValue }          from '@/lib/tickets/generate'
 import { enqueueWebhook }        from '@/lib/integrations/webhooks'
 import { whatsappConsentFields } from '@/lib/whatsapp/broadcastConsent'
@@ -24,6 +26,14 @@ import { checkInBlockReason } from '@/lib/registrations/checkinEligibility'
 import { appendCheckinHistorySafe, toCheckinMethod, type CheckinMethod } from '@/lib/checkin/history'
 import type { RegistrationDocument, AuditEntry, AuditAction, AuditActorType } from '@/lib/registrations/types'
 import type { CouponDocument } from '@/lib/coupons/types'
+import type { TeamRecord } from '@/lib/registrations/teamRegistration'
+import type { DuplicateWarning } from '@/lib/registrations/duplicateCheck'
+import { paidRejectionBlock, paidApprovalBlock, type PaidRejectionBlock, type PaidApprovalBlock } from '@/lib/registrations/paidRejection'
+import { releaseStateOnApproval } from '@/lib/settlements/approvalHold'
+import { isPaidForLiability, readLiabilityContext, stageCancellationLiability, type CancellationSource } from '@/lib/registrations/cancellationLiability'
+import { readForAttach, assertAttachable, stageAttach } from '@/lib/registrations/participantUploadsServer'
+import type { RegistrationDocumentRecord } from '@/lib/registrations/participantUploads'
+import { attendeeOutboxRef, confirmationOutboxId, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -61,6 +71,10 @@ export interface CreateRegistrationInput {
   // Event-type-specific top-level fields (e.g. exhibition companyName, passType).
   // Spread directly into the registration doc at root level.
   extraFields?: Record<string, string | null>
+  // RD-REG-DOCS-01 — participant documents already checked by the calling route
+  // (resolveSubmittedDocuments). Re-checked against this transaction's own reads (all three upload
+  // controls + each upload record) and attached in the same commit as the registration.
+  documents?: RegistrationDocumentRecord[]
   // ── Walk-in / on-site staff registration (Phase C) ──────────────────────────
   // Source of the registration. Defaults to 'online'. Reuses the same capacity,
   // duplicate, ticket-code and counter logic — no separate collection.
@@ -89,6 +103,17 @@ export interface CreateRegistrationInput {
   // When set, the registration is created already checked-in at the gate. The
   // counter's checkedInCount is incremented in the same transaction.
   checkInOnCreate?:      { byUid: string; workspaceUid: string }
+  // RD-B3 Task 5 — a TEAM entry (validated by the calling route: lib/registrations/teamRegistration).
+  // Still one registration, one seat, one ticket; absent for an individual entry.
+  team?:                 TeamRecord
+  // RD-B3 Task 5 — Warn Only matched an existing registration; recorded, never refused.
+  duplicateWarning?:     DuplicateWarning
+  /**
+   * PL-A8C — stage the attendee confirmation (reg_confirm_{registrationId}, lib/notifications/attendeeOutbox) IN this
+   * transaction when the registration is created CONFIRMED. Opt-in: only the public free-registration submit sends a
+   * confirmation today — walk-in and import never did, and still do not.
+   */
+  stageConfirmationEmail?: boolean
 }
 
 export interface CreateRegistrationResult {
@@ -196,6 +221,43 @@ export class CouponExhaustedError extends Error {
   }
 }
 
+/**
+ * The attendee exactly as stored, with an ABSENT optional field omitted rather than written as
+ * `undefined`, which the Admin SDK rejects for the whole document ("Cannot use undefined as a
+ * Firestore value"). /submit passes `phone: undefined` for a form with no phone field, and walk-in
+ * does the same for a blank phone — so a free registration without a phone failed with a 500.
+ * Present values (including an empty string) are written unchanged.
+ */
+export function persistedAttendee(a: CreateRegistrationInput['attendee']): CreateRegistrationInput['attendee'] {
+  return {
+    name:  a.name,
+    email: a.email,
+    ...(a.phone !== undefined ? { phone: a.phone } : {}),
+    ...(a.formResponses !== undefined ? { formResponses: a.formResponses } : {}),
+  }
+}
+
+/**
+ * RD-B4 Task 6 — the registration an idempotency key ALREADY produced for this event, or null.
+ * The same `freeRegIdempotencyKeys/{slug}_{key}` record createRegistration writes atomically with the
+ * registration. Read-only; any failure is "not found" (the transaction remains the backstop).
+ */
+export async function findIdempotentRegistration(
+  eventSlug: string,
+  idempotencyKey: unknown,
+): Promise<{ registrationId: string; ticketCode: string } | null> {
+  if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) return null
+  try {
+    const snap = await adminDb.collection('freeRegIdempotencyKeys').doc(`${eventSlug}_${idempotencyKey.trim()}`).get()
+    const d = snap.exists ? snap.data() as { registrationId?: unknown; ticketCode?: unknown } : null
+    return d && typeof d.registrationId === 'string' && typeof d.ticketCode === 'string'
+      ? { registrationId: d.registrationId, ticketCode: d.ticketCode }
+      : null
+  } catch {
+    return null
+  }
+}
+
 export async function createRegistration(
   input: CreateRegistrationInput,
 ): Promise<CreateRegistrationResult> {
@@ -208,6 +270,8 @@ export async function createRegistration(
   const licenceRef = adminDb.collection(EVENT_LICENSES_COLLECTION).doc(input.eventSlug)
   const counterRef = adminDb.collection('registrationCounters').doc(input.eventSlug)
   const regRef     = adminDb.collection('registrations').doc(registrationId)
+  // F-01 follow-up — the event-deletion gate (lib/events/eventDeletionGate.ts), read in the transaction below.
+  const deletionGate = deletionGateRef(input.eventSlug)
 
   // H2: claim doc refs computed before the transaction (paths are deterministic)
   const emailClaimRef = input.limitPerEmail
@@ -253,8 +317,18 @@ export async function createRegistration(
           couponRef        ? txn.get(couponRef)        : Promise.resolve(null),
         ] as const
 
-        const [eventSnap, licenceSnap, emailClaimSnap, phoneClaimSnap, ticketClaimSnap, idempotencySnap, couponSnap] =
-          await Promise.all([txn.get(eventRef), txn.get(licenceRef), ...claimReads])
+        const [eventSnap, licenceSnap, emailClaimSnap, phoneClaimSnap, ticketClaimSnap, idempotencySnap, couponSnap, deletionGateSnap] =
+          await Promise.all([txn.get(eventRef), txn.get(licenceRef), ...claimReads, deletionGate ? txn.get(deletionGate) : Promise.resolve(null)])
+        // PL-A8C — the confirmation's outbox message, read before any write; only when this call will stage one
+        const confirmOutboxSnap = input.stageConfirmationEmail && input.approvalMode !== 'manual'
+          ? await txn.get(attendeeOutboxRef(confirmationOutboxId(registrationId))) : null
+        // F-01 follow-up — no new registration (free, walk-in, imported, manual) while the event is being permanently
+        // deleted. The gate is committed before the deletion lists or deletes anything, and this read conflicts with
+        // that write: this registration either commits before the gate (the deletion then lists and verifies it) or
+        // sees the gate here — so none can appear after its page was processed and before the anchors complete.
+        if (settlementRefusedByDeletionGate(deletionGateSnap?.data())) throw new EventDeletionInProgressError()
+        // RD-REG-DOCS-01 — only when documents are attached; every other registration reads nothing more.
+        const attachReads = input.documents?.length ? await readForAttach(txn, input.eventSlug, input.documents) : null
 
         const eventData = eventSnap.data() as {
           totalCapacity?: number | null
@@ -283,6 +357,8 @@ export async function createRegistration(
         }
 
         const eventCapacity = deriveStoredEventCapacity(eventData)
+
+        if (attachReads) assertAttachable(attachReads, input.eventSlug, eventSnap.data(), input.documents!)
 
         // RD-WAIVER-01 · the requirement as the transaction sees the event.
         const waiver = resolveEventWaiver(eventSnap.data())
@@ -314,11 +390,10 @@ export async function createRegistration(
         let totalCount = 0, passCount = 0
         if (eventCapacity !== null || livePassCapacity !== null) {
           const counterSnap = await txn.get(counterRef)
-          const counterData = counterSnap.exists
-            ? counterSnap.data() as { totalCount?: number; passCounts?: Record<string, number> }
-            : null
-          totalCount = counterData?.totalCount ?? 0
-          passCount  = (counterData?.passCounts ?? {})[input.passId] ?? 0
+          // RD-B11 R1 — seats held by paid registrations awaiting approval are taken too.
+          const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, input.passId)
+          totalCount = taken.event
+          passCount  = taken.pass
         }
 
         if (eventCapacity !== null && totalCount >= eventCapacity) {
@@ -349,7 +424,7 @@ export async function createRegistration(
           passName:     input.passName,
           eventName:    input.eventName,
           organizerUid: input.organizerUid,
-          attendee:     input.attendee,
+          attendee:     persistedAttendee(input.attendee),
           status:        regStatus,
           paymentStatus: input.paymentStatusOverride ?? 'not_required',
           amount:        input.amountPaise ?? 0,
@@ -365,6 +440,9 @@ export async function createRegistration(
           // RD-WAIVER-01 · nothing for a non-waiver event; on a waiver event, accepted only with
           // the attendee's validated acceptance — every other path is "required, not accepted".
           ...waiverRegistrationFields(waiver, input.waiverAcceptance ?? null),
+          // RD-B3 Task 5 — nothing at all for an individual entry, so existing readers see no change.
+          ...(input.team ? { registrationType: 'team', team: input.team } : {}),
+          ...(input.duplicateWarning ? { duplicateWarning: input.duplicateWarning } : {}),
           ticketCode,
           ticket: {
             ticketId:      registrationId,
@@ -400,9 +478,18 @@ export async function createRegistration(
             originalAmount: input.couponInfo.originalAmount,
           } : {}),
           ...(input.extraFields ?? {}),
+          ...(input.documents?.length ? { documents: input.documents } : {}),
         }
 
         txn.set(regRef, regDoc)
+        if (input.documents?.length) stageAttach(txn, registrationId, input.documents)
+        // PL-A8C — the attendee confirmation is OWED from the instant the CONFIRMED registration commits (never for a
+        // pending one: it is confirmed by the approval). Same transaction, read-then-create: an idempotent replay never
+        // reaches here (IdempotencyHitError above), a failed transaction stages nothing.
+        if (!isPending && confirmOutboxSnap) {
+          stageAttendeeNotification(txn, confirmationOutboxId(registrationId), confirmOutboxSnap,
+            { kind: 'attendee', notification: 'registration_confirmation', registrationId })
+        }
         // Only count confirmed registrations into totalCount/revenue. Pending
         // registrations are counted when the organizer approves them (see
         // approveRegistration) but are tracked in pendingCount so the list
@@ -537,9 +624,17 @@ export async function loadOwnedRegistration(
  * Ticket code claim docs are intentionally NOT deleted — issued codes are never
  * reused, even after cancellation, to prevent historical confusion.
  */
+/** F-07 — who cancelled, through which entry point, and why (stored on the registration and on the liability). */
+export interface CancelRegistrationContext {
+  source?:   Extract<CancellationSource, 'organizer' | 'organizer_bulk' | 'organizer_legacy'>
+  actorUid?: string | null
+  reason?:   string | null
+}
+
 export async function cancelRegistration(
   registrationId: string,
   organizerUid:   string,
+  ctx:            CancelRegistrationContext = {},
 ): Promise<void> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
 
@@ -551,6 +646,13 @@ export async function cancelRegistration(
     const reg = regSnap.data() as RegistrationDocument
     if (reg.organizerUid !== organizerUid) throw new UnauthorizedCancellationError()
     if (reg.status === 'cancelled')        throw new AlreadyCancelledError()
+    // RD-B11 D4 — the refund-before-rejection rule applies to cancelling a PENDING paid registration
+    // too (otherwise Cancel dropped it while the organizer kept the captured payment). Cancelling a
+    // confirmed registration is unchanged.
+    if (reg.status === 'pending') {
+      const paidBlock = paidRejectionBlock(reg)
+      if (paidBlock) throw new PaymentNotRefundedError(paidBlock)
+    }
 
     // Phase 2: read counter and claim docs in parallel (paths derived from reg)
     const counterRef    = adminDb.collection('registrationCounters').doc(reg.eventSlug)
@@ -571,15 +673,32 @@ export async function cancelRegistration(
     const held     = Array.isArray(reg.selectedSessions) ? reg.selectedSessions : []
     const sessSnaps = await readSessionSnaps(txn, held)
 
+    // F-07 — a CONFIRMED registration that took money (paid / captured / refund in flight): its cancellation records
+    // the financial liability and holds the unreleased settlement IN THIS transaction (the release job reads and
+    // writes the same settlement row, so the two serialize). Free, refunded and zero-amount registrations owe none.
+    const regData = reg as unknown as Record<string, unknown>
+    const reason = typeof ctx.reason === 'string' && ctx.reason.trim() ? ctx.reason.trim().slice(0, 500) : null
+    const actor = { source: ctx.source ?? 'organizer', actorUid: ctx.actorUid ?? organizerUid, actorRole: 'organizer' as const, workspaceUid: organizerUid, reason }
+    const owesLiability = reg.status === 'confirmed' && isPaidForLiability(regData)
+    const liabilityReads = owesLiability ? await readLiabilityContext(txn, registrationId, regData) : null
+
+    // RD-B11 R1 — a reserved seat is released exactly once: the flag is cleared in THIS write.
+    const releaseReservation = reg.status === 'pending' && reg.capacityReserved === true
+
     // Writes
     txn.update(regRef, {
       status:    'cancelled',
       updatedAt: FieldValue.serverTimestamp(),
+      // F-07 — the cancellation's reason and actor, durably (the email no longer carries the only copy)
+      cancellation: { reason, source: actor.source, actorUid: actor.actorUid, at: FieldValue.serverTimestamp() },
+      ...(owesLiability ? { cancellationLiabilityId: registrationId } : {}),
+      ...(releaseReservation ? { capacityReserved: false } : {}),
       ...(held.length > 0
         ? { selectedSessions: [], releasedSessions: held, sessionsReleasedAt: FieldValue.serverTimestamp() }
         : {}),
     })
     applyReleaseWrites(txn, held, sessSnaps)
+    if (liabilityReads) stageCancellationLiability(txn, liabilityReads, { registrationId, reg: regData, actor })
 
     // Move the registration into the 'cancelled' bucket and release the counts it
     // held. A confirmed registration frees a seat + its revenue; a pending one
@@ -618,6 +737,7 @@ export async function cancelRegistration(
         stageDailyStatsIncrement(txn, reg.organizerUid, reg.eventSlug, Date.now(), { action: 'record_cancel' })
       } else if (reg.status === 'pending') {
         if ((counterData.pendingCount ?? 0) > 0) updates.pendingCount = FieldValue.increment(-1)
+        if (releaseReservation) Object.assign(updates, buildReservationDeltaForUpdate(reg.passId, -1))
         txn.update(counterRef, updates)
       }
     }
@@ -670,6 +790,9 @@ export async function restoreRegistration(
     const reg = regSnap.data() as RegistrationDocument
     if (reg.organizerUid !== organizerUid) throw new UnauthorizedCancellationError()
     if (reg.status !== 'cancelled')        throw new NotCancelledError()
+    // RD-B11 D1 — restoring makes the registration CONFIRMED; never for money that was returned.
+    const refundBlock = paidApprovalBlock(reg)
+    if (refundBlock) throw new PaymentNotApprovableError(refundBlock)
 
     const counterRef = adminDb.collection('registrationCounters').doc(reg.eventSlug)
     const eventRef   = adminDb.collection('events').doc(reg.eventSlug)
@@ -691,8 +814,8 @@ export async function restoreRegistration(
       ? eventSnap.data() as { totalCapacity?: number | null; pricing?: Record<string, unknown> }
       : null
 
-    const totalCount = counterData?.totalCount ?? 0
-    const passCount  = (counterData?.passCounts ?? {})[reg.passId] ?? 0
+    // RD-B11 R1 — seats held by paid registrations awaiting approval are taken too.
+    const { event: totalCount, pass: passCount } = seatsTaken(counterData as CapacityCounter | null, reg.passId)
 
     if (licenceBlocked) throw new CapacityBlocksRestoreError(LICENCE_INACTIVE)
 
@@ -976,6 +1099,22 @@ export async function getAuditLog(
 
 // ─── Approval / Rejection ────────────────────────────────────────────────────
 
+/** RD-B4 Task 6 — a paid registration cannot be rejected until its refund has completed. */
+export class PaymentNotRefundedError extends Error {
+  constructor(public readonly reason: PaidRejectionBlock) {
+    super(reason === 'REFUND_IN_PROGRESS' ? 'Refund still in progress' : 'Payment not refunded')
+    this.name = 'PaymentNotRefundedError'
+  }
+}
+
+/** RD-B11 D1 — a refunded / refunding paid registration cannot be approved or restored. */
+export class PaymentNotApprovableError extends Error {
+  constructor(public readonly reason: PaidApprovalBlock) {
+    super(reason === 'REFUND_IN_PROGRESS' ? 'Refund in progress' : 'Payment refunded')
+    this.name = 'PaymentNotApprovableError'
+  }
+}
+
 export class NotPendingError extends Error {
   constructor() {
     super('Registration is not in pending status')
@@ -1014,21 +1153,32 @@ export async function approveRegistration(
 
   await adminDb.runTransaction(async txn => {
     // ── reads ──
-    const regSnap = await txn.get(regRef)
+    // PL-A8C — the approval confirmation's outbox message, read with the registration (before any write)
+    const confirmRef = attendeeOutboxRef(confirmationOutboxId(registrationId))
+    const [regSnap, confirmOutboxSnap] = await Promise.all([txn.get(regRef), txn.get(confirmRef)])
     if (!regSnap.exists) throw new RegistrationNotFoundError()
 
     const reg = regSnap.data() as RegistrationDocument
     if (reg.organizerUid !== organizerUid) throw new UnauthorizedCancellationError()
     if (reg.status !== 'pending')          throw new NotPendingError()
+    // RD-B11 D1 — a refund changes only paymentStatus, so a refunded / refunding registration is
+    // still 'pending'; approving it would confirm a ticket for money that went back. Refused before
+    // any write (counters unchanged).
+    const refundBlock = paidApprovalBlock(reg)
+    if (refundBlock) throw new PaymentNotApprovableError(refundBlock)
 
     const counterRef = adminDb.collection('registrationCounters').doc(reg.eventSlug)
     const eventRef   = adminDb.collection('events').doc(reg.eventSlug)
     const licenceRef = adminDb.collection(EVENT_LICENSES_COLLECTION).doc(reg.eventSlug)
+    // F-01 — this registration's settlement transaction, read in THIS transaction: an approval hold on it
+    // is removed atomically with the confirmation (serializes with the credit and the release job).
+    const ptxRef     = adminDb.collection('platformTransactions').doc(`ptx_${registrationId}`)
 
-    const [counterSnap, eventSnap, licenceSnap] = await Promise.all([
+    const [counterSnap, eventSnap, licenceSnap, ptxSnap] = await Promise.all([
       txn.get(counterRef),
       txn.get(eventRef),
       txn.get(licenceRef),
+      txn.get(ptxRef),
     ])
     // RD-SA-COMMERCE-P1 — confirming this registration adds a seat: a suspended / cancelled /
     // refunded licence refuses it, read in THIS transaction (serializes with licence actions).
@@ -1041,36 +1191,71 @@ export async function approveRegistration(
       ? eventSnap.data() as { totalCapacity?: number | null; pricing?: Record<string, unknown> }
       : null
 
-    const totalCount = counterData?.totalCount ?? 0
-    const passCount  = (counterData?.passCounts ?? {})[reg.passId] ?? 0
-
     if (licenceBlocked) throw new CapacityBlocksApprovalError(LICENCE_INACTIVE)
 
-    // Event-level capacity check
-    const eventCapacity = deriveStoredEventCapacity(eventData)
-    if (eventCapacity !== null && totalCount >= eventCapacity) {
-      throw new CapacityBlocksApprovalError('EVENT_CAPACITY_FULL')
-    }
+    // RD-B11 R1 — a paid registration whose seat was RESERVED at settlement already holds it: the
+    // approval converts the reservation (no second capacity check, no double count). Anything else
+    // (a free pending registration, or a paid one settled before reservations existed) is checked
+    // against confirmed + reserved seats.
+    const reserved = reg.capacityReserved === true
+    if (!reserved) {
+      const { event: totalCount, pass: passCount } = seatsTaken(counterData as CapacityCounter | null, reg.passId)
 
-    // Pass-level capacity check
-    const rawPasses = (eventData?.pricing?.passes as Record<string, unknown>[] | undefined) ?? []
-    const pass = rawPasses.find(p => p.id === reg.passId)
-    const passUnlimited = pass?.unlimited === true
-    const passCapacity  = passUnlimited ? null : (typeof pass?.quantity === 'number' ? pass.quantity : null)
+      // Event-level capacity check
+      const eventCapacity = deriveStoredEventCapacity(eventData)
+      if (eventCapacity !== null && totalCount >= eventCapacity) {
+        throw new CapacityBlocksApprovalError('EVENT_CAPACITY_FULL')
+      }
 
-    if (passCapacity !== null && passCount >= passCapacity) {
-      throw new CapacityBlocksApprovalError('PASS_CAPACITY_FULL')
+      // Pass-level capacity check
+      const rawPasses = (eventData?.pricing?.passes as Record<string, unknown>[] | undefined) ?? []
+      const pass = rawPasses.find(p => p.id === reg.passId)
+      const passUnlimited = pass?.unlimited === true
+      const passCapacity  = passUnlimited ? null : (typeof pass?.quantity === 'number' ? pass.quantity : null)
+
+      if (passCapacity !== null && passCount >= passCapacity) {
+        throw new CapacityBlocksApprovalError('PASS_CAPACITY_FULL')
+      }
     }
 
     // ── writes ──
     txn.update(regRef, {
       status:    'confirmed',
       updatedAt: FieldValue.serverTimestamp(),
+      ...(reserved ? { capacityReserved: false } : {}),
+      // RD-B11 D2 — the approval WhatsApp is QUEUED durably with the approval itself; the route
+      // sends it right after the response and the registration-bulk cron sends anything left
+      // queued (lib/registrations/approvalWhatsApp). One attempt per registration, never two.
+      approvalWhatsAppState: 'queued',
+      approvalWhatsAppAt:    FieldValue.serverTimestamp(),
     })
+    // PL-A8C — the attendee's approval email is OWED from the instant 'confirmed' commits: staged here (references only,
+    // read-then-create). A repeated approval is refused above (NotPendingError) before any write; a concurrent one
+    // serializes on the registration and finds it confirmed. A rejection never reaches this transaction.
+    stageAttendeeNotification(txn, confirmRef.id, confirmOutboxSnap,
+      { kind: 'attendee', notification: 'registration_approved', registrationId })
+
+    // F-01 — the approval restriction on the money ends with the approval: the approval hold is removed and
+    // the row returns to 'pending' (the normal release on its ORIGINAL paidAt + holdHours) unless a refund
+    // review or manual-refund hold still holds it. No row yet ⇒ nothing to do (the credit will see 'confirmed').
+    const approvalRelease = releaseStateOnApproval(ptxSnap.exists ? ptxSnap.data() : null)
+    if (approvalRelease) {
+      txn.update(ptxRef, {
+        approvalHold: FieldValue.delete(),
+        ...(approvalRelease.releaseStatus ? { releaseStatus: approvalRelease.releaseStatus } : {}),
+        approvalHoldRemovedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    }
 
     // Count this registration now that it's confirmed: seat + revenue in, and
     // release the pending slot it held.
     const approveUpdate = buildCounterIncrement(reg.eventSlug, reg.passId, { amountPaise: registrationRevenueBasisPaise(reg) })   // RD-FIN-02 B5
+    if (reserved) {
+      // The reserved seat becomes the confirmed one. Nested-map form: applied with set({ merge }).
+      approveUpdate.reservedCount      = FieldValue.increment(-1)
+      approveUpdate.reservedPassCounts = { [reg.passId]: FieldValue.increment(-1) }
+    }
 
     // Attributed to TODAY: a manually approved registration becomes real revenue on
     // the day it is approved, which is the day the organizer can act on it.
@@ -1102,15 +1287,21 @@ export async function rejectRegistration(
     if (reg.organizerUid !== organizerUid) throw new UnauthorizedCancellationError()
     if (reg.status === 'rejected') throw new AlreadyRejectedError()
     if (reg.status !== 'pending')  throw new NotPendingError()
+    // RD-B4 Task 6 — read in THIS transaction, so it serializes with the refund claim / finalizer.
+    const paidBlock = paidRejectionBlock(reg)
+    if (paidBlock) throw new PaymentNotRefundedError(paidBlock)
 
     // P1-1: a pending registration may already hold session seats (allocated at
     // submit) — release them atomically with the rejection.
     const held     = Array.isArray(reg.selectedSessions) ? reg.selectedSessions : []
     const sessSnaps = await readSessionSnaps(txn, held)
+    // RD-B11 R1 — release a reserved seat exactly once (the flag is cleared in this same write).
+    const releaseReservation = reg.capacityReserved === true
 
     txn.update(regRef, {
       status:    'rejected',
       updatedAt: FieldValue.serverTimestamp(),
+      ...(releaseReservation ? { capacityReserved: false } : {}),
       ...(held.length > 0
         ? { selectedSessions: [], releasedSessions: held, sessionsReleasedAt: FieldValue.serverTimestamp() }
         : {}),
@@ -1126,6 +1317,7 @@ export async function rejectRegistration(
         pendingCount:  FieldValue.increment(-1),
         rejectedCount: FieldValue.increment(1),
         updatedAt:     FieldValue.serverTimestamp(),
+        ...(releaseReservation ? buildReservationDelta(reg.passId, -1) : {}),
       },
       { merge: true },
     )

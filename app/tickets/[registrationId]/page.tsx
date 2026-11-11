@@ -9,6 +9,8 @@ import { notFound }          from 'next/navigation'
 import Link                  from 'next/link'
 import { Calendar, MapPin, Clock, Check } from 'lucide-react'
 import QRCode                from 'qrcode'
+// PL-A7 · P2-13 — the ticket's status and validity come from the entry gate's own rule
+import { ticketValidity }      from '@/lib/registrations/ticketValidity'
 import { adminDb }           from '@/lib/firebase/admin'
 import { getEventBySlug }    from '@/lib/firebase/firestore/events'
 import { buildQrValue, signTicketToken } from '@/lib/tickets/generate'
@@ -137,13 +139,12 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   const registeredAt = toIso(reg.registeredAt)
   const checkedInAt  = toIso(reg.checkedInAt)
 
-  const isCancelled  = reg.status === 'cancelled'
-  const statusLabel  = reg.status === 'confirmed' ? 'Confirmed'
-    : reg.status === 'cancelled' ? 'Cancelled'
-      : reg.status === 'pending' ? 'Pending'
-        : reg.status === 'waitlisted' ? 'Waitlisted'
-          : reg.status === 'rejected' ? 'Not approved'
-            : reg.status
+  // PL-A7 · P2-13 — a FULLY REFUNDED registration used to read "Confirmed" with a scannable QR while the gate refused it.
+  // The label, the void state and the note now come from ticketValidity (the gate's checkInBlockReason); partial refunds
+  // and refunds still in progress keep a valid ticket, as the gate does.
+  const validity     = ticketValidity(reg)
+  const isCancelled  = validity.voided
+  const statusLabel  = validity.label
   const timeLabel = startTime ? `${startTime}${endTime ? `–${endTime}` : ''}` : ''
 
   // ── Certificate eligibility ───────────────────────────────────────────────
@@ -160,7 +161,7 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   }
 
   const certTemplate = certEventId ? await getTemplate(certEventId) : null
-  const certEnabled  = !!(certTemplate?.enabled && reg.status === 'confirmed')
+  const certEnabled  = !!(certTemplate?.enabled && reg.status === 'confirmed' && !validity.voided)
   const certEligible = certEnabled && (
     certTemplate!.type === 'participation' || reg.checkedIn
   )
@@ -187,9 +188,14 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
 
           {/* ── Cancelled banner ──────────────────────────────────────────── */}
           {isCancelled && (
-            <div className="mb-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3">
-              <p className="text-[13px] font-semibold text-red-700">This registration has been cancelled</p>
-              <p className="mt-0.5 text-[12px] text-red-600">This ticket is no longer valid for entry.</p>
+            <div className="mb-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3" data-testid="ticket-void-banner">
+              <p className="text-[13px] font-semibold text-red-700">{validity.blockReason === 'REFUNDED' ? 'This registration has been refunded' : 'This registration has been cancelled'}</p>
+              <p className="mt-0.5 text-[12px] text-red-600">{validity.note ?? 'This ticket is no longer valid for entry.'}</p>
+            </div>
+          )}
+          {!isCancelled && validity.note && (
+            <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3" data-testid="ticket-refund-note">
+              <p className="text-[12.5px] text-amber-800">{validity.note}</p>
             </div>
           )}
 
@@ -246,13 +252,21 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                     </span>
                   )}
 
-                  {/* QR — inline SVG, server-generated. QR payload semantics untouched. */}
+                  {/* QR — inline SVG, server-generated. QR payload semantics untouched. PL-A7 · P2-13: withheld for a
+                      refunded / cancelled ticket — the gate refuses it, so the page must not present it as scannable. */}
+                  {isCancelled ? (
+                    <div data-testid="ticket-qr-void" className="flex size-[248px] flex-col items-center justify-center rounded-xl border-2 border-dashed border-red-300 bg-red-50/50 p-4 text-center">
+                      <p className="text-[14px] font-bold uppercase tracking-wide text-red-700">Not valid for entry</p>
+                      <p className="mt-1 text-[12px] text-red-600">{validity.label}</p>
+                    </div>
+                  ) : (
                   <div
                     className="overflow-hidden rounded-xl border border-border bg-white p-3.5 shadow-sm"
                     dangerouslySetInnerHTML={{ __html: qrSvg }}
                     role="img"
                     aria-label={`QR code for ticket ${reg.ticketCode}`}
                   />
+                  )}
 
                   <div className="text-center">
                     <p className="font-mono text-[26px] font-bold tracking-[0.15em] text-foreground sm:text-[30px]">
@@ -287,7 +301,8 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                 <div className="border-t border-border bg-muted/20 px-5 py-3.5 text-center sm:px-6">
                   <p className="text-[11px] text-muted-foreground">
                     Powered by <span className="font-semibold text-foreground">RegisterDesk</span>
-                    {' · '}Present this QR code or ticket code at the entry gate
+                    {/* PL-A9B · P3-2 — a refunded / cancelled ticket must not tell anyone to present it */}
+                    {' · '}{isCancelled ? 'This ticket is not valid for entry' : 'Present this QR code or ticket code at the entry gate'}
                   </p>
                 </div>
               </div>

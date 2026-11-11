@@ -34,6 +34,9 @@ describeEmu('Phase 3.9 · reconciliation reporting contract', () => {
   const cursor = async (key: string) => ((await db.doc(`reconciliationCursors/${key}`).get()).data() ?? {}).after ?? null
   const setCursor = (key: string, after: string | null) => db.doc(`reconciliationCursors/${key}`).set({ after }, { merge: true })
   async function payment(uid: string, net: number, kind: 'registration' | 'donation', id: string) {
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: 'e', status: 'confirmed', paymentStatus: 'paid', amount: net })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed', organizerUid: uid,
       entityId: 'e', entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind, payerName: 'x', payerEmail: 'x@x.test', grossAmountPaise: net,
@@ -158,5 +161,9 @@ describeEmu('Phase 3.9 · reconciliation reporting contract', () => {
     await global.runGlobalReconciliation({ limit: 5_000 })
     expect(await mine()).toBeGreaterThan(after1)
     expect((await db.collection('reconciliationRuns').get()).size).toBe(runs0 + 1)
-  }, T)
+    // RD-B11 · isolation — this case runs the GLOBAL reconciliation twice over the whole shared
+    // emulator (every organizer wallet any suite left behind is verified), so its run time grows with
+    // the shared data, not with this test; runGlobalReconciliation has no scope to confine it without
+    // a product change. A longer budget for this one case only; its assertions are unchanged.
+  }, 3 * T)
 })

@@ -303,6 +303,58 @@ export function buildCounterIncrement(
 }
 
 /**
+ * RD-B11 R1 — a seat reservation for a paid registration awaiting approval (see
+ * lib/registrations/capacityReservation). `dir` +1 reserves, −1 releases. Nested map form, for
+ * `txn.set(…, { merge: true })` — the same dotted-key rule as buildCounterIncrement above.
+ */
+export function buildReservationDelta(passId: string, dir: 1 | -1): Record<string, unknown> {
+  return {
+    reservedCount:      FieldValue.increment(dir),
+    reservedPassCounts: { [passId]: FieldValue.increment(dir) },
+    updatedAt:          FieldValue.serverTimestamp(),
+  }
+}
+
+/**
+ * RD-B11 R1 — a COMPLETED full refund releases the seat a pending paid registration reserved.
+ * WRITES ONLY (call after every read of the transaction that records `paymentStatus: 'refunded'`).
+ * Exactly once: it acts only while the registration still carries `capacityReserved: true`, and
+ * clears the flag in this same transaction — a redelivered webhook, a second finalizer, or the later
+ * rejection / cancellation all find it cleared and release nothing. A confirmed registration (its
+ * reservation was converted at approval) and a legacy one without the flag are untouched.
+ */
+export function stageRefundedReservationRelease(
+  tx:     Transaction,
+  regRef: DocumentReference,
+  reg:    { status?: unknown; capacityReserved?: unknown; passId?: unknown; eventSlug?: unknown } | undefined,
+): boolean {
+  if (!reg || reg.status !== 'pending' || reg.capacityReserved !== true) return false
+  if (typeof reg.passId !== 'string' || typeof reg.eventSlug !== 'string') return false
+  tx.update(regRef, { capacityReserved: false, capacityReleasedAt: FieldValue.serverTimestamp() })
+  tx.set(col().doc(reg.eventSlug), buildReservationDelta(reg.passId, -1), { merge: true })
+  return true
+}
+
+/** The same release as its own transaction — for a refund path that marks `refunded` outside one. */
+export async function releaseRefundedReservation(registrationId: string): Promise<boolean> {
+  const regRef = adminDb.collection('registrations').doc(registrationId)
+  return adminDb.runTransaction(async tx => {
+    const snap = await tx.get(regRef)
+    const reg = snap.data() as ({ paymentStatus?: unknown } & Parameters<typeof stageRefundedReservationRelease>[2]) | undefined
+    if (!reg || reg.paymentStatus !== 'refunded') return false
+    return stageRefundedReservationRelease(tx, regRef, reg)
+  })
+}
+
+/** The same delta as dotted FIELD PATHS, for `txn.update()` (where dots ARE paths). */
+export function buildReservationDeltaForUpdate(passId: string, dir: 1 | -1): Record<string, unknown> {
+  return {
+    reservedCount:                    FieldValue.increment(dir),
+    [`reservedPassCounts.${passId}`]: FieldValue.increment(dir),
+  }
+}
+
+/**
  * EA-2 S2 — the atomic attendance delta shared by every check-in / undo write
  * path (the canonical check-in transaction, the scanner, and both undo routes).
  * Centralising the shape here keeps the event-level and per-pass checked-in

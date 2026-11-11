@@ -12,10 +12,12 @@ import {
   writeAuditEntry,
   RegistrationNotFoundError,
   NotPendingError,
+  PaymentNotRefundedError,
   AlreadyRejectedError,
   UnauthorizedCancellationError,
 } from '@/lib/firebase/firestore/registrations'
 import { sendRejectionEmail }          from '@/lib/registrations/sendRejectionEmail'
+import { PAID_REJECTION_MESSAGE }      from '@/lib/registrations/paidRejection'
 
 export interface RejectRegistrationResponse {
   success: boolean
@@ -55,6 +57,10 @@ export async function POST(
     }
     if (err instanceof NotPendingError) {
       return NextResponse.json({ success: false, error: 'Only pending registrations can be rejected' }, { status: 409 })
+    }
+    if (err instanceof PaymentNotRefundedError) {
+      // RD-B4 Task 6 — no automatic refund: the payment is refunded first, then the registration rejected.
+      return NextResponse.json({ success: false, error: PAID_REJECTION_MESSAGE[err.reason] }, { status: 409 })
     }
     if (err instanceof AlreadyRejectedError) {
       return NextResponse.json({ success: false, error: 'Registration is already rejected' }, { status: 409 })

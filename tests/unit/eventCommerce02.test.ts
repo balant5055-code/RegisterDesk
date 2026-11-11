@@ -562,7 +562,7 @@ describe('server contracts', () => {
     const c = code('app/api/licensing/checkout/confirm/route.ts')
     expect(c).toContain('activateAddonOrder({ orderId: addonOrderId')
     expect(c).toContain('pay.amount === addon.razorpayAmountPaise && pay.order_id === addon.razorpayOrderId')
-    const w = code('app/api/webhooks/razorpay/route.ts')
+    const w = code('app/api/webhooks/razorpay/route.ts') + code('lib/licensing/licencePaymentRecovery.ts')   // F-05 — the recovery moved to the shared module
     expect(w).toContain("if (persisted.purpose === 'addon') {")
   })
   it('publish re-checks paid capacity (incl. add-ons) and selected services', () => {
@@ -605,7 +605,9 @@ describe('server contracts', () => {
     const s = code('lib/certificates/generate.ts')
     expect(s.indexOf("service: 'certificates', unitKey: certUnitKey")).toBeLessThan(s.indexOf('renderCertificatePdf({'))
     expect(s).toContain('throw new CertificateAllowanceExhaustedError()')
-    expect(s).toContain("releaseServiceUnits({ draftId: allowanceDraftId, service: 'certificates', unitKey: certUnitKey })")
+    // Financial remediation P2-5 — the unit is given back only when the claim proves no certificate was
+    // issued (settleFailedIssuance, one transaction with the claim), never on the error alone.
+    expect(s).toContain('settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId })')
     // RD-COMMS-P1 — no capacity ⇒ refused (no wallet charge, no free certificate).
     expect(s).toContain('if (!fromAllowance) {')
     expect(s).not.toContain('chargeCertificate(')
@@ -656,7 +658,8 @@ describe('COMMERCE-03 · server guarantees', () => {
   })
   it('published purchase: an identical unpaid capacity order is REUSED; a captured one is never superseded', () => {
     // RD-L6 — the reuse decision is made INSIDE the order transaction; the M3 lookup gates replacement.
-    expect(code('lib/licensing/capacityChange.ts')).toContain('} else if (identical) {')
+    // OP-A3 · LIC-8 — reused only inside the 30-minute checkout window (licenceOrderExpiry.ts); older ⇒ replaced
+    expect(code('lib/licensing/capacityChange.ts')).toContain('} else if (identical && isLicenceCheckoutReusable(latest.createdAt, Date.now())) {')
     expect(code('lib/licensing/capacityOrderCheckout.ts')).toContain('if (captured !== false) return processing')
   })
   it('capacity change: sold floor and lifecycle at ORDER time and at APPLY time', () => {
@@ -678,8 +681,10 @@ describe('COMMERCE-03 · server guarantees', () => {
     const gate = code('features/media-studio/services/photoCapacityGate.ts')
     // RD-SA-COMMERCE-P1 — the paid media capacity, minus units held by an in-flight licence refund,
     // is what BOTH the transactional gate and the display reader use.
-    expect(gate).toContain('paidPhotoCapacity(line) - heldRefundUnits(snap.data() as ServiceLedgerDoc, \'media\')')
-    expect(gate).toContain('return { capacity: usablePhotoCapacity(ledgerSnap, organizerUid), used }')
+    // OP-A3 · LIC-1 — `unavailableUnits` = heldRefundUnits (the licence-refund hold) + the external-reversal hold.
+    expect(gate).toContain('paidPhotoCapacity(line) - unavailableUnits(snap.data() as ServiceLedgerDoc, \'media\')')
+    // Financial remediation Phase 8 — the lock snapshot is returned too (it starts the delivery history).
+    expect(gate).toContain('return { capacity: usablePhotoCapacity(ledgerSnap, organizerUid), used, lockSnap, anyAssetEver }')
     expect(gate).toContain('if (used + 1 > capacity)')
   })
   it('draft purchase: stale-quote guard on activation and add-on', () => {

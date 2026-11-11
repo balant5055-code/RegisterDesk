@@ -1,5 +1,12 @@
 # RD-OPS-GA-02B — Group C: light cleanup (hourly).
 #
+# F-10 — also the HOURLY settlement release (release-funds), FIRST in the job so cleanup never delays it. It is
+# the ONLY scheduled release path (it left the daily Group D workflow). Eligibility is unchanged: a ledger row is
+# released once paidAt (its ledger-credit time) is at least holdHours (default 48) old — this run only shortens
+# the wait AFTER eligibility to under an hour. Every row is released in its own transaction that re-reads the
+# row and its holds, so a retry, an overlapping manual run or a repeated workflow run can never release twice.
+# It needs no reconciliation run first (the reconcilers are report-only for ledgers and wallets).
+#
 # Sweeps orphaned certificate claims (>15-min TTL). Age is re-checked inside the
 # delete transaction, so the sweep is idempotent and safe to run repeatedly.
 #
@@ -21,7 +28,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12   # F-10: release-funds (≤ 65 s × 3 attempts) + the two cleanup steps
     env:
       CRON_BASE_URL: ${{ secrets.CRON_BASE_URL }}
       CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -30,6 +37,13 @@ jobs:
         run: |
           test -n "$CRON_BASE_URL" || { echo "::error::CRON_BASE_URL secret is not set"; exit 1; }
           test -n "$CRON_SECRET"   || { echo "::error::CRON_SECRET secret is not set"; exit 1; }
+
+      - name: release-funds
+        continue-on-error: true
+        run: |
+          curl -sS -X POST "$CRON_BASE_URL/api/cron/release-funds" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
 
       - name: certificate-claims
         continue-on-error: true

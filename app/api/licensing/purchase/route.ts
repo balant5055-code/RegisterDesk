@@ -13,7 +13,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { scheduleServicePurchaseNotification } from '@/lib/notifications/servicePurchase'
 import { FieldValue }          from 'firebase-admin/firestore'
-import { checkPublishAgreement, isPaidEventPricing, AGREEMENT_REQUIRED_MESSAGE } from '@/lib/legal/organizerAgreement'
+import { checkPublishAgreement, feePolicyApplies, agreementRefusal } from '@/lib/legal/organizerAgreement'
 import { checkDraftCommerceOwnership, DRAFT_COMMERCE_FORBIDDEN_MESSAGE } from '@/lib/licensing/draftOwnership'
 import { authorizeWorkspace } from '@/lib/team/workspace'
 import { getEventBySlug }      from '@/lib/firebase/firestore/events'
@@ -30,13 +30,16 @@ import { getEventCommercialTerms }  from '@/lib/licensing/resolveCommercialTerms
 import { CURRENT_LICENSE_VERSION, isValidTierForVersion, defaultLicenseTierForVersion, type AnyEventLicenseTier } from '@/lib/licensing/eventLicense'
 import { getEffectiveDefinitionForVersion } from '@/lib/licensing/resolveCatalog'
 import { activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded } from '@/lib/licensing/finalizeLicensePurchase'
+import { couponRefusalMessage } from '@/lib/licensing/couponSettlement'
+import { isLicenceCheckoutReusable } from '@/lib/licensing/licenceOrderExpiry'
 import {
   getLicenseCoupon, getLicenseCouponsConfig, countOrganizerCouponRedemptions,
   validateLicenseCoupon, normalizeCouponCode, type LicenseCouponSnapshot, COUPON_USAGE_UNVERIFIED_MESSAGE,
 } from '@/lib/licensing/coupons'
 import { decideCreatedOrderReuse } from '@/lib/licensing/existingOrderDecision'
-import { orderListPricePaise, PHOTO_CAPACITY_HELD_MESSAGE } from '@/lib/licensing/finalizeLicensePurchase'
-import { supersededActivationOrderId, RAZORPAY_ORDER_ID_RE } from '@/lib/licensing/manualRefundHold'
+import { orderListPricePaise, PHOTO_CAPACITY_HELD_MESSAGE, LIFECYCLE_HOLD_REASON } from '@/lib/licensing/finalizeLicensePurchase'
+import { readDraftCommerceStage, DRAFT_ALREADY_SUBMITTED_MESSAGE } from '@/lib/licensing/draftSubmission'
+import { supersededActivationOrderId, RAZORPAY_ORDER_ID_RE, resolveOrderHoldPayment } from '@/lib/licensing/manualRefundHold'
 import {
   SERVICE_KINDS, EMPTY_SELECTION, parseServiceSelection, validateServiceQuantity, priceServiceItem, sumServiceItems, withMediaBaseCap,
   type ServiceChargeItem, type ServiceSelection,
@@ -231,6 +234,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   let exists = event !== null
   let draftLifecycle: unknown = null
   let draftPricing: unknown = null
+  let draftDoc: Record<string, unknown> | null = null
   let draftDetails: unknown = null
   let eventType: string | null = event && typeof (event as { eventType?: unknown }).eventType === 'string'
     ? ((event as { eventType?: string }).eventType ?? null) : null
@@ -241,18 +245,25 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (typeof dd?.eventType === 'string') eventType = dd.eventType
     draftLifecycle = dd?.status ?? null
     draftPricing = dd?.pricing ?? null
+    draftDoc = dd
     draftDetails = dd?.eventDetails ?? null
   }
   // RD-EVENT-COMMERCE-02 · LIFECYCLE. Pre-publish commerce is for DRAFTS only. Once an event is
   // submitted (the server writes 'published' or 'pending_review' onto the draft; clients cannot
   // write it) no new activation or add-on order may be created here — capacity then changes only
   // through the dashboard capacity-change flow.
-  if (event || (draftLifecycle !== null && draftLifecycle !== 'draft')) {
-    return NextResponse.json({
-      ok: false, status: 'failed', failureReason: 'already_licensed',
-      message: 'This event has already been submitted. Change its capacity from the event dashboard.',
-    }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
-  }
+  // F-04 — `event` above is looked up by the DRAFT id, which is never a live event's slug, and reject / archive /
+  // restore / unpublish all write `status: 'draft'` back onto the draft, so neither test ever saw a previously
+  // submitted event. The authoritative stage (lib/licensing/draftSubmission.ts: submission markers on the draft +
+  // any events/{slug} bound to it) refuses it here, and is re-checked inside every transaction below that
+  // writes a payable order.
+  const submittedBefore = exists && !event
+    && (await readDraftCommerceStage(eventId, ctx.workspaceUid)).stage === 'submitted'
+  const alreadySubmitted = () => NextResponse.json({
+    ok: false, status: 'failed', failureReason: 'already_licensed', message: DRAFT_ALREADY_SUBMITTED_MESSAGE,
+  }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+  if (event || (draftLifecycle !== null && draftLifecycle !== 'draft')) return alreadySubmitted()
+  if (submittedBefore) return alreadySubmitted()
   // RD-HIGH-2 — every order / ledger / live event already under this draft id must be this
   // workspace's. Without this, a draft created under another organizer's (public) draft id could
   // supersede or self-heal THEIR order, stamp itself as owner and merge units into their ledger.
@@ -266,11 +277,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // RD-EVENT-COMMERCE-05F — "Pay & Publish Event" starts HERE, so the Publish Agreement is
   // checked before any order (Razorpay or otherwise) can exist. The same items the publish route
   // checks; the paid/free decision comes from the STORED draft, never the request.
-  if (!checkPublishAgreement(body.agreement, { paidEvent: isPaidEventPricing(draftPricing) }).ok) {
+  // RD-B7 Task 9 — and the CURRENT agreement version (a stale page is asked to reload, nothing is charged).
+  const agreementCheck = checkPublishAgreement(body.agreement, { paidEvent: feePolicyApplies(draftDoc ?? { pricing: draftPricing }) })   // RD-B11 D3
+  if (!agreementCheck.ok) {
+    const refusal = agreementRefusal(agreementCheck)
     return NextResponse.json({
-      ok: false, status: 'failed', failureReason: 'agreement_required', code: 'AGREEMENT_REQUIRED',
-      message: AGREEMENT_REQUIRED_MESSAGE,
-    }, { status: 422, headers: { 'Cache-Control': 'no-store' } })
+      ok: false, status: 'failed', failureReason: 'agreement_required', code: refusal.reason,
+      message: refusal.error,
+    }, { status: refusal.status, headers: { 'Cache-Control': 'no-store' } })
   }
   // RD-CE-FIX (slug timing) — the public URL this draft will publish under is checked BEFORE any
   // payment: a URL already used by another event used to surface only at publish, after charging.
@@ -356,7 +370,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const addon = await purchaseAddon({
         draftId: eventId, organizerUid: ctx.workspaceUid, tier: request.tier,
         capacity: requestedCapacity, services: servicesRequested, catalog, coverage, mediaBaseCap: mediaBase,
+        draftOnly: true,   // F-04 — re-checked inside the add-on slot transaction
       })
+      if (addon.kind === 'error' && addon.submitted) return alreadySubmitted()
       if (addon.kind === 'covered') {
         return NextResponse.json({ ok: true, status: 'paid', alreadyPaid: true, receipt: prepared.receipt, pricePaise: 0, checkout: null }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
       }
@@ -502,8 +518,20 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         const act = await activateLicenseOrder({
           eventId, uid: ctx.workspaceUid, tier: existing.tier, licenseName: rdef.name,
           basePricePaise: healBasePaise, persisted: existing,
-          razorpayOrderId: existing.razorpayOrderId, razorpayPaymentId: capturedPaymentId,
+          razorpayOrderId: existing.razorpayOrderId, razorpayPaymentId: capturedPaymentId, detectedBy: 'confirm',
         })
+        // F-04 — submitted (or deleted) since the order was opened: nothing applied; held atomically by the activation.
+        if (act.kind === 'lifecycle_held') {
+          const failReason = act.heldFailReason ?? 'activation_after_submission'
+          await resolveOrderHoldPayment({
+            orderId: `lic_${eventId}`, razorpayOrderId: existing.razorpayOrderId, paymentId: capturedPaymentId, amountPaise: remainder,
+            eventId, organizerUid: ctx.workspaceUid, detectedBy: 'confirm', failReason, reason: LIFECYCLE_HOLD_REASON[failReason], purpose: 'purchase',
+          })
+          return NextResponse.json({
+            ok: false, status: 'failed', failureReason: 'payment_held',
+            message: 'This event has already been submitted, so the earlier activation payment could not be applied. It is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+          }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+        }
         // RD-M4 D1 — the order was replaced while this request was self-healing: never activate the
         // stale payment; answer exactly as an unconfirmable status (M3). Nothing was written.
         if (act.kind === 'superseded') return paymentStatusUnconfirmed()
@@ -512,10 +540,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           return NextResponse.json({ ok: false, status: 'failed', failureReason: 'photo_capacity_exceeded', message: PHOTO_CAPACITY_HELD_MESSAGE }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
         }
         if (act.kind === 'coupon_exhausted') {
-          await holdExhaustedCouponRemainder({ eventId, orderId: existing.razorpayOrderId, paymentId: capturedPaymentId, remainderPaise: remainder, persisted: existing })
+          await holdExhaustedCouponRemainder({ eventId, orderId: existing.razorpayOrderId, paymentId: capturedPaymentId, remainderPaise: remainder, persisted: existing, couponRefusal: act.couponRefusal })
           return NextResponse.json({
             ok: false, status: 'failed', failureReason: 'coupon_exhausted',
-            message: 'This coupon reached its usage limit, so the licence was not activated. If you were charged, the payment is on hold for review by the RegisterDesk team — nothing further will be charged.',
+            message: couponRefusalMessage(act.couponRefusal, true),   // OP-A3 · LIC-4 — the actual reason
           }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
         }
         if (act.kind === 'ok' || act.kind === 'already') {
@@ -605,7 +633,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const sameSelection = persistedSel.capacity === requestedSelection.capacity
         && SERVICE_KINDS.every(k => (persistedSel.services?.[k] ?? 0) === requestedSelection.services[k])
 
-      if (decision === 'supersede' || !coversFullPrice || !sameSelection) {
+      // OP-A3 · LIC-8 — a checkout is payable for 30 minutes (licenceOrderExpiry.ts): one past its reuse window is never
+      // handed out again; it is replaced through the SAME verified-unpaid supersede as a price drift (fresh order, F2A archive).
+      const expiredCheckout = !isLicenceCheckoutReusable(existing.createdAt, Date.now())
+      if (decision === 'supersede' || !coversFullPrice || !sameSelection || expiredCheckout) {
         // Before superseding, make absolutely sure the old payable order has NOT been
         // paid. `findCapturedLicensePayment` is the SAME helper the self-heal above
         // uses. If money was captured against it, superseding would orphan a real
@@ -668,7 +699,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // Persist the PENDING order carrying the coupon accounting so /checkout/confirm
   // reads the authoritative discount (razorpayOrderId is null only for a ₹0 price).
-  const persistCreatedOrder = async (razorpayOrderId: string | null): Promise<'ok' | 'already_paid'> => {
+  // F-04 — set by persistCreatedOrder when the draft was submitted meanwhile (nothing was persisted).
+  let submittedMidway = false
+  const persistCreatedOrder = async (razorpayOrderId: string | null): Promise<'ok' | 'already_paid' | 'submitted'> => {
     const nowTs = FieldValue.serverTimestamp() as unknown as LicenseOrderDoc['createdAt']
     const createdOrder: LicenseOrderDoc = {
       orderId:             `lic_${eventId}`,
@@ -719,6 +752,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const curSnap = await txn.get(licRef)
       const cur = curSnap.exists ? curSnap.data() as Record<string, unknown> : undefined
       if (cur?.status === 'paid') return 'already_paid' as const
+      // F-04 — the authoritative check, in the transaction that writes the payable activation order.
+      submittedMidway = false
+      if ((await readDraftCommerceStage(eventId, ctx.workspaceUid, txn)).stage !== 'never_submitted') { submittedMidway = true; return 'submitted' as const }
       const curRzp = typeof cur?.razorpayOrderId === 'string' ? cur.razorpayOrderId : null
       if (cur && cur.status === 'created' && curRzp && curRzp !== razorpayOrderId && RAZORPAY_ORDER_ID_RE.test(curRzp)) {
         const archiveRef = licRef.parent.doc(supersededActivationOrderId(eventId, curRzp))
@@ -754,6 +790,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   if (pricePaise <= 0) {
     if ((couponFields || supersededExisting) && (await persistCreatedOrder(null)) === 'already_paid') return alreadyPaidMidway()
+    if (submittedMidway) return alreadySubmitted()
     return NextResponse.json({
       ok: true, status: 'created', receipt: prepared.receipt,
       pricePaise, checkout: null,
@@ -768,6 +805,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       eventId, organizerUid: ctx.workspaceUid, tier: request.tier, amountPaise: pricePaise,
     })
     if ((await persistCreatedOrder(razorpayOrderId)) === 'already_paid') return alreadyPaidMidway()
+    // F-04 — submitted between the pre-check and this transaction: nothing was persisted, so the Razorpay order just
+    // created is referenced by no document and can never be paid through the UI.
+    if (submittedMidway) return alreadySubmitted()
     return NextResponse.json({
       ok: true, status: 'created',
       receipt:  { ...prepared.receipt, razorpayOrderId },

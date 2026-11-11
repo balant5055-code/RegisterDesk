@@ -1,6 +1,9 @@
 'use client'
 
 import { Suspense, useEffect, useState } from 'react'
+import { fetchDownload } from '@/lib/download/fetchDownload'
+import { ExportErrorNotice } from '@/components/shared/ExportErrorNotice'
+import { formatCompactINR } from '@/lib/finance/format'
 import Link                              from 'next/link'
 import { useParams }                     from 'next/navigation'
 import { auth }                          from '@/lib/firebase/auth'
@@ -30,10 +33,9 @@ import type {
 
 // ─── Formatters ──────────────────────────────────────────────────────────────
 
+// PL-A7 · P2-14 — the shared integer-paise formatter (this copy used ₹10,00,000 as the lakh: ₹10 lakh read "₹1.0L")
 function fmtINR(rupees: number): string {
-  if (rupees >= 10_00_000) return `₹${(rupees / 10_00_000).toFixed(1)}L`
-  if (rupees >= 1_000)     return `₹${(rupees / 1_000).toFixed(1)}K`
-  return `₹${Math.round(rupees).toLocaleString('en-IN')}`
+  return formatCompactINR(Math.round(rupees * 100))
 }
 
 function fmtINRFull(rupees: number): string {
@@ -332,6 +334,8 @@ function CampaignDashboardContent({ slug }: { slug: string }) {
   const [data,      setData]      = useState<CampaignDashboardData | null>(null)
   const [error,     setError]     = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
+  // PL-A8 · P3-3 — a failed export is shown, never swallowed
+  const [exportError, setExportError] = useState<string | null>(null)
 
   useEffect(() => {
     if (user === undefined) return
@@ -361,21 +365,15 @@ function CampaignDashboardContent({ slug }: { slug: string }) {
 
   async function handleExport() {
     setExporting(true)
+    setExportError(null)
     try {
       const user = auth.currentUser
-      if (!user) return
+      if (!user) { setExportError('Your session has expired. Sign in again and retry.'); return }
       const token = await user.getIdToken()
-      const res   = await fetch(`/api/organizer/campaigns/${slug}/export`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      if (!res.ok) return
-      const blob = await res.blob()
-      const url  = URL.createObjectURL(blob)
-      const a    = document.createElement('a')
-      a.href     = url
-      a.download = `${slug}-donations.csv`
-      a.click()
-      URL.revokeObjectURL(url)
+      const out = await fetchDownload(`/api/organizer/campaigns/${slug}/export`, { token, fallbackFilename: `${slug}-donations.csv` })
+      if (!out.ok) setExportError(out.error)
+    } catch {
+      setExportError('Your session could not be refreshed. Sign in again and retry.')
     } finally {
       setExporting(false)
     }
@@ -448,6 +446,7 @@ function CampaignDashboardContent({ slug }: { slug: string }) {
             Export CSV
           </button>
         </div>
+        {exportError && <ExportErrorNotice message={exportError} retrying={exporting} onRetry={() => void handleExport()} onDismiss={() => setExportError(null)} />}
 
         {/* ── KPI Grid — Row 1: financial ── */}
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

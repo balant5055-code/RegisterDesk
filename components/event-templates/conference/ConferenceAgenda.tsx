@@ -1,10 +1,17 @@
 'use client'
 
+// 2026-10-31 · the summit TIMETABLE. On a wide screen (and up to four days) every day is
+// its own COLUMN — a dark day header, then that day's sessions as time-stamped cards — so
+// the whole programme reads at once, like the printed grid at a conference desk. Below lg
+// (or with more than four days) the days become tabs over a single column of the same
+// cards. Sorting, the track filter and the day reset are unchanged.
+
 import { useState, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { MapPin, Clock } from 'lucide-react'
+import { MapPin, Clock, Coffee } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import type { AgendaSession, Speaker, ConferenceTrack } from '@/components/wizard/eventDetailsConfig'
+import { ConfSection, SectionHead, Aside, CARD, HEAD_GAP, initialsOf, type Tone } from './editorial/primitives'
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -31,17 +38,22 @@ function sessionDuration(start: string, end: string) {
   return mins < 60 ? `${mins}m` : `${Math.floor(mins / 60)}h${mins % 60 ? ` ${mins % 60}m` : ''}`
 }
 
+/** Up to this many days lay out as side-by-side columns on a wide screen. */
+const MAX_COLUMNS = 4
+
 // ─── Props ─────────────────────────────────────────────────────────────────────
 
 interface ConferenceAgendaProps {
   agenda:   AgendaSession[]
   speakers: Speaker[]
   tracks:   ConferenceTrack[]
+  index?:   number
+  tone?:    Tone
 }
 
 // ─── Component ─────────────────────────────────────────────────────────────────
 
-export function ConferenceAgenda({ agenda, speakers, tracks }: ConferenceAgendaProps) {
+export function ConferenceAgenda({ agenda, speakers, tracks, index, tone = 'paper' }: ConferenceAgendaProps) {
   const sorted = useMemo(() =>
     [...agenda]
       .filter(s => s.title?.trim())
@@ -53,18 +65,18 @@ export function ConferenceAgenda({ agenda, speakers, tracks }: ConferenceAgendaP
   const [activeDate,  setActiveDate]  = useState<string>(dates[0] ?? '')
   const [activeTrack, setActiveTrack] = useState<string>('all')
 
+  // Tracks offered by the filter: per day in tab mode, across the programme in grid mode
+  // (the grid shows every day at once). The tab-mode list is the original behaviour.
   const tracksInDate = useMemo(() => {
     const sessions = sorted.filter(s => s.date === activeDate && !s.isBreak && s.track)
     return [...new Set(sessions.map(s => s.track).filter(Boolean))]
   }, [sorted, activeDate])
-
-  const filtered = useMemo(() =>
-    sorted.filter(s =>
-      s.date === activeDate &&
-      (activeTrack === 'all' || s.track === activeTrack || s.isBreak),
-    ),
-    [sorted, activeDate, activeTrack],
+  const tracksAll = useMemo(
+    () => [...new Set(sorted.filter(s => !s.isBreak && s.track).map(s => s.track).filter(Boolean))],
+    [sorted],
   )
+
+  const byTrack = (s: AgendaSession) => activeTrack === 'all' || s.track === activeTrack || s.isBreak
 
   const speakerMap = useMemo(() =>
     Object.fromEntries(speakers.map(sp => [sp.id, sp])),
@@ -73,263 +85,188 @@ export function ConferenceAgenda({ agenda, speakers, tracks }: ConferenceAgendaP
 
   if (!sorted.length) return null
 
-  return (
-    <section id="schedule" className="bg-gray-50 py-16 sm:py-20">
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+  const sessionTotal = sorted.filter(s => !s.isBreak).length
+  const gridMode     = dates.length > 1 && dates.length <= MAX_COLUMNS
 
-        {/* Section header */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, amount: 0.1 }}
-          transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
-          className="mb-10"
-        >
-          <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.22em] text-action">Programme</p>
-          <h2 className="text-2xl font-black tracking-tight text-gray-950 sm:text-[2rem]">
-            Event Schedule
-          </h2>
-          <p className="mt-2 text-base text-gray-500">
-            {sorted.filter(s => !s.isBreak).length} sessions
-            {dates.length > 1 ? ` across ${dates.length} days` : ''}
-          </p>
-        </motion.div>
-
-        {/* Day tabs — sliding indicator bar */}
-        {dates.length > 1 && (
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ duration: 0.4 }}
-            className="mb-7"
+  const trackFilter = (list: string[], className?: string) => list.length > 1 && (
+    <div className={cn('flex flex-wrap items-center gap-2', className)}>
+      {['all', ...list].map(trackName => {
+        const isActive = activeTrack === trackName
+        const track    = tracks.find(t => t.name === trackName)
+        return (
+          <button
+            key={trackName}
+            type="button"
+            onClick={() => setActiveTrack(trackName)}
+            className={cn(
+              'inline-flex h-8 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-fs-xs font-semibold transition-colors',
+              'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2',
+              isActive
+                ? 'border-hero-ink bg-hero-ink text-ink-on-media'
+                : 'border-border/80 bg-card text-hero-ink-soft hover:border-border-strong hover:text-hero-ink',
+            )}
           >
-            <div className="flex overflow-x-auto rounded-2xl bg-gray-200/60 p-1.5">
-              {dates.map((date, dateIdx) => (
+            {trackName !== 'all' && (
+              <span aria-hidden className="size-1.5 rounded-full" style={{ backgroundColor: track?.color ?? 'var(--action)' }} />
+            )}
+            {trackName === 'all' ? 'All tracks' : trackName}
+          </button>
+        )
+      })}
+    </div>
+  )
+
+  const renderSession = (session: AgendaSession) => {
+    if (session.isBreak) {
+      return (
+        <li key={session.id} className="flex items-center gap-2.5 rounded-[var(--radius-control)] border border-dashed border-border-strong/70 px-3.5 py-2.5 text-fs-xs text-muted-foreground">
+          <Coffee className="size-3.5 shrink-0" aria-hidden />
+          <span className="font-semibold tabular-nums">{fmtTime(session.startTime)}</span>
+          <span className="truncate">{session.title}</span>
+        </li>
+      )
+    }
+    const sessionSpeakers = (session.speakerIds ?? []).map(id => speakerMap[id]).filter(Boolean) as Speaker[]
+    const track    = tracks.find(t => t.name === session.track)
+    const color    = track?.color ?? 'var(--action)'
+    const duration = session.endTime ? sessionDuration(session.startTime, session.endTime) : ''
+    return (
+      <li key={session.id} className={cn(CARD, 'relative overflow-hidden p-4 pl-5 transition-shadow hover:shadow-[0_14px_30px_-22px_rgb(15_23_42_/_0.45)] sm:p-5 sm:pl-6')}>
+        {/* the track colour as the card's left edge */}
+        <span aria-hidden className="absolute inset-y-0 left-0 w-1" style={session.track ? { backgroundColor: color } : { backgroundImage: 'var(--action-gradient)' }} />
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="text-fs-sm font-semibold tabular-nums text-hero-ink">
+            {fmtTime(session.startTime)}{session.endTime && <span className="font-medium text-muted-foreground"> – {fmtTime(session.endTime)}</span>}
+          </span>
+          {duration && (
+            <span className="inline-flex items-center gap-1 text-fs-2xs font-semibold uppercase tracking-[0.1em] text-muted-foreground">
+              <Clock className="size-3" aria-hidden />{duration}
+            </span>
+          )}
+        </div>
+        {session.track && (
+          <p className="mt-2 text-fs-2xs font-semibold uppercase tracking-[0.12em]" style={{ color }}>{session.track}</p>
+        )}
+        <h3 className="mt-2 text-fs-md font-semibold leading-snug text-hero-ink">{session.title}</h3>
+        {session.description && (
+          <p className="mt-1.5 line-clamp-3 text-fs-sm leading-relaxed text-hero-ink-soft">{session.description}</p>
+        )}
+        {session.location && (
+          <p className="mt-2.5 inline-flex items-center gap-1.5 text-fs-xs text-muted-foreground">
+            <MapPin className="size-3.5" aria-hidden />{session.location}
+          </p>
+        )}
+        {sessionSpeakers.length > 0 && (
+          <div className="mt-3.5 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border/70 pt-3.5">
+            {sessionSpeakers.map(sp => (
+              <div key={sp.id} className="flex items-center gap-2">
+                <span className="relative size-7 shrink-0 overflow-hidden rounded-full bg-muted/60">
+                  {sp.photoUrl?.trim() ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={sp.photoUrl} alt="" className="absolute inset-0 size-full object-cover" />
+                  ) : (
+                    <span aria-hidden className="absolute inset-0 flex items-center justify-center text-[10px] font-semibold text-hero-ink-soft">{initialsOf(sp.name)}</span>
+                  )}
+                </span>
+                <span className="text-fs-xs font-semibold text-hero-ink">{sp.name}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </li>
+    )
+  }
+
+  const dayHeader = (date: string, i: number) => (
+    <div className="rounded-[var(--radius-control)] bg-hero-ink px-4 py-3 text-ink-on-media">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="text-fs-2xs font-semibold uppercase tracking-[0.18em] text-ink-on-media/60">Day {String(i + 1).padStart(2, '0')}</span>
+        <span className="text-fs-2xs font-medium text-ink-on-media/60">{sorted.filter(s => s.date === date && !s.isBreak).length} sessions</span>
+      </div>
+      <p className="mt-0.5 text-fs-md font-semibold">{fmtDate(date)}</p>
+    </div>
+  )
+
+  return (
+    <ConfSection id="schedule" tone={tone}>
+      <SectionHead
+        index={index}
+        kicker="Programme"
+        title="The timetable"
+        lead="Every session, hour by hour, across the conference."
+        aside={<Aside>{sessionTotal} sessions{dates.length > 1 ? ` · ${dates.length} days` : ''}</Aside>}
+      />
+
+      {/* ── Wide screens: a column per day ── */}
+      {gridMode && (
+        <div className={cn(HEAD_GAP, 'hidden lg:block')}>
+          {trackFilter(tracksAll, 'mb-6')}
+          <div className="grid items-start gap-5" style={{ gridTemplateColumns: `repeat(${dates.length}, minmax(0, 1fr))` }}>
+            {dates.map((date, i) => {
+              const daySessions = sorted.filter(s => s.date === date && byTrack(s))
+              return (
+                <div key={date} className="min-w-0">
+                  {dayHeader(date, i)}
+                  <ol className="mt-3 space-y-3">
+                    {daySessions.map(renderSession)}
+                    {daySessions.length === 0 && (
+                      <li className="rounded-[var(--radius-control)] border border-dashed border-border-strong/70 px-4 py-6 text-center text-fs-xs text-muted-foreground">No sessions in this track</li>
+                    )}
+                  </ol>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ── Below lg (or many days): day tabs over one column ── */}
+      <div className={cn(HEAD_GAP, gridMode && 'lg:hidden')}>
+        {dates.length > 1 && (
+          <div role="tablist" aria-label="Conference days" className="flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {dates.map((date, dateIdx) => {
+              const active = activeDate === date
+              return (
                 <button
                   key={date}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() => { setActiveDate(date); setActiveTrack('all') }}
-                  className="relative flex flex-1 shrink-0 flex-col items-center gap-0.5 rounded-xl px-4 py-3 transition-colors duration-150 focus-visible:outline-none"
-                >
-                  {activeDate === date && (
-                    <motion.div
-                      layoutId="conf-day-tab"
-                      className="absolute inset-0 rounded-xl bg-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.10)]"
-                      transition={{ type: 'spring', stiffness: 380, damping: 30 }}
-                    />
-                  )}
-                  <span className={cn(
-                    'relative z-10 text-[10px] font-bold uppercase tracking-widest transition-colors duration-150',
-                    activeDate === date ? 'text-action' : 'text-gray-400',
-                  )}>
-                    Day {dateIdx + 1}
-                  </span>
-                  <span className={cn(
-                    'relative z-10 text-[0.875rem] font-semibold transition-colors duration-150',
-                    activeDate === date ? 'text-gray-950' : 'text-gray-500',
-                  )}>
-                    {fmtDate(date)}
-                  </span>
-                  <span className={cn(
-                    'relative z-10 text-[10.5px] transition-colors duration-150',
-                    activeDate === date ? 'text-gray-400' : 'text-gray-300',
-                  )}>
-                    {sorted.filter(s => s.date === date && !s.isBreak).length} sessions
-                  </span>
-                </button>
-              ))}
-            </div>
-          </motion.div>
-        )}
-
-        {/* Track filter */}
-        {tracksInDate.length > 1 && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            className="mb-6 flex flex-wrap gap-2"
-          >
-            <button
-              type="button"
-              onClick={() => setActiveTrack('all')}
-              className={cn(
-                'rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all duration-150',
-                activeTrack === 'all'
-                  ? 'bg-gray-900 text-white'
-                  : 'bg-white text-gray-500 ring-1 ring-gray-200 hover:ring-gray-300',
-              )}
-            >
-              All Tracks
-            </button>
-            {tracksInDate.map(trackName => {
-              const track    = tracks.find(t => t.name === trackName)
-              const isActive = activeTrack === trackName
-              return (
-                <button
-                  key={trackName}
-                  type="button"
-                  onClick={() => setActiveTrack(trackName)}
                   className={cn(
-                    'rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all duration-150',
-                    isActive
-                      ? 'text-white'
-                      : 'bg-white text-gray-500 ring-1 ring-gray-200 hover:ring-gray-300',
+                    'flex min-w-[8.5rem] shrink-0 flex-col items-start rounded-[var(--radius-control)] border px-4 py-2.5 text-left transition-colors',
+                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2',
+                    active ? 'border-hero-ink bg-hero-ink text-ink-on-media' : 'border-border/80 bg-card text-hero-ink hover:border-border-strong',
                   )}
-                  style={isActive
-                    ? { backgroundColor: track?.color ?? '#111', color: '#fff' }
-                    : {}}
                 >
-                  {trackName}
+                  <span className={cn('text-fs-2xs font-semibold uppercase tracking-[0.16em]', active ? 'text-ink-on-media/60' : 'text-action')}>
+                    Day {String(dateIdx + 1).padStart(2, '0')}
+                  </span>
+                  <span className="mt-0.5 text-fs-sm font-semibold">{fmtDate(date)}</span>
                 </button>
               )
             })}
-          </motion.div>
+          </div>
         )}
 
-        {/* Sessions */}
+        {trackFilter(tracksInDate, 'mt-4')}
+
         <AnimatePresence mode="wait">
-          <motion.div
+          <motion.ol
             key={`${activeDate}-${activeTrack}`}
-            initial={{ opacity: 0, y: 8 }}
+            initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.22 }}
-            className="flex flex-col gap-2"
+            className="mt-5 space-y-3"
           >
-            {filtered.map((session, idx) => {
-
-              if (session.isBreak) {
-                return (
-                  <div key={session.id} className="flex items-center gap-3 py-1">
-                    <span className="min-w-[72px] text-right text-[11px] font-semibold text-gray-400 tabular-nums">
-                      {fmtTime(session.startTime)}
-                    </span>
-                    <div className="h-px flex-1 border-t border-dashed border-gray-200" />
-                    <span className="shrink-0 rounded-full bg-gray-100 px-3 py-1 text-[11px] font-medium text-gray-400">
-                      {session.title}
-                    </span>
-                    <div className="h-px flex-1 border-t border-dashed border-gray-200" />
-                  </div>
-                )
-              }
-
-              const sessionSpeakers = (session.speakerIds ?? [])
-                .map(id => speakerMap[id])
-                .filter(Boolean) as Speaker[]
-
-              const track = tracks.find(t => t.name === session.track)
-
-              return (
-                <motion.div
-                  key={session.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.3, delay: Math.min(idx, 8) * 0.03 }}
-                  className="flex gap-4"
-                >
-                  {/* Time column */}
-                  <div className="w-[72px] shrink-0 pt-[18px] text-right">
-                    <p className="text-[11.5px] font-bold tabular-nums text-gray-400">
-                      {fmtTime(session.startTime)}
-                    </p>
-                    {session.endTime && (
-                      <p className="mt-0.5 text-[10px] text-gray-300">
-                        –{fmtTime(session.endTime)}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Session card */}
-                  <div className="flex-1 rounded-2xl border border-gray-100 bg-white p-4 transition-all duration-150 hover:border-gray-200 hover:shadow-sm sm:p-5">
-
-                    {/* Badges row */}
-                    <div className="mb-2 flex flex-wrap items-center gap-2">
-                      {session.track && (
-                        <span
-                          className="rounded-full px-2.5 py-0.5 text-[10.5px] font-bold"
-                          // `--color-primary-50` is defined nowhere, so the background fell
-                          // through to its #f0f0ff violet fallback while `--color-primary`
-                          // DID resolve (to the brand magenta #e5277e) — a mismatched pair.
-                          // The brand tint is composed the way styles/tokens.css documents it
-                          // (`rgb(var(--primary-rgb) / <alpha>)`), at the same 0.09 alpha the
-                          // track-colour branch above uses (`18` hex), so both branches match.
-                          style={track?.color
-                            ? { backgroundColor: `${track.color}18`, color: track.color }
-                            : { backgroundColor: 'rgb(var(--action-rgb) / 0.09)', color: 'var(--color-action)' }}
-                        >
-                          {session.track}
-                        </span>
-                      )}
-                      {session.endTime && (
-                        <span className="flex items-center gap-1 text-[10.5px] text-gray-400">
-                          <Clock className="size-3" aria-hidden />
-                          {sessionDuration(session.startTime, session.endTime)}
-                        </span>
-                      )}
-                      {session.location && (
-                        <span className="flex items-center gap-1 text-[10.5px] text-gray-400">
-                          <MapPin className="size-3" aria-hidden />
-                          {session.location}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Title */}
-                    <h4 className="text-[0.9375rem] font-bold leading-snug text-gray-900 sm:text-base">
-                      {session.title}
-                    </h4>
-
-                    {/* Description */}
-                    {session.description && (
-                      <p className="mt-1.5 line-clamp-2 text-[0.8125rem] leading-relaxed text-gray-500">
-                        {session.description}
-                      </p>
-                    )}
-
-                    {/* Speakers */}
-                    {sessionSpeakers.length > 0 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-2.5">
-                        {sessionSpeakers.map(sp => (
-                          <div key={sp.id} className="flex items-center gap-2">
-                            <div className="size-6 overflow-hidden rounded-full bg-gray-100 ring-1 ring-gray-200">
-                              {sp.photoUrl?.trim() ? (
-                                // eslint-disable-next-line @next/next/no-img-element
-                                <img src={sp.photoUrl} alt={sp.name} className="h-full w-full object-cover" />
-                              ) : (
-                                <div
-                                  className="flex h-full w-full items-center justify-center text-[8px] font-bold text-white"
-                                  style={{ backgroundImage: 'var(--action-gradient)' }}
-                                >
-                                  {sp.name.charAt(0).toUpperCase()}
-                                </div>
-                              )}
-                            </div>
-                            <div>
-                              <span className="text-[11.5px] font-semibold text-gray-700">{sp.name}</span>
-                              {sp.company && (
-                                <span className="ml-1 text-[11px] text-gray-400">&middot; {sp.company}</span>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                </motion.div>
-              )
-            })}
-
-            {filtered.length === 0 && (
-              <div className="py-12 text-center text-sm text-gray-400">
-                No sessions for this selection.
-              </div>
+            {sorted.filter(s => s.date === activeDate && byTrack(s)).map(renderSession)}
+            {sorted.filter(s => s.date === activeDate && byTrack(s)).length === 0 && (
+              <li className="py-12 text-center text-fs-sm text-muted-foreground">No sessions for this selection.</li>
             )}
-          </motion.div>
+          </motion.ol>
         </AnimatePresence>
-
       </div>
-    </section>
+    </ConfSection>
   )
 }

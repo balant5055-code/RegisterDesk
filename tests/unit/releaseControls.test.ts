@@ -143,7 +143,7 @@ describe('closed-event follow-ups (RD-REVIEW-02)', async () => {
   it('the delete route refuses a review-closed event (409) before anything is deleted', () => {
     const guard = DELETE.indexOf('isReviewClosed(draft)')
     expect(guard).toBeGreaterThan(-1)
-    expect(guard).toBeLessThan(DELETE.indexOf('runEventDeletion({'))
+    expect(guard).toBeLessThan(DELETE.indexOf('runEventDeletion(target,'))
     expect(DELETE).toContain("code: 'REVIEW_CLOSED'")
   })
   it('License & Services shows a closed event as closed, with no purchase action', () => {

@@ -16,6 +16,8 @@
 
 import { describe, it, expect, beforeAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { FULL_PUBLISH_AGREEMENT } from '../helpers/publishAgreement'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -54,7 +56,7 @@ describeEmu('RD-CE-FIX M2/H6/H5 · draft writes, ownership and Wallet trust', ()
     ;({ adminDb: db } = await import('@/lib/firebase/admin'))
     FS = await import('firebase-admin/firestore')
     ;({ POST: create } = await import('@/app/api/organizer/drafts/route'))
-    draftRoute = await import('@/app/api/organizer/drafts/[draftId]/route')
+    ;{ const m = await import('@/app/api/organizer/drafts/[draftId]/route'); draftRoute = { ...m, PATCH: withDraftVersion(m.PATCH) } }
     const profile = (uid: string, owner: boolean) => db.doc(`users/${uid}`).set({ uid, role: 'organizer', accountStatus: 'active', email: `${uid}@rd.test`, workspaceOwner: owner })
     await Promise.all([profile(OWNER, true), profile(OTHER, true), profile(MGR, false), profile(GATE, false)])
     await db.collection('teamMembers').add({ memberUid: MGR, organizerUid: OWNER, role: 'manager', status: 'active', email: `${MGR}@rd.test`, eventIds: [] })
@@ -150,7 +152,7 @@ describeEmu('RD-CE-FIX M2/H6/H5 · draft writes, ownership and Wallet trust', ()
     const { POST: publish } = await import('@/app/api/events/publish/route')
     const r = await publish(new NextRequest('http://x/api/events/publish', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer t' },
-      body: JSON.stringify({ draftId: id, agreement: { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true } }),
+      body: JSON.stringify({ draftId: id, agreement: FULL_PUBLISH_AGREEMENT }),   // RD-B7 Task 9 — versioned, as the client sends it
     }))
     const body = await r.json() as { reason?: string; error?: string }
     // An empty draft cannot publish — but it is FOUND (validation fails), never "Draft not found".

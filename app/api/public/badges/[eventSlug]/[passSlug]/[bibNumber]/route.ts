@@ -11,12 +11,14 @@
 // every later request serves the stored one. Rendering 20,000 badges eagerly at publish time
 // would cost hours of compute for images most participants never open.
 //
-// It CANNOT serve a badge for an unpublished result: the service reads live snapshots only.
+// It CANNOT serve a badge for an unpublished result: the service reads live snapshots only — nor for a private or
+// non-public event (RBC, 2026-11-10): those return 404 before anything is rendered or read.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { ensureBadge, readBadgeBytes } from '@/features/finisher-badges/services/badgeService'
 import { isPlausibleBib } from '@/features/race-operations/utils/publicKeys'
 import { BADGE_MIME } from '@/features/finisher-badges/types'
+import { resultsArePublicFor } from '@/features/race-operations/services/publicResults'
 
 type Params = { params: Promise<{ eventSlug: string; passSlug: string; bibNumber: string }> }
 
@@ -30,6 +32,12 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
 
   // Rejected before any read, so a junk or traversal-style URL costs zero database work.
   if (!isPlausibleBib(bib)) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  }
+
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results, so no public badge either: the
+  // same gate as /results (lib/events/publicResultsGate). Checked BEFORE any render or stored-image read.
+  if (!(await resultsArePublicFor(eventSlug))) {
     return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
 

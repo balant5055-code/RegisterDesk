@@ -20,7 +20,9 @@ export const PARAM = {
 
 export const PAGE_SIZE_OPTIONS = [5, 10, 20, 50] as const
 export const DEFAULT_PAGE_SIZE = 10
-export const DEFAULT_TAB: EventListingTabKey = 'active'
+// RD-EVENTS-TABS-02 · 'all' (the union) is the landing tab. A bookmarked `?tab=active` from
+// before the redesign is no longer a tab, so `parseListingTab` rejects it and it lands here.
+export const DEFAULT_TAB: EventListingTabKey = 'all'
 
 /** How deep a URL may ask the list to restore in one go. See `parseUrlState`. */
 export const MAX_RESTORABLE_PAGE = 50
@@ -72,7 +74,7 @@ export function parseUrlState(params: URLSearchParams): EventsUrlState {
  * Serialise back to a query string, omitting defaults.
  *
  * Omission keeps `/dashboard/events` clean for the common case and keeps the URL stable:
- * writing `?tab=active&page=1` on first paint would push a history entry that the user
+ * writing `?tab=all&page=1` on first paint would push a history entry that the user
  * never asked for, so Back would appear broken before they had done anything.
  */
 export function serializeUrlState(state: EventsUrlState): string {

@@ -26,10 +26,12 @@
 //   • WhatsApp     one unit per message the provider ACCEPTS — the point at which the existing
 //                  pay-as-you-go path charges the communication wallet. A send that fails, or
 //                  whose outcome is unknown, consumes nothing (PAYG charges nothing then either).
-//                  Broadcasts consume one unit per recipient at campaign start — the point at
-//                  which the existing path charges the wallet for a broadcast.
-//   • Certificates one unit per certificate ISSUED (record created) — the point at which
-//                  lib/certificates/billing.ts charges today. Re-issue of an existing tuple,
+//                  Broadcasts reserve one unit per recipient at campaign start and are TRIMMED
+//                  to the accepted (plus still-held) recipients when the campaign settles
+//                  (settleBroadcastBilling, lib/communications/billing.ts).
+//   • Certificates one unit per certificate ISSUED — reserved before rendering and released if
+//                  issuance fails (lib/certificates/generate.ts). The pay-as-you-go wallet charge in
+//                  lib/certificates/billing.ts is retired. Re-issue of an existing tuple,
 //                  previews, downloads and emails consume nothing.
 //   • Media        one unit = ONE stored photo for this event (RD-PHOTO-01): an event's photo
 //                  capacity is exactly the units paid for on it — NO free base — and its total
@@ -37,8 +39,9 @@
 //                  enforced at quote, order creation and settlement. Consumed at upload prepare
 //                  (one pending/ready photo = one unit). The account-level Media Credits wallet is
 //                  retired and grants nothing.
-//   • Print badges RD-PRINT-BILL-P1 — REGISTERED ONLY (catalog, pricing, ledger shape). Not
-//                  selectable, purchasable or consumed anywhere yet; see CATALOG_ONLY_SERVICE_KINDS.
+//   • Print badges RD-PRINT-BILL-P1 — registered in the catalog; the purchase (bdg_ orders) and
+//                  generation-billing code exist, but purchase is RELEASE-GATED OFF (its entry
+//                  in RELEASED_FOR_PURCHASE below is false) and it is not in SERVICE_KINDS.
 
 import { applyPercentPaise } from './capacityPricing'
 
@@ -345,10 +348,10 @@ export interface ServiceChargeItem<K extends CatalogServiceKind = ServiceKind> {
   /** The exhaustion policy in force when bought — travels with the allowance it creates. */
   onExhausted:    AllowanceExhaustionPolicy
   /**
-   * Media lines only (2026-10-02): the event's BASE photo limit when this line was bought — the cap
-   * the purchased units sit on top of. Lets the Wallet derive how many purchased photo units are used
-   * (photos stored above this base) even if the live base later changes. Absent on older lines,
-   * which therefore cannot be valued for a refund (Super Admin review).
+   * Media lines only (2026-10-02): the event's BASE photo limit when this line was bought. LEGACY —
+   * since RD-PHOTO-01 (2026-10-06) there is no free photo base and the Wallet no longer reads this
+   * field (used = every photo the event holds; lib/wallet/serviceRequests.ts photoState). Still
+   * written for historical lines; not used for valuation.
    */
   baseCapAtPurchase?: number
   /**

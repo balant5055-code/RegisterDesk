@@ -22,7 +22,9 @@ import { notFound }          from 'next/navigation'
 export const metadata: Metadata = buildMetadata({
   title:       'Donation receipt | RegisterDesk',
   description: 'Your donation receipt.',
-  path:        '/donations',
+  // RBC (2026-11-10) — no canonical: the receipt URL carries a signed token and /donations does not exist, so any
+  // canonical would be false. noIndex (index: false, follow: false) is unchanged.
+  path:        null,
   noIndex:     true,
 })
 import { HomeShell }         from '@/components/discovery/home/HomeShell'

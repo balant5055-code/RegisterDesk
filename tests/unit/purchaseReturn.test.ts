@@ -77,7 +77,8 @@ describe('RD-PURCHASE-RETURN-01 · wiring', () => {
     expect(src.match(/increaseLimitHref\([^\n]*'whatsapp', broadcastsHrefFor\(/g)?.length).toBe(3)
   })
   it('the return links are labelled from their destination, not hard-coded "Wallet"', () => {
-    for (const p of ['app/(dashboard)/dashboard/events/new/page.tsx', 'components/wizard/LicenseServicesStep.tsx']) {
+    // RD-B2 Task 10 — the wizard's success screen moved to SubmissionSuccess.
+    for (const p of ['components/event-builder/SubmissionSuccess.tsx', 'components/wizard/LicenseServicesStep.tsx']) {
       const s = read(p)
       expect(s, p).toContain('{returnLabelFor(walletIntent.returnTo)}')
       expect(s, p).not.toMatch(/aria-hidden \/>(Back|Return) to Wallet/)

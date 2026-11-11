@@ -96,7 +96,17 @@ describeEmu('Wallet financial audit (real settlement, real consumption, real rou
     })
     return { id, items, amount }
   }
-  const settle = (id: string) => commerce.activateAddonOrder({ orderId: id, razorpayOrderId: `order_${id}`, razorpayPaymentId: `pay_${id}` })
+  // OP-A3 · LIC-6 — an add-on is granted only while its event is LIVE (isPurchaseEligibleLifecycle). These fixtures
+  // build already-closed events, so settlement runs with the live event published (the purchase happened while it was
+  // live) and the closed lifecycle is put back afterwards — exactly the history the wallet refund rules are about.
+  const settle = async (id: string) => {
+    const draftId = String((await adminDb.doc(`licenseOrders/${id}`).get()).get('eventId'))
+    const live = (await adminDb.collection('events').where('draftId', '==', draftId).get()).docs
+    const prior = live.map(d => [d.ref, d.get('lifecycleStatus')] as const)
+    for (const [ref] of prior) await ref.update({ lifecycleStatus: 'published' })
+    try { return await commerce.activateAddonOrder({ orderId: id, razorpayOrderId: `order_${id}`, razorpayPaymentId: `pay_${id}` }) }
+    finally { for (const [ref, s] of prior) await ref.update({ lifecycleStatus: s === undefined ? FS.FieldValue.delete() : s }) }
+  }
   const consume = (draftId: string, service: string, quantity: number, key = `${P}_${Math.random()}`) =>
     ledgerMod.reserveServiceUnits({ draftId, service: service as never, unitKey: key, quantity, source: 'audit' })
   const line = async (draftId: string, s: string) => ((await adminDb.doc(`eventServiceAllowances/${draftId}`).get()).data()?.[s] ?? {}) as Record<string, number>
@@ -222,8 +232,11 @@ describeEmu('Wallet financial audit (real settlement, real consumption, real rou
     const orgState = svc((await view(ev('A'))).body, 'whatsapp').state
     const adm = await adminGet(refundA)
     expect((adm.body.current as Body).state).toEqual(orgState)
-    expect((await decide(refundA, { action: 'approve', reason: REASON, approvedAmountPaise: Math.floor((280 * A2.amount) / 300) + 1 })).body.code).toBe('AMOUNT_ABOVE_LIMIT')
-    expect((await decide(refundA, { action: 'approve', reason: REASON, approvedAmountPaise: Math.floor((280 * A2.amount) / 300) })).status).toBe(200)
+    // UCR-1 — a WhatsApp refund is approved at most at its NET: the gross less the 2% deduction (rounded half up)
+    const grossA = Math.floor((280 * A2.amount) / 300)
+    const netA = grossA - Math.floor((grossA * 2 + 50) / 100)
+    expect((await decide(refundA, { action: 'approve', reason: REASON, approvedAmountPaise: netA + 1 })).body.code).toBe('AMOUNT_ABOVE_LIMIT')
+    expect((await decide(refundA, { action: 'approve', reason: REASON, approvedAmountPaise: netA })).status).toBe(200)
     const l = await line(ev('A'), 'whatsapp')
     expect(l).toMatchObject({ purchased: 800, consumed: 520, refunded: 280 })
     invariant(l)
@@ -317,7 +330,8 @@ describeEmu('Wallet financial audit (real settlement, real consumption, real rou
     expect(expected).toBeLessThanOrEqual((5 * G2.amount) / 7)     // never rounds UP
     expect(expected + G1.amount).toBeLessThanOrEqual(G1.amount + G2.amount)
     const s = await submit({ kind: 'refund', draftId: ev('G'), service: 'whatsapp' })
-    expect((await decide((s.body.request as Body).id as string, { action: 'approve', reason: REASON, approvedAmountPaise: expected })).status).toBe(200)
+    // UCR-1 — approved at the net after the 2% deduction
+    expect((await decide((s.body.request as Body).id as string, { action: 'approve', reason: REASON, approvedAmountPaise: expected - Math.floor((expected * 2 + 50) / 100) })).status).toBe(200)
     expect(svc((await view(ev('G'))).body, 'whatsapp').refund).toMatchObject({ code: 'NOTHING_UNUSED' })
   }, T)
 
@@ -339,6 +353,12 @@ describeEmu('Wallet financial audit (real settlement, real consumption, real rou
     const batch = adminDb.batch()
     for (let i = 0; i < 10; i++) { batch.set(adminDb.doc(`mediaAssets/${P}_m${i}`), { organizerUid: U, eventId: R, status: 'ready' }); cleanup.push(`mediaAssets/${P}_m${i}`) }
     await batch.commit()
+    // RBC release prep (2026-11-10) — photos uploaded through the real pipeline carry DELIVERY HISTORY: the event's
+    // eventPhotoUsage counter (held units, origin 'genesis') and one photoDeliveries record per delivered photo. Without
+    // it the refund engine cannot rule out delivered-then-deleted photos and answers PHOTO_HISTORY_INCOMPLETE (Super
+    // Admin review) — correctly. Seeded here exactly as features/media-studio/repositories/photoDeliveryLedger reads it.
+    await put(`eventPhotoUsage/${R}`, { held: 10, delivery: { origin: 'genesis', releasedDelivered: 0, anomalies: 0 } })
+    for (let i = 0; i < 10; i++) await put(`photoDeliveries/${P}_m${i}`, { assetId: `${P}_m${i}`, organizerUid: U, draftId: R, recordedOn: 'delivery' })
     const wa = R1.items.find(i => i.service === 'whatsapp')!, ph = R1.items.find(i => i.service === 'media')!
     const expected: Record<string, { q: number; v: number }> = {
       registrations: { q: 180, v: Math.floor((180 * 35_400) / 200) },
@@ -356,7 +376,8 @@ describeEmu('Wallet financial audit (real settlement, real consumption, real rou
     expect(new Set(reqs.map(x => x.groupId)).size).toBe(1)
     // Approve ONLY WhatsApp: capacity and photos are untouched.
     const waReq = reqs.find(x => x.service === 'whatsapp')!
-    expect((await decide(waReq.id as string, { action: 'approve', reason: REASON, approvedAmountPaise: expected.whatsapp.v })).status).toBe(200)
+    // UCR-1 — WhatsApp refunds carry the 2% deduction: approved at the net (round half up), as in test G above.
+    expect((await decide(waReq.id as string, { action: 'approve', reason: REASON, approvedAmountPaise: expected.whatsapp.v - Math.floor((expected.whatsapp.v * 2 + 50) / 100) })).status).toBe(200)
     expect((await adminDb.doc(`events/${slug}`).get()).get('totalCapacity')).toBe(300)
     expect((await line(R, 'media')).refunded).toBeUndefined()
     expect(await line(R, 'whatsapp')).toMatchObject({ purchased: 100, consumed: 30, refunded: 70 })

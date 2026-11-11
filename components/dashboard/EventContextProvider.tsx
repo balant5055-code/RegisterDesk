@@ -36,18 +36,31 @@ import { useAuth } from '@/components/auth/AuthProvider'
 import {
   EVENT_PARAM, EVENT_STORAGE_KEY, eventIdFromPathname, selectionRewritesUrl,
   resolveSelectedEvent, withEventParam, ALL_EVENTS_SELECTION, isAllEventsSelection,
+  isSelectorEligible, selectorEvents, actionRequiredCount,
   type EventSummary,
 } from '@/lib/events/eventContext'
 import { EVENT_SCOPED_PREFIXES, ALL_EVENTS_HREF } from '@/config/workspaceNav'
 import type { EventsListResponse } from '@/app/api/organizer/events/route'
 
-// How many events the selector holds. Well above any realistic organizer's event
-// count, and one request either way — the route caps `limit` at 100 itself.
+// The route caps `limit` at 100, so the list is read in pages, following `nextCursor`.
+// Bounded: an organizer with more than EVENT_PAGE_SIZE × MAX_EVENT_PAGES events keeps the most
+// recently updated ones in the selector (the Events page pages through everything).
 const EVENT_PAGE_SIZE = 100
+const MAX_EVENT_PAGES = 5
+
+/** The wizard and other editors live under this path; the selector must not fight them. */
+const WIZARD_PATH = '/dashboard/events/new'
 
 export interface EventContextValue {
   /** The caller's authorized events, lightweight summaries only. */
   events:          EventSummary[]
+  /**
+   * What the Event Selector offers: `events` without drafts / pending / changes-requested
+   * events, with cancelled / archived / unpublished at the bottom (lib/events/eventContext).
+   */
+  selectorEvents:  EventSummary[]
+  /** Events waiting on the organizer (the Events page's Action Required rule). 0 = none. */
+  actionRequiredCount: number
   /**
    * Currently selected event id, or null.
    *
@@ -77,6 +90,12 @@ export interface EventContextValue {
   selectEvent:     (eventId: string) => void
   /** Re-fetch the summary list (after create/publish/delete). */
   refresh:         () => void
+  /**
+   * The event the current page is editing without naming it in the URL (the wizard's draft),
+   * or null. Shown as the selection while set; NEVER remembered and never written to the URL.
+   * The page must clear it (null) when it unmounts.
+   */
+  setPageEvent:    (eventId: string | null) => void
   /**
    * Monotonic counter, bumped on every selection change.
    *
@@ -136,6 +155,7 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
   // and bounce the organizer off their remembered event before settling.
   const [chosenEventId, setChosenEventId] = useState<string | null>(() => readStoredEventId())
   const [generation,    setGeneration]    = useState(0)
+  const [pageEventId,   setPageEventId]   = useState<string | null>(null)
   const [mountedAt] = useState<number>(() => Date.now())
 
   // ── Load the summary list ──────────────────────────────────────────────────
@@ -153,24 +173,33 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
         if (cancelled) return
         if (!token) throw new Error('Unable to load your events.')
 
-        const res = await fetch(`/api/organizer/events?limit=${EVENT_PAGE_SIZE}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache:   'no-store',
-        })
-        if (cancelled) return
+        // Follow `nextCursor` (bounded) — one page used to cap the selector at 100 events, so an
+        // older event's own workspace URL read as "not in this workspace".
+        const listed: EventsListResponse['events'] = []
+        let cursor: string | null = null
+        for (let page = 0; page < MAX_EVENT_PAGES; page++) {
+          const res = await fetch(`/api/organizer/events?limit=${EVENT_PAGE_SIZE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache:   'no-store',
+          })
+          if (cancelled) return
 
-        // 403 is a legitimate state, not a fault: a finance-only member holds no
-        // `events` permission. An empty workspace, not an error banner.
-        if (res.status === 403) { setSettled({ key: loadKey, events: [], error: null }); return }
-        if (!res.ok) throw new Error('Unable to load your events.')
+          // 403 is a legitimate state, not a fault: a finance-only member holds no
+          // `events` permission. An empty workspace, not an error banner.
+          if (res.status === 403) { setSettled({ key: loadKey, events: [], error: null }); return }
+          if (!res.ok) throw new Error('Unable to load your events.')
 
-        const data = await res.json() as EventsListResponse
-        if (cancelled) return
+          const data = await res.json() as EventsListResponse
+          if (cancelled) return
+          listed.push(...data.events)
+          if (!data.nextCursor) break
+          cursor = data.nextCursor
+        }
 
         setSettled({
           key: loadKey,
           error: null,
-          events: data.events.map(e => ({
+          events: listed.map(e => ({
             draftId:            e.draftId,
             name:               e.name,
             slug:               e.slug,
@@ -220,11 +249,12 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
     // it never outranks the URL, because `selectEvent` writes the URL first.
     return resolveSelectedEvent({
       urlEventId,
+      pageEventId,
       storedEventId: chosenEventId,
       events,
       now: mountedAt,
     })
-  }, [urlEventId, chosenEventId, events, mountedAt])
+  }, [urlEventId, pageEventId, chosenEventId, events, mountedAt])
 
   const selectedEventId = selection.eventId
   const isAllEvents     = selection.source === 'all'
@@ -237,11 +267,16 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
   // authorized list, so a stale id can never be written back and resurrected. The
   // all-events CHOICE is remembered as the sentinel; `source: 'none'` (an empty workspace)
   // writes nothing, because "you own no events yet" is not a preference to restore.
+  //
+  // Only what the selector OFFERS is remembered, and never the page hint: opening a draft in
+  // the wizard, or a pending event's own page, must not replace the organizer's remembered
+  // event with one the selector does not even list.
+  const rememberable = selection.source !== 'page' && selectedEvent !== null && isSelectorEligible(selectedEvent)
   useEffect(() => {
     if (loading) return
     if (isAllEvents) writeStoredEventId(ALL_EVENTS_SELECTION)
-    else if (selectedEventId) writeStoredEventId(selectedEventId)
-  }, [loading, isAllEvents, selectedEventId])
+    else if (selectedEventId && rememberable) writeStoredEventId(selectedEventId)
+  }, [loading, isAllEvents, selectedEventId, rememberable])
 
   // ── Selecting ──────────────────────────────────────────────────────────────
   const selectEvent = useCallback((eventId: string) => {
@@ -253,6 +288,15 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
     setChosenEventId(eventId)
     setGeneration(g => g + 1)
     writeStoredEventId(eventId)
+
+    // In the event wizard the selector is a way OUT: the wizard is editing its own draft, so a
+    // different pick opens that event (or the Events page for All events) instead of rewriting
+    // the wizard's URL — which the wizard would then answer by re-selecting its draft.
+    if (pathname === WIZARD_PATH || pathname.startsWith(`${WIZARD_PATH}/`)) {
+      setPageEventId(null)
+      router.push(toAll ? ALL_EVENTS_HREF : `/dashboard/events/${encodeURIComponent(eventId)}`)
+      return
+    }
 
     // Where the switch lands:
     //   • on the event workspace → swap the path segment, keep the tab
@@ -279,13 +323,29 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
       // The sentinel travels in the URL like any selection, so Back/Forward move the
       // all-events choice exactly as they move an event choice.
       router.push(withEventParam(`${pathname}${qs ? `?${qs}` : ''}`, toAll ? ALL_EVENTS_SELECTION : eventId))
+      return
+    }
+    // RD-B11 D7 — any other route carrying ?eventId= (e.g. /dashboard?eventId=<a deleted event>):
+    // the URL outranks the pick in resolveSelectedEvent, so a stale value would make the switch
+    // do nothing. Drop it (replace, not push — the stale URL is not worth a Back step); the
+    // organizer's choice above then applies, exactly as on the same route without the parameter.
+    if (searchParams.has(EVENT_PARAM)) {
+      const rest = new URLSearchParams(searchParams.toString())
+      rest.delete(EVENT_PARAM)
+      const qs = rest.toString()
+      router.replace(`${pathname}${qs ? `?${qs}` : ''}`)
     }
   }, [selectedEventId, isAllEvents, pathname, searchParams, router])
 
   const refresh = useCallback(() => setRefreshKey(k => k + 1), [])
+  const setPageEvent = useCallback((eventId: string | null) => setPageEventId(eventId), [])
+  const offered       = useMemo(() => selectorEvents(events), [events])
+  const actionCount   = useMemo(() => actionRequiredCount(events), [events])
 
   const value = useMemo<EventContextValue>(() => ({
     events,
+    selectorEvents: offered,
+    actionRequiredCount: actionCount,
     selectedEventId,
     isAllEvents,
     selectedEvent,
@@ -294,9 +354,10 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
     urlEventMissing: selection.urlEventMissing,
     selectEvent,
     refresh,
+    setPageEvent,
     generation,
     now: mountedAt,
-  }), [events, selectedEventId, isAllEvents, selectedEvent, loading, error, selection.urlEventMissing, selectEvent, refresh, generation, mountedAt])
+  }), [events, offered, actionCount, selectedEventId, isAllEvents, selectedEvent, loading, error, selection.urlEventMissing, selectEvent, refresh, setPageEvent, generation, mountedAt])
 
   return <EventCtx.Provider value={value}>{children}</EventCtx.Provider>
 }

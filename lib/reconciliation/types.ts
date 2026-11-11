@@ -13,6 +13,12 @@ export interface CounterMismatch {
   expected:   number     // value derived from source of truth
   actual:     number     // value currently stored
   repaired:   boolean    // whether this run wrote the corrected value
+  /**
+   * F-06 — set when the repair was NOT applied because the stored counter changed between the reconciler's snapshot
+   * and its guarded write (a live registration / cancellation / check-in in between). `repaired` is then false; the
+   * next quiet run repairs it. Absent ⇒ an ordinary (repaired or report-only) mismatch.
+   */
+  skipped?:   'concurrent_change'
 }
 
 /**

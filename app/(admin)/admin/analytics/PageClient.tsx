@@ -48,10 +48,14 @@ export default function AdminAnalyticsPage() {
         <div className="flex justify-center py-20"><Loader2 className="size-6 animate-spin text-muted-foreground" /></div>
       ) : (
         <>
+          <PlatformRevenuePanel r={data.platformRevenue} />
+
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <Kpi icon={Banknote} label="Platform revenue (gross)" value={rupees(data.platform.lifetimeGrossPaise)} />
-            <Kpi icon={Banknote} label="Platform fees earned" value={rupees(data.platform.lifetimeFeesPaise)} />
-            <Kpi icon={Banknote} label="Net to organizers" value={rupees(data.platform.lifetimeNetPaise)} />
+            {/* PL-A7 · P2-15 — wallet lifetime counters (increment-only: refunds and disputes never reduce them). Relabelled to
+                say what they are. Platform revenue (owner-defined, PL-A7 closure) is the panel above — never these counters. */}
+            <Kpi icon={Banknote} label="Organizer gross (before refunds)" value={rupees(data.platform.lifetimeGrossPaise)} />
+            <Kpi icon={Banknote} label="Fees recorded (before refunds)" value={rupees(data.platform.lifetimeFeesPaise)} />
+            <Kpi icon={Banknote} label="Organizer net credited (before refunds)" value={rupees(data.platform.lifetimeNetPaise)} />
             <Kpi icon={Banknote} label="Pending settlement" value={rupees(data.platform.pendingSettlementPaise)} />
             <Kpi icon={Building2} label="Organizers" value={String(data.platform.organizers)} />
             <Kpi icon={CalendarDays} label="Published events" value={String(data.platform.publishedEvents)} />
@@ -111,6 +115,39 @@ export default function AdminAnalyticsPage() {
   )
 }
 
+// PL-A7 closure — the ONE platform-revenue figure: platform fee BASE retained after actual reversals (server-computed from
+// the ledger). GST and gateway fees are shown beside it only to say they are NOT in it; organizer money never is.
+const REVENUE_REFUSAL: Record<string, string> = {
+  attendee_pays_policy_not_implemented: 'Attendee-pays ledger rows exist, and the approved attendee-pays refund policy is not implemented yet — no figure is stated.',
+  out_of_budget: 'Too many reversal rows to read in one pass — no figure is stated rather than a partial one.',
+  parent_missing: 'A reversal row points at a sale that does not exist — no figure is stated until it is investigated.',
+  charge_unknown: 'A partially refunded sale has no known charge — no figure is stated.',
+  query_failed: 'The ledger could not be read.',
+}
+function PlatformRevenuePanel({ r }: { r: AdminAnalytics['platformRevenue'] }) {
+  // exact to the paisa (this page's rupees() rounds to whole rupees)
+  const rupees = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return (
+    <section className="rounded-xl border border-border bg-card p-4" data-testid="platform-revenue" aria-labelledby="pr-h">
+      <p id="pr-h" className="text-[12px] font-medium text-muted-foreground">Platform revenue — platform fees retained after refunds &amp; disputes</p>
+      {r.ok ? (
+        <>
+          <p className="mt-1 text-[22px] font-bold tabular-nums text-foreground">{rupees(r.platformRevenuePaise)}</p>
+          <dl className="mt-2 grid gap-x-6 gap-y-1 text-[12.5px] sm:grid-cols-2">
+            <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Platform fees recorded (excl. GST)</dt><dd className="tabular-nums">{rupees(r.feeBaseRecordedPaise)}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-muted-foreground">− Given up on full refunds / lost disputes</dt><dd className="tabular-nums">{rupees(r.fullReversalsPaise)}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-muted-foreground">− Given up on partial refunds / losses ({r.partiallyReversedSales})</dt><dd className="tabular-nums">{rupees(r.partialReversalsPaise)}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Not included: GST on platform fees</dt><dd className="tabular-nums text-muted-foreground">{rupees(r.excluded.platformFeeGstPaise)}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Not included: gateway fees (estimate)</dt><dd className="tabular-nums text-muted-foreground">{rupees(r.excluded.gatewayFeeEstimatePaise)}</dd></div>
+          </dl>
+        </>
+      ) : (
+        <p role="alert" className="mt-1 text-[13px] text-amber-800 dark:text-amber-300">Unavailable. {REVENUE_REFUSAL[r.reason] ?? r.reason}</p>
+      )}
+    </section>
+  )
+}
+
 function Kpi({ icon: Icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
   return (
     <div className="rounded-xl border border-border bg-card p-4">
@@ -122,7 +159,9 @@ function Kpi({ icon: Icon, label, value }: { icon: LucideIcon; label: string; va
 
 function Card({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <div className="rounded-xl border border-border bg-card">
+    // PL-A9B · P3-6 — min-w-0: a grid item otherwise grows to its table's min-width (420px) and the page scrolls
+    // sideways on a phone; with it the card fits and the table scrolls inside its own frame
+    <div className="min-w-0 rounded-xl border border-border bg-card">
       <div className="border-b border-border px-4 py-3"><p className="text-[14px] font-bold text-foreground">{title}</p></div>
       {children}
     </div>

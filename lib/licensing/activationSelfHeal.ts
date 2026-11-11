@@ -22,8 +22,10 @@ import { captureFinancialError } from '@/lib/monitoring/sentry'
 import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter, type LicenseOrderDoc } from './schema'
 import { CURRENT_LICENSE_VERSION, isValidTierForVersion } from './eventLicense'
 import { getEffectiveDefinitionForVersion } from './resolveCatalog'
-import { activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded, orderListPricePaise } from './finalizeLicensePurchase'
+import { activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded, orderListPricePaise, LIFECYCLE_HOLD_REASON } from './finalizeLicensePurchase'
+import { resolveOrderHoldPayment } from './manualRefundHold'
 import { scheduleServicePurchaseNotification } from '@/lib/notifications/servicePurchase'
+import { guardLicenceCapture, settleRefundsAfterActivation, RefundedBeforeSettlementError } from './captureAfterRefund'
 
 /**
  * GA-8 P1-1 / RD-M3 — find a captured/authorized Razorpay payment on an existing licence order that
@@ -76,13 +78,34 @@ export async function settleCapturedActivation(draftId: string, organizerUid: st
   const rdef = isValidTierForVersion(existing.tier, CURRENT_LICENSE_VERSION)
     ? await getEffectiveDefinitionForVersion(existing.tier, CURRENT_LICENSE_VERSION) : null
   if (!rdef) return 'unapplied'
-  const act = await activateLicenseOrder({
-    eventId: draftId, uid: organizerUid, tier: existing.tier, licenseName: rdef.name,
-    basePricePaise: orderListPricePaise(existing, rdef.licensePricePaise), persisted: existing,
-    razorpayOrderId: existing.razorpayOrderId, razorpayPaymentId: lookup.paymentId,
-  })
+  // OP-A3 · PAY-9 — a payment already (or about to be) fully refunded never activates the order; recorded for review
+  const guard = await guardLicenceCapture({ orderDocId: `lic_${draftId}`, paymentId: lookup.paymentId, chargedPaise: remainder, via: 'self_heal' })
+  if (!guard.proceed) return 'unapplied'
+  let act: Awaited<ReturnType<typeof activateLicenseOrder>>
+  try {
+    act = await activateLicenseOrder({
+      eventId: draftId, uid: organizerUid, tier: existing.tier, licenseName: rdef.name,
+      basePricePaise: orderListPricePaise(existing, rdef.licensePricePaise), persisted: existing,
+      razorpayOrderId: existing.razorpayOrderId, razorpayPaymentId: lookup.paymentId, detectedBy: 'confirm',
+    })
+  } catch (err) {
+    // OP-A3 · PAY-9 — refund recorded between the guard and the activation commit: nothing was written; record and stop
+    if (!(err instanceof RefundedBeforeSettlementError)) throw err
+    await guardLicenceCapture({ orderDocId: `lic_${draftId}`, paymentId: lookup.paymentId, chargedPaise: remainder, via: 'self_heal' })
+    return 'unapplied'
+  }
+  // F-04 — the event was already submitted (or deleted): nothing applied; held atomically by the activation.
+  if (act.kind === 'lifecycle_held') {
+    const failReason = act.heldFailReason ?? 'activation_after_submission'
+    await resolveOrderHoldPayment({
+      orderId: `lic_${draftId}`, razorpayOrderId: existing.razorpayOrderId, paymentId: lookup.paymentId, amountPaise: remainder,
+      eventId: draftId, organizerUid, detectedBy: 'confirm', failReason, reason: LIFECYCLE_HOLD_REASON[failReason], purpose: 'purchase',
+    })
+    return 'held'
+  }
   if (act.kind === 'ok' || act.kind === 'already') {
     scheduleServicePurchaseNotification(`lic_${draftId}`)
+    await settleRefundsAfterActivation(lookup.paymentId, existing.razorpayOrderId)   // OP-A3 · PAY-9 — a refund recorded meanwhile reaches it
     return 'activated'
   }
   if (act.kind === 'superseded') return 'unknown'
@@ -91,7 +114,7 @@ export async function settleCapturedActivation(draftId: string, organizerUid: st
     return 'held'
   }
   if (act.kind === 'coupon_exhausted') {
-    await holdExhaustedCouponRemainder({ eventId: draftId, orderId: existing.razorpayOrderId, paymentId: lookup.paymentId, remainderPaise: remainder, persisted: existing })
+    await holdExhaustedCouponRemainder({ eventId: draftId, orderId: existing.razorpayOrderId, paymentId: lookup.paymentId, remainderPaise: remainder, persisted: existing, couponRefusal: act.couponRefusal })
     return 'held'
   }
   captureFinancialError('license_settle_unapplied', { scope: 'license.settle_unapplied', eventId: draftId, orderId: existing.razorpayOrderId, paymentId: lookup.paymentId, kind: act.kind })

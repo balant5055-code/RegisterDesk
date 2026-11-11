@@ -64,6 +64,7 @@ import {
 } from '@/lib/printAssets/badgeBilling/store'
 import { readPrintBadgePilot } from '@/lib/licensing/printBadgePilotServer'
 import { isPilotOrganizer } from '@/lib/licensing/printBadgePilot'
+import { extractSponsors } from '@/lib/events/eventPeople'
 
 export const PRINT_GENERATION_JOBS = 'printGenerationJobs'
 
@@ -720,6 +721,17 @@ function fmtPrintDate(raw: string): string {
   return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
 }
 
+/**
+ * RD-PEOPLE-01 Phase 2 · the sponsor logo printed on assets: the first sponsor (in the event's
+ * sponsor order) that has a logo, from the SHARED resolver — the canonical `eventDetails.sponsors`
+ * with the legacy `typeDetails.sponsors` fallback. It used to read only the legacy list, so events
+ * whose sponsors were entered in the wizard printed no sponsor logo at all.
+ */
+export function printSponsorLogo(eventDetails: unknown): string | null {
+  const hit = extractSponsors(eventDetails).find(s => typeof s.logoUrl === 'string' && s.logoUrl.trim() !== '')
+  return hit ? hit.logoUrl : null
+}
+
 // Reads the event draft ONCE per chunk and derives BOTH the image asset URLs and the
 // display date/location used by the {{eventDate}} / {{eventLocation}} tokens (GA-4 S2).
 async function loadEventContext(
@@ -729,13 +741,11 @@ async function loadEventContext(
   const d = (snap.data() ?? {}) as Record<string, unknown>
   const details = (d.eventDetails as Record<string, unknown>) ?? {}
   const media   = (details.media as Record<string, unknown>) ?? {}
-  const typeDet = (details.typeDetails as Record<string, unknown>) ?? {}
   const info    = (details.info as Record<string, unknown>) ?? {}
   const sched   = (details.schedule as Record<string, unknown>) ?? {}
   const logo    = (media.logo as { value?: unknown })?.value
   const banner  = (media.coverBanner as { value?: unknown })?.value
-  const sponsors = Array.isArray(typeDet.sponsors) ? typeDet.sponsors as Array<{ logoUrl?: unknown }> : []
-  const sponsorLogo = sponsors.find(s => typeof s?.logoUrl === 'string' && s.logoUrl)?.logoUrl
+  const sponsorLogo = printSponsorLogo(details)
   return {
     assets: {
       logoUrl:     typeof logo === 'string' ? logo : null,

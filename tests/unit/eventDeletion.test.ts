@@ -16,8 +16,8 @@
 // event, and is kept as payment evidence by policy rather than by inability.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
+import { resolve, relative, sep } from 'node:path'
 
 // RD-EVENT-02 · the events-list gating rules now live in a pure module, so the assertions
 // below call them instead of pattern-matching the component that used to inline them.
@@ -105,10 +105,14 @@ vi.mock('@/features/platform-storage', async (importOriginal) => {
   }
 })
 
+// F-01 follow-up — the production runner (`runEventDeletion`) is ALWAYS gated and refuses without its deletion
+// gate (pinned in "gated deletion is mandatory" below). The manifest / paging / retention tests exercise the
+// ungated engine through its test-only entry point, under the name they have always used.
 import {
-  buildDeletionManifest, runEventDeletion, RETAINED_COLLECTIONS,
+  buildDeletionManifest, runUngatedEventDeletionForTests as runEventDeletion, RETAINED_COLLECTIONS,
   encodeProgress, decodeProgress,
 } from '@/lib/events/eventDeletion'
+import * as eventDeletionModule from '@/lib/events/eventDeletion'
 
 const TARGET = { eventSlug: 'test-event-abc123', eventId: 'draft-1', organizerUid: 'org-1' }
 
@@ -692,4 +696,93 @@ describe('both delete surfaces share one contract', () => {
     expect(detail).toMatch(/\/api\/organizer\/events\/\$\{event\.draftId\}`, \{\s*method:\s*'DELETE'/)
     expect(list).toMatch(/\/api\/organizer\/events\/\$\{event\.draftId\}`, \{ method: 'DELETE' \}/)
   })
+})
+
+// ─── F-01 follow-up · gated deletion is mandatory ──────────────────────────────
+//
+// An ordinary production call — `runEventDeletion(target)` without holding the event's deletion gate — must
+// delete NOTHING: not a registration, not a storage object, not an anchor.
+
+describe('gated deletion is mandatory', () => {
+  const seedEvent = () => {
+    col('registrations').set('r1', { eventSlug: TARGET.eventSlug, status: 'confirmed', paymentStatus: 'paid', amount: 50_000, paymentOrderId: 'order_1', paymentId: 'pay_1' })
+    col('registrations').set('r2', { eventSlug: TARGET.eventSlug, status: 'confirmed', paymentStatus: 'not_required', amount: 0 })
+    col('certificates').set('c1', { eventSlug: TARGET.eventSlug })
+    col('events').set(TARGET.eventSlug, { name: 'Test' })
+    col('users/org-1/eventDrafts').set('draft-1', { status: 'archived' })
+    listed = [`events/${TARGET.eventSlug}/media/a.jpg`]
+  }
+  const untouched = () => {
+    expect(col('registrations').has('r1')).toBe(true)
+    expect(col('registrations').has('r2')).toBe(true)
+    expect(col('certificates').has('c1')).toBe(true)
+    expect(col('events').has(TARGET.eventSlug)).toBe(true)
+    expect(col('users/org-1/eventDrafts').has('draft-1')).toBe(true)
+    expect(deletedKeys).toEqual([])
+  }
+  const run = eventDeletionModule.runEventDeletion
+
+  it('without a gate: nothing is deleted and the run is reported unfinished', async () => {
+    seedEvent()
+    const out = await run(TARGET)
+    expect(out.finished).toBe(false)
+    expect(out.summary).toMatchObject({ ok: false, deleted: 0 })
+    expect(out.summary.failures.join(' ')).toMatch(/deletion gate: not open for this deletion; nothing was deleted/)
+    untouched()
+  })
+
+  it('a gate that is not open, owned by another event, or not marked destruction-started is refused the same way', async () => {
+    const own = { eventSlug: TARGET.eventSlug, eventId: TARGET.eventId, organizerUid: TARGET.organizerUid }
+    for (const gate of [
+      { ...own, state: 'in_progress' },                                          // opened, but destruction never started
+      { ...own, state: 'aborted', destructionStartedAt: 1 },
+      { ...own, state: 'completed', destructionStartedAt: 1 },
+      { ...own, eventId: 'another-draft', state: 'in_progress', destructionStartedAt: 1 },
+      { ...own, organizerUid: 'org-2', state: 'in_progress', destructionStartedAt: 1 },
+    ]) {
+      store.clear(); deletedKeys.length = 0; seedEvent()
+      col('eventDeletionGates').set(TARGET.eventSlug, gate)
+      const out = await run(TARGET)
+      expect(out.finished, JSON.stringify(gate)).toBe(false)
+      untouched()
+    }
+  })
+
+  it('the ungated engine refuses to run outside the test runner', async () => {
+    seedEvent()
+    const saved = process.env.VITEST
+    delete process.env.VITEST
+    try {
+      await expect(runEventDeletion(TARGET)).rejects.toThrow(/test helper/)
+    } finally {
+      process.env.VITEST = saved
+    }
+    untouched()
+  })
+
+  it('no application file can reach the ungated engine', () => {
+    const lib = readFileSync(resolve(process.cwd(), 'lib/events/eventDeletion.ts'), 'utf8')
+    expect(lib).not.toContain('export async function runDeletionStep')       // the page-by-page engine is private
+    expect(lib).toContain('async function runDeletionStep(')
+    expect(lib).not.toContain('gated?: boolean')                             // no opt-out option on the public runner
+    const pub = lib.slice(lib.indexOf('export async function runEventDeletion<'), lib.indexOf('export async function runUngatedEventDeletionForTests<'))
+    expect(pub).toContain('held = await deletionGateHeld(target)')
+    expect(pub).toContain('return runManifest(target, maxPages, start, options, true)')
+    const helper = lib.slice(lib.indexOf('export async function runUngatedEventDeletionForTests<'), lib.indexOf('async function runManifest<'))
+    expect(helper).toContain('if (!process.env.VITEST) throw')
+    // every application source file: none but the module itself names the test helper
+    const offenders: string[] = []
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        if (name === 'node_modules' || name.startsWith('.')) continue
+        const full = resolve(dir, name)
+        if (statSync(full).isDirectory()) walk(full)
+        else if ((name.endsWith('.ts') || name.endsWith('.tsx')) && readFileSync(full, 'utf8').includes('runUngatedEventDeletionForTests')) offenders.push(full)
+      }
+    }
+    for (const top of ['app', 'lib', 'features', 'components', 'scripts']) {
+      if (existsSync(resolve(process.cwd(), top))) walk(resolve(process.cwd(), top))
+    }
+    expect(offenders.map(f => relative(process.cwd(), f).split(sep).join('/'))).toEqual(['lib/events/eventDeletion.ts'])
+  }, 60_000)   // reads every application source file
 })

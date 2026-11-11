@@ -115,6 +115,8 @@ export interface SettlementRequestSummary {
 
 export interface SettlementsApiResponse {
   requests: SettlementRequestSummary[]
+  /** P2.2 · G8 — the cursor of the next (older) page; null / absent = no more */
+  nextCursor?: string | null
 }
 
 export interface CreateSettlementResponse {

@@ -148,6 +148,8 @@ export interface AdminPayoutProfilesResponse {
   total:       number
   page:        number
   pageSize:    number
+  /** P2.2 · G7 — the cursor that starts the NEXT page (null = this is the last page) */
+  nextCursor?: string | null
 }
 
 export interface AdminPayoutProfilePatchResponse {

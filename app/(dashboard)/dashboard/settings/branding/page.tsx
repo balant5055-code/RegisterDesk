@@ -70,7 +70,8 @@ export default function BrandingPage() {
       const uid = userRef.current?.uid
       let logoUrl = branding.logoUrl, faviconUrl = branding.faviconUrl
       if (uid && logoFile) { logoUrl = await uploadOrganizerAsset(uid, 'logo', logoFile); setLogoFile(null) }
-      if (uid && favFile)  { faviconUrl = await uploadOrganizerAsset(uid, 'logo', favFile); setFavFile(null) }
+      // Its own object (organizer-assets/{uid}/favicon.{ext}) — never the logo's (RBC release prep 2026-11-10).
+      if (uid && favFile)  { faviconUrl = await uploadOrganizerAsset(uid, 'favicon', favFile); setFavFile(null) }
       const res = await authedFetch('/api/organizer/branding', { method: 'PUT', body: JSON.stringify({ ...branding, logoUrl, faviconUrl }) })
       const data = await res.json().catch(() => null) as { branding?: Branding; error?: string } | null
       if (!res.ok || !data?.branding) throw new Error(data?.error ?? 'Save failed.')
@@ -139,11 +140,11 @@ export default function BrandingPage() {
           <div className="grid gap-5 lg:grid-cols-2">
             <div className="space-y-4">
               <Field label="Logo">
-                <input type="file" accept="image/*" onChange={e => setLogoFile(e.target.files?.[0] ?? null)} className="text-[13px]" />
+                <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={e => setLogoFile(e.target.files?.[0] ?? null)} className="text-[13px]" />
                 {b.logoUrl && <p className="mt-1 truncate text-[11.5px] text-muted-foreground">Current: {b.logoUrl}</p>}
               </Field>
               <Field label="Favicon">
-                <input type="file" accept="image/*" onChange={e => setFavFile(e.target.files?.[0] ?? null)} className="text-[13px]" />
+                <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={e => setFavFile(e.target.files?.[0] ?? null)} className="text-[13px]" />
                 {b.faviconUrl && <p className="mt-1 truncate text-[11.5px] text-muted-foreground">Current: {b.faviconUrl}</p>}
               </Field>
               <div className="grid grid-cols-2 gap-3">

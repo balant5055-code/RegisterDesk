@@ -16,6 +16,7 @@ import { FreshRegistrationToast } from './FreshRegistrationToast'
 import { SuccessClient, type CalendarData } from './SuccessClient'
 import type { Metadata } from 'next'
 import { buildMetadata } from '@/lib/marketing/seo'
+import { registrationRedirectFor, shouldRedirectAfterRegistration } from '@/lib/registrations/redirectUrl'
 
 // RD-LAUNCH-07 — noIndex: the URL carries a registration id and the page shows one
 // attendee's ticket code and QR. It must never be indexed.
@@ -46,10 +47,10 @@ export default async function RegistrationSuccessPage({
   searchParams,
 }: {
   params:       Promise<{ slug: string }>
-  searchParams: Promise<{ id?: string }>
+  searchParams: Promise<{ id?: string; fresh?: string }>
 }) {
   const { slug } = await params
-  const { id }   = await searchParams
+  const { id, fresh } = await searchParams
 
   if (!id) notFound()
 
@@ -100,6 +101,8 @@ export default async function RegistrationSuccessPage({
   let organizerEmail: string | null = null
   let organizerPhone: string | null = null
   let faqUrl:         string | null = null
+  // RD-B4 Task 6 — the organizer's redirect, read from the EVENT (never the URL) and validated.
+  let redirectTarget: string | null = null
   try {
     const eventSnap = await adminDb.collection('events').doc(slug).get()
     if (eventSnap.exists) {
@@ -142,6 +145,9 @@ export default async function RegistrationSuccessPage({
       organizerEmail = support?.supportEmail?.trim() || null
       organizerPhone = support?.supportPhone?.trim() || null
       faqUrl         = support?.faqUrl?.trim()       || null
+      redirectTarget = registrationRedirectFor(
+        (raw.registrationForm as { registrationRules?: { afterRegistration?: unknown; redirectUrl?: unknown } } | null | undefined)?.registrationRules,
+      )
     }
   } catch { /* Event summary is non-critical */ }
 
@@ -175,6 +181,9 @@ export default async function RegistrationSuccessPage({
           organizerPhone={organizerPhone}
           faqUrl={faqUrl}
           shareUrl={`${baseUrl}/events/${slug}`}
+          // RD-B4 Task 6 — only a CONFIRMED registration, only on first arrival (never pending,
+          // waitlisted, rejected, or a revisit of this page).
+          redirectUrl={shouldRedirectAfterRegistration({ status, fresh: fresh === '1', redirectUrl: redirectTarget }) ? redirectTarget : null}
         />
       </ToastProvider>
     </EventUtilityLayout>

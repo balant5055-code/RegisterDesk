@@ -1,88 +1,28 @@
 'use client'
 
+// 2026-10-31 · the summit's PARTNER WALL: a centred head, then each tier as a centred label
+// between two rules over a centred row of logo tiles that shrink with the tier. A logo that
+// fails to load falls back to the sponsor's NAME (it used to show the broken-image icon).
+// Tier order, sorting and links are unchanged.
+
+import { useCallback, useState } from 'react'
 import { motion } from 'framer-motion'
 import { cn } from '@/lib/utils/cn'
 import type { Sponsor, SponsorTier } from '@/components/wizard/eventDetailsConfig'
-
-// ─── Config ────────────────────────────────────────────────────────────────────
+import { ConfSection, SectionHead, CARD, HEAD_GAP, type Tone } from './editorial/primitives'
 
 const TIER_ORDER: SponsorTier[] = ['title', 'gold', 'silver', 'bronze', 'partner', 'media']
 
-const TIER_CONFIG: Record<SponsorTier, {
-  label:      string
-  sublabel:   string
-  cols:       string
-  logoH:      string
-  badgeBg:    string
-  badgeFg:    string
-  badgeBorder:string
-  cardHover:  string
-}> = {
-  title: {
-    label:       'Platinum',
-    sublabel:    'Premier Partner',
-    cols:        'grid-cols-1 sm:grid-cols-2',
-    logoH:       'max-h-14',
-    badgeBg:     'bg-amber-50',
-    badgeFg:     'text-amber-700',
-    badgeBorder: 'border-amber-200',
-    cardHover:   'hover:border-amber-200 hover:shadow-[0_4px_20px_-4px_rgba(251,191,36,0.18)]',
-  },
-  gold: {
-    label:       'Gold',
-    sublabel:    'Gold Sponsors',
-    cols:        'grid-cols-2 sm:grid-cols-3',
-    logoH:       'max-h-11',
-    badgeBg:     'bg-yellow-50',
-    badgeFg:     'text-yellow-700',
-    badgeBorder: 'border-yellow-200',
-    cardHover:   'hover:border-yellow-200 hover:shadow-[0_4px_20px_-4px_rgba(234,179,8,0.14)]',
-  },
-  silver: {
-    label:       'Silver',
-    sublabel:    'Silver Sponsors',
-    cols:        'grid-cols-3 sm:grid-cols-4',
-    logoH:       'max-h-9',
-    badgeBg:     'bg-gray-100',
-    badgeFg:     'text-gray-600',
-    badgeBorder: 'border-gray-200',
-    cardHover:   'hover:border-gray-300 hover:shadow-[0_4px_16px_-4px_rgba(0,0,0,0.09)]',
-  },
-  bronze: {
-    label:       'Bronze',
-    sublabel:    'Bronze Sponsors',
-    cols:        'grid-cols-3 sm:grid-cols-5',
-    logoH:       'max-h-8',
-    badgeBg:     'bg-orange-50',
-    badgeFg:     'text-orange-700',
-    badgeBorder: 'border-orange-200',
-    cardHover:   'hover:border-orange-200 hover:shadow-sm',
-  },
-  partner: {
-    label:       'Community',
-    sublabel:    'Community Partners',
-    cols:        'grid-cols-3 sm:grid-cols-5 lg:grid-cols-6',
-    logoH:       'max-h-7',
-    badgeBg:     'bg-sky-50',
-    badgeFg:     'text-sky-700',
-    badgeBorder: 'border-sky-200',
-    cardHover:   'hover:border-sky-200 hover:shadow-sm',
-  },
-  media: {
-    label:       'Media',
-    sublabel:    'Media Partners',
-    cols:        'grid-cols-3 sm:grid-cols-5 lg:grid-cols-6',
-    logoH:       'max-h-7',
-    badgeBg:     'bg-gray-50',
-    badgeFg:     'text-gray-500',
-    badgeBorder: 'border-gray-200',
-    cardHover:   'hover:border-gray-200 hover:shadow-sm',
-  },
+const TIER_CONFIG: Record<SponsorTier, { label: string; tile: string; logoH: string }> = {
+  title:   { label: 'Platinum partner',   tile: 'h-28 w-64', logoH: 'max-h-16' },
+  gold:    { label: 'Gold sponsors',      tile: 'h-24 w-52', logoH: 'max-h-12' },
+  silver:  { label: 'Silver sponsors',    tile: 'h-20 w-44', logoH: 'max-h-10' },
+  bronze:  { label: 'Bronze sponsors',    tile: 'h-20 w-40', logoH: 'max-h-9'  },
+  partner: { label: 'Community partners', tile: 'h-16 w-32', logoH: 'max-h-8' },
+  media:   { label: 'Media partners',     tile: 'h-16 w-32', logoH: 'max-h-8' },
 }
 
-// ─── Component ─────────────────────────────────────────────────────────────────
-
-export function ConferenceSponsors({ sponsors }: { sponsors: Sponsor[] }) {
+export function ConferenceSponsors({ sponsors, index, tone = 'white' }: { sponsors: Sponsor[]; index?: number; tone?: Tone }) {
   if (!sponsors.length) return null
 
   const byTier = TIER_ORDER.reduce<Record<string, Sponsor[]>>((acc, tier) => {
@@ -94,92 +34,77 @@ export function ConferenceSponsors({ sponsors }: { sponsors: Sponsor[] }) {
   if (!Object.keys(byTier).length) return null
 
   return (
-    <section className="bg-gray-50 py-16 sm:py-20">
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+    <ConfSection id="sponsors" tone={tone}>
+      <SectionHead
+        index={index}
+        kicker="Partners"
+        title="Made possible by"
+        lead="The organisations supporting this conference."
+      />
 
-        {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, amount: 0.1 }}
-          transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
-          className="mb-12 text-center"
-        >
-          <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.22em] text-action">Partners</p>
-          <h2 className="text-2xl font-black tracking-tight text-gray-950 sm:text-[2rem]">
-            Our Sponsors
-          </h2>
-          <p className="mt-2 text-base text-gray-500">
-            Proudly supported by leading organisations.
-          </p>
-        </motion.div>
-
-        {/* Tier sections */}
-        <div className="flex flex-col gap-12">
-          {TIER_ORDER.filter(t => byTier[t]).map((tier, tIdx) => {
-            const cfg  = TIER_CONFIG[tier]
-            const list = byTier[tier]!
-
-            return (
-              <motion.div
-                key={tier}
-                initial={{ opacity: 0, y: 14 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true, amount: 0.05 }}
-                transition={{ duration: 0.45, delay: tIdx * 0.06, ease: [0.25, 0, 0, 1] }}
-              >
-                {/* Tier label */}
-                <div className="mb-5 flex items-center gap-3">
-                  <span className={cn(
-                    'inline-flex items-center rounded-full border px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.16em]',
-                    cfg.badgeBg, cfg.badgeFg, cfg.badgeBorder,
-                  )}>
-                    {cfg.label}
-                  </span>
-                  <span className="text-[11.5px] text-gray-400">{cfg.sublabel}</span>
-                </div>
-
-                {/* Logo grid */}
-                <div className={cn('grid gap-3', cfg.cols)}>
-                  {list.map((sponsor, sIdx) => (
-                    <motion.a
-                      key={sponsor.id}
-                      href={sponsor.website || undefined}
-                      target={sponsor.website ? '_blank' : undefined}
-                      rel="noopener noreferrer"
-                      aria-label={sponsor.name}
-                      initial={{ opacity: 0, scale: 0.97 }}
-                      whileInView={{ opacity: 1, scale: 1 }}
-                      viewport={{ once: true }}
-                      transition={{ duration: 0.35, delay: sIdx * 0.04 }}
-                      className={cn(
-                        'group flex items-center justify-center rounded-xl border border-gray-100 bg-white p-4 transition-all duration-200',
-                        sponsor.website ? cn('cursor-pointer', cfg.cardHover) : 'cursor-default',
-                      )}
-                    >
-                      {sponsor.logoUrl?.trim() ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={sponsor.logoUrl}
-                          alt={sponsor.name}
-                          className={cn(
-                            'w-auto object-contain transition-opacity duration-200',
-                            tier === 'title' ? 'opacity-80 group-hover:opacity-100' : 'opacity-60 group-hover:opacity-90',
-                            cfg.logoH,
-                          )}
-                        />
-                      ) : (
-                        <span className="text-xs font-bold text-gray-500">{sponsor.name}</span>
-                      )}
-                    </motion.a>
-                  ))}
-                </div>
-              </motion.div>
-            )
-          })}
-        </div>
-
+      {/* 2026-10-31: the tiers sit SIDE BY SIDE (each a label over its logos) and wrap when
+          there are many — stacked rows made three logos 800px tall. */}
+      <div className={cn(HEAD_GAP, 'flex flex-wrap gap-x-8 gap-y-8 lg:gap-x-12')}>
+        {TIER_ORDER.filter(t => byTier[t]).map((tier, tIdx) => {
+          const cfg  = TIER_CONFIG[tier]
+          const list = byTier[tier]!
+          return (
+            <motion.div
+              key={tier}
+              initial={{ opacity: 0, y: 12 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.1 }}
+              transition={{ duration: 0.45, delay: tIdx * 0.05, ease: [0.25, 0, 0, 1] }}
+            >
+              <p className="flex items-center gap-2.5 text-fs-2xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                <span aria-hidden className="h-px w-5 bg-action" />
+                {cfg.label}
+              </p>
+              <ul className="mt-3.5 flex flex-wrap gap-3">
+                {list.map(sponsor => (
+                  <li key={sponsor.id} className={cfg.tile}>
+                    <SponsorTile sponsor={sponsor} logoH={cfg.logoH} />
+                  </li>
+                ))}
+              </ul>
+            </motion.div>
+          )
+        })}
       </div>
-    </section>
+    </ConfSection>
+  )
+}
+
+function SponsorTile({ sponsor, logoH }: { sponsor: Sponsor; logoH: string }) {
+  const [failed, setFailed] = useState(false)
+  // An image can fail BEFORE React attaches onError (server-rendered HTML); read the DOM.
+  const settle = useCallback((node: HTMLImageElement | null) => {
+    if (node && node.complete && node.naturalWidth === 0) setFailed(true)
+  }, [])
+  const showLogo = !!sponsor.logoUrl?.trim() && !failed
+
+  const body = showLogo ? (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      ref={settle}
+      src={sponsor.logoUrl}
+      alt={sponsor.name}
+      onError={() => setFailed(true)}
+      className={cn('w-auto max-w-[80%] object-contain', logoH)}
+    />
+  ) : (
+    <span className="px-3 text-center text-fs-md font-semibold leading-snug tracking-[-0.01em] text-hero-ink">{sponsor.name}</span>
+  )
+
+  const cls = cn(
+    CARD,
+    'flex size-full items-center justify-center transition-[border-color,transform] duration-200',
+    sponsor.website && 'hover:-translate-y-0.5 hover:border-action/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action',
+  )
+
+  return sponsor.website ? (
+    <a href={sponsor.website} target="_blank" rel="noopener noreferrer" aria-label={sponsor.name} className={cls}>{body}</a>
+  ) : (
+    <div className={cls}>{body}</div>
   )
 }

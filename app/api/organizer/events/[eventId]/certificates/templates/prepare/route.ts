@@ -17,6 +17,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import { storage }                   from '@/features/platform-storage'
 import { generateTemplateId }        from '@/lib/certificates/id'
 import { buildTemplateObjectKey }    from '@/lib/certificates/templateAsset'
@@ -43,6 +44,9 @@ function isTemplateType(v: unknown): v is TemplateType {
 export async function POST(req: NextRequest, { params }: Params): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'certificates')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). No upload URL while uploads are off.
+  const uploadsOff = await uploadsRefusal()
+  if (uploadsOff) return uploadsOff
   const uid = authz.workspaceUid
 
   const { eventId } = await params

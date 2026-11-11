@@ -10,7 +10,8 @@ import { csvCell as csvEscape }  from '@/lib/utils/csv'
 import {
   buildRegistrationExportColumns, buildRegistrationExportRow, exportCellValue,
 } from '@/lib/registrations/exportColumns'
-import { hasPaymentRecord, refundLabel } from '@/lib/registrations/paymentDisplay'
+import { hasPaymentRecord, refundLabel, totalRefundedPaise } from '@/lib/registrations/paymentDisplay'
+import { formatExactINR } from '@/lib/finance/format'
 import { summarizePricing, couponCellText, formatPaise } from '@/lib/registrations/couponDisplay'
 import {
   Search, Filter, Download, Upload, X, ChevronLeft, ChevronRight,
@@ -34,11 +35,12 @@ import {
 import { identifierAssignmentBlockedBy } from '@/lib/identifiers/eligibility'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
 import { useFocusTrap } from '@/lib/hooks/useFocusTrap'
-import type { ResendEmailResponse } from '@/app/api/organizer/registrations/[registrationId]/resend-email/route'
+import { RegistrationDocumentsPanel } from '@/components/registrations/RegistrationDocumentsPanel'
+import type { ResendEmailResponse, EmailStatusResponse } from '@/app/api/organizer/registrations/[registrationId]/resend-email/route'
 import type { CancelRegistrationResponse } from '@/app/api/organizer/registrations/[registrationId]/cancel/route'
 import type { RestoreRegistrationResponse } from '@/app/api/organizer/registrations/[registrationId]/restore/route'
 import type { AuditLogResponse, SerializedAuditEntry } from '@/app/api/organizer/registrations/[registrationId]/audit/route'
-import type { RefundRegistrationResponse } from '@/app/api/organizer/registrations/[registrationId]/refund/route'
+import { RefundRequestPanel } from '@/components/registrations/RefundRequestPanel'
 import type { EditRegistrationResponse } from '@/app/api/organizer/registrations/[registrationId]/route'
 import type { UndoCheckInResponse } from '@/app/api/organizer/registrations/[registrationId]/undo-checkin/route'
 import type { BulkActionResponse }   from '@/app/api/organizer/events/[eventId]/registrations/bulk/route'
@@ -133,11 +135,11 @@ function PayRow({ label, value }: { label: string; value: string }) {
   )
 }
 
+// PL-A8 · P3-1 — exact to the paisa (was rounded to whole rupees: a ₹499.50 charge or a ₹125.50 partial refund read
+// ₹500 / ₹126 in the drawer the organizer refunds from). Whole amounts keep their short form ("₹500").
 function fmtINR(paise: number): string {
   if (paise === 0) return 'Free'
-  return new Intl.NumberFormat('en-IN', {
-    style: 'currency', currency: 'INR', maximumFractionDigits: 0,
-  }).format(paise / 100)
+  return formatExactINR(paise, { trimZeroPaise: true })
 }
 
 function auditActionLabel(action: string): string {
@@ -326,7 +328,7 @@ function RegistrationDrawer({
   onUpdate:    (updates: Partial<SerializedRegistration>) => void
 }) {
   const formResponses = reg.attendee.formResponses as Record<string, unknown> | null | undefined
-  const { confirm, prompt } = useConfirm()
+  const { confirm } = useConfirm()
   // RD-ORGANIZER-01 P0-4: trap Tab within the drawer, focus the first control on open, and
   // restore focus to the trigger on close (the shared hook the ConfirmDialog already uses).
   const drawerRef = useFocusTrap<HTMLDivElement>()
@@ -476,8 +478,22 @@ function RegistrationDrawer({
   const [emailSending,  setEmailSending]  = useState(false)
   const [emailFeedback, setEmailFeedback] = useState<{ ok: boolean; msg: string } | null>(null)
 
+  // PL-A9B · P2-2 — the confirmation's ACTUAL delivery state (the durable outbox), read through the organizer's own
+  // authorized route; status only (no attendee data travels here).
+  const [delivery, setDelivery] = useState<EmailStatusResponse | null>(null)
+  const [deliveryTick, setDeliveryTick] = useState(0)
+  useEffect(() => {
+    if (!token) return
+    let alive = true
+    fetch(`/api/organizer/registrations/${reg.id}/resend-email`, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' })
+      .then(r => r.json() as Promise<EmailStatusResponse>)
+      .then(b => { if (alive && b.success) setDelivery(b) })
+      .catch(() => { /* the badge falls back to the registration's own emailStatus */ })
+    return () => { alive = false }
+  }, [token, reg.id, deliveryTick])
+
   async function handleResendEmail() {
-    if (emailSending || !token) return
+    if (emailSending || !token || delivery?.resendCoolingDown) return
     setEmailSending(true)
     setEmailFeedback(null)
     try {
@@ -495,6 +511,7 @@ function RegistrationDrawer({
       setEmailFeedback({ ok: false, msg: 'Network error. Please try again.' })
     } finally {
       setEmailSending(false)
+      setDeliveryTick(t => t + 1)          // re-read the state (and the server's resend cooldown)
     }
   }
 
@@ -697,41 +714,8 @@ function RegistrationDrawer({
   }
 
   // ── Refund ──────────────────────────────────────────────────────────────────
-  const [confirmRefund, setConfirmRefund] = useState(false)
-  const [refunding,     setRefunding]     = useState(false)
-  const [refundError,   setRefundError]   = useState<string | null>(null)
-
-  async function handleRefund() {
-    // RD-PHASE4-S4 · D3 — a refund is a Super Admin decision and carries a reason.
-    const reason = (await prompt({ title: 'Reason required', message: 'Reason for refunding this registration:', required: true }))?.trim()
-    if (!reason) { setConfirmRefund(false); return }
-    setRefunding(true)
-    setRefundError(null)
-    try {
-      const res  = await fetch(`/api/organizer/registrations/${reg.id}/refund`, {
-        method:  'POST',
-        headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body:    JSON.stringify({ reason }),
-      })
-      const body = await res.json() as RefundRegistrationResponse
-      if (body.success) {
-        // RD-REFUND-STATUS-01 — accepted but not yet processed by Razorpay: the registration stays
-        // 'refund_pending' until the gateway confirms it (it is never shown refunded early).
-        const next = body.pending ? 'refund_pending' : 'refunded'
-        setLocalPaymentStatus(next)
-        onUpdate({ paymentStatus: next })
-        setConfirmRefund(false)
-      } else {
-        setRefundError(body.error ?? 'Failed to issue refund.')
-        setConfirmRefund(false)
-      }
-    } catch {
-      setRefundError('Network error. Please try again.')
-      setConfirmRefund(false)
-    } finally {
-      setRefunding(false)
-    }
-  }
+  // P1 — the organizer REQUESTS a refund (RefundRequestPanel); only a Super Admin can approve it and send it to
+  // the gateway. The earlier organizer button called the Super-Admin-only gateway route and always failed.
 
   // ── Audit history ────────────────────────────────────────────────────────────
   const [auditOpen,    setAuditOpen]    = useState(false)
@@ -965,13 +949,14 @@ function RegistrationDrawer({
                     {reg.paymentId && <IdRow label="Payment ID" value={reg.paymentId} />}
                     {resolveRegistrationOrderId(reg) &&
                       <IdRow label="Payment Order ID" value={resolveRegistrationOrderId(reg)!} />}
-                    {(reg.paymentStatus === 'refunded' || reg.paymentStatus === 'refund_pending' || reg.refundId) && (
+                    {(reg.paymentStatus === 'refunded' || reg.paymentStatus === 'refund_pending' || reg.refundId || totalRefundedPaise(reg) > 0) && (
                       <>
                         <PayRow
                           label="Refund Status"
                           value={refundLabel(reg) ?? 'Refund issued'}
                         />
-                        {typeof reg.refundAmount === 'number' && <PayRow label="Refund Amount" value={fmtINR(reg.refundAmount)} />}
+                        {/* P1-B review — the TOTAL refunded (cumulative across partial refunds), never one installment */}
+                        {totalRefundedPaise(reg) > 0 && <PayRow label="Refund Amount" value={fmtINR(totalRefundedPaise(reg))} />}
                         {reg.refundId   && <IdRow label="Refund ID" value={reg.refundId} />}
                         {reg.refundedAt && <PayRow label="Refunded At" value={fmtDate(reg.refundedAt as string)} />}
                       </>
@@ -1019,6 +1004,9 @@ function RegistrationDrawer({
                 </div>
               </div>
             )}
+
+            {/* RD-REG-DOCS-01 — participant documents (secure, audited download). Nothing renders without any. */}
+            <RegistrationDocumentsPanel registrationId={reg.id} documents={reg.documents} token={token} />
 
             {/* ── Participant 360° — cross-domain orchestration (Phase H.4.4) ── */}
             <ParticipantWorkspace360
@@ -1168,21 +1156,38 @@ function RegistrationDrawer({
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <p className="text-[12px] font-medium text-muted-foreground">Ticket Email</p>
-                    {reg.emailStatus && (
-                      <span className={cn(
-                        'inline-flex rounded-full px-2 py-0.5 text-[12px] font-semibold',
-                        reg.emailStatus === 'sent'    && 'bg-emerald-100 text-emerald-700',
-                        reg.emailStatus === 'failed'  && 'bg-red-100 text-red-600',
-                        reg.emailStatus === 'pending' && 'bg-amber-100 text-amber-700',
-                      )}>
-                        {reg.emailStatus}
-                      </span>
-                    )}
+                    {(() => {
+                      // PL-A9B · P2-2 — the durable delivery state wins over the registration's last-write field
+                      const d = delivery?.delivery
+                      const label = d === 'sent' ? 'sent' : d === 'pending' || d === 'sending' ? 'sending' : d === 'unconfirmed' ? 'unconfirmed'
+                        : d === 'failed' ? 'failed' : d === 'skipped' ? 'not sent' : (delivery?.emailStatus ?? reg.emailStatus ?? null)
+                      if (!label) return null
+                      return (
+                        <span data-testid="ticket-email-status" className={cn(
+                          'inline-flex rounded-full px-2 py-0.5 text-[12px] font-semibold',
+                          label === 'sent'        && 'bg-emerald-100 text-emerald-700',
+                          label === 'failed'      && 'bg-red-100 text-red-600',
+                          (label === 'pending' || label === 'sending' || label === 'unconfirmed') && 'bg-amber-100 text-amber-700',
+                          label === 'not sent'    && 'bg-muted text-muted-foreground',
+                        )}>
+                          {label}
+                        </span>
+                      )
+                    })()}
                   </div>
                   {reg.emailSentAt && (
                     <p className="text-[13px] text-muted-foreground">{fmtDate(reg.emailSentAt)}</p>
                   )}
                 </div>
+
+                {/* PL-A9B · P2-2 — say what the organizer needs to know, and what to do */}
+                {(delivery?.delivery === 'unconfirmed' || delivery?.delivery === 'failed') && localStatus !== 'cancelled' && (
+                  <p role="status" data-testid="ticket-email-delivery-note" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200">
+                    {delivery.delivery === 'unconfirmed'
+                      ? 'Delivery of the ticket email could not be confirmed — it may not have reached the attendee. Use Resend Email to send the ticket again.'
+                      : 'The ticket email could not be delivered. Use Resend Email to try again.'}
+                  </p>
+                )}
 
                 {/* Action buttons grid */}
                 <div className="grid grid-cols-2 gap-2">
@@ -1191,14 +1196,15 @@ function RegistrationDrawer({
                     <button
                       type="button"
                       onClick={handleResendEmail}
-                      disabled={emailSending || !token}
+                      disabled={emailSending || !token || delivery?.resendCoolingDown === true}
+                      title={delivery?.resendCoolingDown ? 'A ticket email was just sent — you can resend again in two minutes.' : undefined}
                       className="flex items-center justify-center gap-1.5 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-[14px] font-medium text-foreground transition-colors hover:bg-muted/60 disabled:opacity-50"
                     >
                       {emailSending
                         ? <Loader2 className="size-3.5 animate-spin" aria-hidden />
                         : <Send className="size-3.5" aria-hidden />
                       }
-                      {emailSending ? 'Sending…' : 'Resend Email'}
+                      {emailSending ? 'Sending…' : delivery?.resendCoolingDown ? 'Resent — wait 2 min' : 'Resend Email'}
                     </button>
                   )}
 
@@ -1358,22 +1364,10 @@ function RegistrationDrawer({
                 </div>
               )}
 
-              {/* Refund button (only when paid and not yet refunded) */}
-              {localStatus !== 'cancelled' && localPaymentStatus === 'paid' && (
-                <div className="border-t border-border/50 pt-3">
-                  <button
-                    type="button"
-                    onClick={() => { setRefundError(null); setConfirmRefund(true) }}
-                    disabled={refunding || !token}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[14px] font-semibold text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50"
-                  >
-                    <RotateCw className="size-3.5" aria-hidden />
-                    Issue Refund
-                  </button>
-                  {refundError && (
-                    <p className="mt-1.5 text-center text-[12px] font-medium text-red-600">{refundError}</p>
-                  )}
-                </div>
+              {/* P1 — Request Refund: amounts, eligibility and request history come from the server. A cancelled
+                  paid registration can be requested too (the attendee is still owed their money). */}
+              {hasPaymentRecord({ amount: reg.amount, paymentStatus: localPaymentStatus, paymentId: reg.paymentId }) && token && (
+                <RefundRequestPanel registrationId={reg.id} token={token} />
               )}
 
               {/* Refunded badge (read-only once processed) */}
@@ -1425,31 +1419,6 @@ function RegistrationDrawer({
           </div>
         </div>
       </div>
-
-      {/* Refund confirmation dialog */}
-      {confirmRefund && (
-        <ConfirmDialog
-          title="Issue a full refund?"
-          body={
-            <>
-              <p>
-                A full refund of <strong>{fmtINR(reg.amount)}</strong> will be sent to{' '}
-                <strong>{reg.attendee.name}</strong> via Razorpay.
-              </p>
-              <ul className="mt-2 space-y-1 text-[12px]">
-                <li>• Refunds are processed within 5–7 business days.</li>
-                <li>• This action cannot be undone.</li>
-                <li>• The registration will remain in confirmed status.</li>
-              </ul>
-            </>
-          }
-          confirmLabel="Yes, Issue Refund"
-          confirmCls="bg-amber-500 hover:bg-amber-600"
-          onConfirm={handleRefund}
-          onCancel={() => setConfirmRefund(false)}
-          loading={refunding}
-        />
-      )}
 
       {/* Cancel confirmation dialog (rendered above drawer) */}
       {confirmCancel && (

@@ -38,6 +38,7 @@
 import { FieldValue, type Transaction, type DocumentSnapshot } from 'firebase-admin/firestore'
 import { adminDb }        from '@/lib/firebase/admin'
 import { MAX_EVENT_PHOTO_CAPACITY } from './photoCapacity'
+import { reversalHeldUnits } from './paymentReversalRules'
 import {
   SERVICE_KINDS, EMPTY_SELECTION, isServicePurchaseReleased,
   type ServiceKind, type ServiceChargeItem,
@@ -77,6 +78,26 @@ export interface ServiceLedgerDoc {
    * certificates) and the photo gate (media) subtract them, so nothing can use a unit being refunded.
    */
   refundHold?:          { orderId: string; units: Partial<Record<ServiceKind, number>>; at?: unknown } | null
+}
+
+/**
+ * Financial remediation P2-10 — the units of `service` a NEW consumption may take: what is available,
+ * minus the units an in-flight licence refund holds. Never negative. Every path that takes a unit
+ * outside decideReserve (late WhatsApp acceptance, broadcast charge-backs) uses this, so a unit held
+ * for a refund can never be consumed while its money is being returned.
+ */
+export function spendableUnits(d: ServiceLedgerDoc | undefined, service: ServiceKind | 'print_badges'): number {
+  return Math.max(0, availableUnits(ledgerLine(d, service)) - unavailableUnits(d, service))
+}
+
+/**
+ * OP-A3 · LIC-1 — every unit a NEW consumption may not take: those an in-flight licence refund holds PLUS the unused
+ * units of orders whose payment was refunded / charged back outside RegisterDesk (paymentReversalRules). Consumers
+ * subtract THIS (decideReserve, spendableUnits, the certificate capacity view, the photo gate); the licence-refund
+ * code keeps reading heldRefundUnits, which is exactly its own hold.
+ */
+export function unavailableUnits(d: ServiceLedgerDoc | undefined, service: ServiceKind | 'print_badges'): number {
+  return heldRefundUnits(d, service) + reversalHeldUnits(d, service)
 }
 
 /** RD-SA-COMMERCE-P1 — units of `service` held by an in-flight licence refund (0 when none). */
@@ -197,7 +218,7 @@ export function decideReserve(
   if (l.purchased + l.carriedIn <= 0) return { mode: 'none' }
   if (usageExists) return { mode: 'allowance', already: true }
   // RD-SA-COMMERCE-P1 — units held by an in-flight licence refund are not available.
-  if (availableUnits(l) - heldRefundUnits(ledger, service) >= quantity) return { mode: 'allowance', already: false }
+  if (availableUnits(l) - unavailableUnits(ledger, service) >= quantity) return { mode: 'allowance', already: false }
   // RD-WALLET-REQ — units only CARRIED IN (nothing bought here) carry no exhaustion policy the
   // organizer agreed to for this event: once they run out the event is back on pay-as-you-go,
   // exactly as it was before the carry-forward.

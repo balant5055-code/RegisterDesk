@@ -19,6 +19,7 @@ import {
 import { cn }       from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
 import { AddToCalendarButton } from '@/components/event-templates/shared/ui/AddToCalendarButton'
+import { RedirectCountdown } from './RedirectCountdown'
 
 export interface CalendarData {
   startDate: string   // YYYY-MM-DD
@@ -54,6 +55,11 @@ export interface SuccessClientProps {
   // RD-RT3.4 — all optional, all hidden when absent.
   faqUrl?:            string | null
   paymentStatus?:     string | null
+  /**
+   * RD-B4 Task 6 — the organizer's "Redirect to URL", already validated on the server and set ONLY
+   * for a confirmed registration on its first arrival. Null/absent ⇒ the page is unchanged.
+   */
+  redirectUrl?:       string | null
 }
 
 // ─── Shared styles ──────────────────────────────────────────────────────────────
@@ -108,7 +114,7 @@ export function SuccessClient(props: SuccessClientProps) {
     registrationId, ticketCode, eventName, passName, attendeeName, attendeeEmail,
     status, qrSvg, ticketPdfUrl, receiptUrl, eventSlug, calendarData,
     dateLabel, timeLabel,
-    directionsUrl, organizerEmail, organizerPhone, shareUrl, faqUrl,
+    directionsUrl, organizerEmail, organizerPhone, shareUrl, faqUrl, redirectUrl,
   } = props
 
   const reduce = useReducedMotion() ?? false
@@ -248,6 +254,8 @@ export function SuccessClient(props: SuccessClientProps) {
           <p className="mt-2 max-w-2xl text-fs-base leading-relaxed text-hero-ink-soft">{subhead}</p>
         </div>
       </motion.header>
+
+      {redirectUrl && <RedirectCountdown url={redirectUrl} />}
 
       <div className="mt-8 grid grid-cols-1 items-start gap-6 lg:mt-10 lg:grid-cols-12 lg:gap-8">
 

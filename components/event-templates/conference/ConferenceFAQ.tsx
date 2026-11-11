@@ -1,9 +1,15 @@
 'use client'
 
+// 2026-10-31 luxury pass: two columns — the heading with the support routes and policies
+// beneath it on the left, the questions as RULED rows (plus / minus) on the right —
+// instead of a bordered accordion beside two grey boxes. Which questions show, and when
+// the section renders at all, are unchanged.
+
 import { useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ChevronDown, Mail, Phone, FileText, ShieldCheck, ArrowRight } from 'lucide-react'
+import { Plus, Minus, Mail, Phone, FileText, ShieldCheck, ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
+import { ConfSection, SectionHead, FIELD, CARD, type Tone } from './editorial/primitives'
 
 // ─── Props ─────────────────────────────────────────────────────────────────────
 
@@ -14,6 +20,8 @@ interface ConferenceFAQProps {
   termsUrl:         string
   refundPolicyUrl:  string
   privacyPolicyUrl: string
+  index?:           number
+  tone?:            Tone
 }
 
 // ─── FAQ data ──────────────────────────────────────────────────────────────────
@@ -41,9 +49,12 @@ const CONFERENCE_FAQS = [
   },
 ]
 
+const LINK = 'group flex items-center gap-2.5 text-fs-sm text-hero-ink-soft transition-colors hover:text-action'
+const ICON = 'size-4 shrink-0 text-hero-accent-rule group-hover:text-action'
+
 // ─── Component ─────────────────────────────────────────────────────────────────
 
-export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, refundPolicyUrl, privacyPolicyUrl }: ConferenceFAQProps) {
+export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, refundPolicyUrl, privacyPolicyUrl, index, tone = 'white' }: ConferenceFAQProps) {
   const [openIdx, setOpenIdx] = useState<number | null>(null)
 
   const hasContact  = !!(supportEmail || supportPhone)
@@ -53,53 +64,78 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
   const faqs = faqUrl ? CONFERENCE_FAQS : []
 
   return (
-    <section id="faq" className="bg-white py-16 sm:py-20">
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+    <ConfSection id="faq" tone={tone}>
+      <div className="grid gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16">
 
-        {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, amount: 0.1 }}
-          transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
-          className="mb-12"
-        >
-          <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.22em] text-action">Support</p>
-          <h2 className="text-2xl font-black tracking-tight text-gray-950 sm:text-[2rem]">
-            Frequently Asked Questions
-          </h2>
-        </motion.div>
+        {/* Heading + support */}
+        <div>
+          <SectionHead index={index} kicker="Support" title="Questions, answered" />
 
-        <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_280px]">
+          <div className="mt-8 grid gap-8 sm:grid-cols-2 lg:grid-cols-1">
+            {(hasContact || faqUrl) && (
+              <div>
+                <p className={FIELD}>Still have questions?</p>
+                <ul className="mt-3 space-y-2.5">
+                  {faqUrl && (
+                    <li>
+                      <a href={faqUrl} target="_blank" rel="noopener noreferrer" className="group inline-flex items-center gap-2 text-fs-sm font-semibold text-action hover:underline">
+                        Visit the help centre
+                        <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden />
+                      </a>
+                    </li>
+                  )}
+                  {supportEmail && (
+                    <li><a href={`mailto:${supportEmail}`} className={LINK}><Mail className={ICON} strokeWidth={1.75} aria-hidden />{supportEmail}</a></li>
+                  )}
+                  {supportPhone && (
+                    <li><a href={`tel:${supportPhone}`} className={LINK}><Phone className={ICON} strokeWidth={1.75} aria-hidden />{supportPhone}</a></li>
+                  )}
+                </ul>
+              </div>
+            )}
 
-          {/* Accordion */}
-          {faqs.length > 0 && (
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true }}
-              transition={{ duration: 0.45 }}
-              className="divide-y divide-gray-100 rounded-2xl border border-gray-100 overflow-hidden"
-            >
-              {faqs.map(({ q, a }, i) => (
-                <div key={i}>
+            {hasPolicies && (
+              <div>
+                <p className={FIELD}>Policies</p>
+                <ul className="mt-3 space-y-2.5">
+                  {termsUrl && (
+                    <li><a href={termsUrl} target="_blank" rel="noopener noreferrer" className={LINK}><FileText className={ICON} strokeWidth={1.75} aria-hidden />Terms &amp; Conditions</a></li>
+                  )}
+                  {refundPolicyUrl && (
+                    <li><a href={refundPolicyUrl} target="_blank" rel="noopener noreferrer" className={LINK}><FileText className={ICON} strokeWidth={1.75} aria-hidden />Refund Policy</a></li>
+                  )}
+                  {privacyPolicyUrl && (
+                    <li><a href={privacyPolicyUrl} target="_blank" rel="noopener noreferrer" className={LINK}><ShieldCheck className={ICON} strokeWidth={1.75} aria-hidden />Privacy Policy</a></li>
+                  )}
+                </ul>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Questions */}
+        {faqs.length > 0 ? (
+          <ul className="space-y-3 self-start">
+            {faqs.map(({ q, a }, i) => {
+              const open = openIdx === i
+              return (
+                <li key={i} className={cn(CARD, 'overflow-hidden transition-colors', open && 'border-action/40')}>
                   <button
                     type="button"
-                    onClick={() => setOpenIdx(openIdx === i ? null : i)}
-                    className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-gray-50"
+                    onClick={() => setOpenIdx(open ? null : i)}
+                    aria-expanded={open}
+                    className="flex w-full items-center justify-between gap-6 px-5 py-4 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-action sm:px-6"
                   >
-                    <span className="text-[0.9375rem] font-semibold text-gray-900">{q}</span>
-                    <motion.span
-                      animate={{ rotate: openIdx === i ? 180 : 0 }}
-                      transition={{ duration: 0.2 }}
-                      className="shrink-0"
-                    >
-                      <ChevronDown className="size-4 text-gray-400" aria-hidden />
-                    </motion.span>
+                    <span className={cn('text-fs-md font-semibold leading-snug', open ? 'text-action' : 'text-hero-ink')}>{q}</span>
+                    <span className={cn(
+                      'flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] border transition-colors',
+                      open ? 'border-transparent text-white' : 'border-border/80 text-action',
+                    )} style={open ? { backgroundImage: 'var(--action-gradient)' } : undefined}>
+                      {open ? <Minus className="size-3.5" aria-hidden /> : <Plus className="size-3.5" aria-hidden />}
+                    </span>
                   </button>
-
                   <AnimatePresence initial={false}>
-                    {openIdx === i && (
+                    {open && (
                       <motion.div
                         key="content"
                         initial={{ height: 0, opacity: 0 }}
@@ -108,124 +144,21 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
                         transition={{ duration: 0.22, ease: [0.25, 0, 0, 1] }}
                         className="overflow-hidden"
                       >
-                        <div className="border-t border-gray-100 bg-gray-50 px-5 py-4">
-                          <p className="text-sm leading-relaxed text-gray-600">{a}</p>
-                        </div>
+                        <p className="max-w-[62ch] border-t border-border/70 px-5 py-4 text-fs-sm leading-relaxed text-hero-ink-soft sm:px-6">{a}</p>
                       </motion.div>
                     )}
                   </AnimatePresence>
-                </div>
-              ))}
-            </motion.div>
-          )}
-
-          {/* External FAQ link when no accordion */}
-          {!faqs.length && faqUrl && (
-            <a
-              href={faqUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 text-base font-semibold text-action hover:underline"
-            >
-              View Full FAQ
-              <ArrowRight className="size-4" aria-hidden />
-            </a>
-          )}
-
-          {/* Sidebar: contact + policies */}
-          <motion.div
-            initial={{ opacity: 0, y: 14 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ duration: 0.45, delay: 0.08 }}
-            className="flex flex-col gap-5"
-          >
-            {(hasContact || faqUrl) && (
-              <div className="rounded-2xl border border-gray-100 bg-gray-50 p-5">
-                <p className="mb-3 text-[11px] font-bold uppercase tracking-[0.18em] text-gray-400">
-                  Still have questions?
-                </p>
-                <div className="flex flex-col gap-2.5">
-                  {faqUrl && (
-                    <a
-                      href={faqUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-sm font-semibold text-action hover:underline"
-                    >
-                      <ArrowRight className="size-3.5" aria-hidden />
-                      Visit Help Centre
-                    </a>
-                  )}
-                  {supportEmail && (
-                    <a
-                      href={`mailto:${supportEmail}`}
-                      className="flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-action"
-                    >
-                      <Mail className="size-3.5 shrink-0 text-gray-400" aria-hidden />
-                      {supportEmail}
-                    </a>
-                  )}
-                  {supportPhone && (
-                    <a
-                      href={`tel:${supportPhone}`}
-                      className="flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-action"
-                    >
-                      <Phone className="size-3.5 shrink-0 text-gray-400" aria-hidden />
-                      {supportPhone}
-                    </a>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {hasPolicies && (
-              <div className={cn('rounded-2xl border border-gray-100 bg-gray-50 p-5')}>
-                <p className="mb-3 text-[11px] font-bold uppercase tracking-[0.18em] text-gray-400">
-                  Policies
-                </p>
-                <div className="flex flex-col gap-2">
-                  {termsUrl && (
-                    <a
-                      href={termsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-action"
-                    >
-                      <FileText className="size-3.5 shrink-0 text-gray-400" aria-hidden />
-                      Terms & Conditions
-                    </a>
-                  )}
-                  {refundPolicyUrl && (
-                    <a
-                      href={refundPolicyUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-action"
-                    >
-                      <FileText className="size-3.5 shrink-0 text-gray-400" aria-hidden />
-                      Refund Policy
-                    </a>
-                  )}
-                  {privacyPolicyUrl && (
-                    <a
-                      href={privacyPolicyUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-action"
-                    >
-                      <ShieldCheck className="size-3.5 shrink-0 text-gray-400" aria-hidden />
-                      Privacy Policy
-                    </a>
-                  )}
-                </div>
-              </div>
-            )}
-          </motion.div>
-
-        </div>
-
+                </li>
+              )
+            })}
+          </ul>
+        ) : faqUrl ? (
+          <a href={faqUrl} target="_blank" rel="noopener noreferrer" className="group inline-flex items-center gap-2 self-start text-fs-md font-semibold text-action hover:underline">
+            View the full FAQ
+            <ArrowRight className="size-4" aria-hidden />
+          </a>
+        ) : null}
       </div>
-    </section>
+    </ConfSection>
   )
 }

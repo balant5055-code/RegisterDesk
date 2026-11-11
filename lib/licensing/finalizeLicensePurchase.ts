@@ -20,8 +20,10 @@
 import { FieldValue }            from 'firebase-admin/firestore'
 import { adminDb }               from '@/lib/firebase/admin'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
-import { recordManualRefundHold } from './manualRefundHold'
+import { recordManualRefundHold, manualRefundHoldDoc } from './manualRefundHold'
+import { readDraftCommerceStage, draftDocRef } from './draftSubmission'
 import { licenseCouponRef, organizerRedemptionCounterRef, organizerPaidRedemptionsQuery } from '@/lib/licensing/coupons'
+import { revalidateCouponAtSettlement, type CouponSettlementRefusal } from '@/lib/licensing/couponSettlement'
 import {
   LICENSE_ORDERS_COLLECTION, LICENSE_HISTORY_COLLECTION,
   licenseOrderConverter, licenseHistoryConverter,
@@ -31,6 +33,7 @@ import type { AnyEventLicenseTier } from '@/lib/licensing/eventLicense'
 import { sumServiceItems } from '@/lib/licensing/serviceAllowances'
 import { ledgerRef, txnApplyServiceItems, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
 import { checkPhotoPurchase, mediaUnitsIn, paidPhotoCapacity } from '@/lib/licensing/photoCapacity'
+import { txnAssertNotRefundedBeforeSettlement } from '@/lib/licensing/refundBeforeSettlement'
 
 const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.Timestamp
 
@@ -45,6 +48,24 @@ const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.T
  * manual-refund hold (holdPhotoCapacityExceeded), exactly like an exhausted coupon.
  */
 export type LicenseActivationKind = 'ok' | 'already' | 'underpaid' | 'coupon_exhausted' | 'ineligible' | 'superseded' | 'photo_capacity_exceeded'
+  | 'lifecycle_held'
+
+/**
+ * F-04 · 'lifecycle_held' — a DRAFT-flow activation (`lic_{draftId}`) whose payment was captured after the event
+ * was submitted (live, in review, rejected, unpublished, archived, restored …), or after its draft was deleted.
+ * Only publish turns a paid activation into live capacity, and republish / resubmit never copy capacity or
+ * licence fields — so marking it paid would report success while nothing is ever applied. Refused in the
+ * activation transaction itself: the order is failed with one of these reasons and THE manual-refund hold
+ * (`failedRefunds/license_hold_lic_{draftId}`) is created in the same write, so order and hold cannot disagree.
+ * Never refunded automatically; a Super Admin refunds or resolves it from the Failed Refunds queue.
+ */
+export const ACTIVATION_AFTER_SUBMISSION = 'activation_after_submission'
+export const ORDER_EVENT_DELETED = 'event_deleted'
+/** The hold reason for each refusal (failedRefunds.reason). */
+export const LIFECYCLE_HOLD_REASON = {
+  [ACTIVATION_AFTER_SUBMISSION]: 'license_activation_after_submission',
+  [ORDER_EVENT_DELETED]:         'license_event_deleted',
+} as const
 
 /** Pure derivation of what the persisted order says Razorpay must collect — the SINGLE
  *  source both the pre-txn verification (confirm route) and the activation transaction
@@ -104,6 +125,8 @@ export interface ActivateLicenseOrderInput {
   persisted:         LicenseOrderDoc | null
   razorpayOrderId:   string | null      // stamped onto the paid order
   razorpayPaymentId: string | null      // stamped onto the paid order
+  /** F-04 — who found the payment, recorded on a 'lifecycle_held' hold. Optional. */
+  detectedBy?:       string
   /**
    * RD-CAPACITY-01 · the immutable pricing record for a capacity-priced activation.
    * ADDITIVE and OPTIONAL: absent ⇒ a tier-priced purchase, and this transaction behaves
@@ -121,9 +144,13 @@ export interface ActivateLicenseOrderInput {
 
 export interface ActivateLicenseOrderResult {
   kind:                LicenseActivationKind
+  /** F-04 — for 'lifecycle_held': the refusal recorded on the order (ACTIVATION_AFTER_SUBMISSION | ORDER_EVENT_DELETED). */
+  heldFailReason?:     typeof ACTIVATION_AFTER_SUBMISSION | typeof ORDER_EVENT_DELETED
   razorpayAmountPaise: number
   finalPricePaise:     number
   couponCode:          string | null
+  /** OP-A3 · LIC-4 — for 'coupon_exhausted': WHY the order's coupon could no longer be redeemed at settlement. */
+  couponRefusal?:      CouponSettlementRefusal
 }
 
 /**
@@ -142,16 +169,44 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
 
   const orderRef   = adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(`lic_${eventId}`).withConverter(licenseOrderConverter)
   const historyRef = adminDb.collection(LICENSE_HISTORY_COLLECTION).doc().withConverter(licenseHistoryConverter)
+  const holdRef    = adminDb.collection('failedRefunds').doc(`license_hold_lic_${eventId}`)
+  let heldFailReason: ActivateLicenseOrderResult['heldFailReason']
+  let couponRefusal: CouponSettlementRefusal | undefined
 
   const kind = await adminDb.runTransaction<LicenseActivationKind>(async (txn) => {
+    heldFailReason = undefined
+    couponRefusal = undefined
     // READS first.
     const orderSnap = await txn.get(orderRef)
     if (orderSnap.exists && orderSnap.data()?.status === 'paid') return 'already'
+    // F-04 — refused (and held, atomically) for the event's lifecycle: the same answer on every retry.
+    {
+      const fr = (orderSnap.data() as { status?: unknown; failReason?: unknown } | undefined)
+      if (orderSnap.exists && fr?.status === 'failed' && (fr.failReason === ACTIVATION_AFTER_SUBMISSION || fr.failReason === ORDER_EVENT_DELETED)) {
+        heldFailReason = fr.failReason
+        return 'lifecycle_held'
+      }
+    }
+    // F-05b — superseded (publish, a replacement checkout, or draft deletion) AFTER the caller read it: the payment is for
+    // the archived order. 'superseded' (not 'ineligible', which a webhook acknowledges) so the caller holds it on the
+    // archive (confirm) or retries until its lookup finds the archive (webhook).
+    {
+      const sp = (orderSnap.data() as { status?: unknown; failReason?: unknown; razorpayOrderId?: unknown } | undefined)
+      if (orderSnap.exists && sp?.status === 'failed' && sp.failReason === 'superseded' && input.razorpayOrderId
+          && (sp.razorpayOrderId ?? null) !== input.razorpayOrderId) return 'superseded'
+    }
     // RD-F1 — an existing order grants capacity only from `created` with no refund hold. A failed
     // (e.g. coupon-exhausted hold), refunded or unknown-status order is refused inside the transaction.
     if (orderSnap.exists) {
       const cur = orderSnap.data() as { status?: unknown; manualRefundHoldId?: unknown } | undefined
       if (cur?.status !== 'created' || cur?.manualRefundHoldId != null) return 'ineligible'
+    }
+    // OP-A3 · PAY-9 — a payment fully refunded (or about to be) BEFORE this activation commits is never activated: read in
+    // THIS transaction, serialised with the refund recorder's write (refundBeforeSettlement.ts). Throws ⇒ nothing written.
+    {
+      const cur = orderSnap.data() as { razorpayAmountPaise?: unknown } | undefined
+      const charged = typeof cur?.razorpayAmountPaise === 'number' ? cur.razorpayAmountPaise : (input.persisted?.razorpayAmountPaise ?? null)
+      await txnAssertNotRefundedBeforeSettlement(txn, input.razorpayPaymentId, charged)
     }
     // RD-M4 D1 — the payment must belong to the order that is CURRENT now, not the one the caller read.
     // A replacement between the caller's read and this transaction leaves a different Razorpay order on
@@ -160,6 +215,32 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
     if (orderSnap.exists) {
       const curRzp = (orderSnap.data() as { razorpayOrderId?: unknown } | undefined)?.razorpayOrderId ?? null
       if (curRzp !== (input.razorpayOrderId ?? null)) return 'superseded'
+    }
+    // F-04 — the draft must still be a never-submitted draft, re-read HERE (the draft document and the events
+    // bound to it join this transaction's read set; publish writes both, so a concurrent publish serializes
+    // with this activation). Submitted or deleted ⇒ nothing is granted: order failed + THE hold, atomically.
+    const sub = await readDraftCommerceStage(eventId, uid, txn)
+    if (sub.stage !== 'never_submitted') {
+      if (!input.razorpayPaymentId) return 'ineligible'   // no captured money to hold (a ₹0 coupon order): refused only
+      const holdSnap = await txn.get(holdRef)
+      const failReason = sub.stage === 'deleted' ? ORDER_EVENT_DELETED : ACTIVATION_AFTER_SUBMISSION
+      const cur = orderSnap.exists ? orderSnap.data() as { razorpayAmountPaise?: number | null; amountPaise?: number } | undefined : undefined
+      const amountPaise = Math.max(0, cur?.razorpayAmountPaise ?? input.persisted?.razorpayAmountPaise ?? 0)
+      const failDetail = sub.stage === 'deleted' ? (sub.draftMissing ? 'deletion_draft_missing' : `deletion_${sub.deletion ?? 'completed'}`) : `submitted live_events:${sub.liveEventIds.join(',') || 'none'}`
+      if (!holdSnap.exists) {
+        txn.create(holdRef, manualRefundHoldDoc({
+          orderDocId: `lic_${eventId}`, razorpayOrderId: input.razorpayOrderId, paymentId: input.razorpayPaymentId,
+          amountPaise, eventId, organizerUid: uid, reason: LIFECYCLE_HOLD_REASON[failReason], source: 'license', failReason,
+          details: { currency: 'INR', purpose: 'purchase', failDetail, ...(sub.liveEventIds[0] ? { eventSlug: sub.liveEventIds[0] } : {}), ...(input.detectedBy ? { detectedBy: input.detectedBy } : {}) },
+        }))
+      }
+      // An existing hold under this id is never overwritten — the order is linked to it (the caller then
+      // records a different payment as a duplicate).
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(`lic_${eventId}`), {
+        status: 'failed', failReason, failDetail, manualRefundHoldId: holdRef.id, updatedAt: now(),
+      }, { merge: true })
+      heldFailReason = failReason
+      return 'lifecycle_held'
     }
     // Build from the CURRENT document (read in this transaction), never the stale pre-read snapshot.
     const persisted: LicenseOrderDoc | null = orderSnap.exists ? (orderSnap.data() ?? null) : input.persisted
@@ -178,9 +259,13 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
     let organizerCounter: { ref: FirebaseFirestore.DocumentReference; next: number } | null = null
     if (couponRef && couponCode) {
       const couponSnap = await txn.get(couponRef)
-      if (couponSnap.exists) {
+      // OP-A3 · LIC-4 — coupons are never deleted (archived instead): a missing coupon is refused, never redeemed (the
+      // increment below would otherwise CREATE a phantom coupon document holding only a counter).
+      if (!couponSnap.exists) { couponRefusal = 'not_found'; return 'coupon_exhausted' }
+      {
         const c = couponSnap.data() as { usageLimit?: number | null; currentUses?: number; perOrganizerLimit?: number | null }
         if (c.usageLimit != null && (c.currentUses ?? 0) >= c.usageLimit) {
+          couponRefusal = 'usage_limit_reached'
           return 'coupon_exhausted'
         }
         // ── RD-M5 D1 · perOrganizerLimit enforced HERE, atomically with the redemption ─────────
@@ -199,9 +284,24 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
           // read INSIDE this transaction (never assumed to be 0). The current order is still
           // `created`, so it is not part of the seed.
           const used = storedOk ? stored as number : (await txn.get(organizerPaidRedemptionsQuery(couponCode, uid))).size
-          if (limit !== null && used >= limit) return 'coupon_exhausted'
+          if (limit !== null && used >= limit) { couponRefusal = 'per_organizer_limit_reached'; return 'coupon_exhausted' }
           organizerCounter = { ref: counterRef, next: used + 1 }
         }
+        // ── OP-A3 · LIC-4 · the coupon is re-validated AS READ IN THIS TRANSACTION ─────────────────────
+        // The order was priced when it was CREATED; the payment can settle much later (webhook, sweep, a confirm
+        // days on). The coupon must still be redeemable NOW — the same validator the purchase route ran (lifecycle:
+        // paused / archived / expired / disabled / not started; event type; purchase bounds; both usage limits;
+        // business-config caps and switches) — and must still give THIS order's discount on its financial terms.
+        // Any refusal: nothing is written; every caller already holds the captured money (coupon_exhausted ⇒ the
+        // manual-refund hold) and a ₹0 order is simply not activated. A coupon edit that changes nothing financial
+        // (description, campaign tag) never refuses.
+        const draftSnap = await txn.get(draftDocRef(uid, eventId))
+        const refusal = await revalidateCouponAtSettlement({
+          coupon: couponSnap.data() as never, order: persisted, organizerRedemptions: organizerCounter ? organizerCounter.next - 1 : 0,
+          eventType: draftSnap.exists ? (draftSnap.data() as { eventType?: unknown }).eventType : null,
+          fallbackListPricePaise: basePricePaise, nowMs: Date.now(),
+        })
+        if (refusal) { couponRefusal = refusal; return 'coupon_exhausted' }
       }
     }
 
@@ -297,7 +397,7 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
     return 'ok'
   })
 
-  return { kind, razorpayAmountPaise: charge.razorpayAmountPaise, finalPricePaise: charge.finalPricePaise, couponCode: charge.couponCode }
+  return { kind, razorpayAmountPaise: charge.razorpayAmountPaise, finalPricePaise: charge.finalPricePaise, couponCode: charge.couponCode, ...(heldFailReason ? { heldFailReason } : {}), ...(kind === 'coupon_exhausted' && couponRefusal ? { couponRefusal } : {}) }
 }
 
 /**
@@ -349,6 +449,8 @@ export async function holdExhaustedCouponRemainder(input: {
   paymentId:      string | null
   remainderPaise: number
   persisted:      LicenseOrderDoc | null
+  /** OP-A3 · LIC-4 — why the coupon was refused at settlement (recorded on the hold as its failDetail). */
+  couponRefusal?: CouponSettlementRefusal
 }, opts: { rethrow?: boolean } = {}): Promise<void> {
   // RD-F3 — `rethrow`: the webhook needs a failed hold write to surface (non-2xx ⇒ Razorpay retries);
   // every other caller keeps the previous never-throws behaviour.
@@ -360,6 +462,7 @@ export async function holdExhaustedCouponRemainder(input: {
     await recordManualRefundHold({
       orderDocId, razorpayOrderId: orderId, paymentId, amountPaise: remainderPaise, eventId,
       reason: 'coupon_exhausted', source: 'license', failReason: 'coupon_exhausted',
+      ...(input.couponRefusal ? { details: { failDetail: `coupon_${input.couponRefusal}` } } : {}),
     })
   } catch (err) {
     captureFinancialError(err, { scope: 'license.coupon_exhausted_hold', eventId, paymentId, orderId, amount: remainderPaise })

@@ -17,6 +17,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeMedia, resolveOwnedEvent } from '@/features/media-studio/services/authorize'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import {
   getBrandingLock, getBrandingState, getBrandingWorkflow, prepareOverlayUpload, removeOverlay,
   saveOverlay, setBrandingIntent, setEnabled,
@@ -106,6 +107,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // ── Step 1: authorize an upload ──
   if (raw.action === 'prepare') {
+    // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). No upload URL while uploads are off.
+    const uploadsOff = await uploadsRefusal()
+    if (uploadsOff) return uploadsOff
     // Refused before any signed URL exists, so a locked event never receives an upload
     // capability at all.
     const blocked = await refusedByLock(authz.workspaceUid, eventId, 'upload')
@@ -128,6 +132,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // ── Step 2: record what actually landed ──
   if (raw.action === 'complete') {
+    // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). Artwork PUT through an earlier URL is never recorded.
+    const uploadsOff = await uploadsRefusal()
+    if (uploadsOff) return uploadsOff
     // Checked again: photos could have been imported between prepare and complete.
     const blocked = await refusedByLock(authz.workspaceUid, eventId, 'upload')
     if (blocked) return blocked

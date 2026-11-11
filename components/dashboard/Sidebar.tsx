@@ -35,6 +35,7 @@ import { useWorkspacePermissions } from '@/lib/hooks/useWorkspacePermissions'
 import { useInboxUnreadCount } from '@/lib/hooks/useInboxUnreadCount'
 import { isCheckinOnlyRole, type TeamRole } from '@/lib/team/types'
 import { useEventContext } from '@/components/dashboard/EventContextProvider'
+import { actionRequiredLabel as attentionLabel } from '@/lib/events/eventContext'
 import { openCommandPalette } from '@/lib/commandPalette/bridge'
 import {
   WORKSPACE_NAV, navItemForLocation, resolveNavHref, navHrefEnabled, navItemAvailableForEvent,
@@ -62,7 +63,7 @@ export interface SidebarProps {
 
 // ─── Row ──────────────────────────────────────────────────────────────────────
 
-function NavRow({ item, href, active, collapsed, onNavigate, badge = 0 }: {
+function NavRow({ item, href, active, collapsed, onNavigate, badge = 0, attention = 0 }: {
   item: WorkspaceNavItem
   href: string | null
   active: boolean
@@ -70,6 +71,11 @@ function NavRow({ item, href, active, collapsed, onNavigate, badge = 0 }: {
   onNavigate?: () => void
   /** Unread count shown beside the label (WhatsApp Inbox). 0 renders nothing. */
   badge?: number
+  /**
+   * Events waiting on the organizer (Action Required). A quiet, static dot — not a count pill,
+   * which reads as "unread" — with the number in screen-reader text and the tooltip. 0 = none.
+   */
+  attention?: number
 }) {
   const Icon = item.icon
 
@@ -103,7 +109,9 @@ function NavRow({ item, href, active, collapsed, onNavigate, badge = 0 }: {
         target={item.newTab ? '_blank' : undefined}
         rel={item.newTab ? 'noopener noreferrer' : undefined}
         aria-current={active ? 'page' : undefined}
-        title={collapsed ? (badge > 0 ? `${item.label} — ${badge} unread` : item.label) : undefined}
+        title={collapsed
+          ? (badge > 0 ? `${item.label} — ${badge} unread` : attention > 0 ? `${item.label} — ${attentionLabel(attention)}` : item.label)
+          : attention > 0 ? attentionLabel(attention) : undefined}
         className={cn(
           'group relative flex items-center rounded-control text-fs-sm transition-colors',
           'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
@@ -132,6 +140,17 @@ function NavRow({ item, href, active, collapsed, onNavigate, badge = 0 }: {
           </span>
         ))}
         {badge > 0 && <span className="sr-only"> ({badge} unread)</span>}
+        {attention > 0 && badge === 0 && (
+          <span
+            data-testid="nav-attention-dot"
+            aria-hidden
+            className={cn(
+              'size-2 shrink-0 rounded-pill bg-warning ring-2 ring-warning/20',
+              collapsed ? 'absolute right-1.5 top-1.5' : 'ml-auto',
+            )}
+          />
+        )}
+        {attention > 0 && <span className="sr-only"> ({attentionLabel(attention)})</span>}
       </Link>
     </li>
   )
@@ -139,12 +158,14 @@ function NavRow({ item, href, active, collapsed, onNavigate, badge = 0 }: {
 
 // ─── Nav body ─────────────────────────────────────────────────────────────────
 
-function NavBody({ sections, collapsed, onNavigate, badges }: {
+function NavBody({ sections, collapsed, onNavigate, badges, attention }: {
   sections: Array<WorkspaceNavSection & { resolved: Array<{ item: WorkspaceNavItem; href: string | null; active: boolean }> }>
   collapsed: boolean
   onNavigate?: () => void
   /** Per-row badge counts keyed by nav item key. */
   badges?: Record<string, number>
+  /** Per-row attention counts keyed by nav item key (Events: Action Required). */
+  attention?: Record<string, number>
 }) {
   // pb-4, not py-3: this scroll region ends flush against the account block, so the
   // last row sat hard against it with no breathing space at short viewport heights —
@@ -168,6 +189,7 @@ function NavBody({ sections, collapsed, onNavigate, badges }: {
                 collapsed={collapsed}
                 onNavigate={onNavigate}
                 badge={badges?.[item.key]}
+                attention={attention?.[item.key]}
               />
             ))}
           </ul>
@@ -184,7 +206,7 @@ export function Sidebar({ open, onClose, displayName, email, initial }: SidebarP
   const searchParams = useSearchParams()
   const flags        = useFeatureFlags()
   const perms        = useWorkspacePermissions(true)
-  const { selectedEventId, selectedEvent, events } = useEventContext()
+  const { selectedEventId, selectedEvent, events, actionRequiredCount } = useEventContext()
 
   // Lazy initializer, not an effect: reading the stored preference in an effect would
   // paint the sidebar expanded and then snap it closed on every load.
@@ -255,6 +277,8 @@ export function Sidebar({ open, onClose, displayName, email, initial }: SidebarP
   const inboxVisible = !perms.loading && sections.some(s => s.resolved.some(r => r.item.key === 'inbox'))
   const inboxUnread  = useInboxUnreadCount(inboxVisible && flags.whatsappInbox)
   const badges       = useMemo(() => ({ inbox: inboxUnread }), [inboxUnread])
+  // Action Required — counted from the event list the shell already holds; no extra request.
+  const attention    = useMemo(() => ({ events: actionRequiredCount }), [actionRequiredCount])
 
   const brand = (
     <Link
@@ -334,7 +358,7 @@ export function Sidebar({ open, onClose, displayName, email, initial }: SidebarP
         </div>
       )}
 
-      <NavBody sections={sections} collapsed={collapsed && !mobile} onNavigate={mobile ? onClose : undefined} badges={badges} />
+      <NavBody sections={sections} collapsed={collapsed && !mobile} onNavigate={mobile ? onClose : undefined} badges={badges} attention={attention} />
 
       {account}
 

@@ -81,9 +81,8 @@ function platformScoped(
   let q: Query = adminDb.collection(collection)
   for (const [field, value] of equalities) q = q.where(field, '==', value)
 
-  // The same UTC day bounds this report has always used. `dayBoundDates` derives them from
-  // `rangeBounds`, so this phase cannot have changed what a day means — that is deliberately
-  // out of scope here.
+  // IST day bounds (PL-A7 · P2-18; were UTC). `dayBoundDates` derives them from
+  // `rangeBounds`, so the query boundary and the organizer reports share one definition of a day.
   const { fromDate, toDate } = dayBoundDates(f.from, f.to)
   if (fromDate) q = q.where(dateField, '>=', fromDate)
   if (toDate)   q = q.where(dateField, '<=', toDate)

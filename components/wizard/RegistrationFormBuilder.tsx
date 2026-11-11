@@ -26,6 +26,11 @@ import {
 } from 'lucide-react'
 import { buttonVariants } from '@/components/ui'
 import { cn } from '@/lib/utils/cn'
+import { safeRedirectUrl } from '@/lib/registrations/redirectUrl'
+import { fileUploadGate, useUploadAvailability, type UploadAvailability } from '@/lib/uploads/uploadAvailability'
+import {
+  ALL_DOCUMENT_KINDS, DOCUMENT_KINDS, DOCUMENT_MAX_SIZE_MB, fileFieldConfig, type DocumentKind,
+} from '@/lib/registrations/participantUploads'
 import {
   BLANK_FORM_SETTINGS,
   BLANK_REGISTRATION_RULES,
@@ -92,7 +97,7 @@ function SectionCard({ title, children, action }: { title?: string; children: Re
   )
 }
 
-function Toggle({ checked, onChange, label, desc }: { checked: boolean; onChange: (v: boolean) => void; label: string; desc?: string }) {
+function Toggle({ checked, onChange, label, desc, disabled = false, describedBy }: { checked: boolean; onChange: (v: boolean) => void; label: string; desc?: string; disabled?: boolean; describedBy?: string }) {
   return (
     <div className="flex items-center justify-between gap-4">
       <div className="min-w-0">
@@ -103,10 +108,14 @@ function Toggle({ checked, onChange, label, desc }: { checked: boolean; onChange
         type="button"
         role="switch"
         aria-checked={checked}
-        onClick={() => onChange(!checked)}
+        aria-label={label}
+        aria-describedby={describedBy}
+        disabled={disabled}
+        onClick={() => { if (!disabled) onChange(!checked) }}
         className={cn(
           'relative inline-flex h-[22px] w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200',
           checked ? 'bg-primary' : 'bg-muted-foreground/30',
+          disabled && 'cursor-not-allowed opacity-50',
         )}
       >
         <span className={cn(
@@ -290,7 +299,8 @@ function TemplateTab({
 
 // ─── Fields Tab (section-based) ───────────────────────────────────────────────
 
-function FieldsTab({
+// Exported for the render tests in tests/unit/formBuilderUploadGate.test.ts.
+export function FieldsTab({
   sections,
   onAddSection,
   onRenameSection,
@@ -302,6 +312,7 @@ function FieldsTab({
   onDeleteField,
   onDuplicateField,
   onMoveField,
+  fileFieldsLocked = false,
 }: {
   sections:           FormSection[]
   onAddSection:       (title: string) => void
@@ -314,6 +325,8 @@ function FieldsTab({
   onDeleteField:      (fieldId: string, sectionId: string) => void
   onDuplicateField:   (field: FormField, sectionId: string) => void
   onMoveField:        (fieldId: string, sectionId: string, dir: 'up' | 'down') => void
+  /** RD-B5 Task 7 — platform uploads are off (or unconfirmed): no NEW File Upload fields, copies included. */
+  fileFieldsLocked?:  boolean
 }) {
   const [showAddSection,       setShowAddSection]       = useState(false)
   const [newSectionTitle,      setNewSectionTitle]      = useState('')
@@ -398,7 +411,9 @@ function FieldsTab({
                 <Pencil className="size-3" aria-hidden />
               </button>
               <button type="button" onClick={() => onDuplicateField(field, sectionId)}
-                className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-muted/60 hover:text-foreground" aria-label={`Duplicate ${field.label}`}>
+                disabled={fileFieldsLocked && field.type === 'file'}
+                title={fileFieldsLocked && field.type === 'file' ? 'File uploads are disabled platform-wide, so File Upload fields cannot be copied.' : undefined}
+                className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-muted/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40" aria-label={`Duplicate ${field.label}`}>
                 <Copy className="size-3" aria-hidden />
               </button>
               <button type="button" onClick={() => setDelFieldConfirmKey(delKey)}
@@ -479,7 +494,9 @@ function FieldsTab({
                       <Pencil className="size-3" aria-hidden />
                     </button>
                     <button type="button" onClick={() => onDuplicateSection(section.id)}
-                      className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-muted/60 hover:text-foreground" aria-label="Duplicate section">
+                      disabled={fileFieldsLocked && section.fields.some(f => f.type === 'file')}
+                      title={fileFieldsLocked && section.fields.some(f => f.type === 'file') ? 'File uploads are disabled platform-wide, so a section with File Upload fields cannot be copied.' : undefined}
+                      className="flex size-6 items-center justify-center rounded text-muted-foreground/40 hover:bg-muted/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40" aria-label="Duplicate section">
                       <Copy className="size-3" aria-hidden />
                     </button>
                     <button type="button" onClick={() => setDelSectionConfirmId(section.id)}
@@ -568,22 +585,30 @@ function ModeCard({
   desc,
   selected,
   onClick,
+  disabled = false,
+  describedBy,
 }: {
   label:    string
   desc?:    string
   selected: boolean
   onClick:  () => void
+  /** RD-B11 D5 — not selectable right now (the reason is shown next to the group). */
+  disabled?: boolean
+  describedBy?: string
 }) {
   return (
     <button
       type="button"
       aria-pressed={selected}
-      onClick={onClick}
+      aria-disabled={disabled || undefined}
+      aria-describedby={describedBy}
+      onClick={disabled ? undefined : onClick}
       className={cn(
         'flex flex-col gap-1 rounded-xl border-[1.5px] px-3.5 py-3 text-left transition-all duration-150',
         selected
           ? 'border-primary bg-primary/[0.03] shadow-sm'
           : 'border-border bg-card hover:border-primary/30 hover:bg-muted/[0.03]',
+        disabled && !selected && 'cursor-not-allowed opacity-50 hover:border-border hover:bg-card',
       )}
     >
       <div className="flex items-center justify-between gap-2">
@@ -604,20 +629,28 @@ function ModeCard({
 
 // ─── Settings Tab ─────────────────────────────────────────────────────────────
 
-function SettingsTab({
+export function SettingsTab({
   rules,
   onChange,
   syncedApprovalMode  = null,
   approvalModeSource  = 'override',
   onApprovalModeSourceChange,
+  uploads = 'enabled',
 }: {
   rules:                       RegistrationRules
   onChange:                    (r: RegistrationRules) => void
   syncedApprovalMode?:         'auto' | 'manual' | null
   approvalModeSource?:         'synced' | 'override'
   onApprovalModeSourceChange?: (src: 'synced' | 'override') => void
+  uploads?:                    UploadAvailability
 }) {
   const upd     = (p: Partial<RegistrationRules>) => onChange({ ...rules, ...p })
+  // RD-REG-DOCS-01 — the organizer's switch is control 3 of 3. It can be turned ON only while both
+  // Super Admin controls allow it, and OFF at any time. A Super Admin restriction never writes
+  // allowFileUpload: the saved choice stays, and applies again once the restriction is lifted.
+  const uploadGate = fileUploadGate(uploads)
+  // RD-B11 D5 — Block is enforced through the per-email / per-mobile limits (duplicateCheck).
+  const blockEnforceable = rules.limitPerEmail === true || rules.limitPerMobile === true
   const updTeam = (p: Partial<TeamSettings>)      =>
     upd({ teamSettings: { ...rules.teamSettings, ...p } })
 
@@ -687,9 +720,21 @@ function SettingsTab({
                 <ModeCard key={opt.id} label={opt.label} desc={opt.desc}
                   selected={rules.duplicatePolicy === opt.id}
                   onClick={() => upd({ duplicatePolicy: opt.id })}
+                  // RD-B11 D5 — duplicates are refused through the email / mobile limits, so Block
+                  // cannot be chosen while both limits are off. A form already saved with Block keeps
+                  // its setting (never changed silently); the note below says what it does today.
+                  disabled={opt.id === 'block' && !blockEnforceable}
+                  describedBy={opt.id === 'block' && !blockEnforceable ? 'dup-block-requirement' : undefined}
                 />
               ))}
             </div>
+            {!blockEnforceable && (
+              <p id="dup-block-requirement" className={hintCls}>
+                {rules.duplicatePolicy === 'block'
+                  ? <span className="text-warning">Block needs Limit by Email or Limit by Mobile. Until one is on, duplicate registrations are not blocked.</span>
+                  : 'To block duplicates, turn on Limit by Email or Limit by Mobile.'}
+              </p>
+            )}
           </div>
         </div>
       </SectionCard>
@@ -916,7 +961,14 @@ function SettingsTab({
                 placeholder="https://your-website.com/thank-you"
                 value={rules.redirectUrl}
                 onChange={e => upd({ redirectUrl: e.target.value })}
+                aria-invalid={rules.redirectUrl.trim() !== '' && safeRedirectUrl(rules.redirectUrl) === null}
               />
+              {/* RD-B4 Task 6 — the same check the success page applies before it redirects anyone. */}
+              {rules.redirectUrl.trim() !== '' && safeRedirectUrl(rules.redirectUrl) === null ? (
+                <p className="mt-1 text-[12px] text-red-600">Enter a full web address starting with https:// — attendees will not be redirected until it is valid.</p>
+              ) : (
+                <p className={hintCls}>Shown after a confirmed registration, with a short countdown and the ticket still on screen. Registrations awaiting approval are not redirected.</p>
+              )}
             </div>
           )}
 
@@ -952,9 +1004,17 @@ function SettingsTab({
 
       {/* ── 8. Form Behaviour ── */}
       <SectionCard title="Form Behaviour">
-        <Toggle checked={rules.allowFileUpload} onChange={v => upd({ allowFileUpload: v })}
+        <Toggle checked={rules.allowFileUpload} onChange={v => { if (v && !uploadGate.allowed) return; upd({ allowFileUpload: v }) }}
+          disabled={!uploadGate.allowed && !rules.allowFileUpload}
+          describedBy={uploadGate.notice ? 'file-upload-platform-notice' : undefined}
           label="Allow File Uploads"
-          desc="Enable File Upload type fields in this registration form" />
+          desc="Let participants upload documents in this form's File Upload fields" />
+        {uploadGate.notice && (
+          <p id="file-upload-platform-notice" role="status" className="mt-2 text-[12.5px] leading-snug text-amber-700 dark:text-amber-400">
+            {uploadGate.notice}
+            {rules.allowFileUpload && ' Your saved choice (on) is kept, but participants cannot upload until this is allowed again. You can still turn it off.'}
+          </p>
+        )}
       </SectionCard>
 
     </div>
@@ -1368,7 +1428,7 @@ function RuleEditModal({ rule, fields, allRules, onSave, onCancel }: {
 
 // ─── Field Edit Modal ─────────────────────────────────────────────────────────
 
-function FieldEditModal({ field, isNew, onSave, onCancel, passes = [], sectionId, sections = [] }: {
+export function FieldEditModal({ field, isNew, onSave, onCancel, passes = [], sectionId, sections = [], fileTypeLocked = false, fileTypeNotice = null }: {
   field:     FormField
   isNew:     boolean
   onSave:    (f: FormField, targetSectionId?: string) => void
@@ -1376,6 +1436,8 @@ function FieldEditModal({ field, isNew, onSave, onCancel, passes = [], sectionId
   passes?:   PassSummary[]
   sectionId?:string
   sections?: { id: string; title: string }[]
+  fileTypeLocked?: boolean
+  fileTypeNotice?: string | null
 }) {
   const [draft,           setDraft]           = useState<FormField>({ ...field, options: [...field.options] })
   const [optDraft,        setOptDraft]        = useState('')
@@ -1396,7 +1458,9 @@ function FieldEditModal({ field, isNew, onSave, onCancel, passes = [], sectionId
 
   const removeOption = (opt: string) => upd({ options: draft.options.filter(o => o !== opt) })
 
-  const canSave = draft.label.trim().length > 0
+  // RD-B5 Task 7 — a field that is ALREADY File Upload keeps its type; nothing may become one.
+  const fileBlocked = fileTypeLocked && field.type !== 'file'
+  const canSave = draft.label.trim().length > 0 && !(fileBlocked && draft.type === 'file')
 
   return (
     <>
@@ -1448,9 +1512,52 @@ function FieldEditModal({ field, isNew, onSave, onCancel, passes = [], sectionId
             <div>
               <label className={labelCls}>Field Type</label>
               <select className={inputCls} value={draft.type} onChange={e => upd({ type: e.target.value as FieldType, options: [] })}>
-                {FIELD_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                {FIELD_TYPES.map(t => (
+                  <option key={t.id} value={t.id} disabled={fileBlocked && t.id === 'file'}>
+                    {fileBlocked && t.id === 'file' ? `${t.label} (unavailable)` : t.label}
+                  </option>
+                ))}
               </select>
+              {fileTypeLocked && fileTypeNotice && (
+                <p className={hintCls}>
+                  {fileTypeNotice} {field.type === 'file' ? 'This existing File Upload field is kept as it is.' : 'New File Upload fields cannot be added.'}
+                </p>
+              )}
             </div>
+
+            {/* RD-REG-DOCS-01 — what a File Upload field accepts (enforced again on the server). */}
+            {draft.type === 'file' && (() => {
+              const cfg = fileFieldConfig(draft)
+              const setRule = (p: { fileTypes?: DocumentKind[]; maxSizeMb?: number }) =>
+                upd({ validation: { ...draft.validation, fileTypes: cfg.kinds, maxSizeMb: cfg.maxSizeMb, ...p } })
+              return (
+                <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-3">
+                  <fieldset>
+                    <legend className={labelCls}>Accepted file types</legend>
+                    <div className="flex flex-wrap gap-3">
+                      {ALL_DOCUMENT_KINDS.map(k => {
+                        const on = cfg.kinds.includes(k)
+                        return (
+                          <label key={k} className="flex items-center gap-1.5 text-[13px] text-foreground">
+                            <input type="checkbox" className="accent-primary" checked={on}
+                              disabled={on && cfg.kinds.length === 1}
+                              onChange={() => setRule({ fileTypes: on ? cfg.kinds.filter(x => x !== k) : [...cfg.kinds, k] })} />
+                            {DOCUMENT_KINDS[k].label}
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </fieldset>
+                  <div>
+                    <label className={labelCls} htmlFor="fe-max-size">Maximum file size</label>
+                    <select id="fe-max-size" className={inputCls} value={cfg.maxSizeMb} onChange={e => setRule({ maxSizeMb: Number(e.target.value) })}>
+                      {Array.from({ length: DOCUMENT_MAX_SIZE_MB }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n} MB</option>)}
+                    </select>
+                    <p className={hintCls}>One file per field. Ask only for documents you genuinely need — avoid Aadhaar or other highly sensitive IDs unless required.</p>
+                  </div>
+                </div>
+              )
+            })()}
 
             {/* Section */}
             <div>
@@ -1464,11 +1571,14 @@ function FieldEditModal({ field, isNew, onSave, onCancel, passes = [], sectionId
               />
             </div>
 
-            {/* Placeholder */}
-            <div>
-              <label className={labelCls}>Placeholder Text</label>
-              <input className={inputCls} placeholder="e.g. Enter your full name…" value={draft.placeholder} onChange={e => upd({ placeholder: e.target.value })} maxLength={100} />
-            </div>
+            {/* Placeholder — not for File Upload, whose picker shows no placeholder. Hidden only;
+                a saved value is left untouched. */}
+            {draft.type !== 'file' && (
+              <div>
+                <label className={labelCls}>Placeholder Text</label>
+                <input className={inputCls} placeholder="e.g. Enter your full name…" value={draft.placeholder} onChange={e => upd({ placeholder: e.target.value })} maxLength={100} />
+              </div>
+            )}
 
             {/* Helper text */}
             <div>
@@ -1619,7 +1729,9 @@ function FormSummaryPanel({
   templates,
   passes = [],
   onPreview,
+  fileUploadsAllowed = true,
 }: {
+  fileUploadsAllowed?: boolean
   form:      RegistrationFormDraft
   templates: FormTemplateConfig[]
   passes?:   PassSummary[]
@@ -1780,7 +1892,7 @@ function FormSummaryPanel({
                 { label: 'Guest Registration',   on: rr.allowGuestRegistration     },
                 { label: 'Email Verification',   on: rr.requireEmailVerification   },
                 { label: 'Mobile Verification',  on: rr.requireMobileVerification  },
-                { label: 'File Uploads',         on: rr.allowFileUpload            },
+                { label: 'File Uploads',         on: fileUploadsAllowed && rr.allowFileUpload },
               ].map(({ label, on }) => (
                 <div key={label} className="flex items-center gap-2">
                   <span className={cn('size-1.5 shrink-0 rounded-full', on ? 'bg-emerald-500' : 'bg-muted-foreground/20')} />
@@ -2287,6 +2399,8 @@ export interface RegistrationFormBuilderProps {
   /** Confirmation mode set in Step 3. When provided, the Settings tab shows an
    *  Approval Mode Source selector so the user can sync or override. */
   syncedApprovalMode?: 'auto' | 'manual' | null
+  /** RD-REG-DOCS-01 — the organizer's draft id, to read this event's document-upload permission. */
+  eventId?:            string | null
 }
 
 export function RegistrationFormBuilder({
@@ -2296,6 +2410,7 @@ export function RegistrationFormBuilder({
   eventSubtype,
   passes = [],
   syncedApprovalMode = null,
+  eventId = null,
 }: RegistrationFormBuilderProps) {
   // ── Normalize raw draft data from Firestore ──────────────────────────────────
   // Guarantees safe defaults; back-fills passVisibility; migrates legacy flat
@@ -2382,6 +2497,14 @@ export function RegistrationFormBuilder({
 
   const templates = getFormTemplates(eventTypeId, eventSubtype)
 
+  // RD-B5 Task 7 — the platform File Uploads switch (display only; the server enforces uploads).
+  const uploads    = useUploadAvailability(eventId)
+  const uploadGate = fileUploadGate(uploads)
+  // New File Upload fields need the EFFECTIVE permission: both Super Admin controls and the organizer's switch.
+  const fileLocked = !(uploadGate.allowed && form.registrationRules.allowFileUpload)
+  const fileNotice = uploadGate.notice
+    ?? (uploadGate.allowed && !form.registrationRules.allowFileUpload ? 'Turn on Allow File Uploads in Settings → Form Behaviour to add File Upload fields.' : null)
+
   // update() keeps derived flat fields AND the legacy FormSettings in sync.
   // RegistrationRules is the single source of truth; FormSettings is derived.
   const update = (partial: Partial<RegistrationFormDraft>) => {
@@ -2455,6 +2578,7 @@ export function RegistrationFormBuilder({
   const duplicateSection = (id: string) => {
     const src = form.sections.find(s => s.id === id)
     if (!src) return
+    if (fileLocked && src.fields.some(f => f.type === 'file')) return
     const copy: FormSection = {
       ...src,
       id:     makeSectionId(),
@@ -2493,6 +2617,10 @@ export function RegistrationFormBuilder({
   const saveField = (field: FormField, targetSectionId?: string) => {
     const srcId = editingSectionId
     const dstId = targetSectionId ?? srcId
+
+    // No NEW File Upload field while uploads are off — an existing one may still be edited.
+    const wasFile = !isNewField && form.fields.some(f => f.id === field.id && f.type === 'file')
+    if (fileLocked && field.type === 'file' && !wasFile) return
 
     // Ensure field ID is unique across the entire form before inserting
     const allIds = new Set(form.fields.map(f => f.id))
@@ -2536,7 +2664,7 @@ export function RegistrationFormBuilder({
     })
 
   const duplicateField = (field: FormField, sectionId: string) =>
-    update({
+    (fileLocked && field.type === 'file') ? undefined : update({
       sections: form.sections.map(s =>
         s.id === sectionId
           ? { ...s, fields: [...s.fields, { ...field, id: makeFieldId(), label: `${field.label} (Copy)`, options: [...field.options] }] }
@@ -2620,6 +2748,7 @@ export function RegistrationFormBuilder({
                 onDeleteField={deleteField}
                 onDuplicateField={duplicateField}
                 onMoveField={moveField}
+                fileFieldsLocked={fileLocked}
               />
             )}
             {activeTab === 'settings' && (
@@ -2628,6 +2757,7 @@ export function RegistrationFormBuilder({
                 onChange={r => update({ registrationRules: r })}
                 syncedApprovalMode={syncedApprovalMode}
                 approvalModeSource={approvalModeSource}
+                uploads={uploads}
                 onApprovalModeSourceChange={src => {
                   setApprovalModeSource(src)
                   if (src === 'synced' && syncedApprovalMode != null) {
@@ -2654,6 +2784,7 @@ export function RegistrationFormBuilder({
           templates={templates}
           passes={passes}
           onPreview={() => setPreviewOpen(true)}
+          fileUploadsAllowed={uploadGate.allowed}
         />
       </div>
 
@@ -2668,6 +2799,8 @@ export function RegistrationFormBuilder({
             passes={passes}
             sectionId={editingSectionId ?? undefined}
             sections={form.sections.map(s => ({ id: s.id, title: s.title }))}
+            fileTypeLocked={fileLocked}
+            fileTypeNotice={fileNotice}
           />
         )}
       </AnimatePresence>

@@ -12,7 +12,9 @@ import {
   AlreadyCancelledError,
   RegistrationNotFoundError,
   UnauthorizedCancellationError,
+  PaymentNotRefundedError,
 } from '@/lib/firebase/firestore/registrations'
+import { PAID_REJECTION_MESSAGE } from '@/lib/registrations/paidRejection'
 import { sendCancellationEmail }       from '@/lib/registrations/sendCancellationEmail'
 import { enqueueWebhook }              from '@/lib/integrations/webhooks'
 import { releaseIdentifier }           from '@/lib/identifiers/engine'
@@ -50,10 +52,14 @@ export async function POST(
 
   // ── 2. Cancel atomically ───────────────────────────────────────────────────
   try {
-    await cancelRegistration(registrationId, uid)
+    await cancelRegistration(registrationId, uid, { source: 'organizer', actorUid: callerUid, reason: reason ?? null })
   } catch (err) {
     if (err instanceof RegistrationNotFoundError) {
       return NextResponse.json({ success: false, error: 'Registration not found' }, { status: 404 })
+    }
+    // RD-B11 D4 — a paid PENDING registration is cancelled only after its refund has completed.
+    if (err instanceof PaymentNotRefundedError) {
+      return NextResponse.json({ success: false, error: PAID_REJECTION_MESSAGE[err.reason], code: err.reason }, { status: 409 })
     }
     if (err instanceof AlreadyCancelledError) {
       return NextResponse.json({ success: false, error: 'Registration is already cancelled' }, { status: 409 })

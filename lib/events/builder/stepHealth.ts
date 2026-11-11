@@ -8,6 +8,8 @@
 //   Event Type … Form     lib/events/builder/stepValidation.ts   (the Continue gates)
 //   Details               detailsHealthItems (components/wizard/eventDetailsConfig.ts — the same
 //                         rules calcStepHealth has always applied; it is derived from them)
+//   Fundraising           validateLinkedCampaign / validateLinkedCampaignCore (lib/campaigns/
+//                         linkedCampaignConfig.ts — the step's own Continue rule; 80G is advice)
 //   publish (any step)    lib/events/publishRequirements.ts + lib/events/eventValueRules.ts — the
 //                         functions the server runs on POST /api/events/publish
 //   License & Services    the publish agreement and the capacity / services quote state
@@ -23,13 +25,14 @@
 // rules accept empty, and a conditional field (venue name for an online event, the approved
 // contacts list for open access) is marked only while its condition holds.
 
-import { validateEventType, validateVisibility, validateAccess, validatePricing, validateForm, isEventSubtypeSatisfied } from './stepValidation'
+import { validateEventType, validateVisibility, validateAccess, validatePricing, validateForm, validateFundraising, isEventSubtypeSatisfied } from './stepValidation'
+import { validateLinkedCampaign, type LinkedCampaignDraft } from '@/lib/campaigns/linkedCampaignConfig'
 import { detailsHealthItems, DETAILS_FIELD_TAB } from '@/components/wizard/eventDetailsConfig'
 import type { EventDetailsDraft } from '@/components/wizard/eventDetailsConfig'
 import { publishValueIssues, type EventValueInput } from '@/lib/events/eventValueRules'
 import { evaluatePublishRequirements, severityOf, type PublishRequirementInput } from '@/lib/events/publishRequirements'
 
-export type WizardStepId = 'eventType' | 'visibility' | 'access' | 'pricing' | 'form' | 'details' | 'review' | 'license'
+export type WizardStepId = 'eventType' | 'visibility' | 'access' | 'pricing' | 'form' | 'details' | 'fundraising' | 'review' | 'license'
 
 export type IssueSeverity = 'blocker' | 'warning'
 export type IssueGate = 'continue' | 'publish' | 'advice'
@@ -83,6 +86,11 @@ export const FIELD = {
   regOpen:          'rd-reg-open',
   regClose:         'rd-reg-close',
   registrationForm: 'rd-registration-form',
+  // RD-B2 Task 4 — Fundraising (event + donations flow only).
+  fundraisingStory: 'rd-fundraising-story',
+  fundraisingGoal:  'rd-fundraising-goal',
+  fundraisingEnd:   'rd-fundraising-end',
+  fundraising80g:   'rd-fundraising-80g',
   capacity:         'capacity-input',
   termInfo:         'rd-term-info',
   termFees:         'rd-term-fees',
@@ -99,6 +107,7 @@ export function stepOfField(field: string): WizardStepId | null {
     case FIELD.accessType: case FIELD.approvedContacts: return 'access'
     case FIELD.pricingModel: case FIELD.passes: case FIELD.regOpen: case FIELD.regClose: return 'pricing'
     case FIELD.registrationForm: return 'form'
+    case FIELD.fundraisingStory: case FIELD.fundraisingGoal: case FIELD.fundraisingEnd: case FIELD.fundraising80g: return 'fundraising'
     case FIELD.capacity: case FIELD.termInfo: case FIELD.termFees: case FIELD.termTos: case FIELD.termPrivacy: return 'license'
     default: return null
   }
@@ -260,6 +269,36 @@ export function detailsIssues(draft: EventDetailsDraft): StepIssue[] {
   return detailsHealthItems(draft).map(i => issue('details', i.field, i.label, i.message, i.severity, i.severity === 'blocker' ? 'continue' : 'advice'))
 }
 
+// ─── Fundraising (event + donations: the step after Details) ────────────────────
+
+const FUNDRAISING_FIELD: Readonly<Record<string, { field: string; label: string }>> = {
+  'story':                   { field: FIELD.fundraisingStory, label: 'How donations will be used' },
+  'goal.targetAmountRupees': { field: FIELD.fundraisingGoal,  label: 'Target amount' },
+  'goal.endDate':            { field: FIELD.fundraisingEnd,   label: 'Campaign end date' },
+}
+
+/**
+ * The step's own rules, field-anchored. Story, goal and end date are what its Continue refuses
+ * (validateLinkedCampaignCore → validateFundraising). The 80G details are ADVICE: the step lets the
+ * organizer continue and the publish route does not check them, so they are listed as warnings —
+ * never as something publishing refuses.
+ */
+export function fundraisingIssues(draft: LinkedCampaignDraft): StepIssue[] {
+  const errs = validateLinkedCampaign(draft)
+  const out: StepIssue[] = []
+  for (const [key, message] of Object.entries(errs)) {
+    const core = FUNDRAISING_FIELD[key]
+    if (core) out.push(issue('fundraising', core.field, core.label, message, 'blocker', 'continue'))
+  }
+  // Parity with the Continue gate: a blocker here ⇔ validateFundraising refuses.
+  if (validateFundraising({ draft }).valid) out.length = 0
+  const taxMessages = Object.entries(errs).filter(([k]) => k.startsWith('taxConfig.')).map(([, m]) => m)
+  if (taxMessages.length > 0) {
+    out.push(issue('fundraising', FIELD.fundraising80g, '80G tax exemption', taxMessages.join(' · '), 'warning', 'advice'))
+  }
+  return out
+}
+
 // ─── Step 8 · License & Services ──────────────────────────────────────────────
 
 export interface LicenseHealthInput {
@@ -292,6 +331,8 @@ export interface RequiredContext {
   license?: { isPaid: boolean; published: boolean }
   /** A sports event with the participation waiver switched on (eventValueRules: wording required). */
   sportsWaiverOn?: boolean
+  /** Fundraising step: the linked campaign is switched on. */
+  fundraising?: { enabled: boolean }
 }
 
 /** Details fields an organizer can leave empty to test requiredness (what "empty" means for each). */
@@ -336,6 +377,8 @@ export function isFieldRequired(field: string, ctx: RequiredContext = {}): boole
       return !!ctx.license && !ctx.license.published && ctx.license.isPaid
     case 'rd-waiver-text':
       return ctx.sportsWaiverOn === true
+    case FIELD.fundraisingStory: case FIELD.fundraisingGoal: case FIELD.fundraisingEnd:
+      return ctx.fundraising?.enabled === true   // validateLinkedCampaignCore checks nothing when off
   }
   const clear = DETAILS_CLEAR[field]
   if (clear && ctx.details) {

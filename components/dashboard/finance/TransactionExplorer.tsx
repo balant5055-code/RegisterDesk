@@ -20,6 +20,8 @@
 // If a money value is needed that the server does not send, the server is where it belongs.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { fetchDownload } from '@/lib/download/fetchDownload'
+import { ExportErrorNotice } from '@/components/shared/ExportErrorNotice'
 import { useRouter } from 'next/navigation'
 import { ArrowUpRight, Download, Loader2, Search } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
@@ -48,7 +50,7 @@ const PAGE = 50
  * worse than showing an estimate. Both now derive from the same resolved figure, so the
  * amount and the word can never disagree.
  */
-function FeeCell({ t }: { t: FinanceTransaction }) {
+export function FeeCell({ t }: { t: FinanceTransaction }) {
   const isActual    = t.gatewayFeeBasis === 'actual'
   const basis       = isActual ? 'actual' : 'estimated'
   const gatewayFee  = t.gatewayFeeActualPaise ?? t.gatewayFeeEstimatePaise
@@ -90,6 +92,8 @@ export function TransactionExplorer({ token }: { token: string }) {
   const [hasMore, setHasMore]     = useState(false)
   const [error, setError]         = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
+  // PL-A8 · P3-3 — a failed export is shown, never swallowed
+  const [exportError, setExportError] = useState<string | null>(null)
   const cursorRef = useRef<string | null>(null)
 
   // await-first (first statement is the fetch) so no setState runs synchronously
@@ -139,16 +143,10 @@ export function TransactionExplorer({ token }: { token: string }) {
   const handleExport = useCallback(async () => {
     if (!token || exporting) return
     setExporting(true)
+    setExportError(null)
     try {
-      const res = await fetch('/api/organizer/reports/transactions?format=csv', { headers: { Authorization: `Bearer ${token}` } })
-      if (!res.ok) return
-      const blob = await res.blob()
-      const match = /filename="?([^"]+)"?/.exec(res.headers.get('Content-Disposition') ?? '')
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url; a.download = match?.[1] ?? 'transactions.csv'
-      document.body.appendChild(a); a.click(); a.remove()
-      URL.revokeObjectURL(url)
+      const out = await fetchDownload('/api/organizer/reports/transactions?format=csv', { token, fallbackFilename: 'transactions.csv' })
+      if (!out.ok) setExportError(out.error)
     } finally {
       setExporting(false)
     }
@@ -196,6 +194,7 @@ export function TransactionExplorer({ token }: { token: string }) {
         </div>
       }
     >
+      {exportError && <div className="px-4 pt-3"><ExportErrorNotice message={exportError} retrying={exporting} onRetry={() => void handleExport()} onDismiss={() => setExportError(null)} /></div>}
       {error ? (
         <ErrorState message={error} onRetry={() => { setLoading(true); void load(true).catch(onLoadError) }} />
       ) : (

@@ -24,6 +24,7 @@ import {
 } from '@/lib/events/editing/editHistory'
 import type { EventEditPayload } from '@/types/events'
 import { resolveOwnedEventSlug } from '@/lib/events/liveEventRef'
+import { contentEditLock, editLockedBody, type EditLock } from '@/lib/events/editing/editEligibility'
 
 // RD-CE-FIX C1 · the slug is the one the live document proves is THIS workspace's event for THIS
 // draft — never the client-writable draft pointer (history reads and rollback writes are keyed by it).
@@ -80,6 +81,9 @@ export async function POST(
   const draftSnap = await draftRef.get()
   if (!draftSnap.exists) return NextResponse.json({ success: false, error: 'Event not found' }, { status: 404 })
   const d = draftSnap.data() as Record<string, unknown>
+  // RD-EDIT-04 — a rollback is a content edit: the same lifecycle rule as Settings and the wizard.
+  const lock = contentEditLock(d)
+  if (lock) return NextResponse.json(editLockedBody(lock), { status: 409 })
   const { slug } = await loadDraftContext(uid, eventId, d)
   if (!slug) return NextResponse.json({ success: false, error: 'Event is not published' }, { status: 400 })
 
@@ -118,19 +122,25 @@ export async function POST(
   }
 
   const meta = { updatedAt: FieldValue.serverTimestamp(), updatedBy: uid }
+  // RD-EDIT-04 — a transaction (it was a blind batch) so the lock is re-checked on the snapshot being
+  // written: a cancel / complete / archive committing meanwhile makes this retry and write nothing.
+  let lockedMeanwhile = null as EditLock | null
   try {
-    const batch = adminDb.batch()
-    batch.update(draftRef, { ...updates, ...meta })
-    if (d.status === 'published') {
-      const eventRef = adminDb.collection('events').doc(slug)
-      const eventSnap = await eventRef.get()
-      if (eventSnap.exists) batch.update(eventRef, { ...updates, ...meta })
-    }
-    await batch.commit()
+    const eventRef = adminDb.collection('events').doc(slug)
+    await adminDb.runTransaction(async txn => {
+      lockedMeanwhile = null
+      const [fresh, eventSnap] = await Promise.all([txn.get(draftRef), txn.get(eventRef)])
+      const freshLock = fresh.exists ? contentEditLock(fresh.data() as Record<string, unknown>) : null
+      if (freshLock) { lockedMeanwhile = freshLock; return }
+      txn.update(draftRef, { ...updates, ...meta })
+      if (d.status === 'published' && eventSnap.exists) txn.update(eventRef, { ...updates, ...meta })
+    })
   } catch (err) {
     console.error('[edit-history] rollback commit failed:', err)
     return NextResponse.json({ success: false, error: 'Failed to apply rollback' }, { status: 500 })
   }
+  const meanwhile = lockedMeanwhile as EditLock | null
+  if (meanwhile) return NextResponse.json(editLockedBody(meanwhile), { status: 409 })
 
   const notificationRequired = requiresAttendeeNotification(changedFields)
   void writeEditHistory(slug, {
@@ -139,6 +149,7 @@ export async function POST(
     reason: `Rollback of edit ${recordId}`,
     attendeesNotified: false, isRollback: true,
     before: {}, after: restore,
+    source: 'rollback',
   })
 
   return NextResponse.json({ success: true, changedFields, impactfulFields, notificationRequired })

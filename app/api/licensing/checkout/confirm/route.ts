@@ -22,16 +22,37 @@ import { RazorpayDonationGateway } from '@/lib/razorpay/donationGateway'
 import { CURRENT_LICENSE_VERSION, isValidTierForVersion, defaultLicenseTierForVersion, type AnyEventLicenseTier } from '@/lib/licensing/eventLicense'
 import { getEffectiveDefinitionForVersion } from '@/lib/licensing/resolveCatalog'
 import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter } from '@/lib/licensing/schema'
-import { deriveLicenseCharge, activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded, PHOTO_CAPACITY_HELD_MESSAGE, orderListPricePaise } from '@/lib/licensing/finalizeLicensePurchase'
+import { deriveLicenseCharge, activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded, PHOTO_CAPACITY_HELD_MESSAGE, orderListPricePaise, LIFECYCLE_HOLD_REASON, ORDER_EVENT_DELETED } from '@/lib/licensing/finalizeLicensePurchase'
+import { couponRefusalMessage } from '@/lib/licensing/couponSettlement'
 import { isConsistentServiceItem } from '@/lib/licensing/serviceAllowances'
-import { activateAddonOrder, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE, ADDON_EVENT_REVIEW_CLOSED } from '@/lib/licensing/draftCommerce'
+import { activateAddonOrder, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE, ADDON_EVENT_REVIEW_CLOSED, ADDON_EVENT_NOT_LIVE, ADDON_CAPACITY_AFTER_PUBLISH, resolveCapacityAfterPublishHold, ADDON_EVENT_DELETED, ADDON_EVENT_DELETED_HOLD_REASON } from '@/lib/licensing/draftCommerce'
 import { confirmBadgePurchase } from '@/lib/licensing/printBadgePurchase/confirm'
-import { holdSupersededPayment, isSupersededUnheld, supersededActivationOrderId, RAZORPAY_ORDER_ID_RE, recordDuplicateLicensePayment } from '@/lib/licensing/manualRefundHold'
+import { holdSupersededPayment, isSupersededUnheld, supersededActivationOrderId, RAZORPAY_ORDER_ID_RE, recordDuplicateLicensePayment, resolveOrderHoldPayment, recordSkippedSupersededPayment } from '@/lib/licensing/manualRefundHold'
 import { NotificationType } from '@/lib/notifications'
 import { sendOrganizerWhatsApp } from '@/lib/notifications/organizerWhatsApp'
 import { runAfterResponse } from '@/lib/server/afterResponse'
+import { CAPTURE_AFTER_REFUND_MESSAGE, guardConfirmCapture, settleRefundsAfterActivation } from '@/lib/licensing/captureAfterRefund'
 
 const verifier = new RazorpayDonationGateway()
+
+// F-05b follow-up — PAYMENT_HELD only with a durable record. A SKIPPED superseded-order hold (the order changed under its
+// transaction) is re-classified on the order's current state (recordSkippedSupersededPayment); when even that cannot
+// establish it, the answer is retryable and claims nothing.
+type SupersededHoldInput = Parameters<typeof holdSupersededPayment>[0]
+async function heldDurably(input: SupersededHoldInput, held: Awaited<ReturnType<typeof holdSupersededPayment>>): Promise<boolean> {
+  if (!held.skipped) return true
+  return !('retry' in await recordSkippedSupersededPayment({ ...input, currency: 'INR' }))
+}
+/** F-05b follow-up — an order already held (any hold id); the payment is verified before anything uses this. */
+const isHeldOrder = (o: { status?: unknown; manualRefundHoldId?: unknown } | undefined) =>
+  !!o && o.status === 'failed' && typeof o.manualRefundHoldId === 'string' && o.manualRefundHoldId.length > 0
+/** …held under ANOTHER hold id (not its own `license_hold_{orderDocId}`). */
+const heldElsewhere = (o: { status?: unknown; manualRefundHoldId?: unknown }, orderDocId: string) =>
+  isHeldOrder(o) && o.manualRefundHoldId !== `license_hold_${orderDocId}`
+const paymentNotRecordedYet = () => NextResponse.json({
+  error: 'We could not record this payment just now because the checkout changed at the same moment. Nothing was applied and you will not be charged again — please try again in a moment.',
+  code: 'PAYMENT_STATUS_UNCONFIRMED',
+}, { status: 503, headers: { 'Cache-Control': 'no-store' } })
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'events')
@@ -74,7 +95,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const supersededAddon = isSupersededUnheld(addon as never, `license_hold_${addonOrderId}`)
     // RD-SA-COMMERCE-P1 — refused for an inactive licence: verified below so its hold can be (re)completed.
     const licenceRefusedAddon = addon.status === 'failed' && (addon as { failReason?: unknown }).failReason === ADDON_LICENCE_INACTIVE
-    if ((addon.status !== 'created' && !supersededAddon && !licenceRefusedAddon) || !addon.razorpayOrderId) {
+    // F-03 — refused (and held) because the draft went live before the payment: verified below so the
+    // retry is answered with the hold (or a different payment recorded as a duplicate), never "restart".
+    const capacityHeldAddon = addon.status === 'failed' && (addon as { failReason?: unknown }).failReason === ADDON_CAPACITY_AFTER_PUBLISH
+    // F-04 — refused (and held) because its event is being / was deleted: verified below, answered with the hold.
+    const deletedHeldAddon = addon.status === 'failed' && (addon as { failReason?: unknown }).failReason === ADDON_EVENT_DELETED
+    // F-05b follow-up — held under a hold none of the branches above owns (its own hold for another reason, or another hold
+    // id): verified below, then THIS payment's hold or its own duplicate (never "restart", never an unrecorded refusal).
+    const otherHeldAddon = !supersededAddon && !licenceRefusedAddon && !capacityHeldAddon && !deletedHeldAddon && isHeldOrder(addon as never)
+    if ((addon.status !== 'created' && !supersededAddon && !licenceRefusedAddon && !capacityHeldAddon && !deletedHeldAddon && !otherHeldAddon) || !addon.razorpayOrderId) {
       return NextResponse.json({ error: 'This checkout is no longer valid. Please restart the payment.' }, { status: 409 })
     }
     const aOrderId   = typeof body.razorpay_order_id   === 'string' ? body.razorpay_order_id   : null
@@ -89,6 +118,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     let pay: { amount?: number; currency?: string; status?: string; order_id?: string }
     try { pay = await razorpay.payments.fetch(aPaymentId) as typeof pay } catch {
       return NextResponse.json({ error: 'Could not verify payment. Please try again.' }, { status: 502 })
+    }
+    // OP-A3 · PAY-9 — this order's payment, already (or about to be) fully refunded: never applied; recorded for review
+    if (!(await guardConfirmCapture(addonOrderId, aPaymentId, { razorpayOrderId: addon.razorpayOrderId ?? null, amountPaise: addon.razorpayAmountPaise ?? 0 }, pay)).proceed) {
+      return NextResponse.json({ error: CAPTURE_AFTER_REFUND_MESSAGE, code: 'PAYMENT_REFUNDED' }, { status: 400, headers: { 'Cache-Control': 'no-store' } })   // 400: the confirm's existing "payment not usable" status
     }
     // RD-F1 — granted only for a CAPTURED payment (see the activation branch below).
     const ok = pay.status === 'captured' && pay.currency === 'INR'
@@ -109,26 +142,68 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       })
       return NextResponse.json({ error: 'Payment verification failed.' }, { status: 400 })
     }
+    if (otherHeldAddon) {
+      const recorded = await recordSkippedSupersededPayment({
+        orderDocId: addonOrderId, razorpayOrderId: aOrderId, paymentId: aPaymentId, amountPaise: addon.razorpayAmountPaise ?? 0,
+        currency: 'INR', eventId, organizerUid: uid, source: 'license',
+      })
+      if ('retry' in recorded) return paymentNotRecordedYet()
+      console.warn(`[license] payment captured on a HELD add-on — recorded for review · order=${addonOrderId} record=${recorded.holdId} created=${recorded.created}`)
+      return NextResponse.json({
+        error: 'This checkout was already closed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
     // RD-F2 — captured + verified on a SUPERSEDED add-on: hold it, grant nothing (idempotent).
     if (supersededAddon) {
-      const held = await holdSupersededPayment({
+      const holdIn: SupersededHoldInput = {
         orderDocId: addonOrderId, razorpayOrderId: aOrderId, paymentId: aPaymentId,
         amountPaise: addon.razorpayAmountPaise ?? 0, eventId, organizerUid: uid, source: 'license',
-      })
+      }
+      const held = await holdSupersededPayment(holdIn)
+      if (!(await heldDurably(holdIn, held))) return paymentNotRecordedYet()
       console.warn(`[license] payment captured on a SUPERSEDED add-on — HELD for review · order=${addonOrderId} created=${held.created} skipped=${held.skipped === true}`)
       return NextResponse.json({
         error: 'This checkout was replaced before your payment completed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
         code: 'PAYMENT_HELD',
       }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
     }
-    const result = await activateAddonOrder({ orderId: addonOrderId, razorpayOrderId: aOrderId, razorpayPaymentId: aPaymentId })
+    const result = await activateAddonOrder({ orderId: addonOrderId, razorpayOrderId: aOrderId, razorpayPaymentId: aPaymentId, detectedBy: 'confirm' })
+    // F-03 — a capacity add-on bought for the DRAFT, paid after the event went live: nothing was applied; the
+    // order was failed and the payment held in the settlement transaction (a different payment ⇒ duplicate hold).
+    if (result === 'capacity_after_publish') {
+      const held = await resolveCapacityAfterPublishHold({
+        orderId: addonOrderId, razorpayOrderId: aOrderId, paymentId: aPaymentId,
+        amountPaise: addon.razorpayAmountPaise ?? 0, eventId, organizerUid: uid, detectedBy: 'confirm',
+      })
+      console.warn(`[license] capacity add-on paid after publish — HELD for review · order=${addonOrderId} hold=${held.holdId} duplicate=${held.duplicate}`)
+      return NextResponse.json({
+        error: 'This event is already live, so the capacity bought for its draft could not be added to it and nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again; to raise the live event’s capacity, use Change capacity on the event dashboard.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
+    // F-04 — its event is being / was deleted: nothing was applied; the order was failed and the payment held in the
+    // settlement transaction (a different payment ⇒ duplicate hold).
+    if (result === 'event_deleted') {
+      const held = await resolveOrderHoldPayment({
+        orderId: addonOrderId, razorpayOrderId: aOrderId, paymentId: aPaymentId, amountPaise: addon.razorpayAmountPaise ?? 0,
+        eventId, organizerUid: uid, detectedBy: 'confirm', failReason: ADDON_EVENT_DELETED, reason: ADDON_EVENT_DELETED_HOLD_REASON, purpose: 'addon',
+      })
+      console.warn(`[license] add-on paid for a deleted event — HELD for review · order=${addonOrderId} hold=${held.holdId} duplicate=${held.duplicate}`)
+      return NextResponse.json({
+        error: 'This event has been deleted, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
     // RD-PHOTO-01 — its photo units would take the event above 3,000 (another photo purchase settled
     // first). Nothing was granted and the order is now superseded: hold the payment for review.
     if (result === 'over_capacity') {
-      const held = await holdSupersededPayment({
+      const holdIn: SupersededHoldInput = {
         orderDocId: addonOrderId, razorpayOrderId: aOrderId, paymentId: aPaymentId,
         amountPaise: addon.razorpayAmountPaise ?? 0, eventId, organizerUid: uid, source: 'license',
-      })
+      }
+      const held = await holdSupersededPayment(holdIn)
+      if (!(await heldDurably(holdIn, held))) return paymentNotRecordedYet()
       console.warn(`[license] add-on would exceed the 3,000-photo maximum — HELD for review · order=${addonOrderId} created=${held.created}`)
       return NextResponse.json({
         error: 'This purchase would take the event above its maximum of 3,000 photos, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — please do not pay again.',
@@ -148,6 +223,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const refused = (await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(addonOrderId).get().catch(() => null))?.data() as { failDetail?: unknown } | undefined
       const why = refused?.failDetail === ADDON_EVENT_REVIEW_CLOSED
         ? 'This event was closed during review, so nothing was applied.'
+        : refused?.failDetail === ADDON_EVENT_NOT_LIVE ? 'This event is no longer live (it was cancelled, completed or archived), so nothing was applied.'   // OP-A3 · LIC-6
         : "This event's licence is not active, so nothing was applied."
       return NextResponse.json({
         error: `${why} Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.`,
@@ -165,6 +241,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       console.error(`[license] add-on settlement refused (${result}) · eventId=${eventId} order=${addonOrderId}`)
       return NextResponse.json({ error: 'This order could not be verified. Please contact support.' }, { status: 409 })
     }
+    // OP-A3 · PAY-9 — a refund recorded while the order was still unpaid reaches the activated units (LIC-1)
+    await settleRefundsAfterActivation(aPaymentId, aOrderId)
     // Wallet-02 — organizer + support-inbox email + Super Admin inbox, once per order (claim-deduplicated).
     scheduleServicePurchaseNotification(addonOrderId)
     console.info(`[license] add-on paid · eventId=${eventId} order=${addonOrderId} ${result}`)
@@ -206,7 +284,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const arAmount = Math.max(0, ar.razorpayAmountPaise ?? 0)
       const pId = typeof body.razorpay_payment_id === 'string' ? body.razorpay_payment_id : null
       const sig = typeof body.razorpay_signature  === 'string' ? body.razorpay_signature  : null
-      if (!isSupersededUnheld(ar as never, `license_hold_${archiveId}`) || arAmount <= 0) {
+      // F-05b follow-up — an archive held under ANOTHER hold is verified below, then recorded (never refused unrecorded).
+      const arHeldElsewhere = !isSupersededUnheld(ar as never, `license_hold_${archiveId}`) && heldElsewhere(ar as never, archiveId)
+      if ((!isSupersededUnheld(ar as never, `license_hold_${archiveId}`) && !arHeldElsewhere) || arAmount <= 0) {
         return NextResponse.json({ error: 'This checkout is no longer valid, so nothing was applied. If you were charged for it, the RegisterDesk team will resolve it — please do not pay again.', code: 'ORDER_NOT_PAYABLE' }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
       }
       if (!pId || !sig) return NextResponse.json({ error: 'Payment details are required' }, { status: 400 })
@@ -229,11 +309,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         })
         return NextResponse.json({ error: 'Payment verification failed.' }, { status: 400 })
       }
-      const held = await holdSupersededPayment({
+      const holdIn: SupersededHoldInput = {
         orderDocId: archiveId, razorpayOrderId: reqRzpOrderId, paymentId: pId, amountPaise: arAmount,
         eventId, organizerUid: uid, source: 'license',
-      })
-      console.warn(`[license] payment captured on a SUPERSEDED activation order — HELD for review · eventId=${eventId} order=${archiveId} created=${held.created} skipped=${held.skipped === true}`)
+      }
+      if (arHeldElsewhere) {
+        if ('retry' in await recordSkippedSupersededPayment({ ...holdIn, currency: 'INR' })) return paymentNotRecordedYet()
+      } else {
+        const held = await holdSupersededPayment(holdIn)
+        if (!(await heldDurably(holdIn, held))) return paymentNotRecordedYet()
+      }
+      console.warn(`[license] payment captured on a SUPERSEDED activation order — HELD for review · eventId=${eventId} order=${archiveId} heldElsewhere=${arHeldElsewhere}`)
       return NextResponse.json({
         error: 'This checkout was replaced before your payment completed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
         code: 'PAYMENT_HELD',
@@ -339,6 +425,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       console.error('[license] payment fetch failed', err)
       return NextResponse.json({ error: 'Could not verify payment. Please try again.' }, { status: 502 })
     }
+    // OP-A3 · PAY-9 — this order's payment, already (or about to be) fully refunded: never activated; recorded for review
+    if (!(await guardConfirmCapture(`lic_${eventId}`, paymentId, { razorpayOrderId: expectedOrderId ?? null, amountPaise: razorpayAmountPaise }, payment)).proceed) {
+      return NextResponse.json({ error: CAPTURE_AFTER_REFUND_MESSAGE, code: 'PAYMENT_REFUNDED' }, { status: 400, headers: { 'Cache-Control': 'no-store' } })   // 400: the confirm's existing "payment not usable" status
+    }
     // RD-F1 — the activation grants capacity, so it needs a CAPTURED payment. An `authorized` one is
     // not money yet: nothing is applied, and the payment.captured webhook activates it on capture.
     if (payment.status === 'authorized' && payment.currency === 'INR' && payment.amount === razorpayAmountPaise && payment.order_id === expectedOrderId) {
@@ -362,9 +452,26 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // ── Atomic activation (shared with webhook + self-heal recovery) ──────────────
   const activation = await activateLicenseOrder({
     eventId, uid, tier, licenseName, basePricePaise: pricePaise,
-    persisted, razorpayOrderId: orderId, razorpayPaymentId: paymentId,
+    persisted, razorpayOrderId: orderId, razorpayPaymentId: paymentId, detectedBy: 'confirm',
     ...(capacityCharge ? { capacitySnapshot: capacityCharge } : {}),
   })
+
+  // F-04 — the event was already submitted (or deleted) when this activation's payment arrived: nothing was applied;
+  // the order was failed and the payment held in the activation transaction (a different payment ⇒ duplicate hold).
+  if (activation.kind === 'lifecycle_held' && orderId && paymentId) {
+    const failReason = activation.heldFailReason ?? 'activation_after_submission'
+    const held = await resolveOrderHoldPayment({
+      orderId: `lic_${eventId}`, razorpayOrderId: orderId, paymentId, amountPaise: razorpayAmountPaise, eventId, organizerUid: uid,
+      detectedBy: 'confirm', failReason, reason: LIFECYCLE_HOLD_REASON[failReason], purpose: 'purchase',
+    })
+    console.warn(`[license] activation paid after submission/deletion — HELD for review · eventId=${eventId} hold=${held.holdId} duplicate=${held.duplicate}`)
+    return NextResponse.json({
+      error: failReason === ORDER_EVENT_DELETED
+        ? 'This event has been deleted, so the activation was not applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.'
+        : 'This event has already been submitted, so this activation payment could not be applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again; change capacity from the event dashboard.',
+      code: 'PAYMENT_HELD',
+    }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+  }
 
   if (activation.kind === 'photo_capacity_exceeded') {
     console.warn(`[license] activation refused — would exceed the 3,000-photo maximum · eventId=${eventId}`)
@@ -376,9 +483,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // back. RD-EVENT-COMMERCE-04B: the captured amount is recorded as a MANUAL-REFUND HOLD
     // (idempotent; no automatic refund) for a Super Admin to refund or resolve explicitly.
     console.warn(`[license] activation blocked — coupon usage limit reached · eventId=${eventId} coupon=${couponCode ?? ''}`)
-    await holdExhaustedCouponRemainder({ eventId, orderId, paymentId, remainderPaise: razorpayAmountPaise, persisted })
+    // OP-A3 · LIC-4 — also any other reason the coupon can no longer be redeemed (paused, expired, terms changed …).
+    await holdExhaustedCouponRemainder({ eventId, orderId, paymentId, remainderPaise: razorpayAmountPaise, persisted, couponRefusal: activation.couponRefusal })
     return NextResponse.json(
-      { error: 'This coupon reached its usage limit, so the licence was not activated. If you were charged, the payment is on hold for review by the RegisterDesk team — nothing further will be charged.' },
+      { error: couponRefusalMessage(activation.couponRefusal, razorpayAmountPaise > 0), code: 'COUPON_NOT_REDEEMABLE', couponRefusal: activation.couponRefusal ?? 'usage_limit_reached' },
       { status: 409, headers: { 'Cache-Control': 'no-store' } },
     )
   }
@@ -388,23 +496,40 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // the verified payment belongs to the old order, now archived (F2A, written atomically with the
     // replacement). Hold it there — never apply it over the current order.
     if (orderId && paymentId && RAZORPAY_ORDER_ID_RE.test(orderId) && razorpayAmountPaise > 0) {
-      const held = await holdSupersededPayment({
+      const holdIn: SupersededHoldInput = {
         orderDocId: supersededActivationOrderId(eventId, orderId), razorpayOrderId: orderId, paymentId,
         amountPaise: razorpayAmountPaise, eventId, organizerUid: uid, source: 'license',
-      })
-      if (!held.skipped) {
-        console.warn(`[license] activation raced a replacement — payment HELD on the archive · eventId=${eventId} order=${orderId} created=${held.created}`)
-        return NextResponse.json({
-          error: 'This checkout was replaced before your payment completed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
-          code: 'PAYMENT_HELD',
-        }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
       }
+      const held = await holdSupersededPayment(holdIn)
+      if (!(await heldDurably(holdIn, held))) return paymentNotRecordedYet()
+      console.warn(`[license] activation raced a replacement — payment HELD on the archive · eventId=${eventId} order=${orderId} created=${held.created} skipped=${held.skipped === true}`)
+      return NextResponse.json({
+        error: 'This checkout was replaced before your payment completed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
     }
     console.warn(`[license] activation refused — order replaced and no archive to hold on · eventId=${eventId}`)
     return NextResponse.json({ error: 'This checkout is no longer valid (it was replaced, refunded or put on hold), so nothing was applied. If you were charged for it, the RegisterDesk team will resolve it — please do not pay again.', code: 'ORDER_NOT_PAYABLE' }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
   }
 
   if (activation.kind === 'ineligible') {
+    // F-05b follow-up — the order is HELD (its own hold for another reason, e.g. coupon exhausted / photo cap / underpaid):
+    // the payment verified above is THIS hold's payment, or gets its own payment-keyed duplicate. Nothing is activated.
+    const latestLic = orderId && paymentId && razorpayAmountPaise > 0
+      ? (await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(`lic_${eventId}`).get()).data() as Record<string, unknown> | undefined
+      : undefined
+    if (orderId && paymentId && isHeldOrder(latestLic as never)) {
+      const recorded = await recordSkippedSupersededPayment({
+        orderDocId: `lic_${eventId}`, razorpayOrderId: orderId, paymentId, amountPaise: razorpayAmountPaise, currency: 'INR',
+        eventId, organizerUid: uid, source: 'license',
+      })
+      if ('retry' in recorded) return paymentNotRecordedYet()
+      console.warn(`[license] payment captured on a HELD activation order — recorded for review · eventId=${eventId} record=${recorded.holdId} created=${recorded.created}`)
+      return NextResponse.json({
+        error: 'This checkout was already closed, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
+        code: 'PAYMENT_HELD',
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
     console.warn(`[license] activation refused — order not in a grantable state · eventId=${eventId}`)
     return NextResponse.json({ error: 'This checkout is no longer valid (it was replaced, refunded or put on hold), so nothing was applied. If you were charged for it, the RegisterDesk team will resolve it — please do not pay again.', code: 'ORDER_NOT_PAYABLE' }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
   }
@@ -484,6 +609,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
   }
 
+  // OP-A3 · PAY-9 — a refund recorded while the order was still unpaid reaches the activated licence (LIC-1)
+  if (paymentId) await settleRefundsAfterActivation(paymentId, orderId)
   return NextResponse.json(
     { success: true, orderId: `lic_${eventId}`, alreadyPaid: activation.kind === 'already', pricePaise, finalPricePaise, razorpayAmountPaise, ...(couponCode ? { couponCode } : {}) },
     { status: 200, headers: { 'Cache-Control': 'no-store' } },

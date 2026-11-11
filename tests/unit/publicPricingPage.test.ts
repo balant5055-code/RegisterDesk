@@ -187,3 +187,38 @@ describe('B · /pricing renders every figure from the live snapshot', () => {
     expect(mod.revalidate).toBe(60)
   })
 })
+
+// ─── C · the launch offer and the email policy (2026-11-02) ───────────────────
+
+describe('C · launch offer and free email are shown only when configured', () => {
+  beforeEach(() => { vi.resetModules(); process.env.__PAGE_TEST = '1' })
+  afterAll(() => { delete process.env.__PAGE_TEST })
+
+  it('a regular rate ABOVE the charged rate shows struck through, with the saving — the charged rate is unchanged', async () => {
+    page.pricing = { ...CONFIG_A, regularActivationRatePaise: 200, emailFree: false }
+    const html = await renderPage()
+    expect(html).toContain('<span class="sr-only">Regular price </span>₹2')
+    expect(html).toContain('Launch offer · Save 25%')
+    expect(html).toContain(`First ${CONFIG_A.terms.freeRegistrationCapacity} registrations, then ${formatPaise(CONFIG_A.terms.activationRatePaise)} each`)
+  })
+
+  it('no offer when the regular rate is absent, equal or lower', async () => {
+    for (const regular of [null, CONFIG_A.terms.activationRatePaise, 100]) {
+      page.pricing = { ...CONFIG_A, regularActivationRatePaise: regular }
+      const html = await renderPage()
+      expect(html, String(regular)).not.toContain('Launch offer')
+      expect(html, String(regular)).not.toContain('Regular price')
+    }
+  })
+
+  it('the free-email band and the calculator row appear only when email is free', async () => {
+    page.pricing = { ...CONFIG_A, emailFree: true }
+    const on = await renderPage()
+    expect(on).toContain('Email is <span class="font-semibold text-success">free</span>')
+    expect(on).toContain('Unlimited email — always free')
+    page.pricing = { ...CONFIG_A, emailFree: false }
+    const off = await renderPage()
+    expect(off).not.toContain('Email is <span')
+    expect(off).not.toContain('Unlimited email — always free')
+  })
+})

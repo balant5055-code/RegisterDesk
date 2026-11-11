@@ -196,7 +196,11 @@ describeEmu('RD-PRICING-SAFETY-01 · published pricing is frozen on ordinary Sav
     await draftRef().set({ eventDetails: details('Saved Title 2099') }, { merge: true })
     const res = await save()
     expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ success: true })        // the ONLY success signal the page toasts on
+    // RD-EDIT-04 — success is still the only signal the page toasts on; the response now also carries the
+    // Settings-parity notification signal, the history record id and the draft's new version.
+    const body = await res.json() as Record<string, unknown>
+    expect(body).toMatchObject({ success: true, notificationRequired: false, impactfulFields: [] })
+    expect(typeof body.version).toBe('number')
     const after = await live()
     expect((after.eventDetails as { info: { name: string } }).info.name).toBe('Saved Title 2099')   // visible on the live page
     expect(after.lifecycleStatus).toBe('published')                                                 // not republished

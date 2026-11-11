@@ -1,10 +1,19 @@
 'use client'
 
+// 2026-10-31 luxury pass: the passes are the page's ONE tinted band. Each pass is a hairline
+// card — index and availability, name, description, the price as the largest numeral on
+// the card, seats/close date, then the benefits — the first five, with the rest behind a
+// "+N more included" toggle (four passes listing 12–18 benefits each made this band
+// 2,000px tall). The featured pass carries an action outline and a gradient CTA; the rest
+// are outlined. Data, ordering, the featured-pass rule, availability, milestone notices
+// and register links are unchanged.
+
+import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { motion } from 'framer-motion'
 import { buildRegisterHref } from '@/lib/events/registerHref'
 import { DownloadTicketLink } from '@/components/event-templates/shared/registration/DownloadTicketLink'
-import { CheckCircle2, Clock, Users, Lock, ArrowRight, ShieldCheck, Zap } from 'lucide-react'
+import { Check, Clock, Users, Lock, ArrowRight, ShieldCheck, Plus, Minus } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import type { PassAvailability } from '@/lib/registrations/types'
 import type { PassPublic } from '@/components/event-templates/types'
@@ -15,6 +24,7 @@ import { MilestoneNotice } from '@/components/event-templates/shared/registratio
 import { formatBenefits } from '@/components/event-templates/shared/registration/benefitLabels'
 import type { ResolvedMilestoneAlert } from '@/lib/events/milestoneAlerts'
 import { FEES_ADDED_AT_CHECKOUT_NOTE, TAX_INCLUSIVE_NOTE } from '@/lib/pricing/copy'
+import { ConfSection, SectionHead, Aside, FIELD, NUM, idx, type Tone } from './editorial/primitives'
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -30,6 +40,9 @@ function fmtDateShort(d: string) {
   return new Date(y!, mo! - 1, day!).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
 }
 
+/** How many benefits a card shows before "+N more". */
+const BENEFITS_SHOWN = 5
+
 // ─── Props ─────────────────────────────────────────────────────────────────────
 
 interface ConferenceTicketsProps {
@@ -43,12 +56,14 @@ interface ConferenceTicketsProps {
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
   closedMessage:    string
+  index?:           number
+  tone?:            Tone
 }
 
 // ─── Component ─────────────────────────────────────────────────────────────────
 
 export function ConferenceTickets({
-  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage,
+  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, index, tone = 'paper',
 }: ConferenceTicketsProps) {
   const visible = passes.filter(p => {
     if (p.status === 'inactive') return false
@@ -62,219 +77,265 @@ export function ConferenceTickets({
     : visible.length === 2 ? 1
     : Math.floor(visible.length / 2)
 
-  return (
-    <section id="tickets" className="bg-gray-50 py-16 sm:py-20">
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+  const priceNote = attendeePaysFees ? FEES_ADDED_AT_CHECKOUT_NOTE : TAX_INCLUSIVE_NOTE
 
-        {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, amount: 0.1 }}
-          transition={{ duration: 0.5, ease: [0.25, 0, 0, 1] }}
-          className="mb-12 text-center"
-        >
-          <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.22em] text-action">Passes</p>
-          <h2 className="text-2xl font-black tracking-tight text-gray-950 sm:text-[2rem]">
-            {isFreeEvent ? 'Reserve Your Spot' : 'Choose Your Pass'}
-          </h2>
-          {!isFreeEvent && visible.length > 0 && (
-            <p className="mt-2 text-base text-gray-500">
-              {attendeePaysFees ? FEES_ADDED_AT_CHECKOUT_NOTE : TAX_INCLUSIVE_NOTE} · Limited seats available
+  // Phone rail: which badge is centred (for the dots), and open on the most popular pass.
+  const railRef = useRef<HTMLUListElement>(null)
+  const [railAt, setRailAt] = useState(0)
+  const featuredAt = Math.max(0, visible.findIndex((p, i) =>
+    (flaggedId ? p.id === flaggedId : i === featuredIdx) && availability[p.id]?.status !== 'sold_out'))
+  const cards = () => Array.from(railRef.current?.querySelectorAll<HTMLElement>('[data-pass-card]') ?? [])
+  const onRailScroll = () => {
+    const el = railRef.current
+    if (!el || el.scrollWidth <= el.clientWidth) return
+    const mid = el.scrollLeft + el.clientWidth / 2
+    let best = 0, bestD = Infinity
+    cards().forEach((c, i) => { const d = Math.abs(c.offsetLeft + c.offsetWidth / 2 - mid); if (d < bestD) { bestD = d; best = i } })
+    setRailAt(best)
+  }
+  useEffect(() => {
+    const el = railRef.current
+    const card = cards()[featuredAt]
+    if (!el || !card || el.scrollWidth <= el.clientWidth) return
+    el.scrollLeft = card.offsetLeft - (el.clientWidth - card.offsetWidth) / 2
+    const t = setTimeout(onRailScroll, 0)
+    return () => clearTimeout(t)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [featuredAt])
+
+  return (
+    <ConfSection id="tickets" tone={tone}>
+      <SectionHead
+        index={index}
+        kicker="Passes"
+        title={isFreeEvent ? 'Reserve your place' : 'Choose your pass'}
+        lead={!isFreeEvent && visible.length > 0 ? `${priceNote} · Limited seats available` : undefined}
+        aside={visible.length > 1 ? <Aside>{visible.length} passes</Aside> : undefined}
+      />
+
+      {!registrationOpen ? (
+        <div className="mt-10 flex flex-col items-center gap-3 rounded-panel border border-border/70 bg-card px-6 py-14 text-center">
+          <Lock className="size-6 text-hero-accent-rule" strokeWidth={1.5} aria-hidden />
+          <p className="text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">Registrations closed</p>
+          <p className="max-w-sm text-fs-sm text-muted-foreground">
+            {closedMessage || 'Registration for this event is no longer available.'}
+          </p>
+        </div>
+      ) : visible.length === 0 ? (
+        <div className="mt-10 flex flex-col items-center gap-2 rounded-panel border border-border/70 bg-card px-6 py-14 text-center">
+          <p className="text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">Passes coming soon</p>
+          <p className="text-fs-sm text-muted-foreground">Check back shortly — passes will be available soon.</p>
+        </div>
+      ) : (
+        <>
+          {/* EVENT-TOTAL milestone — one notice for the whole event, above the pass list. */}
+          <MilestoneNotice alert={eventMilestoneAlert} className="mb-0 mt-8" />
+
+          {/* Phones: one badge at a time in a swipeable rail (the next one peeks in), opening on the
+              most popular pass, with position dots. From sm: a grid that hangs every badge at once. */}
+          <ul
+            ref={railRef}
+            onScroll={onRailScroll}
+            className={cn(
+              '-mx-4 mt-6 flex snap-x snap-mandatory items-stretch gap-4 overflow-x-auto px-4 pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+              'sm:mx-0 sm:mt-8 sm:grid sm:snap-none sm:gap-6 sm:overflow-visible sm:px-0 sm:pb-0',
+              visible.length === 1 ? 'sm:mx-auto sm:max-w-md sm:grid-cols-1'
+                : visible.length === 2 ? 'sm:grid-cols-2 lg:mx-auto lg:max-w-4xl'
+                : visible.length === 4 ? 'sm:grid-cols-2 xl:grid-cols-4'
+                : 'sm:grid-cols-2 lg:grid-cols-3',
+            )}
+          >
+            {visible.map((pass, i) => {
+              const avail    = availability[pass.id]
+              const soldOut  = avail?.status === 'sold_out'
+              const featured = (flaggedId ? pass.id === flaggedId : i === featuredIdx) && !soldOut
+              return (
+                <PassCard
+                  key={pass.id}
+                  pass={pass}
+                  position={i}
+                  avail={avail}
+                  soldOut={soldOut}
+                  featured={featured && visible.length > 1}
+                  isFree={isFreeEvent || pass.price === 0}
+                  slug={slug}
+                />
+              )
+            })}
+          </ul>
+
+          {visible.length > 1 && (
+            <div className="mt-3 flex items-center justify-center gap-1.5 sm:hidden" aria-hidden>
+              {visible.map((p, i) => (
+                <span key={p.id} className={cn('h-1.5 rounded-full transition-all duration-300', i === railAt ? 'w-6 bg-action' : 'w-1.5 bg-border-strong')} />
+              ))}
+            </div>
+          )}
+
+          <p className="mt-8 flex items-center justify-center gap-2 text-center text-fs-xs text-muted-foreground">
+            <ShieldCheck className="size-4 shrink-0 text-action/60" aria-hidden />
+            Secure checkout · Instant confirmation · Group discounts available for 10+ attendees
+          </p>
+
+          {/* 2026-10-06: the way back to an existing ticket — this bespoke section never
+              carried the shared TicketSection's link. Same placement as there. */}
+          <div className="mt-4 flex justify-center">
+            <DownloadTicketLink slug={slug} />
+          </div>
+        </>
+      )}
+    </ConfSection>
+  )
+}
+
+// ─── One pass ──────────────────────────────────────────────────────────────────
+
+function PassCard({
+  pass, position, avail, soldOut, featured, isFree, slug,
+}: {
+  pass:     PassPublic
+  position: number
+  avail:    PassAvailability | undefined
+  soldOut:  boolean
+  featured: boolean
+  isFree:   boolean
+  slug:     string
+}) {
+  const [open, setOpen] = useState(false)
+  const benefits = formatBenefits(pass.benefits)
+  const shown    = open ? benefits : benefits.slice(0, BENEFITS_SHOWN)
+  const hidden   = benefits.length - BENEFITS_SHOWN
+  const strap    = featured ? { backgroundImage: 'var(--action-gradient)' } : undefined
+
+  // 2026-10-31 · v2 (owner: "passes first, nice and creative"). Each pass is a DELEGATE BADGE
+  // hanging from its own lanyard: two straps meeting at a clip, the badge swinging a touch on
+  // hover; a coloured header (pass number · name); the price and benefits; and the call to action
+  // on a TEAR-OFF STUB below a perforation with punched notches — a conference badge and a ticket.
+  return (
+    <motion.li
+      data-pass-card
+      initial={{ opacity: 0, y: 18 }}
+      whileInView={{ opacity: 1, y: 0 }}
+      viewport={{ once: true, amount: 0.05 }}
+      transition={{ duration: 0.5, delay: position * 0.07, ease: [0.25, 0, 0, 1] }}
+      className="group/pass flex w-[84%] min-w-0 shrink-0 snap-center flex-col items-center sm:w-auto"
+    >
+      {/* The lanyard: two straps that meet at a clip */}
+      <div aria-hidden className="relative h-11 w-24">
+        <span className={cn('absolute left-2 top-0 h-12 w-2.5 origin-top -rotate-[24deg] rounded-full', !featured && 'bg-hero-ink/85')} style={strap} />
+        <span className={cn('absolute right-2 top-0 h-12 w-2.5 origin-top rotate-[24deg] rounded-full', !featured && 'bg-hero-ink/85')} style={strap} />
+        <span className="absolute bottom-0 left-1/2 h-4 w-6 -translate-x-1/2 rounded-[3px] border border-border-strong bg-gradient-to-b from-card to-muted shadow-sm" />
+      </div>
+
+      <article
+        className={cn(
+          'relative -mt-1 flex w-full flex-1 flex-col overflow-hidden rounded-panel border bg-card',
+          'origin-top transition-transform duration-500 ease-out motion-safe:group-hover/pass:-rotate-[0.8deg]',
+          soldOut   ? 'border-border/70 opacity-60'
+            : featured ? 'border-action/40 shadow-[0_34px_70px_-34px_rgb(var(--action-rgb)_/_0.8)]'
+            : 'border-border/70 shadow-[0_24px_50px_-36px_rgb(11_21_51_/_0.7)]',
+        )}
+      >
+        {/* Badge header — the clip's slot is punched through it */}
+        <div className={cn('relative px-6 pb-5 pt-8 text-white', !featured && 'bg-hero-ink')} style={strap}>
+          <span aria-hidden className="absolute left-1/2 top-3 h-1.5 w-10 -translate-x-1/2 rounded-full bg-background/90 shadow-[inset_0_1px_2px_rgb(0_0_0_/_0.35)]" />
+          <div aria-hidden className="pointer-events-none absolute -right-8 -top-10 size-32 rounded-full bg-white/[0.07]" />
+          <div className="relative flex items-center justify-between gap-3">
+            <span className="text-fs-2xs font-semibold uppercase tracking-[0.18em] text-white/75">
+              {featured ? '★ Most popular' : `Pass ${idx(position)}`}
+            </span>
+            <AvailabilityBadge avail={avail} />
+          </div>
+          <h3 className="relative mt-3 line-clamp-2 text-fs-lg font-semibold leading-snug sm:min-h-[2lh]">{pass.name}</h3>
+          <p className="relative mt-4 flex items-baseline gap-2">
+            <span className={cn('text-[2.25rem] text-white', NUM)}>{isFree ? 'Free' : fmtINR(passDisplayPrice(pass))}</span>
+            {!isFree && <span className="text-fs-xs text-white/65">incl. all taxes</span>}
+          </p>
+        </div>
+
+        {/* Body */}
+        <div className="flex flex-1 flex-col px-6 pb-5 pt-5">
+          {pass.description && (
+            <p className="line-clamp-2 text-fs-sm leading-relaxed text-hero-ink-soft sm:min-h-[2lh]">{pass.description}</p>
+          )}
+
+          {!soldOut && (pass.showRemainingSeats || pass.salesEndDate) && (
+            <p className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-fs-xs text-muted-foreground">
+              {pass.showRemainingSeats && avail?.remaining != null && (
+                <span className="inline-flex items-center gap-1.5">
+                  <Users className="size-3.5 shrink-0" aria-hidden />
+                  {avail.remaining.toLocaleString('en-IN')} seats left
+                </span>
+              )}
+              {pass.salesEndDate && (
+                <span className="inline-flex items-center gap-1.5">
+                  <Clock className="size-3.5 shrink-0" aria-hidden />
+                  Sales end {fmtDateShort(pass.salesEndDate)}
+                </span>
+              )}
             </p>
           )}
-        </motion.div>
 
-        {/* Closed */}
-        {!registrationOpen ? (
-          <div className="flex flex-col items-center gap-4 rounded-2xl border border-gray-100 bg-white py-14 text-center">
-            <Lock className="size-7 text-gray-300" aria-hidden />
-            <div>
-              <p className="text-base font-bold text-gray-900">Registrations Closed</p>
-              <p className="mt-1.5 max-w-sm text-sm text-gray-500">
-                {closedMessage || 'Registration for this event is no longer available.'}
-              </p>
+          {/* Booking Milestone Alert — informational only; resolved server-side. */}
+          <MilestoneNotice alert={pass.milestoneAlert} />
+
+          {benefits.length > 0 && (
+            <div className="mt-4">
+              <p className={FIELD}>Included</p>
+              <ul className="mt-3 space-y-2">
+                {shown.map((b, i) => (
+                  <li key={i} className="flex items-start gap-2.5 text-fs-sm leading-snug text-hero-ink-soft">
+                    <span aria-hidden className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full bg-action/10">
+                      <Check className="size-2.5 text-action" strokeWidth={3} />
+                    </span>
+                    {b}
+                  </li>
+                ))}
+              </ul>
+              {hidden > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOpen(o => !o)}
+                  aria-expanded={open}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-[var(--radius-control)] text-fs-xs font-semibold text-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action"
+                >
+                  {open ? <Minus className="size-3.5" aria-hidden /> : <Plus className="size-3.5" aria-hidden />}
+                  {open ? 'Show fewer' : `${hidden} more included`}
+                </button>
+              )}
             </div>
+          )}
+        </div>
+
+        {/* The tear-off stub: a perforation between two punched notches, then the action */}
+        <div className="relative mt-auto">
+          <span aria-hidden className="absolute -left-3 -top-3 size-6 rounded-full border border-border/70 bg-background" />
+          <span aria-hidden className="absolute -right-3 -top-3 size-6 rounded-full border border-border/70 bg-background" />
+          <span aria-hidden className="mx-5 block border-t-2 border-dashed border-border-strong/70" />
+          <div className="px-6 pb-6 pt-5">
+            {soldOut ? (
+              <span className="flex h-11 w-full items-center justify-center rounded-[var(--radius-control)] border border-border/70 bg-muted/40 text-fs-sm font-semibold text-muted-foreground">
+                Sold out
+              </span>
+            ) : (
+              <Link
+                href={buildRegisterHref(slug, pass.id)}
+                className={cn(
+                  'group flex h-11 w-full items-center justify-center gap-2 rounded-[var(--radius-control)] text-fs-sm font-semibold transition-[filter,background-color,color] active:scale-[0.99]',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2',
+                  featured
+                    ? 'text-white shadow-[0_12px_26px_-14px_rgb(var(--action-rgb)_/_0.75)] hover:brightness-110'
+                    : 'bg-hero-ink text-ink-on-media hover:opacity-90',
+                )}
+                style={strap}
+              >
+                {isFree ? 'Register free' : 'Get this pass'}
+                <ArrowRight className="size-4 transition-transform group-hover:translate-x-0.5" aria-hidden />
+              </Link>
+            )}
           </div>
-        ) : visible.length === 0 ? (
-          <div className="flex flex-col items-center gap-4 rounded-2xl border border-gray-100 bg-white py-14 text-center">
-            <p className="text-base font-bold text-gray-900">Tickets Coming Soon</p>
-            <p className="text-sm text-gray-500">Check back shortly — tickets will be available soon.</p>
-          </div>
-        ) : (
-          <>
-            {/* EVENT-TOTAL milestone — one notice for the whole event, above the pass list. */}
-            <MilestoneNotice alert={eventMilestoneAlert} className="mb-4 mt-0" />
-            <div className={cn(
-              'grid items-stretch gap-5',
-              visible.length === 1 ? 'mx-auto max-w-sm'
-                : visible.length === 2 ? 'sm:grid-cols-2'
-                : 'sm:grid-cols-2 lg:grid-cols-3',
-            )}>
-              {visible.map((pass, idx) => {
-                const avail    = availability[pass.id]
-                const soldOut  = avail?.status === 'sold_out'
-                const featured = (flaggedId ? pass.id === flaggedId : idx === featuredIdx) && !soldOut
-                const isFree   = isFreeEvent || pass.price === 0
-
-                return (
-                  <motion.div
-                    key={pass.id}
-                    initial={{ opacity: 0, y: 20 }}
-                    whileInView={{ opacity: 1, y: 0 }}
-                    viewport={{ once: true, amount: 0.05 }}
-                    transition={{ duration: 0.45, delay: idx * 0.07, ease: [0.25, 0, 0, 1] }}
-                    className={cn(
-                      'flex flex-col overflow-hidden rounded-2xl border bg-white transition-all duration-200',
-                      soldOut   ? 'border-gray-100 opacity-55'
-                        : featured ? 'border-action/20 shadow-[0_20px_60px_-12px_rgba(124,58,237,0.16)]'
-                        : 'border-gray-100 hover:border-gray-200 hover:shadow-[0_8px_32px_-6px_rgba(0,0,0,0.09)]',
-                    )}
-                  >
-
-                    {/* Gradient stripe — first child clips to card radius */}
-                    {featured && (
-                      <div
-                        className="h-[3px] w-full shrink-0"
-                        style={{ backgroundImage: 'var(--action-gradient)' }}
-                        aria-hidden
-                      />
-                    )}
-
-                    {/* ── Upper: pass info + price ── */}
-                    <div className={cn(
-                      'px-5 pb-5 pt-5 sm:px-6 sm:pt-6',
-                      featured && 'bg-action/[0.018]',
-                    )}>
-
-                      {/* Most popular chip */}
-                      {featured && visible.length > 1 && (
-                        <div className="mb-4">
-                          <span
-                            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[10.5px] font-bold text-white"
-                            style={{ backgroundImage: 'var(--action-gradient)' }}
-                          >
-                            <Zap className="size-3" aria-hidden />
-                            Most Popular
-                          </span>
-                        </div>
-                      )}
-
-                      {/* Pass name + availability */}
-                      <div className="mb-2 flex items-start justify-between gap-2">
-                        <h3 className="text-[1rem] font-bold leading-tight text-gray-950">{pass.name}</h3>
-                        <AvailabilityBadge avail={avail} />
-                      </div>
-
-                      {/* Description */}
-                      {pass.description && (
-                        <p className="mb-4 line-clamp-2 text-[0.8125rem] leading-relaxed text-gray-500">
-                          {pass.description}
-                        </p>
-                      )}
-
-                      {/* Price */}
-                      <div className="mb-3 mt-4">
-                        <p className={cn(
-                          'text-[2.5rem] font-black leading-none tabular-nums tracking-tight',
-                          isFree ? 'text-emerald-600' : 'text-gray-950',
-                        )}>
-                          {isFree ? 'Free' : fmtINR(passDisplayPrice(pass))}
-                        </p>
-                        {!isFree && (
-                          <p className="mt-1.5 text-[11px] text-gray-400">incl. all taxes</p>
-                        )}
-                      </div>
-
-                      {/* Meta */}
-                      {!soldOut && (pass.showRemainingSeats || pass.salesEndDate) && (
-                        <div className="flex flex-wrap gap-3 text-[11.5px] text-gray-400">
-                          {pass.showRemainingSeats && avail?.remaining != null && (
-                            <span className="flex items-center gap-1">
-                              <Users className="size-3 shrink-0" aria-hidden />
-                              {avail.remaining.toLocaleString('en-IN')} seats left
-                            </span>
-                          )}
-                          {pass.salesEndDate && (
-                            <span className="flex items-center gap-1">
-                              <Clock className="size-3 shrink-0" aria-hidden />
-                              Ends {fmtDateShort(pass.salesEndDate)}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Perforation divider */}
-                    <div className="mx-5 border-t border-dashed border-gray-200" />
-
-                    {/* ── Lower: benefits + CTA ── */}
-                    <div className="flex flex-1 flex-col px-5 pb-5 pt-5 sm:px-6 sm:pb-6">
-
-                      {/* Booking Milestone Alert — informational only; resolved server-side. */}
-                      <MilestoneNotice alert={pass.milestoneAlert} />
-
-                      {formatBenefits(pass.benefits).length > 0 && (
-                        <ul className="mb-6 flex flex-col gap-2.5">
-                          {formatBenefits(pass.benefits).map((b, i) => (
-                            <li key={i} className="flex items-start gap-2.5 text-[0.8125rem] text-gray-600">
-                              <CheckCircle2 className="mt-[1px] size-3.5 shrink-0 text-action" aria-hidden />
-                              {b}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-
-                      <div className="mt-auto">
-                        {soldOut ? (
-                          <span className="flex w-full items-center justify-center rounded-xl border border-gray-100 bg-gray-50 py-3 text-sm font-semibold text-gray-400">
-                            Sold Out
-                          </span>
-                        ) : (
-                          <Link
-                            href={buildRegisterHref(slug, pass.id)}
-                            className={cn(
-                              'flex w-full items-center justify-center gap-2 rounded-xl py-3.5 text-[0.9375rem] font-bold transition-all duration-200 active:scale-[0.97]',
-                              featured
-                                ? 'text-white shadow-md shadow-action/25 hover:opacity-95 hover:shadow-lg hover:shadow-action/30'
-                                : 'bg-gray-900 text-white hover:bg-gray-800',
-                            )}
-                            style={featured ? { backgroundImage: 'var(--action-gradient)' } : {}}
-                          >
-                            {isFree ? 'Register Free' : 'Get This Pass'}
-                            <ArrowRight className="size-4" aria-hidden />
-                          </Link>
-                        )}
-                      </div>
-
-                    </div>
-
-                  </motion.div>
-                )
-              })}
-            </div>
-
-            {/* Trust line */}
-            <motion.p
-              initial={{ opacity: 0 }}
-              whileInView={{ opacity: 1 }}
-              viewport={{ once: true }}
-              transition={{ duration: 0.5, delay: 0.2 }}
-              className="mt-8 flex items-center justify-center gap-2 text-center text-[11.5px] text-gray-400"
-            >
-              <ShieldCheck className="size-4 shrink-0 text-action/50" aria-hidden />
-              Secure checkout · Instant confirmation · Group discounts available for 10+ attendees
-            </motion.p>
-
-            {/* 2026-10-06: the way back to an existing ticket — this bespoke section never
-                carried the shared TicketSection's link. Same placement as there. */}
-            <div className="mt-5 flex justify-center">
-              <DownloadTicketLink slug={slug} />
-            </div>
-          </>
-        )}
-
-      </div>
-    </section>
+        </div>
+      </article>
+    </motion.li>
   )
 }

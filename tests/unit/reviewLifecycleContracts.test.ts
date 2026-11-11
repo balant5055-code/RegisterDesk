@@ -183,14 +183,17 @@ describe('routes (source contracts)', () => {
     const save = drafts.slice(drafts.indexOf('export async function PATCH'), drafts.indexOf('export async function DELETE'))
     expect(save.indexOf('isReviewClosed(snap.data()')).toBeGreaterThan(save.indexOf('runTransaction'))
     expect(save.indexOf('isReviewClosed(snap.data()')).toBeLessThan(save.indexOf('txn.update(ref'))
+    // RD-EDIT-04 — the edit route now applies the SHARED content-edit rule (contentEditLock), which
+    // includes the review closure (isReviewClosed first) — see tests/unit/editEligibility.test.ts.
     const edit = code(read('app/api/organizer/events/[eventId]/edit/route.ts'))
-    expect(edit.indexOf('if (isReviewClosed(d))')).toBeGreaterThan(0)
+    expect(edit.indexOf('const lock = contentEditLock(d)')).toBeGreaterThan(0)
+    expect(code(read('lib/events/editing/editEligibility.ts'))).toContain('if (isReviewClosed(d)) return \'review_closed\'')
     // Hardening — the write is a transaction that RE-READS the draft and refuses a closure that
     // committed after the first check (it used to be a blind batch).
     expect(edit).not.toContain('adminDb.batch()')
     const txn = edit.slice(edit.indexOf('await adminDb.runTransaction(async txn => {'))
-    expect(txn.indexOf('isReviewClosed(fresh.data()')).toBeGreaterThan(0)
-    expect(txn.indexOf('isReviewClosed(fresh.data()')).toBeLessThan(txn.indexOf('txn.update(draftRef, draftUpdate)'))
+    expect(txn.indexOf('contentEditLock(fresh.data()')).toBeGreaterThan(0)
+    expect(txn.indexOf('contentEditLock(fresh.data()')).toBeLessThan(txn.indexOf('txn.update(draftRef, draftUpdate)'))
   })
   it('an ordinary cancel cannot end a changes request (only the recorded review closure can)', () => {
     expect(LIFECYCLE).toContain("if (action === 'cancel' && freshStatus === 'changes_requested') {")

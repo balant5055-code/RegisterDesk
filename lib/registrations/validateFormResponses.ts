@@ -118,6 +118,9 @@ function passShowsField(field: FormField, passId: string): boolean {
 // place the rules live, so validateFormResponses (server, first error) and
 // collectFormErrors (client, all errors) can never diverge (RD-ATTENDEE-03A H3).
 function checkFieldValue(field: FormField, val: string): string | null {
+  // RD-REG-DOCS-01 — a File Upload value is a document REFERENCE, verified against the upload
+  // record by lib/registrations/participantUploadsServer; text rules (length, pattern) never apply.
+  if (field.type === 'file') return null
   switch (field.type) {
     case 'email':
       if (!isValidEmail(val)) return `${field.label} must be a valid email address`
@@ -228,6 +231,24 @@ function collectErrors(
   }
 
   return errors
+}
+
+/**
+ * RD-REG-DOCS-01 — the ids of the fields this attendee actually SAW (this pass, conditional rules
+ * applied to these values): the same walk as validation, so a hidden File Upload field is never
+ * required and never attached.
+ */
+export function visibleFieldIds(
+  sections:         FormSection[],
+  conditionalRules: ConditionalRule[] | undefined,
+  passId:           string,
+  responses:        Record<string, unknown> | undefined,
+): Set<string> {
+  const allFields = sections.flatMap(s => s.fields)
+  const values: Record<string, string> = {}
+  for (const f of allFields) values[f.id] = (responses?.[f.id] ?? '').toString()
+  const states = computeFieldStates(allFields, Array.isArray(conditionalRules) ? conditionalRules : [], values)
+  return new Set(allFields.filter(f => passShowsField(f, passId) && states.get(f.id)?.visible).map(f => f.id))
 }
 
 /**

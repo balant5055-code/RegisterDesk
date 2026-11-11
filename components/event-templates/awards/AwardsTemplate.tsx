@@ -5,6 +5,7 @@ import type { EventDetailProps } from '@/components/event-templates/types'
 import { LinkedCampaignSection } from '@/components/event-templates/shared/donation/LinkedCampaignSection'
 import { EventInfoSection } from '@/components/event-templates/shared/ui/EventInfoSection'
 import type { AwardsDetails } from '@/components/wizard/eventDetailsConfig'
+import { resolveTypeDetailsPeople } from '@/lib/events/eventPeople'
 import { EventDetailsFramework } from '@/components/event-templates/EventDetailsFramework'
 import { AwardsHero }          from './AwardsHero'
 import { TicketsPreviewBar }   from '@/components/event-templates/shared/registration/TicketsPreviewBar'
@@ -49,7 +50,9 @@ export function AwardsTemplate(props: EventDetailProps) {
   const td = typeDetails as AwardsDetails | null
 
   const categories     = td?.categories?.filter(c => c.name?.trim()) ?? []
-  const judges         = props.speakers.filter(s => s.name?.trim())
+  // RD-PEOPLE-01 Phase 2 · the jury is the JUDGES list only. It used to be `props.speakers` — the
+  // merged speakers + trainers + artists + judges list — so any speaker was presented as a judge.
+  const judges         = resolveTypeDetailsPeople(typeDetails).judges
   const activePasses   = passes.filter(p => p.status !== 'inactive')
 
   const hasNominees    = !!(td?.nominationRules?.trim() || td?.judgingProcess?.trim())
@@ -220,7 +223,6 @@ export function AwardsTemplate(props: EventDetailProps) {
       <AwardsHighlights
         categoryCount={categories.length}
         judgesCount={judges.length}
-        totalPasses={activePasses.length}
         sponsorCount={sponsors.length}
       />
 

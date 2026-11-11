@@ -12,6 +12,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -55,6 +56,7 @@ describeEmu('RD-GALLERY-01 · draft-save gallery limits (real Firestore)', () =>
     if (!(process.env.GCLOUD_PROJECT ?? '').startsWith('demo-')) throw new Error('demo project only')
     ;({ adminDb: db } = await import('@/lib/firebase/admin'))
     ;({ PATCH } = await import('@/app/api/organizer/drafts/[draftId]/route') as never)
+    PATCH = withDraftVersion(PATCH)
   }, T)
   afterAll(async () => { for (const id of drafts) await db.doc(`users/${UID}/eventDrafts/${id}`).delete().catch(() => null) }, T)
 
@@ -99,9 +101,20 @@ describeEmu('RD-GALLERY-01 · draft-save gallery limits (real Firestore)', () =>
   it('the same save submitted twice is a no-op (no refusal, no duplicates)', async () => {
     const id = await draft([])
     const body = { eventDetails: details([...many(6, up), ...many(2, url)]) }
-    const [a, b] = await Promise.all([save(id, body), save(id, body)])
-    expect([a.status, b.status]).toEqual([200, 200])
+    // RD-SETTINGS-06 — a REPEATED save (the editor re-sending what it saved) is accepted, never a
+    // gallery refusal, never a duplicate.
+    expect((await save(id, body)).status).toBe(200)
+    expect((await save(id, body)).status).toBe(200)
     expect((await stored(id))?.galleryImages).toHaveLength(8)
+    // Two saves racing on the SAME version: one lands; the other is refused as a version clash
+    // (RD-EDIT-04 409 / 428) — never as a gallery-limit refusal, and nothing is duplicated.
+    const id2 = await draft([])
+    const [x, y] = await Promise.all([save(id2, body), save(id2, body)])
+    const statuses = [x.status, y.status].sort()
+    expect(statuses[0]).toBe(200)
+    expect([200, 409, 428]).toContain(statuses[1])
+    for (const r of [x, y]) expect((r.body as { code?: string }).code).not.toBe('GALLERY_LIMIT')
+    expect((await stored(id2))?.galleryImages).toHaveLength(8)
   }, T)
 
   it('a save that does not touch eventDetails is unaffected, even on an over-limit legacy draft', async () => {

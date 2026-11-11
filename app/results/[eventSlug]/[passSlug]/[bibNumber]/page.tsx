@@ -10,7 +10,7 @@ import { Award, Camera, Clock, Hash, ImageOff, Medal, Timer } from 'lucide-react
 import {
   ResultsBreadcrumb, ResultsShell,
 } from '@/features/race-operations/components/public/ResultsChrome'
-import { getRunnerResult } from '@/features/race-operations/services/publicResults'
+import { getRunnerResult, resultsArePublicFor } from '@/features/race-operations/services/publicResults'
 import { formatRaceTime } from '@/features/race-operations/import/validation/time'
 import { formatDistance } from '@/features/race-operations/import/validation/distance'
 import { formatPaceWithUnit, formatSpeed } from '@/features/race-operations/utils/performance'
@@ -30,6 +30,8 @@ type Params = { params: Promise<{ eventSlug: string; passSlug: string; bibNumber
 
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
   const { eventSlug, passSlug, bibNumber } = await params
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
+  if (!(await resultsArePublicFor(eventSlug))) notFound()
   const found = await getRunnerResult(eventSlug, passSlug, decodeURIComponent(bibNumber)).catch(() => null)
   if (!found) return { title: 'Result not found — RegisterDesk', robots: { index: false } }
 
@@ -47,6 +49,12 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
     title, description,
     metadataBase: new URL(BASE_URL),
     alternates: { canonical: url },
+    // RD-SEO-D — one runner's result, by NAME. It stays public and shareable (robots.txt does
+    // not block it, so link previews keep working) but is kept out of search indexes: a
+    // person's name and race time should not be a search result, and thousands of near-
+    // identical per-runner pages would dilute the race's own results page. `follow` lets
+    // crawlers still reach the race and event pages it links to.
+    robots: { index: false, follow: true },
     openGraph: { type: 'profile', url, siteName: 'RegisterDesk', title, description },
     // RD-RESULTS-PUBLIC-FIX-01 · large card: this page has a finisher badge to show, and a
     // shared result is the single most likely thing to be posted from this product.
@@ -112,6 +120,8 @@ function Stat({
 
 export default async function RunnerResultPage({ params }: Params) {
   const { eventSlug, passSlug, bibNumber } = await params
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
+  if (!(await resultsArePublicFor(eventSlug))) notFound()
   const bib = decodeURIComponent(bibNumber)
 
   const found = await getRunnerResult(eventSlug, passSlug, bib).catch(() => null)

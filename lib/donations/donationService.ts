@@ -7,13 +7,13 @@ import { adminDb }    from '@/lib/firebase/admin'
 import {
   createDonation,
   createDonationPayment,
-  createDonationReceipt,
   updateDonationStatus,
-  updateDonationPaymentStatus,
   generateDonationId,
   generateDonationPaymentId,
   generateDonationReceiptId,
   buildDonationCounterIncrement,
+  donationPaymentRef,
+  donationReceiptRef,
 } from '@/lib/firebase/firestore/donations'
 import {
   DonationValidationError,
@@ -237,6 +237,33 @@ export class DonationOrderMismatchError extends Error {
   }
 }
 
+/** PL-A4B — the presented checkout signature is not Razorpay's. Thrown before ANY read or write. */
+export class DonationSignatureError extends Error {
+  constructor() {
+    super('Payment signature verification failed.')
+    this.name = 'DonationSignatureError'
+  }
+}
+
+/**
+ * PL-A4 · P1-05 — the donation is in a state a capture may NOT complete: `refunded` (money already returned — completing
+ * it again would flip it back to successful and re-count it) or `initiated` (no gateway order). Never an automatic refund.
+ */
+export class DonationNotCompletableError extends Error {
+  constructor(public readonly status: string) {
+    super(`Donation cannot be completed from status '${status}'.`)
+    this.name = 'DonationNotCompletableError'
+  }
+}
+
+/**
+ * PL-A4 · P1-05 — the ONLY states a verified captured payment may complete. `failed` is included deliberately: Razorpay
+ * lets the donor retry on the SAME order after a failed attempt, so a `payment.failed` for attempt 1 followed by a
+ * captured attempt 2 is a legitimate, paid donation. Every caller proves the capture first (signed webhook, or the
+ * gateway's own payment record for the browser / sweep paths) and the order binding is re-checked in the transaction.
+ */
+export const COMPLETABLE_DONATION_STATUSES: ReadonlySet<string> = new Set(['pending', 'failed'])
+
 export async function completeDonation(
   input:   CompleteDonationInput,
   gateway: DonationGatewayAdapter,
@@ -260,11 +287,10 @@ export async function completeDonation(
   })
 
   if (!signatureValid) {
-    await updateDonationStatus(input.donationId, {
-      status:        'failed',
-      paymentStatus: 'failed',
-    })
-    throw new Error('Payment signature verification failed.')
+    // PL-A4B — an invalid signature is UNAUTHENTICATED input: it changes nothing. It used to mark the donation 'failed'
+    // (PL-A4 guarded it to pending only), which still let anyone who knew a donation id fail a legitimate pending
+    // donation. A real failed payment is reported by the signed payment.failed webhook instead.
+    throw new DonationSignatureError()
   }
 
   const donationRef = adminDb.collection('donations').doc(input.donationId)
@@ -295,6 +321,7 @@ export async function completeDonation(
       receiptNumber: preData.receiptNumber ?? '',
     }
   }
+  if (!COMPLETABLE_DONATION_STATUSES.has(preData.status)) throw new DonationNotCompletableError(preData.status)
 
   // 3. Generate receipt identifiers before the transaction
   const receiptId     = generateDonationReceiptId()
@@ -302,11 +329,15 @@ export async function completeDonation(
   const paymentId     = generateDonationPaymentId()
   const counterRef    = adminDb.collection('donationCounters').doc(extras.campaignSlug)
 
-  // 4. Atomic guard: only the FIRST caller to observe a non-successful donation
+  // 4. Atomic guard: only the FIRST caller to observe a completable donation
   //    flips status → successful and increments the counter. A concurrent caller
-  //    (verify vs webhook) conflicts on the donation doc, retries, sees
-  //    'successful', and returns completed:false — so the counter increments
-  //    exactly once and the side effects (incl. wallet credit) run exactly once.
+  //    (verify vs webhook vs sweep, or a concurrent payment.failed) conflicts on the
+  //    donation doc, retries, sees the new state, and returns completed:false — so the
+  //    counter increments exactly once and the side effects run exactly once.
+  //    PL-A4 · P1-07 — the payment record and the RECEIPT are written in THIS transaction,
+  //    atomically with 'successful': a crash or transient failure can no longer leave a
+  //    successful donation whose receipt was never created (a retry used to take the
+  //    already-successful fast path and never issue it).
   const outcome = await adminDb.runTransaction<{ completed: boolean; receiptId: string; receiptNumber: string }>(async txn => {
     const snap = await txn.get(donationRef)
     const data = snap.data() as DonationDocument | undefined
@@ -321,6 +352,8 @@ export async function completeDonation(
       // Lost the race — another path already completed it. No-op.
       return { completed: false, receiptId: data.receiptId ?? '', receiptNumber: data.receiptNumber ?? '' }
     }
+    // PL-A4 · P1-05 — refunded / initiated are never completed (re-checked here: the read above is outside the txn)
+    if (!COMPLETABLE_DONATION_STATUSES.has(data.status)) throw new DonationNotCompletableError(data.status)
 
     txn.update(donationRef, {
       status:             'successful' satisfies 'successful',
@@ -340,19 +373,53 @@ export async function completeDonation(
       { merge: true },
     )
 
+    // Payment record (a fresh id per completion attempt; only the winning attempt commits)
+    txn.create(donationPaymentRef(paymentId), {
+      id:                 paymentId,
+      donationId:         input.donationId,
+      campaignSlug:       extras.campaignSlug,
+      organizerUid:       extras.organizerUid,
+      amountPaise:        extras.amountPaise,
+      currency:           'INR',
+      gateway:            'razorpay',
+      razorpayOrderId:    input.razorpayOrderId,
+      razorpayPaymentId:  input.razorpayPaymentId,
+      razorpaySignature:  input.razorpaySignature,
+      status:             'paid',
+      createdAt:          FieldValue.serverTimestamp(),
+      updatedAt:          FieldValue.serverTimestamp(),
+    })
+
+    // Receipt — exactly one per completed donation (its id is stored on the donation in the same commit)
+    txn.create(donationReceiptRef(receiptId), {
+      id:            receiptId,
+      receiptNumber,
+      donationId:    input.donationId,
+      campaignSlug:  extras.campaignSlug,
+      campaignTitle: extras.campaignTitle,
+      organizerUid:  extras.organizerUid,
+      donorName:     extras.isAnonymous ? 'Anonymous' : extras.donorName,
+      donorEmail:    extras.donorEmail,
+      amountPaise:   extras.amountPaise,
+      amountRupees:  extras.amountRupees,
+      is80G:         extras.is80G,
+      paidAt:        FieldValue.serverTimestamp(),
+      issuedAt:      FieldValue.serverTimestamp(),
+    })
+
     return { completed: true, receiptId, receiptNumber }
   })
 
   // If another caller completed this donation first, do NOT re-run side effects
-  // (payment record, receipt, ledger, wallet credit) — they were/are handled by
-  // the winning call. Return the existing receipt identifiers.
+  // (ledger, wallet credit) — they were/are handled by the winning call (the payment
+  // record and receipt were committed with it). Return the existing receipt identifiers.
   if (!outcome.completed) {
     return { donationId: input.donationId, receiptId: outcome.receiptId, receiptNumber: outcome.receiptNumber }
   }
 
-  // 5. FINANCIAL FIRST — atomic ledger + revenue-wallet credit (registration
-  //    pattern). Run before payment-record/receipt writes so the crash window
-  //    BEFORE the credit is only the Firestore write latency (~ms). The donation
+  // 5. FINANCIAL — atomic ledger + revenue-wallet credit (registration pattern),
+  //    immediately after the commit (the payment record + receipt are already in it).
+  //    The crash window BEFORE the credit is covered by the ledger sweep. The donation
   //    is already durable ('successful'); this is POST-COMMIT and must NEVER fail
   //    the donation, roll back success, or revoke the receipt. On a transient
   //    failure we persist a reconciliation record for exactly-once out-of-band
@@ -385,37 +452,6 @@ export async function completeDonation(
     })
   }
 
-  // 6. Create payment record (outside transaction — not contended)
-  await createDonationPayment({
-    id:                 paymentId,
-    donationId:         input.donationId,
-    campaignSlug:       extras.campaignSlug,
-    organizerUid:       extras.organizerUid,
-    amountPaise:        extras.amountPaise,
-    currency:           'INR',
-    gateway:            'razorpay',
-    razorpayOrderId:    input.razorpayOrderId,
-    razorpayPaymentId:  input.razorpayPaymentId,
-    razorpaySignature:  input.razorpaySignature,
-    status:             'paid',
-  })
-
-  // 7. Issue receipt
-  await createDonationReceipt({
-    id:            receiptId,
-    receiptNumber,
-    donationId:    input.donationId,
-    campaignSlug:  extras.campaignSlug,
-    campaignTitle: extras.campaignTitle,
-    organizerUid:  extras.organizerUid,
-    donorName:     extras.isAnonymous ? 'Anonymous' : extras.donorName,
-    donorEmail:    extras.donorEmail,
-    amountPaise:   extras.amountPaise,
-    amountRupees:  extras.amountRupees,
-    is80G:         extras.is80G,
-    paidAt:        FieldValue.serverTimestamp(),
-  })
-
   // Organizer webhook (fire-and-forget; no-op when no webhook configured).
   void enqueueWebhook(extras.organizerUid, 'donation.completed', {
     donationId: input.donationId, campaignSlug: extras.campaignSlug,
@@ -434,26 +470,32 @@ export async function completeDonation(
 }
 
 // ─── Failure path ─────────────────────────────────────────────────────────────
+//
+// PL-A4 · P1-06 — a GUARDED transition, decided from the donation read INSIDE the transaction. Only an attempt that is
+// still `initiated` / `pending` becomes `failed`. A `successful` (or `refunded`) donation is NEVER overwritten by a late
+// or duplicate payment.failed, by an invalid browser signature, or by a failure racing a capture: both transactions read
+// the donation document, so they serialize, and whichever commits second sees the other's state. An already `failed`
+// donation is left as it is (a duplicate failure is a no-op). Never a refund.
+
+export const FAILABLE_DONATION_STATUSES: ReadonlySet<string> = new Set(['initiated', 'pending'])
 
 export async function failDonation(
   donationId:    string,
   paymentId?:    string,
   failureReason?: string,
-): Promise<void> {
-  const tasks: Promise<void>[] = [
-    updateDonationStatus(donationId, {
-      status:        'failed',
-      paymentStatus: 'failed',
-    }),
-  ]
-
-  if (paymentId) {
-    tasks.push(
-      updateDonationPaymentStatus(paymentId, 'failed', {
-        failureReason: failureReason ?? 'Unknown failure',
-      }),
-    )
-  }
-
-  await Promise.all(tasks)
+): Promise<{ changed: boolean; status: string | null }> {
+  const donationRef = adminDb.collection('donations').doc(donationId)
+  return adminDb.runTransaction(async txn => {
+    const payRef = paymentId ? donationPaymentRef(paymentId) : null
+    const [snap, paySnap] = await Promise.all([txn.get(donationRef), payRef ? txn.get(payRef) : Promise.resolve(null)])
+    if (!snap.exists) return { changed: false, status: null }
+    const status = String(snap.get('status') ?? '')
+    if (!FAILABLE_DONATION_STATUSES.has(status)) return { changed: false, status }
+    txn.update(donationRef, { status: 'failed', paymentStatus: 'failed', updatedAt: FieldValue.serverTimestamp() })
+    // the attempt's payment record follows — but only one still pending (never a paid / refunded record)
+    if (payRef && paySnap?.exists && paySnap.get('status') === 'pending') {
+      txn.update(payRef, { status: 'failed', failureReason: failureReason ?? 'Unknown failure', updatedAt: FieldValue.serverTimestamp() })
+    }
+    return { changed: true, status: 'failed' }
+  })
 }

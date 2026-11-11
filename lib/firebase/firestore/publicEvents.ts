@@ -6,6 +6,7 @@ import { organizersQuery } from '@/lib/organizer/identity'
 import { isContentTakenDown } from '@/lib/admin/moderation'
 import { isArchivedEvent } from '@/lib/events/lifecycleStateMachine'
 import type { ModerationStatus } from '@/lib/admin/moderation'
+import { isIndexableLiveEvent } from '@/lib/events/eventIndexability'
 
 // ─── Exported types (safe to `import type` from client components) ────────────
 
@@ -560,4 +561,88 @@ export async function listRecentlyCompletedEvents(
   }
 
   return top.map(m => toPublicEventCard(m.doc, counts.get(m.doc.id) ?? 0))
+}
+
+// ─── RD-SEO-EVENTS · the complete public event index (/events) ────────────────
+//
+// The homepage links a curated slice — up to 24 `published` events and the last 90 days of
+// completed ones — so an upcoming event whose registration has closed, any event beyond that
+// slice and every older completed event had NO internal link at all: reachable only through
+// the sitemap. /events renders this index so every public event page is one link from a
+// crawlable page.
+//
+// Gating is IDENTICAL to the two homepage listings: the same lifecycle set (published,
+// registration_closed, completed — never cancelled or draft) and the same isPubliclyDiscoverable
+// predicate (moderation, private visibility, archive). Nothing appears here that the homepage
+// would not list in its own window.
+
+/** Upper bound on events one /events render lists; beyond it the sitemap still carries them. */
+export const PUBLIC_EVENT_INDEX_MAX = 400
+
+export interface PublicEventIndex {
+  /** Not yet ended (or undated), soonest first. Includes registration-closed upcoming events. */
+  upcoming:  PublicEventCard[]
+  /** Ended or completed, most recent first. */
+  past:      PublicEventCard[]
+  /** True when more public events exist than PUBLIC_EVENT_INDEX_MAX. */
+  truncated: boolean
+}
+
+export async function listPublicEventIndex(
+  opts: { today?: string; max?: number } = {},
+): Promise<PublicEventIndex> {
+  // SEO-1/SEO-2 — "upcoming" is the shared live rule (lib/events/eventIndexability): the event's own time
+  // zone and lifecycle, exactly what its robots tag and the sitemap read. `today` (tests) pins the clock.
+  const now   = opts.today ? new Date(`${opts.today}T12:00:00+05:30`) : new Date()
+  const max   = Math.min(Math.max(opts.max ?? PUBLIC_EVENT_INDEX_MAX, 1), PUBLIC_EVENT_INDEX_MAX)
+
+  // The same (lifecycleStatus, publishedAt) composite index listRecentlyCompletedEvents uses.
+  const base = adminDb.collection('events')
+    .where('lifecycleStatus', 'in', [...PUBLIC_LIFECYCLE])
+    .orderBy('publishedAt', 'desc')
+
+  const kept: { doc: FirebaseFirestore.QueryDocumentSnapshot; done: string | null; completed: boolean; live: boolean }[] = []
+  let cursor: FirebaseFirestore.DocumentSnapshot | null = null
+  let truncated = false
+
+  for (;;) {
+    let q = base.limit(SCAN_BATCH)
+    if (cursor) q = q.startAfter(cursor)
+    const batch = await q.get()
+    if (batch.empty) break
+
+    for (const doc of batch.docs) {
+      const raw = doc.data() as Record<string, unknown>
+      if (!isPubliclyDiscoverable(raw)) continue
+      if (kept.length >= max) { truncated = true; break }
+      const sched = rec(rec(raw, 'eventDetails'), 'schedule')
+      // The completion boundary listRecentlyCompletedEvents uses: end date, else start date.
+      kept.push({ doc, done: str(sched, 'endDate') ?? str(sched, 'startDate'), completed: raw.lifecycleStatus === 'completed', live: isIndexableLiveEvent(raw, now) })
+    }
+
+    if (truncated || batch.size < SCAN_BATCH) break
+    cursor = batch.docs[batch.docs.length - 1]
+  }
+
+  if (kept.length === 0) return { upcoming: [], past: [], truncated: false }
+
+  const counterSnaps = await adminDb.getAll(
+    ...kept.map(k => adminDb.collection('registrationCounters').doc(k.doc.id)),
+  )
+  const counts = new Map<string, number>()
+  for (const cs of counterSnaps) {
+    if (cs.exists) counts.set(cs.id, ((cs.data() as Record<string, unknown>).totalCount as number | undefined) ?? 0)
+  }
+
+  const isPast = (k: (typeof kept)[number]) => !k.live
+  const card   = (k: (typeof kept)[number]) => toPublicEventCard(k.doc, counts.get(k.doc.id) ?? 0)
+
+  const upcoming = kept.filter(k => !isPast(k))
+    .sort((a, b) => (a.done ?? '9999-12-31').localeCompare(b.done ?? '9999-12-31'))
+    .map(card)
+  const past = kept.filter(isPast)
+    .sort((a, b) => (b.done ?? '').localeCompare(a.done ?? ''))
+    .map(card)
+
+  return { upcoming, past, truncated }
 }

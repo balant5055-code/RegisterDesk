@@ -157,14 +157,21 @@ describeEmu('manual attendee refunds', () => {
     expect((await doc(`registrations/${r.regId}`))!.paymentStatus).toBe('paid')
   }, T)
 
-  it('A2 · maker-checker: the requester cannot complete their own refund (no bypass)', async () => {
+  it('A2 · PL-A5B single Super Admin model: the requester MAY complete their own refund — audited as same_admin; every check still applies', async () => {
     const r = await paidRegistration()
     const q = await req({ registrationId: r.regId })
     expect(q.ok).toBe(true)
-    const self = await complete((q as { record: { id: string } }).record.id, `UTR${P}A2`, MAKER)
-    expect(self).toMatchObject({ ok: false, code: 'MAKER_CHECKER_REQUIRED' })
-    expect((await doc(`registrations/${r.regId}`))!.paymentStatus).toBe('refund_pending')
-    expect(await wallet(r.organizerUid)).toMatchObject({ pending: r.net })
+    const id = (q as { record: { id: string } }).record.id
+    const self = await complete(id, `UTR${P}A2`, MAKER)
+    expect(self).toMatchObject({ ok: true, duplicate: false, record: { status: 'completed', completedBy: MAKER, requestedBy: MAKER } })
+    // the audit row names the acting Super Admin, the relation and the authorization model
+    const audit = (await db.doc(`adminAuditLogs/manual_refund_completed_${id}`).get()).data()!
+    expect(audit).toMatchObject({ adminUid: MAKER, actorRole: 'super_admin', action: 'registration.manual_refund_completed',
+      metadata: { manualRefundId: id, amountPaise: 3000, requestedBy: MAKER, completedBy: MAKER, makerChecker: 'same_admin', authorizationModel: 'single_super_admin' } })
+    // idempotent: the same reference returns the recorded outcome; another reference is refused; nothing is applied twice
+    expect(await complete(id, `UTR${P}A2`, MAKER)).toMatchObject({ ok: true, duplicate: true })
+    expect(await complete(id, `UTR${P}A2X`, MAKER)).toMatchObject({ ok: false, code: 'ALREADY_COMPLETED' })
+    expect((await db.collection('adminAuditLogs').where('action', '==', 'registration.manual_refund_completed').where('entityId', '==', r.regId).get()).size).toBe(1)
   }, T)
 
   // ─── I · idempotency + concurrency ───────────────────────────────────────────
@@ -468,8 +475,9 @@ describeEmu('manual attendee refunds', () => {
       const m = (await doc('operationsMetrics/release-funds'))!
       expect(m.lastOk).toBe(true)
       const last = (m.lastSuccessAt as { toMillis: () => number }).toMillis()
-      expect(isStale('release-funds', last, last + 3 * 3_600_000)).toBe(false)    // hours later: healthy (was a critical alert)
-      expect(isStale('release-funds', last, last + 49 * 3_600_000)).toBe(true)    // two missed daily runs: stopped
+      // F-10 — release-funds runs HOURLY now (cron-cleanup.yml): one missed run is healthy, over 2 h 5 min is stopped
+      expect(isStale('release-funds', last, last + 70 * 60_000)).toBe(false)      // one missed hourly run: healthy
+      expect(isStale('release-funds', last, last + 3 * 3_600_000)).toBe(true)     // three hours without a run: stopped
     } finally {
       if (prev === undefined) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = prev
     }

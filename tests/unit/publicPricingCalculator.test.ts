@@ -233,7 +233,8 @@ describe('GET /api/public/pricing', () => {
     const body = await (await (await publicRoute()).GET()).json() as Record<string, unknown>
     expect(Object.keys(body)).toEqual(['pricing'])
     const pricing = body.pricing as Record<string, unknown>
-    expect(Object.keys(pricing).sort()).toEqual(['services', 'terms', 'ticketFee'])
+    // 2026-11-02 — plus two DISPLAY-ONLY fields: the struck-through regular rate and the email policy.
+    expect(Object.keys(pricing).sort()).toEqual(['emailFree', 'regularActivationRatePaise', 'services', 'terms', 'ticketFee'])
     expect(Object.keys(pricing.ticketFee as object).sort()).toEqual(['fixedPaise', 'gstRatePercent', 'maxPaise', 'minPaise', 'percent'])
     expect(Object.keys(pricing.terms as object).sort()).toEqual(Object.keys(UNUSUAL_TERMS).sort())
     const json = JSON.stringify(body)

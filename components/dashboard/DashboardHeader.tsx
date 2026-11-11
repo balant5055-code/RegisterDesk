@@ -87,14 +87,16 @@ function RequestFeatureLink() {
       aria-label="Request a feature"
       title="Request a feature"
       className={cn(
-        'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-2 text-fs-xs font-semibold text-primary-foreground shadow-sm sm:px-3',
+        'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-2 text-fs-xs font-semibold text-primary-foreground shadow-sm lg:px-3',
         'transition-opacity hover:opacity-90',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-1',
       )}
       style={{ backgroundImage: 'var(--primary-gradient)' }}
     >
       <Lightbulb className="size-3.5" aria-hidden />
-      <span className="hidden sm:inline">Request a feature</span>
+      {/* PL-A9B · P2-3 — the label only from lg: at md the sidebar leaves no room for it, and it pushed the
+          notifications bell and the profile menu (sign-out) off-screen at 768px */}
+      <span className="hidden lg:inline">Request a feature</span>
     </Link>
   )
 }
@@ -136,7 +138,7 @@ function ProfileMenu({ displayName, email, initial, emailVerified }: {
           {initial}
         </span>
         <ChevronDown
-          className={cn('size-3 text-muted-foreground transition-transform duration-150', open && 'rotate-180')}
+          className={cn('hidden size-3 text-muted-foreground transition-transform duration-150 sm:block', open && 'rotate-180')}
           aria-hidden
         />
       </button>

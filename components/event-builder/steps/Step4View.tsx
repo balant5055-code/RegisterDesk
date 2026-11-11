@@ -60,6 +60,8 @@ import { readFeeCollection } from '@/lib/fees/explicitFeeModel'
 import type { MilestoneAlert } from '@/lib/events/milestoneAlerts'
 import { pricingIssues, publishIssuesFor, valueFindings, mergeIssues, healthReport, isFieldRequired, FIELD } from '@/lib/events/builder/stepHealth'
 import { StepHealthPanel, StepIssuesProvider, InlineIssue, RequiredMark } from '@/components/event-builder/StepHealth'
+import { planPricingModeSwitch, pricingModeConfirmation, type PassPriceStash } from '@/lib/events/builder/pricingModeSwitch'
+import { useConfirm } from '@/components/ui/ConfirmDialog'
 
 function generatePassId(): string {
   return 'pass_' + Math.random().toString(36).slice(2, 10)
@@ -409,10 +411,20 @@ function PassesSection({
                       </td>
                       {/* Price */}
                       <td className="px-3 py-3">
-                        {isFreeEvent ? (
+                        {/* RD-B2 Task 4 — a paid pass with no price is not "₹0": it still needs one. */}
+                        {isFreeEvent || (pass.type !== 'paid' && pass.price === 0) ? (
                           <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-[2px] text-[12px] font-semibold text-emerald-600">
                             Free
                           </span>
+                        ) : pass.type === 'paid' && pass.price === 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => onEdit(pass)}
+                            data-testid="pass-price-needed"
+                            className="inline-flex items-center rounded-full bg-amber-50 px-2 py-[2px] text-[12px] font-semibold text-amber-700 hover:bg-amber-100"
+                          >
+                            Price needed<span className="sr-only"> — set a price for {pass.name}</span>
+                          </button>
                         ) : (
                           <span className="text-[13px] font-bold text-foreground">{formatINR(pass.price)}</span>
                         )}
@@ -964,6 +976,21 @@ export function Step4View({ currentStep, completedValues, onNext, onBack, onSave
   const [addPassOpen,   setAddPassOpen]   = useState(false)
   const [editingPass,   setEditingPass]   = useState<EventPass | null>(null)
 
+  // RD-B2 Task 4 — switching Free ↔ Paid converts the passes with it (lib/events/builder/
+  // pricingModeSwitch): a paid event is never left with ₹0 "Free" passes, a free event never keeps
+  // priced passes that publishing refuses. A switch that changes entered values is confirmed first,
+  // and the entered prices are stashed so switching back on this step restores them.
+  const { confirm } = useConfirm()
+  const priceStash = useRef<Record<string, PassPriceStash>>({})
+  const switchPricingMode = async (to: EventPricingType) => {
+    if (pricingLocked || to === pricing.eventType) return
+    const plan = planPricingModeSwitch(pricing.passes, to, priceStash.current)
+    const ask  = pricingModeConfirmation(to, plan, formatINR)
+    if (ask && !(await confirm(ask))) return
+    priceStash.current = to === 'free' ? plan.stash : {}
+    updatePricing({ eventType: to, passes: plan.passes })
+  }
+
   // Defence in depth: on a published event EVERY pricing update is re-locked to the published
   // commercial values, so a stray control or stale editor state can never put a price change
   // into the draft (the server would refuse it on Save anyway).
@@ -1049,7 +1076,7 @@ export function Step4View({ currentStep, completedValues, onNext, onBack, onSave
           <div id={FIELD.pricingModel} className="rounded-2xl">
             <EventTypeSelectorSection
               value={pricing.eventType}
-              onChange={v => updatePricing({ eventType: v })}
+              onChange={v => { void switchPricingMode(v) }}
               locked={pricingLocked}
             />
             <InlineIssue field={FIELD.pricingModel} />

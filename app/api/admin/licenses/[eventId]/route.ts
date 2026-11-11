@@ -37,6 +37,8 @@ const VALID_ACTIONS: LicenseAdminActionType[] = [
   'releaseRefundHold',
   'completeRefund',
   'acknowledgeRefundFailure',
+  // Financial remediation Phase 7 — resolve a separate paid order so a licence refund may proceed (Super Admin, reason, audited)
+  'resolveOtherOrder',
 ]
 
 /**

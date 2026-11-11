@@ -7,6 +7,7 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import {
   checkPublishAgreement, isPaidEventPricing, PUBLISH_AGREEMENT_DOCUMENTS, PUBLISH_AGREEMENT_ITEMS,
+  ORGANIZER_AGREEMENT_VERSION,
 } from '@/lib/legal/organizerAgreement'
 
 const read = (p: string) => readFileSync(p, 'utf8').replace(/\r\n/g, '\n')
@@ -19,18 +20,20 @@ const BUY     = read('app/api/licensing/purchase/route.ts')
 const PUB_BUY = read('app/api/licensing/published/purchase/route.ts')
 const AGREEMENT_CARD = STEP7.slice(STEP7.indexOf('{/* 4. PUBLISH AGREEMENT'), STEP7.indexOf("{(publishState === 'publishing'"))
 
-const ALL = { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }
+const ITEMS = { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }
+// RD-B7 Task 9 — the client sends the version it displayed; the check returns it with the items.
+const ALL = { ...ITEMS, version: ORGANIZER_AGREEMENT_VERSION }
 
 describe('the server-side check (pure)', () => {
   it('a paid event needs all four items as literal `true`', () => {
-    expect(checkPublishAgreement(ALL, { paidEvent: true })).toEqual({ ok: true, items: ALL })
+    expect(checkPublishAgreement(ALL, { paidEvent: true })).toEqual({ ok: true, items: ITEMS, version: ORGANIZER_AGREEMENT_VERSION })
     expect(checkPublishAgreement({ ...ALL, settlementFeePolicy: undefined }, { paidEvent: true }))
-      .toEqual({ ok: false, missing: ['settlementFeePolicy'] })
+      .toEqual({ ok: false, missing: ['settlementFeePolicy'], stale: false })
   })
   it('a free event needs three; the fee-policy item is neither required nor recorded', () => {
     const three = { accurateInformation: true, termsOfService: true, privacyPolicy: true }
-    expect(checkPublishAgreement(three, { paidEvent: false })).toEqual({ ok: true, items: three })
-    expect(checkPublishAgreement(ALL, { paidEvent: false })).toEqual({ ok: true, items: three })
+    expect(checkPublishAgreement({ ...three, version: ORGANIZER_AGREEMENT_VERSION }, { paidEvent: false })).toEqual({ ok: true, items: three, version: ORGANIZER_AGREEMENT_VERSION })
+    expect(checkPublishAgreement(ALL, { paidEvent: false })).toEqual({ ok: true, items: three, version: ORGANIZER_AGREEMENT_VERSION })
   })
   it('missing, malformed or forged consent never passes', () => {
     for (const bad of [undefined, null, {}, 'true', true, [true, true, true, true],
@@ -96,11 +99,12 @@ describe('client enforcement: nothing starts without consent', () => {
   })
   it('the ticks (this session only) go to the purchase AND the publish request', () => {
     expect(STEP7).toContain('accurateInformation: termInfo,')
-    expect(STEP7).toContain('...(isFreeEvent ? {} : { settlementFeePolicy: termsFees }),')
+    expect(STEP7).toContain('...(feeItemApplies ? { settlementFeePolicy: termsFees } : {}),')   // RD-B11 D3 — the shared fee-policy rule
     expect(STEP7).toContain('const outcome = await payCtx.pay(publishAgreement)')
     expect(STEP7).toContain('body: JSON.stringify({ draftId, confirmIdentityChange, agreement: publishAgreement }),')
     // RD-CLOSE — the dead WALLET_INSUFFICIENT branch ahead of it was removed.
-    expect(STEP7).toContain("if (json.reason === 'AGREEMENT_REQUIRED') {")
+    expect(STEP7).toContain("if (json.reason === 'AGREEMENT_REQUIRED' || json.reason === 'AGREEMENT_VERSION_STALE') {")
+    expect(STEP7).toContain('version:             ORGANIZER_AGREEMENT_VERSION,')   // RD-B7 Task 9
   })
   it('the ticks survive a cancelled / failed payment and a failed submission (same component state; no reset)', () => {
     // RD-COMMS-P1 — the wizard's top-up block is gone; the handler now ends at the activation section.
@@ -118,10 +122,11 @@ describe('client enforcement: nothing starts without consent', () => {
 
 describe('server enforcement placement', () => {
   it('the draft purchase route checks BEFORE any order can be created', () => {
-    const at = BUY.indexOf('if (!checkPublishAgreement(body.agreement, { paidEvent: isPaidEventPricing(draftPricing) }).ok) {')
+    // RD-B7 Task 9 — items AND the current version; the refusal names which (required / stale).
+    const at = BUY.indexOf('const agreementCheck = checkPublishAgreement(body.agreement, { paidEvent: feePolicyApplies(draftDoc ?? { pricing: draftPricing }) })')   // RD-B11 D3
     expect(at).toBeGreaterThan(0)
     expect(at).toBeLessThan(BUY.indexOf('// ── The authoritative amount'))
-    expect(BUY).toContain("code: 'AGREEMENT_REQUIRED'")
+    expect(BUY).toContain('code: refusal.reason,')
   })
   it('the publish route checks before writing, and records the consent in the SAME transaction (event + draft)', () => {
     const at = PUBLISH.indexOf('const agreement = checkPublishAgreement(')
@@ -129,7 +134,8 @@ describe('server enforcement placement', () => {
     expect(at).toBeLessThan(PUBLISH.indexOf('adminDb.runTransaction'))
     const txn = PUBLISH.slice(PUBLISH.indexOf('adminDb.runTransaction'))
     expect((txn.match(/publishAgreement: +\{ \.\.\.publishAgreementRecord, acceptedAt: FieldValue\.serverTimestamp\(\) \}/g) ?? []).length).toBe(2)
-    expect(PUBLISH).not.toMatch(/publishAgreementRecord[^\n]*version/)            // no invented version
+    // RD-B7 Task 9 — the record is now VERSIONED and built on the server (identity + event id).
+    expect(PUBLISH).toContain("check: agreement, organizerUid: uid, acceptedBy: authz.callerUid, eventId: draftId, action: 'publish',")
   })
   it('an existing published / pending event buys more with NO new agreement (no approved purchase terms exist)', () => {
     expect(PUB_BUY).not.toMatch(/checkPublishAgreement|agreement/)

@@ -13,6 +13,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { storage } from '@/features/platform-storage'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
+import { readObjectHead } from '@/lib/uploads/readObjectHead'
+import { contentMatchesDeclared, IMAGE_SNIFF_BYTES } from '@/lib/uploads/contentCheck'
 import { getOwnedAlbum, getOwnedGallery } from '@/features/media-studio/repositories/galleryRepo'
 import { registerAsset, serializeAsset, UnreservedAssetError, getOwnedAsset } from '@/features/media-studio/repositories/assetRepo'
 import { resolveRenditionUrl, storedRenditionSizeError } from '@/features/media-studio/services/uploadService'
@@ -40,6 +43,12 @@ const isSha256 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeMedia(req)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). An upload URL issued BEFORE uploads were turned
+  // off can still put bytes in the bucket within its lifetime; refusing here means they are never
+  // registered (nor shown anywhere in the app). The reservation stays pending, so the existing
+  // reclamation sweep removes its objects and frees its capacity unit — no new cleanup path.
+  const uploadsOff = await uploadsRefusal()
+  if (uploadsOff) return uploadsOff
 
   let raw: Record<string, unknown>
   try { raw = await req.json() as Record<string, unknown> }
@@ -160,6 +169,31 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       && claims.every(c => reservation.renditions?.[c.rendition]?.path === c.path)
     if (ownPending) await Promise.all(claims.map(c => storage.delete(c.path).catch(() => undefined)))
     return NextResponse.json({ error: violation, code: 'UPLOAD_SIZE_REJECTED' }, { status: 413 })
+  }
+
+  // ── RD-B5 Task 7: the stored bytes must BE an image of the type they were stored as ──
+  // The signed PUT binds the declared Content-Type, not the content. Only the leading bytes are
+  // read. A definite mismatch is handled exactly like a size violation above (this upload's own
+  // pending objects only); bytes that could not be read are "not verified" — refused, left pending.
+  const heads = await Promise.all(metas.map(async ({ c, meta }) => ({
+    c, meta, head: await readObjectHead(c.path, IMAGE_SNIFF_BYTES),
+  })))
+  if (heads.some(h => h.head === null)) {
+    return NextResponse.json(
+      { error: 'We couldn’t verify the uploaded image. Please try the upload again.', code: 'UPLOAD_CONTENT_UNVERIFIED' },
+      { status: 503 },
+    )
+  }
+  const notImage = heads.find(h => !contentMatchesDeclared(h.head, h.meta?.mimeType ?? ''))
+  if (notImage) {
+    const ownPending = !!reservation && reservation.status === 'pending'
+      && reservation.eventSlug === gallery.eventSlug
+      && claims.every(c => reservation.renditions?.[c.rendition]?.path === c.path)
+    if (ownPending) await Promise.all(claims.map(c => storage.delete(c.path).catch(() => undefined)))
+    return NextResponse.json(
+      { error: `The ${notImage.c.rendition} file is not a valid image of the type it was uploaded as.`, code: 'UPLOAD_CONTENT_REJECTED' },
+      { status: 415 },
+    )
   }
 
   for (const { c, meta } of metas) {

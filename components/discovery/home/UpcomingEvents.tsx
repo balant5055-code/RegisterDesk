@@ -11,18 +11,13 @@
 // The honest limitation of that choice: the pool is the most recently PUBLISHED events, so
 // these are the soonest events within that pool rather than the soonest on the platform.
 //
-// ═══ THERE IS NO "VIEW ALL EVENTS" LINK, AND THAT IS DELIBERATE ══════════════
-// There used to be two: one beside the heading and one in the empty state, both pointing at
-// /events. /events is now a 307 to `/` (app/events/page.tsx), so both had become
-// ` / → /events → / ` — a CTA that promised more events and returned the reader to the page
-// they were already on. THIS page is the full listing; a link to it from inside itself is not
-// navigation. They were removed rather than repointed, because no other destination exists
-// and inventing a route to fill the slot would be worse than an empty slot.
-//
-// The persistent "Discover Events" entries in the header and footer still resolve to /events
-// on purpose — see the note in HomeFooter.tsx. Those are navigation IDENTITY (a "you are
-// here" entry present on every marketing route), not a section CTA promising more content,
-// and /events must stay a live URL for existing links, bookmarks and index entries.
+// ═══ ONE "VIEW ALL EVENTS" LINK — TO A PAGE THAT NOW EXISTS (RD-SEO-EVENTS) ═══
+// This section once had two links to /events and they were removed, rightly: /events was then a
+// 307 straight back to `/`, so each was ` / → /events → / `. /events is now the complete public
+// event index (app/events/page.tsx) — every public event, upcoming and past — so ONE link below
+// the grid (and in the empty state, where past events are still worth browsing) leads somewhere
+// this section cannot: the events beyond this curated slice. It is a real destination, not a
+// loop. The header and footer "Events" entries still point there too, as navigation identity.
 //
 // ═══ A GRID, WHERE THIS USED TO BE A SCROLL RAIL ═════════════════════════════
 // The rail showed 78% of one card on a phone and about four on a desktop, with the rest behind
@@ -41,7 +36,8 @@
 // events are excluded from THIS section specifically, because a list ordered by date has
 // nowhere meaningful to place an event with no date.
 
-import { CalendarDays } from 'lucide-react'
+import Link from 'next/link'
+import { ArrowRight, CalendarDays } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { container } from '@/lib/ds/containers'
 import { upcomingSoonest } from '@/components/discovery/lib/collection'
@@ -51,6 +47,9 @@ import { SectionHead } from './SectionHead'
 
 /** Two full rows at every breakpoint the grid has: 8 = 8×1 = 4×2 = 2×4. */
 const MAX_CARDS = 8
+
+/** The complete public event index (app/events/page.tsx). */
+const EVENTS_INDEX_HREF = '/events'
 
 /**
  * Shown when the catalog genuinely has nothing ahead of today. It says so plainly and offers
@@ -99,6 +98,17 @@ export function UpcomingEvents({ events }: { events: PublicEventCard[] }) {
               ))}
             </ul>
           )}
+        </div>
+
+        {/* RD-SEO-EVENTS — the one link to the complete index (see the note at the top). */}
+        <div className="mt-6 text-center lg:mt-8">
+          <Link
+            href={EVENTS_INDEX_HREF}
+            className="inline-flex items-center gap-1 rounded text-fs-sm font-medium text-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action"
+          >
+            View all events
+            <ArrowRight className="size-3.5" aria-hidden />
+          </Link>
         </div>
       </div>
     </section>

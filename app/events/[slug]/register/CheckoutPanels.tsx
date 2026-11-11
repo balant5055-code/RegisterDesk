@@ -118,7 +118,7 @@ function CheckoutSection({ id, icon, title, description, emphasis, children }: {
 // ─── 1 · Terms & Consent ────────────────────────────────────────────────────────
 
 export function ConsentPanel({
-  consent, onConsent, termsUrl, refundPolicyUrl, submitting, needsConsent = false, whatsappUpdatesFrom, waiverText,
+  consent, onConsent, termsUrl, refundPolicyUrl, submitting, needsConsent = false, whatsappUpdatesFrom, waiverText, paymentRequired = true,
 }: {
   consent:          ConsentState
   onConsent:        (key: keyof ConsentState, value: boolean) => void
@@ -131,6 +131,8 @@ export function ConsentPanel({
   whatsappUpdatesFrom?: string
   /** RD-WAIVER-01 — the organizer's waiver wording, when the event requires one. Shown in full. */
   waiverText?: string
+  /** PL-A9B · P3-1 — false for a free / fully-discounted registration: no payment wording. Defaults to the paid copy. */
+  paymentRequired?: boolean
 }) {
   const [termsOpen, setTermsOpen] = useState(false)
   const terms  = termsUrl?.trim()
@@ -141,7 +143,7 @@ export function ConsentPanel({
       id={CONSENT_SECTION_ID}
       icon={<ShieldCheck className="size-3.5" />}
       title="Terms & Consent"
-      description="Required before payment."
+      description={paymentRequired ? 'Required before payment.' : 'Required before you register.'}
       emphasis
     >
       {needsConsent && (
@@ -372,7 +374,7 @@ export function PaymentSummaryDialog({
     <Dialog
       open={open}
       onClose={onClose}
-      title="Payment Summary"
+      title={paymentRequired ? 'Payment Summary' : 'Registration Summary'}
       size="sm"
       // A stray backdrop tap must not discard a decision the attendee is in the middle of,
       // and must never interrupt an in-flight payment.

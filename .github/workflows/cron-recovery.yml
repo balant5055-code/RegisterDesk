@@ -60,6 +60,17 @@ jobs:
             -H "Authorization: Bearer $CRON_SECRET" \
             --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
 
+      # Financial remediation Phase 3 — capacity-change / add-on payments Razorpay captured that the
+      # browser confirm and the webhook never applied: settled through the shared settlement (applied
+      # once, or held for review). Report-only unless SERVICE_ORDER_SWEEP_MODE=enforce is set on the
+      # deployment. Never refunds. Idempotent; one run at a time (lease).
+      - name: service-orders-reconcile
+        continue-on-error: true
+        run: |
+          curl -sS -X POST "$CRON_BASE_URL/api/cron/service-orders-reconcile" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
+
       # RD-PRINT-P8 (W6) — ID-badge billing rounds left open by a job that ended without settling them:
       # settles them (transactional, idempotent; running jobs are never force-settled). Own budget and
       # cursor — independent of print-generation's inline fast-path sweep. Never charges or refunds.

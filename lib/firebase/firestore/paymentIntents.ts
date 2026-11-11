@@ -7,6 +7,9 @@ import { adminDb }    from '@/lib/firebase/admin'
 import type { FeeBreakdownRecord, CheckoutFeeInputs } from '@/lib/fees/types'
 // Types only — the payment domain never imports a provider SDK.
 import { readProvider, type PaymentProvider } from '@/lib/payments/providers/types'
+import type { TeamRecord } from '@/lib/registrations/teamRegistration'
+import type { RegistrationDocumentRecord } from '@/lib/registrations/participantUploads'
+import type { DuplicateWarning } from '@/lib/registrations/duplicateCheck'
 
 export type PaymentIntentStatus = 'created' | 'paid' | 'failed' | 'registration_failed'
 export type RefundStatus        = 'pending' | 'processed' | 'failed'
@@ -53,6 +56,17 @@ export interface PaymentIntentRecord {
   // wording (server time + wording hash), stamped onto the registration at settlement. Absent for
   // an event without a waiver.
   waiverAcceptance?: { textHash: string; acceptedAt: string }
+  // RD-B3 Task 5 — a TEAM entry validated at create-order (one registration, one seat), and a
+  // Warn Only duplicate match. Both stamped onto the registration at settlement; absent otherwise.
+  registrationType?: 'team'
+  // RD-B4 Task 6 — the event's approval policy at checkout. Settlement writes the registration
+  // 'pending' for 'manual'; absent on intents written before this field (settlement then reads the
+  // live event by the same rule).
+  approvalMode?:     'auto' | 'manual'
+  team?:             TeamRecord
+  /** RD-REG-DOCS-01 — documents verified at create-order; attached by settlement exactly once. */
+  documents?:        RegistrationDocumentRecord[]
+  duplicateWarning?: DuplicateWarning
   status:         PaymentIntentStatus
   registrationId?: string        // set atomically when registration is created
   paymentId?:      string        // Razorpay payment ID, set after verification
@@ -158,15 +172,22 @@ export async function createPaymentIntent(
   })
 }
 
+/**
+ * P2.2 · G10 — THE read-side normalization of a stored payment intent, for every reader that materializes one from a
+ * snapshot (a raw `doc.data() as PaymentIntentRecord` would vouch for a `provider` that legacy documents do not have).
+ * Backward compatibility, read-side only: an intent written before the discriminator existed has no `provider`.
+ * Razorpay was the only gateway then, so reading it as Razorpay is a fact rather than a default — and no historical
+ * document has to be rewritten. See `readProvider`. Every other field is returned exactly as stored.
+ */
+export function paymentIntentFromData(data: FirebaseFirestore.DocumentData | undefined): PaymentIntentRecord | undefined {
+  if (!data) return undefined
+  return { ...(data as PaymentIntentRecord), provider: readProvider((data as { provider?: unknown }).provider) }
+}
+
 export async function getPaymentIntent(orderId: string): Promise<PaymentIntentRecord | null> {
   const snap = await adminDb.collection('paymentIntents').doc(orderId).get()
   if (!snap.exists) return null
-  const data = snap.data() as PaymentIntentRecord
-  // Backward compatibility, read-side only: an intent written before the discriminator
-  // existed has no `provider`. Razorpay was the only gateway then, so reading it as Razorpay
-  // is a fact rather than a default — and it means no historical document has to be
-  // rewritten for this phase. See `readProvider`.
-  return { ...data, provider: readProvider((data as { provider?: unknown }).provider) }
+  return paymentIntentFromData(snap.data()) ?? null
 }
 
 // ─── RD-PAY-P0-2 · attempt claims ─────────────────────────────────────────────

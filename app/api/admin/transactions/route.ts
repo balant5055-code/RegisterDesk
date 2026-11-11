@@ -25,6 +25,12 @@ export interface AdminTransaction {
   feeModel:                string
   status:                  string
   paidAt:                  string | null
+  /** PL-A7 · P2-17 — a reversal row points at its sale row; these say what it is (lib/finance/ledgerRowKind) */
+  parentTransactionId:     string | null
+  refundMethod:            string | null
+  reversalMethod:          string | null
+  refundGrossPaise:        number | null
+  lossGrossPaise:          number | null
 }
 
 export interface AdminTransactionsResponse {
@@ -85,6 +91,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       feeModel:                d.feeModel,
       status:                  d.status,
       paidAt:                  tsToISO(d.paidAt),
+      ...(() => {
+        const x = d as unknown as Record<string, unknown>
+        const s = (v: unknown) => (typeof v === 'string' && v ? v : null)
+        const n = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) ? v : null)
+        return { parentTransactionId: s(x.parentTransactionId), refundMethod: s(x.refundMethod), reversalMethod: s(x.reversalMethod),
+          refundGrossPaise: n(x.refundGrossPaise), lossGrossPaise: n(x.lossGrossPaise) }
+      })(),
     }
   })
 

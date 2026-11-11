@@ -26,7 +26,12 @@ export interface SupportHealth {
   failedJobs:          number
   expiredLicenses:     number
   suspendedOrganizers: number
+  /** Open failed refunds. F-01 follow-up — an approved settlement hold is not one (counted below instead). */
   paymentIssues:       number
+  /** F-01 follow-up — captured payments whose settlement was refused, awaiting a Super Admin decision. */
+  settlementHoldsAwaitingReview?:    number
+  /** F-01 follow-up — settlement holds approved for refund whose refund is not issued yet (open / retrying). */
+  settlementHoldsApprovedForRefund?: number
 }
 
 export interface SupportOverview {

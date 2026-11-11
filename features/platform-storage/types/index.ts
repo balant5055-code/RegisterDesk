@@ -67,6 +67,9 @@ export type StorageAssetType =
   /** RD-CERT-TPL-R2 — an organizer's uploaded certificate TEMPLATE file (pdf/png/jpg).
    *  Private: it is the organizer's design asset, never public. */
   | 'event-certificate-template'
+  /** RD-REG-DOCS-01 — a document a participant attached to a registration form File Upload field.
+   *  May hold personal data (ID proofs, certificates): PRIVATE storage, short-lived signed reads only. */
+  | 'event-registration-document'
   | 'marketing-logo'
   | 'marketing-sponsor'
   | 'system'

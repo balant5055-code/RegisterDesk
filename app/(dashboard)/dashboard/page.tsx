@@ -228,6 +228,7 @@ export default function DashboardPage() {
     selectedEventId,
     selectedEvent,
     loading: eventsLoading,
+    urlEventMissing,
   } = useEventContext()
 
   const { visible, toggle, reset } = useSectionVisibility(user?.uid ?? null)
@@ -258,6 +259,9 @@ export default function DashboardPage() {
     // then immediately a scoped one — two full dashboard reads, and a visible flash of
     // workspace numbers under an event heading in between.
     if (eventsLoading || !user) return
+    // A link naming an event this workspace cannot see resolves to NO selection — requesting now
+    // would fetch workspace totals and paint them under that link. The page says so instead.
+    if (urlEventMissing) return
 
     let cancelled = false
     const reqEvent = selectedEventId
@@ -307,7 +311,7 @@ export default function DashboardPage() {
     })()
 
     return () => { cancelled = true }
-  }, [attempt, selectedEventId, eventsLoading, user, getToken])
+  }, [attempt, selectedEventId, eventsLoading, user, getToken, urlEventMissing])
 
   // `current` requires BOTH stamps to match. The event stamp is what makes an event
   // switch show a loading state instead of the previous event's figures.
@@ -346,6 +350,20 @@ export default function DashboardPage() {
    *   event scope. No new page, no duplicated participant management.
    */
 
+
+  // ── A link naming an unavailable event ───────────────────────────────────────
+  // Same state the server answers with (EVENT_NOT_IN_WORKSPACE), shown without a request: the
+  // selector resolved the URL's event to nothing, so there is no honest figure to show here.
+  if (!eventsLoading && urlEventMissing) {
+    return (
+      <StateBlock
+        kind="error"
+        title="Event not available"
+        description="The event in this link isn’t available in this workspace. It may have been deleted, or it belongs to another workspace. Choose an event — or All events — in the event selector."
+        action={{ label: 'View your events', href: '/dashboard/events' }}
+      />
+    )
+  }
 
   // ── Loading ─────────────────────────────────────────────────────────────────
   if (loading && !data) {
@@ -634,7 +652,8 @@ export default function DashboardPage() {
           icon={Wallet}
           tone="money"
           motif="revenue"
-          label="Ticket revenue"
+          // PL-A7 — a GROSS SALES figure (gateway refunds never reduce the counters, by design), so it is labelled as such
+          label="Gross ticket sales"
           // Booked value of CONFIRMED registrations (registrationCounters.revenuePaise).
           // Deliberately NOT the same figure as the settlement card's "Collected": that
           // one counts money captured through the gateway. A registration confirmed
@@ -695,7 +714,7 @@ export default function DashboardPage() {
         />
         <KpiTile
           icon={IndianRupee} tone="money" motif="revenue"
-          label="Revenue today"
+          label="Gross sales today"
           value={finance.allowed ? rupees(overview.todayRevenuePaise ?? 0) : null}
           restricted={!finance.allowed}
           context={!finance.allowed ? undefined

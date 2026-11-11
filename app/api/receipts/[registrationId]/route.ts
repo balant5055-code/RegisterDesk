@@ -18,7 +18,7 @@ import { verifyReceiptToken }          from '@/lib/receipts/token'
 import { generateReceiptPdf }          from '@/lib/receipts/pdf'
 import { buildAttendeeFeeBreakdown }   from '@/lib/fees/attendeeBreakdown'
 import type { RegistrationDocument }   from '@/lib/registrations/types'
-import type { PaymentIntentRecord }    from '@/lib/firebase/firestore/paymentIntents'
+import { paymentIntentFromData }      from '@/lib/firebase/firestore/paymentIntents'
 
 function toIso(val: unknown): string | null {
   if (!val) return null
@@ -108,7 +108,8 @@ export async function GET(
     .get()
 
   if (!piSnap.empty) {
-    const pi = piSnap.docs[0].data() as PaymentIntentRecord
+    // P2.2 · G10 — normalized (a legacy intent without `provider` reads as razorpay), never a raw cast
+    const pi = paymentIntentFromData(piSnap.docs[0].data())!
     paymentId = pi.paymentId ?? 'N/A'
     const piIso = toIso(pi.updatedAt)
     transactionDate = fmtTransactionDate(piIso)

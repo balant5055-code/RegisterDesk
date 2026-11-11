@@ -1,15 +1,17 @@
 // Phase 3.8 · B — STUCK settlement-release reporting, READ-ONLY (never retries a release, never changes a
 // releaseStatus, never writes a ledger or wallet).
 //
-// The release job (lib/settlements/releaseFunds.ts, daily at 02:00 UTC — cron-maintenance) takes ledger rows
+// The release job (lib/settlements/releaseFunds.ts, HOURLY — cron-cleanup.yml, F-10) takes ledger rows
 // with status 'completed' + releaseStatus 'pending' + paidAt ≤ now − holdHours, OLDEST FIRST, up to
 // min(limit, maximumSettlementsPerRun) per run, one transaction each, and refuses a row whose net exceeds the
 // organizer's pendingPaise (INSUFFICIENT). A refused row stays 'pending' and is retried every run — and,
-// being oldest, keeps taking a slot of every batch. The job PERSISTS NO FAILURE EVIDENCE (the reason goes to
-// Sentry only), so "attempted and refused" cannot be told from "never attempted".
+// being oldest, keeps taking a slot of every batch. Phase 3.10A — the job now persists release-attempt evidence
+// (settlementReleaseAttempts), read below; rows refused before that evidence existed have none.
+// F-10 — a row held by an open payment dispute (F-09 disputeHolds; releaseStatus stays 'pending') is not a stuck
+// release: it is counted as withheld.disputeHeld and never replayed or reported as overdue.
 //
 // This report therefore lists rows OVERDUE for release (eligible for longer than STUCK_RELEASE_GRACE_MS —
-// two daily runs) and classifies each from CURRENT state by replaying the job's own rule in its own order:
+// six hourly runs) and classifies each from CURRENT state by replaying the job's own rule in its own order:
 //   stuck        — the replay shows pendingPaise cannot cover it when its turn comes (the next run will
 //                  refuse it exactly as the last ones did): a confirmed, deterministic blocker
 //   unverifiable — releases are paused (disabled / frozen); the row is beyond what one run may take
@@ -22,14 +24,15 @@ import { adminDb } from '@/lib/firebase/admin'
 import { Timestamp } from 'firebase-admin/firestore'
 import { getSettlementConfig } from '@/lib/settlements/resolveSettlementConfig'
 import { RELEASE_ATTEMPTS_COLLECTION } from '@/lib/settlements/releaseAttempts'
-import { releasableNetAfterManualRefunds } from '@/lib/refunds/manualRefundRules'
+import { releasableAmountPaise } from '@/lib/settlements/releaseAmount'
+import { decideApprovalForRows } from '@/lib/settlements/releaseEligibilityRead'
 import {
   mismatch, unverifiable,
   type CounterMismatch, type ReconcileResult, type ReconcileUnverifiable,
 } from '@/lib/reconciliation/types'
 
-/** Two daily release runs after a row became eligible. */
-export const STUCK_RELEASE_GRACE_MS = 48 * 60 * 60 * 1000
+/** F-10 — six HOURLY release runs after a row became eligible (it was two daily runs, 48 h, while the job ran daily). */
+export const STUCK_RELEASE_GRACE_MS = 6 * 60 * 60 * 1000
 export const STUCK_RELEASE_SCAN_CAP = 2_000
 const PAGE = 500
 /** The release cron's own per-run limit (app/api/cron/release-funds: releaseEligibleFunds({ limit: 500 })). */
@@ -110,23 +113,39 @@ export function classifyOverdueReleases(input: {
 }
 
 /** The full report (read-only). */
-export async function reportStuckReleases(nowMs = Date.now()): Promise<{ entries: StuckReleaseEntry[]; scanned: number; scanCapped: boolean }> {
+export async function reportStuckReleases(nowMs = Date.now()): Promise<{
+  entries: StuckReleaseEntry[]; scanned: number; scanCapped: boolean
+  /** F-01 follow-up — matched rows the job will HOLD, not release (approval / integrity) — F-10: or that an open payment
+   *  dispute holds: never replayed or listed as releasable. */
+  withheld?: { awaitingApproval: number; integrity: number; disputeHeld: number }
+}> {
   const config = await getSettlementConfig()
   const cutoff = Timestamp.fromMillis(nowMs - config.holdHours * 60 * 60 * 1000)
   const rows: EligibleRow[] = []
   let last: FirebaseFirestore.QueryDocumentSnapshot | null = null
   let scanCapped = false
+  const withheld = { awaitingApproval: 0, integrity: 0, disputeHeld: 0 }
   for (;;) {
     let q = adminDb.collection('platformTransactions')
       .where('status', '==', 'completed').where('releaseStatus', '==', 'pending').where('paidAt', '<=', cutoff)
       .orderBy('paidAt', 'asc').limit(PAGE)
     if (last) q = q.startAfter(last)
     const page = await q.get()
+    // F-01 follow-up — the job's own approval / integrity decision (same evidence, same rule): a row it would hold
+    // takes no slot and no pending balance in the replay, and is never reported as overdue for release.
+    const decisions = await decideApprovalForRows(page.docs.map(d => ({ id: d.id, data: d.data() as Record<string, unknown> })))
     for (const d of page.docs) {
+      if (Object.keys((d.get('disputeHolds') ?? {}) as object).length > 0) { withheld.disputeHeld++; continue }   // F-10
+      const decision = decisions.get(d.id)
+      if (decision?.action === 'hold') { withheld.awaitingApproval++; continue }
+      if (decision?.action === 'integrity_hold') { withheld.integrity++; continue }
       const paid = d.get('paidAt') as { toMillis?: () => number } | undefined
-      // RD-REFUND-MANUAL-01 — the release moves the net LESS a manual refund already reversed from it (releaseFunds).
+      // the release moves releasableAmountPaise(row) — the job's OWN amount: net LESS manual refunds (RD-REFUND-MANUAL-01)
+      // AND gateway-confirmed partial refunds (F-09 / P1-B) already reversed from it. P2.1G correction: this replay used
+      // to subtract manual refunds only, so a partially refunded row looked larger than its release and could be
+      // reported STUCK when the organizer's pending balance covers the real (smaller) release.
       const net = d.get('netSettlementPaise')
-      const releasable = typeof net === 'number' ? releasableNetAfterManualRefunds(net, d.get('manualRefund')?.reversedNetPaise) : net
+      const releasable = typeof net === 'number' ? releasableAmountPaise({ netSettlementPaise: net, manualRefund: d.get('manualRefund'), gatewayPartialRefund: d.get('gatewayPartialRefund') }) : net
       rows.push({ id: d.id, organizerUid: d.get('organizerUid'), netSettlementPaise: releasable, paidAtMs: typeof paid?.toMillis === 'function' ? paid.toMillis() : null })
     }
     if (page.size < PAGE) break
@@ -148,7 +167,10 @@ export async function reportStuckReleases(nowMs = Date.now()): Promise<{ entries
     const snaps = await adminDb.getAll(...overdueIds.slice(i, i + 100).map(id => adminDb.doc(`${RELEASE_ATTEMPTS_COLLECTION}/${id}`)))
     for (const s of snaps) attemptsById.set(s.id, s.exists ? { status: s.get('status'), attempts: s.get('attempts'), lastCode: s.get('lastCode'), firstAttemptAtMs: ms(s.get('firstAttemptAt')), lastAttemptAtMs: ms(s.get('lastAttemptAt')) } : null)
   }
-  return { entries: classifyOverdueReleases({ rows, pendingByOrganizer, config, nowMs, scanCapped, attemptsById }), scanned: rows.length, scanCapped }
+  return {
+    entries: classifyOverdueReleases({ rows, pendingByOrganizer, config, nowMs, scanCapped, attemptsById }), scanned: rows.length, scanCapped,
+    ...(withheld.awaitingApproval || withheld.integrity || withheld.disputeHeld ? { withheld } : {}),
+  }
 }
 
 // ─── Phase 3.10B · lifecycle of OPEN release-attempt records — READ-ONLY (nothing is closed or deleted) ───

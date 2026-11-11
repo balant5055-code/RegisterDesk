@@ -22,6 +22,7 @@ import {
   createRegistration, writeAuditEntry,
   CapacityExceededError, DuplicateRegistrationError,
 } from '@/lib/firebase/firestore/registrations'
+import { EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import { autoAssignIfEnabled, consumeIdentifier } from '@/lib/identifiers/engine'
 
 const PAYMENT_MODES = ['free', 'cash', 'upi', 'complimentary'] as const
@@ -250,6 +251,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         ? 'A registration with this email already exists for this event.'
         : 'A registration with this phone number already exists for this event.'
       return NextResponse.json({ error: msg, reason: err.reason }, { status: 409 })
+    }
+    if (err instanceof EventDeletionInProgressError) {
+      // F-01 follow-up — the event is being permanently deleted (lib/events/eventDeletionGate.ts).
+      return NextResponse.json({ error: 'This event is being permanently deleted, so it can no longer take registrations.', reason: err.reason }, { status: 409 })
     }
     if (err instanceof CapacityExceededError) {
       const msg = err.reason === 'LICENCE_INACTIVE'      ? "This event's licence is not active (suspended, cancelled or refunded), so new registrations are paused. Contact RegisterDesk support."

@@ -16,6 +16,8 @@ import { SizeChartDialog } from '@/components/registration/SizeChartDialog'
 import { PLATFORM_TERMS_VERSION } from '@/lib/legal/platformTerms'
 import { resolveAttendeeIdentity } from '@/lib/registrations/attendeeIdentity'
 import { collectFormErrors } from '@/lib/registrations/validateFormResponses'
+import { sectionsWithoutFileFields } from '@/lib/registrations/participantUploads'
+import { DocumentUploadField, DocumentUploadContext, type DocumentUploadStatus } from './DocumentUploadField'
 import { resolveDobField, ageRangeLabel } from '@/lib/registrations/ageEligibility'
 // RD-PAY-P0-2 — the pure rules that decide whether a failed verification means "settled"
 // or "we simply do not know yet". Everything about double-charge safety hangs off this.
@@ -42,6 +44,11 @@ import {
 } from './formControls'
 import { PassPrice } from './PassPrice'
 import { InviteGate } from './InviteGate'
+import { TeamEntryPanel, TEAM_SECTION_ID } from './TeamEntryPanel'
+import {
+  initialTeamDraft, teamRequestFields, validateTeamSubmission,
+  type RegistrationMode, type TeamDraft, type TeamSettingsInput,
+} from '@/lib/registrations/teamRegistration'
 // RD-RT3.5: the recovery surface for the existing draft mechanism.
 import { RecoveryBanner, AutosaveStatus, RecoveryReassurance } from './RecoveryUI'
 // RD-RT5.0: the checkout blocks that live INSIDE the one form — consent and the itemised
@@ -160,6 +167,13 @@ export interface RegisterClientProps {
    * never a number. Defaults false, which is every legacy event and every organizer-absorbs one.
    */
   attendeePaysFees?: boolean
+  /**
+   * RD-B3 Task 5 — the event's registration mode and team rules (from the published form). The
+   * page shows the team section for 'team' / 'both'; /submit and /create-order enforce the same
+   * rules. Absent ⇒ Individual (every event before this change).
+   */
+  registrationMode?: RegistrationMode
+  teamSettings?:     TeamSettingsInput | null
 }
 
 type FieldState = { visible: boolean; required: boolean; disabled: boolean }
@@ -521,10 +535,12 @@ function FieldRenderer({
     )
   }
 
+  // ── File Upload (RD-REG-DOCS-01) — a real picker, or an "unavailable" note ────
+  if (type === 'file') {
+    return <DocumentUploadField field={field} required={req} disabled={disabled} value={value} error={error} onChange={onChange} />
+  }
+
   // ── Default: text / email / tel / number / date / time / url / country / state / city ──
-  // NOTE: `file` also lands here. It has no dedicated branch and renders as a text
-  // input — see the RT2.0 report. A real uploader needs storage logic, which this
-  // sprint excludes, so the behaviour is deliberately left unchanged.
   return (
     <FieldShell {...shell} htmlFor={id}>
       <input
@@ -654,8 +670,17 @@ export function RegisterClient({
   whatsappUpdatesAvailable = false,
   attendeePaysFees = false,
   waiver = null,
+  registrationMode = 'individual',
+  teamSettings = null,
 }: RegisterClientProps) {
   const router = useRouter()
+
+  // RD-B3 Task 5 — the team entry (Team Only / Both) and the Warn Only duplicate confirmation.
+  const [teamDraft, setTeamDraft] = useState<TeamDraft>(() => initialTeamDraft(registrationMode, teamSettings))
+  const [teamError, setTeamError] = useState<string | null>(null)
+  const [duplicateNotice, setDuplicateNotice] = useState<'email' | 'mobile' | null>(null)
+  // Set when the attendee chose "Register anyway"; reset whenever the form identity may change.
+  const duplicateAcknowledged = useRef(false)
 
   // H-7: the selected pass is client state → switchable in-form without navigation.
   const [selectedPassId, setSelectedPassId] = useState(initialPassId)
@@ -681,11 +706,21 @@ export function RegisterClient({
   // Sections actually shown for the SELECTED pass (visibility + passVisibility); empty
   // sections dropped. Mirrors the server's per-pass filter, applied client-side so the pass
   // can change without a round-trip. Entered `values` are untouched by a switch.
+  //
+  // PL-A9B · P1-1 — a field hidden by default but the target of an enabled "show" rule is KEPT here: whether it is on
+  // screen is decided by the computed rule state (fieldStates), exactly as the shared validator decides it. It used to be
+  // dropped by its base `visible: false`, so a show rule could never reveal it — and with a show + require rule the
+  // validator demanded a field the attendee could not see, silently blocking the submit. A field hidden by default with
+  // no show rule is still excluded, as before; SectionBlock renders only the fields whose computed state is visible.
+  const showTargets = useMemo(
+    () => new Set(conditionalRules.filter(r => r.enabled && r.action === 'show').map(r => r.targetFieldId)),
+    [conditionalRules],
+  )
   const passSections = useMemo(
     () => sections
-      .map(s => ({ ...s, fields: s.fields.filter(f => f.visible !== false && passShowsField(f, selectedPassId)) }))
+      .map(s => ({ ...s, fields: s.fields.filter(f => (f.visible !== false || showTargets.has(f.id)) && passShowsField(f, selectedPassId)) }))
       .filter(s => s.fields.length > 0),
-    [sections, selectedPassId],
+    [sections, selectedPassId, showTargets],
   )
   const allFields = useMemo(() => passSections.flatMap(s => s.fields), [passSections])
 
@@ -1015,6 +1050,26 @@ export function RegisterClient({
 
   const { user: authUser, getToken } = useAuth()
 
+  // RD-REG-DOCS-01 — may participants of this event upload documents? (display only; the server
+  // decides every upload and the submission). Off ⇒ File Upload fields are left out of validation,
+  // exactly as the server leaves them out, so a document field never blocks this registration.
+  const hasFileFields = useMemo(() => sections.some(s => s.fields.some(f => f.type === 'file')), [sections])
+  const [docStatus, setDocStatus] = useState<DocumentUploadStatus>(hasFileFields ? 'checking' : 'disabled')
+  useEffect(() => {
+    if (!hasFileFields) return
+    let alive = true
+    fetch(`/api/registrations/uploads/status?slug=${encodeURIComponent(eventSlug)}`, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() as Promise<{ enabled?: unknown }> : null))
+      .catch(() => null)
+      .then(b => { if (alive) setDocStatus(b?.enabled === true ? 'enabled' : 'disabled') })
+    return () => { alive = false }
+  }, [eventSlug, hasFileFields])
+  const validationSections = useMemo(
+    () => (docStatus === 'enabled' ? sections : sectionsWithoutFileFields(sections)),
+    [sections, docStatus],
+  )
+  const docContext = useMemo(() => ({ slug: eventSlug, status: docStatus }), [eventSlug, docStatus])
+
   useEffect(() => {
     if (authUser === undefined) return
     let cancelled = false
@@ -1039,6 +1094,8 @@ export function RegisterClient({
     return passSections.map(section => {
       const visibleRequired = section.fields.filter(f => {
         const s = fieldStates.get(f.id)
+        // RD-REG-DOCS-01 — a File Upload field is required only while documents can be uploaded.
+        if (f.type === 'file' && docStatus !== 'enabled') return false
         return s?.visible !== false && (s?.required ?? f.required)
       })
       // RD-RT3.2.3 ISSUE 2: a section with a visible ERROR is not complete, even when
@@ -1052,7 +1109,7 @@ export function RegisterClient({
       if (visibleRequired.length === 0) return true
       return visibleRequired.every(f => (values[f.id] ?? '').trim() !== '')
     })
-  }, [passSections, fieldStates, values, errors])
+  }, [passSections, fieldStates, values, errors, docStatus])
 
   // The first not-yet-complete section — presentation emphasis on the one long page.
   // -1 = every section is complete.
@@ -1080,7 +1137,7 @@ export function RegisterClient({
   useEffect(() => {
     if (!dobFieldId || !(values[dobFieldId] ?? '').trim()) return
     const raf = requestAnimationFrame(() => {
-      const msg = collectFormErrors(sections, conditionalRules, selectedPassId, values, eligibility)
+      const msg = collectFormErrors(validationSections, conditionalRules, selectedPassId, values, eligibility)
         .find(e => e.fieldId === dobFieldId)?.message
       setErrors(prev => {
         if (prev[dobFieldId] === msg) return prev          // no-op → no re-render
@@ -1092,11 +1149,11 @@ export function RegisterClient({
     })
     return () => cancelAnimationFrame(raf)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eligibility, selectedPassId, dobFieldId])
+  }, [eligibility, selectedPassId, dobFieldId, validationSections])
 
   // H-3: validate ONE field against the shared server rules (identical messages).
   function validateField(id: string, vals: Record<string, string>) {
-    const found = collectFormErrors(sections, conditionalRules, selectedPassId, vals, eligibility)
+    const found = collectFormErrors(validationSections, conditionalRules, selectedPassId, vals, eligibility)
     const msg   = found.find(e => e.fieldId === id)?.message
     setErrors(prev => {
       const next = { ...prev }
@@ -1113,7 +1170,10 @@ export function RegisterClient({
 
   const handleChange = useCallback((id: string, val: string) => {
     const nextValues = { ...values, [id]: val }
-    setValues(nextValues)
+    // RD-REG-DOCS-01 browser QA — FUNCTIONAL update. A document upload calls this when it finishes,
+    // with the handler captured when the file was chosen; writing `nextValues` then replaced every
+    // field the participant had typed while the file uploaded.
+    setValues(prev => ({ ...prev, [id]: val }))
     // H-3: correct-as-you-type — only re-check a field that is ALREADY showing an error
     // (so a fix clears instantly), never introduce a new error while first typing.
     setErrors(prev => {
@@ -1124,18 +1184,18 @@ export function RegisterClient({
       // original correct-as-you-type rule.
       const isDob = id === dobFieldId
       if (!prev[id] && !isDob) return prev
-      const msg  = collectFormErrors(sections, conditionalRules, selectedPassId, nextValues, eligibility).find(e => e.fieldId === id)?.message
+      const msg  = collectFormErrors(validationSections, conditionalRules, selectedPassId, nextValues, eligibility).find(e => e.fieldId === id)?.message
       const next = { ...prev }
       if (msg) next[id] = msg
       else delete next[id]
       return next
     })
-  }, [values, sections, conditionalRules, selectedPassId, eligibility, dobFieldId])
+  }, [values, validationSections, conditionalRules, selectedPassId, eligibility, dobFieldId])
 
   // H3: validate with the SAME rules the server enforces (collectFormErrors), so a
   // form that passes here can't be rejected server-side for a rule the client skipped.
   function validate(): boolean {
-    const found = collectFormErrors(sections, conditionalRules, selectedPassId, values, eligibility)
+    const found = collectFormErrors(validationSections, conditionalRules, selectedPassId, values, eligibility)
     const newErrors: Record<string, string> = {}
     for (const e of found) newErrors[e.fieldId] = e.message
     setErrors(newErrors)
@@ -1520,6 +1580,7 @@ export function RegisterClient({
     e.preventDefault()
     setSubmitError(null)
     setPaymentRecovery(null)
+    duplicateAcknowledged.current = false   // RD-B3 Task 5 — every new submit re-checks (the email may have changed)
     if (!validate()) {
       // H9 + RD-RT3.3: focus moves to the grouped summary, which names EVERY problem and
       // links to each field — more useful than landing on the first one with no idea how
@@ -1537,6 +1598,20 @@ export function RegisterClient({
         if (firstError instanceof HTMLElement) firstError.focus({ preventScroll: true })
       })
       return
+    }
+    // RD-B3 Task 5 — the team rules the server enforces, checked here so the attendee fixes them
+    // before any review or payment (fields first, then the team, then consent).
+    if (registrationMode !== 'individual') {
+      const team = validateTeamSubmission({ registrationMode, teamSettings }, teamRequestFields(registrationMode, teamDraft, teamSettings))
+      setTeamError(team.ok ? null : team.error)
+      if (!team.ok) {
+        requestAnimationFrame(() => {
+          const el = document.getElementById(TEAM_SECTION_ID)
+          el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          el?.focus({ preventScroll: true })
+        })
+        return
+      }
     }
     // RD-RT6.0 — FIRST CLICK ends here. Valid form → open the Payment Summary dialog.
     // This creates NOTHING: no Razorpay order, no payment intent, no checkout. The only
@@ -1648,11 +1723,20 @@ export function RegisterClient({
     // Razorpay, so an attendee is never charged for a registration the server rejects as
     // a duplicate. Advisory only; a failure falls through to the authoritative server gate.
     try {
+      // RD-B11 R2 — the sign-in token lets the server warn about the attendee's OWN verified
+      // email / mobile; guests get no Warn Only notice (the server never reveals other people's).
       const dupRes  = await fetch('/api/registrations/check-duplicate', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers,
         body: JSON.stringify({ slug: eventSlug, email: attendee.email, phone: attendee.phone }),
       })
-      const dupJson = await dupRes.json() as { duplicate?: boolean; field?: 'email' | 'mobile' }
+      const dupJson = await dupRes.json() as { duplicate?: boolean; field?: 'email' | 'mobile'; warning?: { field: 'email' | 'mobile' } }
+      // RD-B3 Task 5 — Warn Only: the event ALLOWS this; the attendee confirms once, then continues.
+      // Never a block: "Register anyway" re-runs this same path with the acknowledgement set.
+      if (!dupJson.duplicate && dupJson.warning && !duplicateAcknowledged.current) {
+        setDuplicateNotice(dupJson.warning.field)
+        setSubmitting(false)
+        return
+      }
       if (dupJson.duplicate) {
         const dupMessage = dupJson.field === 'mobile'
           ? 'You already have a registration for this event with this mobile number. Please check your email for your ticket.'
@@ -1691,6 +1775,27 @@ export function RegisterClient({
       // RD-WAIVER-01 — sent only for a waiver event. The server re-checks BOTH values on both
       // endpoints; the box above is the attendee's act, this is the evidence of it.
       ...(waiver ? { waiverAccepted: consent.waiver === true, waiverTextHash: waiver.textHash } : {}),
+      // RD-B3 Task 5 — nothing on an Individual-only event (the request is exactly as before).
+      ...teamRequestFields(registrationMode, teamDraft, teamSettings),
+    }
+
+    // The free registration path (/submit). Also the completion path for a paid pass the SERVER
+    // priced at ₹0 (RD-B4 Task 6 — create-order's `isCouponFree`): same body, same idempotency key,
+    // so a retry returns the same registration and the coupon is consumed once.
+    async function submitFree(): Promise<void> {
+      const res  = await fetch('/api/registrations/submit', {
+        method: 'POST', headers, body: JSON.stringify(requestBody),
+      })
+      const json = await res.json() as {
+        success: boolean; registrationId?: string; error?: string; reason?: string
+      }
+      if (json.reason === 'WAIVER_CHANGED') announceStaleWaiver()
+      if (json.success && json.registrationId) {
+        clearSavedForm()
+        router.push(`/events/${eventSlug}/register/success?fresh=1&id=${json.registrationId}`)
+        return
+      }
+      setSubmitError(json.error ?? 'Registration failed. Please try again.')
     }
 
     try {
@@ -1713,6 +1818,8 @@ export function RegisterClient({
           reason?: string; reused?: boolean
           alreadyRegistered?: boolean; registrationId?: string
           financials?: FeeBreakdownRecord
+          /** RD-B4 Task 6 — the server priced this at ₹0 (a coupon): no order exists, nothing to pay. */
+          isCouponFree?: boolean
         }
         let orderRes:  Response | null = null
         let orderJson: OrderJson | null = null
@@ -1733,6 +1840,17 @@ export function RegisterClient({
             order: { orderId: orderJson.orderId, amount: effectivePricePaise, currency: 'INR' },
             attendee,
           })
+          return
+        }
+
+        // RD-B4 Task 6 — a coupon made the order FREE on the server (its price can differ from this
+        // page's estimate, e.g. early bird ending). No provider order exists — the response carries an
+        // EMPTY orderId — so there is no payment to open or to wait for. Checked BEFORE the "no
+        // orderId ⇒ outcome unknown" guard below, which used to park it as an unresolved payment and
+        // leave the attendee "checking payment status" forever. The free path re-validates the coupon
+        // and enforces its usage cap atomically.
+        if (orderRes?.ok && orderJson?.isCouponFree === true) {
+          await submitFree()
           return
         }
 
@@ -1820,19 +1938,7 @@ export function RegisterClient({
       }
 
       // ── Free flow ──────────────────────────────────────────────────────────
-      const res  = await fetch('/api/registrations/submit', {
-        method: 'POST', headers, body: JSON.stringify(requestBody),
-      })
-      const json = await res.json() as {
-        success: boolean; registrationId?: string; error?: string; reason?: string
-      }
-      if (json.reason === 'WAIVER_CHANGED') announceStaleWaiver()
-      if (json.success && json.registrationId) {
-        clearSavedForm()
-        router.push(`/events/${eventSlug}/register/success?fresh=1&id=${json.registrationId}`)
-        return
-      }
-      setSubmitError(json.error ?? 'Registration failed. Please try again.')
+      await submitFree()
     } catch {
       setSubmitError('Network error. Please check your connection and try again.')
     } finally {
@@ -2154,6 +2260,7 @@ export function RegisterClient({
           >
             <ErrorSummary errors={errorList} onJump={focusField} innerRef={errorSummaryRef} />
 
+            <DocumentUploadContext.Provider value={docContext}>
             <div className="flex flex-col gap-4">
               {passSections.map((section, i) => (
                 <SectionBlock
@@ -2169,7 +2276,18 @@ export function RegisterClient({
                   onBlur={handleBlur}
                 />
               ))}
+              {registrationMode !== 'individual' && (
+                <TeamEntryPanel
+                  mode={registrationMode}
+                  settings={teamSettings}
+                  draft={teamDraft}
+                  onChange={next => { setTeamDraft(next); setTeamError(null) }}
+                  error={teamError}
+                  index={passSections.length + 1}
+                />
+              )}
             </div>
+            </DocumentUploadContext.Provider>
 
             {/* RD-RT5.0 · Terms & Consent — ON THIS PAGE, directly after the organiser's
                 own fields. It was the only part of the review screen the attendee had to
@@ -2187,6 +2305,7 @@ export function RegisterClient({
               needsConsent={needsConsent && !consentReady}
               whatsappUpdatesFrom={whatsappUpdatesAvailable ? eventName : undefined}
               waiverText={waiver?.text}
+              paymentRequired={!isFreeCheckout}
             />
 
             {/* Coupon — RD-RT4.0 gives it the same panel language as a form section, so
@@ -2377,7 +2496,9 @@ export function RegisterClient({
                     className={cn(buttonVariants({ variant: 'primary', size: 'lg' }), 'flex-1 gap-1.5')}
                   >
                     <RotateCcw className="size-4" aria-hidden />
-                    {submitting ? 'Processing…' : isPaid ? `Retry Payment · ${priceLabel}` : 'Retry Payment'}
+                    {/* PL-A8 · P3-2 — the retry re-opens THIS order, so it shows THIS order's amount (what Razorpay will
+                        charge: fees under attendee-pays, add-ons, coupon) — never the pass price re-derived in the browser */}
+                    {submitting ? 'Processing…' : paymentRecovery.order.amount > 0 ? `Retry Payment · ${formatPaise(paymentRecovery.order.amount)}` : 'Retry Payment'}
                   </button>
                   <button
                     type="button"
@@ -2510,6 +2631,39 @@ export function RegisterClient({
           z-[400] sits above the page and the summary dialog, and far below Razorpay's own
           container — so checkout stays fully usable while this waits underneath it. */}
       <PaymentProcessingLock open={submitting} free={!paymentRequired} />
+
+      {/* RD-B3 Task 5 · Warn Only — the event ALLOWS a repeat email / mobile; the attendee confirms.
+          "Register anyway" continues through the same finaliseRegistration; "Go back" changes nothing. */}
+      <Dialog
+        open={duplicateNotice !== null}
+        onClose={() => setDuplicateNotice(null)}
+        title="You may already be registered"
+        size="sm"
+        footer={(
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setDuplicateNotice(null)}
+              className="inline-flex h-9 items-center justify-center rounded-lg border border-border px-4 text-[13.5px] font-semibold text-foreground transition-colors hover:bg-muted"
+            >
+              Go back
+            </button>
+            <button
+              type="button"
+              onClick={() => { duplicateAcknowledged.current = true; setDuplicateNotice(null); void finaliseRegistration() }}
+              className="inline-flex h-9 items-center justify-center rounded-lg bg-primary px-4 text-[13.5px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
+            >
+              Register anyway
+            </button>
+          </div>
+        )}
+      >
+        <p className="text-[14px] leading-relaxed text-muted-foreground">
+          {duplicateNotice === 'mobile'
+            ? 'A registration for this event already uses this mobile number. If you meant to register again — for example for someone else — you can continue.'
+            : 'A registration for this event already uses this email address. If you meant to register again — for example for someone else — you can continue.'}
+        </p>
+      </Dialog>
 
       {/* Booking Milestone Alert — optional 'show when selected' notice.
           Reuses the platform Dialog rather than adding a second modal implementation. It is

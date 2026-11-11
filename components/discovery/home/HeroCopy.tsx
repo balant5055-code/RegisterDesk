@@ -122,7 +122,10 @@ export function HeroCopy({ index, onPrev, onNext, credits }: HeroCopyProps) {
               <span aria-hidden className="hidden h-px w-10 shrink-0 bg-hero-accent-rule sm:block" />
             </motion.p>
 
-            <motion.h1
+            {/* RD-SEO-A — the slogan is the display statement, not the page's h1: it rotates
+                and names nothing. The descriptive h1 is HomeHero's, below the search. Same
+                classes, same scale — only the element changed. */}
+            <motion.p
               variants={m.headline}
               className={cn(
                 'mt-3.5 font-display font-light text-ink-on-media',
@@ -134,7 +137,7 @@ export function HeroCopy({ index, onPrev, onNext, credits }: HeroCopyProps) {
               <span className="block">
                 <AccentLine text={slide.headlineAccent} emphasis={slide.headlineEmphasis} />
               </span>
-            </motion.h1>
+            </motion.p>
 
             <motion.p
               variants={m.description}

@@ -27,6 +27,27 @@ export async function readCursor(key: string): Promise<string | null> {
 
 /** Persist the resume cursor. `after = null` wraps back to the start next run.
  *  Best-effort — a write failure just re-covers the same page on the next run. */
+/**
+ * F-01 follow-up — ATOMIC compare-and-set: move the cursor from `expected` to `next` only if it still holds
+ * `expected` (null = no cursor), in one transaction. False ⇒ another run moved it meanwhile (nothing written), so a
+ * slow or overlapping run can never move a cursor backwards. A transaction failure also answers false.
+ */
+export async function compareAndSetCursor(key: string, expected: string | null, next: string | null): Promise<boolean> {
+  const ref = adminDb.collection(CURSORS).doc(key)
+  try {
+    return await adminDb.runTransaction(async tx => {
+      const snap = await tx.get(ref)
+      const v = snap.exists ? (snap.data() as { after?: unknown }).after : null
+      const current = typeof v === 'string' && v ? v : null
+      if (current !== expected) return false
+      tx.set(ref, { after: next ?? null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      return true
+    })
+  } catch {
+    return false
+  }
+}
+
 export async function writeCursor(key: string, after: string | null): Promise<void> {
   try {
     await adminDb.collection(CURSORS).doc(key).set(

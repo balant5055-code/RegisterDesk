@@ -14,7 +14,7 @@
 // prices: they decide where the slider starts and how far one step moves it, nothing else. Any
 // exact whole number can still be typed.
 
-import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import { AlertCircle, ArrowRight, Minus, Plus, RotateCw } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
@@ -22,7 +22,7 @@ import { marketingButton } from '@/lib/marketing/theme'
 import { formatPaise } from '@/lib/licensing/capacityPricing'
 import { SERVICE_KINDS, SERVICE_LABELS, type ServiceKind } from '@/lib/licensing/serviceAllowances'
 import {
-  estimateEventCost, parsePublicPricingConfig, registrationLimits, serviceLimits, serviceConfigFor, formatTicketFee,
+  estimateEventCost, parsePublicPricingConfig, registrationLimits, serviceLimits, serviceConfigFor, formatTicketFee, registrationOffer,
   type EstimateSelection, type PublicPricingConfig, type QuantityLimits,
 } from '@/lib/licensing/publicPricing'
 import { DEFAULT_PRESETS } from '@/components/wizard/ServiceQuantitySelector'
@@ -82,7 +82,7 @@ async function loadPricing(): Promise<PublicPricingConfig | null> {
 interface QuantityRowProps {
   title:    string
   units:    string
-  hint:     string
+  hint:     ReactNode
   value:    number
   limits:   QuantityLimits
   presets:  number[]
@@ -263,6 +263,7 @@ function ReadyCalculator({ config, selection, onSelection, ctaHref, ctaLabel }: 
   const set = (key: keyof EstimateSelection) => (v: number) => onSelection({ ...selection, [key]: v })
   const t = config.terms
   const reg = estimate.registrations
+  const offer = registrationOffer(config)
 
   // One GST label when every priced line shares a rate; otherwise just "GST".
   const gstRates = new Set<number>([t.gstRatePercent, ...SERVICE_KINDS.flatMap(k => {
@@ -278,7 +279,18 @@ function ReadyCalculator({ config, selection, onSelection, ctaHref, ctaLabel }: 
         <QuantityRow
           title="Registrations"
           units="registrations"
-          hint={`First ${count(t.freeRegistrationCapacity)} free · then ${formatPaise(t.activationRatePaise)} each`}
+          hint={
+            <>
+              {offer && (
+                <span className="mr-2 inline-flex items-center gap-1 rounded-pill bg-success/10 px-2 py-0.5 text-fs-2xs font-semibold text-success">
+                  <span className="sr-only">Regular price </span>
+                  <s className="font-medium text-hero-ink-soft">{formatPaise(offer.regularPaise)}</s>
+                  Offer
+                </span>
+              )}
+              {`First ${count(t.freeRegistrationCapacity)} free · then ${formatPaise(t.activationRatePaise)} each`}
+            </>
+          }
           value={selection.registrations}
           limits={registrationLimits(config)}
           presets={[]}
@@ -307,6 +319,15 @@ function ReadyCalculator({ config, selection, onSelection, ctaHref, ctaLabel }: 
             />
           )
         })}
+        {config.emailFree && (
+          <div className="flex items-center justify-between gap-3 py-5">
+            <div className="min-w-0">
+              <p className="text-fs-2xs font-semibold uppercase tracking-[0.16em] text-hero-accent-rule">Email</p>
+              <p className="mt-1 text-fs-sm text-hero-ink-soft">Unlimited confirmations, tickets and reminders.</p>
+            </div>
+            <span className="shrink-0 rounded-pill bg-success/10 px-3 py-1 text-fs-sm font-semibold text-success">Free · No charge</span>
+          </div>
+        )}
       </div>
 
       <dl className="mt-4 border-t-2 border-hero-ink pt-3 tabular-nums">

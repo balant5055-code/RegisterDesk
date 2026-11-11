@@ -165,8 +165,10 @@ describe('readiness comes from the publish evaluator, not a second definition', 
     const r = readiness(ev({ publishChecks: checks({ event_venue: false, passes: false }) }))
     expect(r.criticalTotal).toBeGreaterThan(0)
     expect(r.criticalPassed).toBe(r.criticalTotal - 2)
-    expect(TAB).toContain('of {ready.criticalTotal} required checks ready')
-    expect(TAB).not.toMatch(/percent|Math\.round\([^)]*\/[^)]*\* *100/)
+    // RD-SETUP-05 · the tally is now built by setupStatus (lib/eventSetup/readiness) — still literal.
+    const READINESS = strip(read('lib/eventSetup/readiness.ts'))
+    expect(READINESS).toContain('${r.criticalPassed} of ${r.criticalTotal} required checks ready')
+    for (const src of [TAB, READINESS]) expect(src).not.toMatch(/percent|Math\.round\([^)]*\/[^)]*\* *100/)
   })
 })
 
@@ -470,7 +472,10 @@ describe('every action goes somewhere real, carrying the event', () => {
   })
 
   it('every action link has an accessible name that identifies its item', () => {
-    expect(TAB).toContain('aria-label={`${item.action.label} — ${item.label}`}')
+    // RD-SETUP-05 · primary and secondary links share ActionLink, named after their item.
+    expect(TAB).toContain('aria-label={`${link.label} — ${itemLabel}`}')
+    expect(TAB).toContain('<ActionLink link={item.action} itemLabel={item.label} primary />')
+    expect(TAB).toContain('<ActionLink link={item.secondary} itemLabel={item.label} primary={false} />')
   })
 })
 

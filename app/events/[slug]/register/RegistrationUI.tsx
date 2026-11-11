@@ -92,8 +92,10 @@ export function CheckoutTopBar({ eventSlug, secure = true }: {
             )}
           >
             <ArrowLeft className="size-3.5" aria-hidden />
-            {/* Under 380px the lockup + full label overflowed the bar by ~22px. */}
-            <span>Back<span className="hidden min-[380px]:inline"> to Event</span></span>
+            {/* Under 380px the lockup + full label overflowed the bar by ~22px.
+                PL-A9B · P3-6 — and still by 8px at 390px: the full label only from sm; the accessible name is unchanged. */}
+            <span aria-hidden>Back<span className="hidden sm:inline"> to Event</span></span>
+            <span className="sr-only">Back to event</span>
           </Link>
         </div>
       </div>
@@ -205,7 +207,8 @@ export function RegistrationMasthead({ eventSlug, eventName, estimate, isPaid }:
           twice within 40px reads as a template that forgot to pick a placement. */}
       <div className="mt-4 flex flex-col gap-3 border-t border-border/60 pt-4 lg:flex-row lg:items-center lg:justify-between lg:gap-8">
       <p className="text-fs-sm leading-relaxed text-hero-ink-soft">
-        A few details, one secure payment, and your ticket is on its way.
+        {/* PL-A9B · P3-1 — a free registration involves no payment */}
+        {isPaid ? 'A few details, one secure payment, and your ticket is on its way.' : 'A few details, and your ticket is on its way.'}
       </p>
 
       {/* One line of small caps, not three pills. */}

@@ -16,6 +16,7 @@ import {
 } from '@/features/media-studio/types'
 import type { ExistingAssetRef } from '@/features/media-studio/utils/duplicates'
 import { photoUsageLockRef, txnReleaseHeldPhoto } from '@/features/media-studio/repositories/photoUsageLock'
+import { deliveryRecord, photoDeliveryRef, txnReleaseDeliveredPhoto } from '@/features/media-studio/repositories/photoDeliveryLedger'
 import { PHOTO_CAPACITY_STATUSES } from '@/lib/licensing/photoCapacity'
 
 const assets    = () => adminDb.collection(MEDIA_ASSETS)
@@ -272,6 +273,10 @@ export async function registerAsset(
     const priorBytes  = previous?.status === 'ready' ? previous.bytesStored : 0
     const priorSource = previous?.status === 'ready' ? previous.bytesOriginalSource : 0
     const priorCount  = previous?.status === 'ready' ? 1 : 0
+    // Financial remediation Phase 8 — the photo's DELIVERY record (photoDeliveries/{assetId}), read
+    // before any write. Created once, by the promotion that delivers it; a replayed completion finds
+    // it and adds nothing, so a retry or duplicate callback never consumes another unit.
+    const deliverySnap = await tx.get(photoDeliveryRef(input.assetId))
 
     const doc: MediaAssetDoc = {
       assetId:       input.assetId,
@@ -309,6 +314,7 @@ export async function registerAsset(
     if (options?.beforeCommit) await options.beforeCommit(tx)
 
     tx.set(ref, doc)
+    if (!deliverySnap.exists) tx.create(deliverySnap.ref, deliveryRecord(input, 'delivery'))
 
     const deltaBytes  = input.bytesStored - priorBytes
     const deltaSource = input.bytesOriginalSource - priorSource
@@ -481,9 +487,13 @@ export async function markAssetDeleted(assetId: string): Promise<{ ok: boolean; 
     const albumSnap   = albumRef ? await tx.get(albumRef) : null
     // RD-PHOTO-01 — a pending or ready photo frees its unit of the event's paid photo capacity.
     const lockSnap    = await tx.get(photoUsageLockRef(doc.eventId))
+    // Financial remediation Phase 8 — a READY photo was delivered: deleting it frees its upload slot
+    // but never its delivered unit (photoDeliveryLedger). A pending one was never delivered.
+    const deliverySnap = doc.status === 'ready' ? await tx.get(photoDeliveryRef(assetId)) : null
 
     tx.update(ref, { status: 'deleted', updatedAt: FieldValue.serverTimestamp() })
     if (doc.status === 'pending' || doc.status === 'ready') txnReleaseHeldPhoto(tx, lockSnap, doc.eventId)
+    if (deliverySnap) txnReleaseDeliveredPhoto(tx, doc, deliverySnap, lockSnap)
     // RD-PHOTO-01 — only a READY photo ever added to the gallery / album counters (a `pending`
     // reservation moves none), so only a ready one takes them back down.
     if (doc.status !== 'ready') return { ok: true, paths: Object.values(doc.renditions ?? {}).map(r => r?.path).filter((p): p is string => !!p) }

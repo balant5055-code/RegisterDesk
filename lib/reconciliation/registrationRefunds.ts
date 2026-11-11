@@ -9,17 +9,34 @@
 //   • the original ledger row ptx_{registrationId}: a FULL refund reverses it in place (status refunded) —
 //     unless that reversal is queued in refundLedgerReconciliation (then unverifiable, not a mismatch); a row
 //     reversed in place with no counted refund and no record is a reversal without a refund (disputes aside)
-//   • a PARTIAL refund: the unreleased row must be held (releaseHold.refundIds includes it); a released row
-//     must carry the alreadyReleased marker — and a partial refund of RELEASED money is reported as
-//     `m4PartialRefundOnReleasedFunds`: the KNOWN, policy-dependent gap (no partial-registration ledger model
-//     exists; the organizer still holds that money). Reported, never "fixed".
+//   • a PARTIAL refund ACCOUNTED on the row (gatewayPartialRefund.refundIds includes it — F-09 for released money,
+//     P1-B for a planned refund operation, whose settlement hold is then deliberately LIFTED): its proportional
+//     reversal is on the ledger, so no hold is required and it is not the M4 gap; the accounted gross must equal the
+//     counted amounts. An UNACCOUNTED partial: the unreleased row must be held (releaseHold.refundIds includes it); a
+//     released row must carry the alreadyReleased marker and is reported as `m4PartialRefundOnReleasedFunds` (the
+//     organizer still holds that money). Reported, never "fixed".
+//   • P2.1G correction — a refund record NOT yet counted is only "not counted" when nothing says the gateway is still
+//     working on it: a refund the gateway accepted but has not confirmed (isConfirmedRefundRecord — P1-B), or whose
+//     recorded gateway answer was pending / unknown, is UNVERIFIABLE (awaiting confirmation / outcome unknown —
+//     "_overdue" after GATEWAY_PENDING_OVERDUE_MS), never a mismatch. A refund OPERATION attempted at the gateway with
+//     no refund linked after UNRESOLVED_MIN_AGE_MS is reported unverifiable (outcome unknown).
 //   • the registration: refunded on a full refund; not flipped to refunded by a partial one
+//   • P2.2 · G3 — refunds the engine deliberately NEVER counts on this payment are not "not counted": a refund of
+//     ANOTHER captured payment of the order (metadata.duplicatePaymentRefund — the webhook's marker; accounted against
+//     that capture's hold) and a refund processed BEFORE settlement (stamped on the intent as preSettlementRefunds.{id};
+//     the settlement parks the payment) are EXCLUDED (returned in `excluded`, never a mismatch, never persisted); a
+//     refund the engine recorded but deliberately did not count because it exceeds the charge or follows a full refund
+//     (reviewReasons refund_exceeds_charge / refund_after_full — under Super Admin review) is UNVERIFIABLE
+//     (not_counted_by_design:<reason>) — money beyond the charge stays visible. By-design records do not mask
+//     reversalWithoutRefund.
 // Missing or contradictory evidence is unverifiable. Nothing is written; no ledger model is invented.
 
 import { FieldPath } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { captureError } from '@/lib/monitoring/sentry'
 import { readCursor, writeCursor } from '@/lib/reconciliation/cursor'
+import { isConfirmedRefundRecord } from '@/lib/refunds/refundPolicy'
+import { UNRESOLVED_MIN_AGE_MS } from '@/lib/refunds/refundOperations'
 import {
   mismatch, unverifiable, RECON_BUDGET_MS,
   type CounterMismatch, type ReconcileOptions, type ReconcileResult, type ReconcileUnverifiable,
@@ -27,6 +44,9 @@ import {
 
 /** The refund.processed webhook normally counts a refund within minutes; a day without it is a finding. */
 export const REFUND_COUNT_GRACE_MS = 24 * 60 * 60 * 1000
+/** P2.1G correction — a gateway-pending refund still unconfirmed after this is reported as overdue (still unverifiable: the
+ *  outcome is unknown until the gateway confirms or fails it — never assumed). */
+export const GATEWAY_PENDING_OVERDUE_MS = 7 * 24 * 60 * 60 * 1000
 export const REGISTRATION_RECORDS_CAP = 100
 export const REGISTRATION_RECON_PAGE = 200
 
@@ -46,13 +66,25 @@ const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 const ms = (v: unknown) => { const t = (v as { toMillis?: () => number } | null | undefined)?.toMillis?.(); return typeof t === 'number' ? t : null }
 
 /** PURE — the verdict for one payment's refunds. Entity = the registration (or `order:{id}` when unknown). */
-export function evaluateRegistrationRefunds(f: RegistrationRefundFacts): { mismatches: CounterMismatch[]; unverifiable: ReconcileUnverifiable[] } {
+/** P2.2 · G3 — a refund record this payment deliberately never counts (not a finding; report-only, not persisted). */
+export interface ExcludedRefund { refundId: string; reason: 'duplicate_payment_refund' | 'pre_settlement_refund' }
+/** P2.2 · G3 — the authoritative "never counted on this payment" markers (null = an ordinary refund of this payment). */
+export function byDesignExclusion(r: { id: string; metadata?: unknown }, intent: Record<string, unknown> | null): ExcludedRefund['reason'] | null {
+  if ((r.metadata as { duplicatePaymentRefund?: unknown } | null | undefined)?.duplicatePaymentRefund === true) return 'duplicate_payment_refund'
+  const pre = intent?.preSettlementRefunds
+  if (pre && typeof pre === 'object' && Object.prototype.hasOwnProperty.call(pre, r.id)) return 'pre_settlement_refund'
+  return null
+}
+const NOT_COUNTED_BY_DESIGN = ['refund_exceeds_charge', 'refund_after_full'] as const
+
+export function evaluateRegistrationRefunds(f: RegistrationRefundFacts): { mismatches: CounterMismatch[]; unverifiable: ReconcileUnverifiable[]; excluded?: ExcludedRefund[] } {
   const regId = typeof f.intent?.registrationId === 'string' && f.intent.registrationId ? f.intent.registrationId : null
   const entity = regId ?? `order:${f.orderId}`
   const out: CounterMismatch[] = [], unv: ReconcileUnverifiable[] = []
   const m = (field: string, expected: number, actual: number) => out.push(mismatch('registration', entity, field, expected, actual, false))
   const u = (check: string, reason: string) => unv.push(unverifiable('registration', entity, check, reason))
-  const done = () => ({ mismatches: out, unverifiable: unv })
+  const excl: ExcludedRefund[] = []
+  const done = () => ({ mismatches: out, unverifiable: unv, ...(excl.length ? { excluded: excl } : {}) })
 
   if (!f.intent) { u('intent', 'not_found'); return done() }
   if (f.recordsCapped) { u('refund_records', `more_than_${REGISTRATION_RECORDS_CAP}`); return done() }
@@ -73,8 +105,18 @@ export function evaluateRegistrationRefunds(f: RegistrationRefundFacts): { misma
     if (r.status === 'failed') { if (counted.has(r.id)) m(`failedRefundCounted:${r.id}`, 0, counted.get(r.id)!); continue }
     const c = counted.get(r.id)
     if (c === undefined) {
+      // P2.2 · G3 — never counted on this payment BY DESIGN: excluded / unverifiable, never "not counted"
+      const x = byDesignExclusion(r, f.intent)
+      if (x) { excl.push({ refundId: r.id, reason: x }); continue }
+      const designed = NOT_COUNTED_BY_DESIGN.find(k => Array.isArray(r.reviewReasons) && (r.reviewReasons as unknown[]).includes(k))
+      if (designed) { u(`refund:${r.id}`, `not_counted_by_design:${designed}`); continue }
       const created = ms(r.createdAt)
-      if (created !== null && f.nowMs - created >= REFUND_COUNT_GRACE_MS) m(`refundNotCounted:${r.id}`, r.amountPaise, 0)
+      const gw = (r.metadata && typeof r.metadata === 'object' ? (r.metadata as Record<string, unknown>).gatewayStatus : undefined)
+      const overdue = created !== null && f.nowMs - created >= GATEWAY_PENDING_OVERDUE_MS
+      // P2.1G correction — evidence that the gateway has NOT confirmed it yet: never "not counted"
+      if (gw === 'unknown') u(`refund:${r.id}`, overdue ? 'gateway_outcome_unknown_overdue' : 'gateway_outcome_unknown')
+      else if (gw === 'pending' || !isConfirmedRefundRecord(r as Parameters<typeof isConfirmedRefundRecord>[0])) u(`refund:${r.id}`, overdue ? 'awaiting_gateway_confirmation_overdue' : 'awaiting_gateway_confirmation')
+      else if (created !== null && f.nowMs - created >= REFUND_COUNT_GRACE_MS) m(`refundNotCounted:${r.id}`, r.amountPaise, 0)
       else u(`refund:${r.id}`, created === null ? 'created_at_unreadable' : 'awaiting_gateway_webhook')
     } else if (c !== r.amountPaise) m(`refundAmount:${r.id}`, r.amountPaise, c)
   }
@@ -100,16 +142,34 @@ export function evaluateRegistrationRefunds(f: RegistrationRefundFacts): { misma
     else if (!reversed) {
       const hold = (ptx.releaseHold ?? null) as { refundIds?: unknown; alreadyReleased?: unknown } | null
       const holdIds = Array.isArray(hold?.refundIds) ? hold!.refundIds as unknown[] : []
+      const gp = (ptx.gatewayPartialRefund ?? null) as { refundIds?: unknown; refundedGrossPaise?: unknown } | null
+      const accounted = new Set((Array.isArray(gp?.refundIds) ? gp!.refundIds as unknown[] : []).map(String))
       const partialIds = [...counted.keys()]
-      if (ptx.releaseStatus === 'released') {
-        if (hold?.alreadyReleased !== true) m('partialRefundMarkerMissing', 1, 0)
-        // the KNOWN policy-dependent gap (M4): money refunded from a settlement already released to the organizer
-        m('m4PartialRefundOnReleasedFunds', 0, total)
-      } else if (ptx.releaseStatus !== 'held' || partialIds.some(id => !holdIds.includes(id))) m('partialRefundNotHeld', 1, 0)
+      const unaccounted = partialIds.filter(id => !accounted.has(id))
+      // ACCOUNTED partials (F-09 / P1-B): the reversal is on the row — its gross must equal what the payment counts for them
+      if (accounted.size > 0) {
+        const g = gp?.refundedGrossPaise
+        if ([...accounted].some(id => !counted.has(id))) u('gatewayPartialRefund', 'accounts_a_refund_not_counted')
+        else if (!isInt(g)) u('gatewayPartialRefund', 'refunded_gross_unreadable')
+        else { const sum = [...accounted].reduce((t, id) => t + (counted.get(id) as number), 0); if (g !== sum) m('partialReversalGrossMismatch', sum, g) }
+      }
+      if (unaccounted.length) {
+        if (ptx.releaseStatus === 'released') {
+          if (hold?.alreadyReleased !== true) m('partialRefundMarkerMissing', 1, 0)
+          // the M4 gap: money refunded from a settlement already released, with NO reversal accounted on the row
+          m('m4PartialRefundOnReleasedFunds', 0, unaccounted.reduce((t, id) => t + (counted.get(id) as number), 0))
+        } else if (ptx.releaseStatus !== 'held' || unaccounted.some(id => !holdIds.includes(id))) m('partialRefundNotHeld', 1, 0)
+      }
     }
     if (reg && reg.paymentStatus === 'refunded') m('registrationRefundedOnPartial', 0, 1)
-  } else if (ptx?.status === 'refunded' && f.records.every(r => r.status === 'failed')) {
+  } else if (ptx?.status === 'refunded' && f.records.filter(r => !byDesignExclusion(r, f.intent)).every(r => r.status === 'failed')) {
     m('reversalWithoutRefund', 0, isInt(ptx.netSettlementPaise) ? ptx.netSettlementPaise : 1)
+  }
+  // P2.1G correction — a refund OPERATION whose gateway call may have happened, with no refund linked: outcome UNKNOWN
+  const ops = f.intent.refundOperations
+  if (ops && typeof ops === 'object') for (const [opId, raw] of Object.entries(ops as Record<string, unknown>)) {
+    const o = (raw ?? {}) as { status?: unknown; gatewayAttemptedAtMs?: unknown; refundId?: unknown }
+    if (o.status === 'initiating' && typeof o.gatewayAttemptedAtMs === 'number' && !o.refundId && f.nowMs - o.gatewayAttemptedAtMs >= UNRESOLVED_MIN_AGE_MS) u(`refund_operation:${opId}`, 'gateway_outcome_unknown')
   }
   return done()
 }

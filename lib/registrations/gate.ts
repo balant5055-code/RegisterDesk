@@ -14,6 +14,7 @@ import type {
   RegistrationGateResult, RegistrationBlockReason, CapacityPlan,
 } from './types'
 import type { EventDetailsDraft, EventSchedule } from '@/components/wizard/eventDetailsConfig'
+import { seatsTaken } from '@/lib/registrations/capacityReservation'
 
 // V1 kill switch: the waitlist is disabled platform-wide until auto-promotion is
 // implemented. While false, full events never report WAITLIST_AVAILABLE and the
@@ -192,8 +193,8 @@ export async function checkRegistrationGate(
     : totalCap === null ? null
     : resolveTotalCapacity((event.capacityPlan ?? 'free') as CapacityPlan)
   const counter       = await getRegistrationCounter(slug)
-  const eventCount    = counter?.totalCount ?? 0
-  const passCount     = counter?.passCounts?.[passId] ?? 0
+  // RD-B11 R1 — seats held by paid registrations awaiting approval are not available.
+  const { event: eventCount, pass: passCount } = seatsTaken(counter, passId)
 
   // V1: the waitlist is disabled platform-wide because auto-promotion (promoting
   // the next entry when a spot frees) is not yet implemented — exposing a

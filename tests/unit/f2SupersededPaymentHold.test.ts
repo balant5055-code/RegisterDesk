@@ -28,7 +28,7 @@ describe('wiring: hold only after the payment is verified; never a grant; one sh
   const HOLD = read('lib/licensing/manualRefundHold.ts')
   const CAP  = read('app/api/licensing/capacity/confirm/route.ts')
   const CONF = read('app/api/licensing/checkout/confirm/route.ts')
-  const WH   = read('app/api/webhooks/razorpay/route.ts')
+  const WH   = read('app/api/webhooks/razorpay/route.ts') + read('lib/licensing/licencePaymentRecovery.ts')   // F-05 — the recovery moved to the shared module
   it('reuses the SAME manual-refund hold (deterministic id, same kind), re-checking the order IN the transaction', () => {
     expect(HOLD).toContain("reason: 'superseded_paid', source: input.source,")
     expect(HOLD).toContain("failReason: 'superseded',")

@@ -6,10 +6,12 @@
 // explicitly in tests/emulator/eventCommerce05f.emu.test.ts.
 
 import { NextRequest } from 'next/server'
-import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
+import { ORGANIZER_AGREEMENT_VERSION, type PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 
+// RD-B7 Task 9 — the real client sends the agreement version it displayed; the server requires it.
 export const FULL_PUBLISH_AGREEMENT: PublishAgreementInput = {
   accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true,
+  version: ORGANIZER_AGREEMENT_VERSION,
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

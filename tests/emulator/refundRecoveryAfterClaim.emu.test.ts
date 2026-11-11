@@ -35,10 +35,11 @@ describeEmu('RD-REFUND-RECOVER-01 · refund side effects are recoverable after a
   async function paidWithRefund(opts: { paymentStatus?: string; released?: boolean } = {}) {
     const k = ++n
     const uid = `${P}-org-${k}`, regId = `${P}-reg-${k}`, refundId = `rfnd_${P}_${k}`, orderId = `order_${P}_${k}`
+    // F-02 — seeded in real chronology: the settlement is credited while the registration is still PAID
+    // (settlement credits before any refund exists); the refund state is applied afterwards, below.
     await db.doc(`registrations/${regId}`).set({
-      organizerUid: uid, eventSlug: `${P}-ev`, status: 'confirmed', paymentStatus: opts.paymentStatus ?? 'paid', amount: 3000,
+      organizerUid: uid, eventSlug: `${P}-ev`, status: 'confirmed', paymentStatus: 'paid', amount: 3000,
       paymentId: `pay_${P}_${k}`, attendee: { name: 'A', email: `a${k}@rd.test` },
-      ...(opts.paymentStatus === 'refund_pending' ? { refundClaim: { paymentId: `pay_${P}_${k}`, amountPaise: 3000 } } : {}),
     })
     await credit({
       id: `ptx_${regId}`, type: 'event_registration', category: 'ticketed', organizerUid: uid, entityId: `${P}-ev`, entityType: 'event',
@@ -46,6 +47,12 @@ describeEmu('RD-REFUND-RECOVER-01 · refund side effects are recoverable after a
       platformFeeBasePaise: 30, platformFeeGstPaise: 5, platformFeeTotalPaise: 35, gatewayFeeEstimatePaise: 75, netSettlementPaise: 2890,
       feeModel: 'organizer_pays', planTier: 'starter', feeConfigId: 'x', currency: 'INR', gateway: 'razorpay', gatewayPaymentId: `pay_${P}_${k}`, gatewayOrderId: orderId,
     } as never, { organizerUid: uid, grossAmountPaise: 3000, feesTotalPaise: 110, netSettlementPaise: 2890 } as never)
+    if (opts.paymentStatus && opts.paymentStatus !== 'paid') {
+      await db.doc(`registrations/${regId}`).update({
+        paymentStatus: opts.paymentStatus,
+        ...(opts.paymentStatus === 'refund_pending' ? { refundClaim: { paymentId: `pay_${P}_${k}`, amountPaise: 3000 } } : {}),
+      })
+    }
     if (opts.released) {
       await db.doc(`platformTransactions/ptx_${regId}`).update({ paidAt: new Date(Date.now() - 30 * DAY) })
       await release({ limit: 500 })

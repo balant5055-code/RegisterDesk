@@ -110,6 +110,9 @@ describeEmu('Phase 3.3 · residual financial integrity', () => {
 
   /** A credited payment with an explicit gross / net (fees = gross − net). */
   async function payment(uid: string, gross: number, net: number, kind: 'donation' | 'registration', id = `p33-${P}-${++n}`) {
+    // F-01 follow-up — the confirmed registration this settlement belongs to (a registration settlement whose
+    // registration is missing is held for integrity review, never released)
+    if (kind === 'registration') await db.doc(`registrations/${id}`).set({ organizerUid: uid, eventSlug: `p33-camp-${P}`, status: 'confirmed', paymentStatus: 'paid', amount: gross })
     await credit({
       id: `ptx_${id}`, type: kind === 'donation' ? 'donation' : 'event_registration', category: kind === 'donation' ? 'donation' : 'ticketed',
       organizerUid: uid, entityId: `p33-camp-${P}`, entityType: kind === 'donation' ? 'campaign' : 'event', sourceId: id, sourceType: kind,
@@ -129,12 +132,12 @@ describeEmu('Phase 3.3 · residual financial integrity', () => {
   }
   /** A signed refund webhook (the donation webhook's real payload shape). */
   function refundEvent(event: 'refund.processed' | 'refund.failed', eventId: string, d: { id: string; paymentId: string; orderId: string }, r: { id: string; amount: number; notes?: Record<string, string> }) {
-    const body = JSON.stringify({ id: eventId, event, payload: {
+    const body = JSON.stringify({ entity: 'event', event, payload: {
       refund:  { entity: { id: r.id, payment_id: d.paymentId, amount: r.amount, status: event === 'refund.failed' ? 'failed' : 'processed', notes: r.notes ?? {} } },
       payment: { entity: { id: d.paymentId, order_id: d.orderId, amount: r.amount, currency: 'INR', status: 'captured', notes: { donationId: d.id } } },
     } })
     const sig = crypto.createHmac('sha256', WHSEC).update(body).digest('hex')
-    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig }, body }))
+    return webhook(new NextRequest('http://x/api/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId }, body }))
   }
   const processed = (d: { id: string; paymentId: string; orderId: string }, refundId: string, amount: number) =>
     refundEvent('refund.processed', `evt_${refundId}`, d, { id: refundId, amount })

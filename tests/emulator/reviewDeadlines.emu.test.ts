@@ -9,6 +9,8 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { FULL_PUBLISH_AGREEMENT, withPublishAgreement } from '../helpers/publishAgreement'
+import { withDraftVersion } from '../helpers/draftVersion'
 
 const h = vi.hoisted(() => {
   // The cron gate reads CRON_SECRET once, when lib/env loads: set it before any import.
@@ -138,7 +140,7 @@ describeEmu('RD-REVIEW-02 · review cycles, the two 24-hour deadlines and review
     drafts.add(id)
     await db.doc(`users/${ORG}/eventDrafts/${id}`).set(draftDoc(id, type))
     asOrg()
-    const r = await json(await publish(req({ draftId: id, agreement: { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true } })))
+    const r = await json(await publish(req({ draftId: id, agreement: FULL_PUBLISH_AGREEMENT })))
     expect(r.status, JSON.stringify(r.body)).toBe(200)
     const slug = r.body.slug as string
     slugs.add(slug)
@@ -176,16 +178,16 @@ describeEmu('RD-REVIEW-02 · review cycles, the two 24-hour deadlines and review
     ;({ Timestamp, Transaction } = await import('firebase-admin/firestore'))
     publish     = (await import('@/app/api/events/publish/route')).POST as R
     review      = (await import('@/app/api/admin/events/[slug]/review/route')).POST as R
-    resubmit    = (await import('@/app/api/organizer/events/[eventId]/resubmit/route')).POST as R
+    resubmit    = withPublishAgreement((await import('@/app/api/organizer/events/[eventId]/resubmit/route')).POST as R)
     closeReview = (await import('@/app/api/organizer/events/[eventId]/close-review/route')).POST as R
-    saveDraft   = (await import('@/app/api/organizer/drafts/[draftId]/route')).PATCH as R
+    saveDraft   = withDraftVersion((await import('@/app/api/organizer/drafts/[draftId]/route')).PATCH) as R
     getDraft    = (await import('@/app/api/organizer/drafts/[draftId]/route')).GET as R
     editRoute   = (await import('@/app/api/organizer/events/[eventId]/edit/route')).PATCH as R
     purchase    = (await import('@/app/api/licensing/purchase/route')).POST as R
     cron        = (await import('@/app/api/cron/review-deadlines/route')).POST as R
     restore     = (await import('@/app/api/organizer/events/[eventId]/restore/route')).POST as R
     archive     = (await import('@/app/api/organizer/events/[eventId]/archive/route')).POST as R
-    republish   = (await import('@/app/api/organizer/events/[eventId]/republish/route')).POST as R
+    republish   = withPublishAgreement((await import('@/app/api/organizer/events/[eventId]/republish/route')).POST as R)
     cancelRoute = (await import('@/app/api/organizer/events/[eventId]/cancel/route')).POST as R
     statusRoute = (await import('@/app/api/organizer/events/[eventId]/status/route')).POST as R
     ;({ applyLifecycleTransition } = await import('@/lib/events/lifecycle'))
@@ -272,7 +274,8 @@ describeEmu('RD-REVIEW-02 · review cycles, the two 24-hour deadlines and review
       expect(rs.status, JSON.stringify(rs.body)).toBe(200)
       expect(await eventOf(slug)).toMatchObject({ lifecycleStatus: 'pending_review', reviewStatus: null, changesComment: null })
       expect((await list('active')).some(e => e.draftId === id), `${type} back under Active (in review)`).toBe(true)
-      expect((await list('action_required')).some(e => e.draftId === id)).toBe(false)
+      // Owner decision 2026-11-11: an event back in review (pending_review) belongs under Action Required
+      expect((await list('action_required')).some(e => e.draftId === id), `${type} under Action Required while in review`).toBe(true)
       // the review history keeps the request and its words
       const hist = await history(slug)
       expect(hist.map(e => e.action)).toEqual(['submit', 'request_changes', 'resubmit'])
@@ -475,7 +478,7 @@ describeEmu('RD-REVIEW-02 · review cycles, the two 24-hour deadlines and review
 
     // 28 · no new purchase
     asOrg()
-    const buy = await json(await purchase(req({ eventId: id, tier: 'free', capacity: 500, services: { whatsapp: 100 }, agreement: { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true } })))
+    const buy = await json(await purchase(req({ eventId: id, tier: 'free', capacity: 500, services: { whatsapp: 100 }, agreement: FULL_PUBLISH_AGREEMENT })))
     expect(buy).toMatchObject({ status: 409, body: { failureReason: 'already_licensed' } })   // refused before any order
     // 29 · no edit / resubmit / reopen through any ordinary organizer route
     const d = await draftOf(id)

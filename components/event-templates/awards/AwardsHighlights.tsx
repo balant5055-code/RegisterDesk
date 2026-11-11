@@ -1,48 +1,38 @@
 'use client'
 
 import { motion } from 'framer-motion'
-import { Trophy, Users, Star, HandshakeIcon } from 'lucide-react'
+import { Trophy, Users, HandshakeIcon } from 'lucide-react'
+import { cn } from '@/lib/utils/cn'
 
 // ─── Props ─────────────────────────────────────────────────────────────────────
 
 interface AwardsHighlightsProps {
   categoryCount: number
   judgesCount:   number
-  totalPasses:   number
   sponsorCount:  number
 }
+
+// RD-PEOPLE-01 Phase 3 · every figure here is the event's OWN count. This block used to print
+// invented numbers whenever a count was zero ("10+" categories, "20+" judges, "500+" attendees,
+// "15+" sponsors) and an "Attendees Expected" figure that was really the number of PASS TYPES. A stat
+// whose count is zero is now hidden, the attendee stat is gone (no real figure reaches this
+// component), and the whole block is hidden when there is nothing true to show.
+const GRID_COLS: Record<number, string> = { 1: 'lg:grid-cols-1', 2: 'lg:grid-cols-2', 3: 'lg:grid-cols-3' }
 
 // ─── Component ─────────────────────────────────────────────────────────────────
 
 export function AwardsHighlights({
-  categoryCount, judgesCount, totalPasses, sponsorCount,
+  categoryCount, judgesCount, sponsorCount,
 }: AwardsHighlightsProps) {
   const stats = [
-    {
-      Icon:  Trophy,
-      value: categoryCount > 0 ? `${categoryCount}` : '10+',
-      label: 'Award Categories',
-      sub:   'Across industries',
-    },
-    {
-      Icon:  Users,
-      value: judgesCount > 0 ? `${judgesCount}` : '20+',
-      label: 'Expert Judges',
-      sub:   'Independent jury',
-    },
-    {
-      Icon:  Star,
-      value: totalPasses > 0 ? `${totalPasses}+` : '500+',
-      label: 'Attendees Expected',
-      sub:   'Leaders & decision makers',
-    },
-    {
-      Icon:  HandshakeIcon,
-      value: sponsorCount > 0 ? `${sponsorCount}` : '15+',
-      label: 'Sponsors & Partners',
-      sub:   'Supporting excellence',
-    },
+    { Icon: Trophy,        count: categoryCount, label: 'Award Categories',    sub: 'Across industries'     },
+    { Icon: Users,         count: judgesCount,   label: 'Expert Judges',       sub: 'Independent jury'      },
+    { Icon: HandshakeIcon, count: sponsorCount,  label: 'Sponsors & Partners', sub: 'Supporting excellence' },
   ]
+    .filter(s => s.count > 0)
+    .map(({ count, ...s }) => ({ ...s, value: `${count}` }))
+
+  if (stats.length === 0) return null
 
   return (
     <section className="relative overflow-hidden bg-zinc-900 py-14 sm:py-20">
@@ -72,7 +62,7 @@ export function AwardsHighlights({
           </h2>
         </motion.div>
 
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <div className={cn('grid gap-4', stats.length === 1 ? 'grid-cols-1' : 'grid-cols-2', GRID_COLS[stats.length], stats.length === 1 && 'mx-auto max-w-xs')}>
           {stats.map(({ Icon, value, label, sub }, i) => (
             <motion.div
               key={label}

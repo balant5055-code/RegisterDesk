@@ -45,8 +45,10 @@ export interface TicketData {
   venue?:         string
   /** Pre-formatted registration date. */
   registeredOn?:  string
-  /** Raw registration status — 'confirmed' | 'cancelled' | 'pending' | … */
+  /** Raw registration status — 'confirmed' | 'cancelled' | 'pending' | … (PL-A7: 'refunded' for a refunded ticket) */
   status:         string
+  /** PL-A7 · P2-13 — refunded / cancelled: the QR is NOT drawn; the box says the ticket is not valid for entry */
+  voided?:        boolean
 }
 
 // ─── Page geometry ────────────────────────────────────────────────────────────
@@ -119,6 +121,7 @@ function statusStyle(status: string): { label: string; color: RGB } {
   switch (status) {
     case 'confirmed': return { label: 'CONFIRMED', color: C_OK }
     case 'cancelled': return { label: 'CANCELLED', color: C_STOP }
+    case 'refunded':  return { label: 'REFUNDED',  color: C_STOP }
     case 'pending':   return { label: 'PENDING',   color: C_WARN }
     default:          return { label: ascii(status).toUpperCase() || 'REGISTERED', color: C_MUTED }
   }
@@ -217,8 +220,13 @@ export async function generateTicketPdf(data: TicketData): Promise<Uint8Array> {
     x: qrBoxX, y: qrY - 12, width: qrBoxW, height: QR + 24,
     color: C_WHITE, borderColor: C_RULE, borderWidth: 0.75,
   })
-  // The payload is passed through untouched — check-in scans this.
-  drawQrToPdf(page, data.qrValue, { x: qrX, y: qrY, size: QR, color: C_INK })
+  // The payload is passed through untouched — check-in scans this. PL-A7 · P2-13: never for a voided ticket.
+  if (data.voided) {
+    writeCentre('NOT VALID', qrBoxX + qrBoxW / 2, qrY + QR / 2 + 6, { size: 13, bold: true, color: C_STOP })
+    writeCentre('FOR ENTRY', qrBoxX + qrBoxW / 2, qrY + QR / 2 - 10, { size: 13, bold: true, color: C_STOP })
+  } else {
+    drawQrToPdf(page, data.qrValue, { x: qrX, y: qrY, size: QR, color: C_INK })
+  }
 
   const qrCentre = qrBoxX + qrBoxW / 2
   writeCentre(data.ticketCode, qrCentre, qrY - 32, { size: 15, bold: true, color: C_INK })

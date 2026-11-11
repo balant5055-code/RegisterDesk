@@ -20,10 +20,15 @@
 // Nothing here sends money, calls a bank, or initiates a gateway refund.
 
 import { FieldValue } from 'firebase-admin/firestore'
+import { attendeeOutboxRef, refundEmailOutboxId, scheduleAttendeeDelivery, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
 import { adminDb } from '@/lib/firebase/admin'
+import { AUTHORIZATION_MODEL, approverRelation } from '@/lib/admin/financialGuard'
+import { reconcileCancellationLiabilityRefunds } from '@/lib/settlements/cancellationLiabilityReview'
 import { razorpay } from '@/lib/razorpay/client'
 import { readProvider } from '@/lib/payments/providers/types'
 import { computeReversalDebit, walletBucketForRelease } from '@/lib/firebase/firestore/revenueWallets'
+import { partialReversedNet, disputePartialLostGross, gatewayPartialRefundedGross } from '@/lib/finance/ledgerReversal'
+import { disputeChargebackGross } from '@/lib/refunds/refundOperations'
 import { writeClawbackOnShortfall, logClawbackEvent } from '@/lib/clawbacks/clawbackService'
 import { readOpenPayoutRequests, planPayoutRefit, stagePayoutReviews } from '@/lib/settlements/payoutReview'
 import { TRANSFER_REFERENCES_COLLECTION } from '@/lib/settlements/confirmedTransfer'
@@ -31,6 +36,7 @@ import { REGISTRATION_REFUNDS_COLLECTION } from '@/lib/refunds/registrationRefun
 import { stageAdminAudit } from '@/lib/admin/audit'
 import { writeAuditEntry } from '@/lib/firebase/firestore/registrations'
 import { releaseRegistrationSessions } from '@/lib/sessions/allocation'
+import { stageRefundedReservationRelease } from '@/lib/firebase/firestore/registrationCounters'
 import { releaseIdentifier } from '@/lib/identifiers/engine'
 import { detachTimingTagByRegistration } from '@/lib/identifiers/timingTagEngine'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
@@ -56,6 +62,7 @@ const REFUSAL_MESSAGES: Record<RequestRefusal, string> = {
   GATEWAY_REFUND_EXISTS: 'A gateway refund of this payment already exists. A manual refund would pay the attendee twice. Nothing was recorded.',
   INVALID_AMOUNT:        'The amount must be a whole number of paise greater than zero.',
   EXCEEDS_REFUNDABLE:    'The amount is more than what is still refundable on this payment.',
+  DISPUTE_CHARGEBACK_UNDER_REVIEW: 'A chargeback on this payment is under review and its amount is not established. Nothing was recorded.',
 }
 const refuse = (code: RequestRefusal, status = 409) => fail(status, code, REFUSAL_MESSAGES[code])
 
@@ -149,8 +156,12 @@ export async function requestManualRefund(input: {
       const ptx = ptxS.data() as { status?: unknown; releaseStatus?: unknown; releaseHold?: unknown }
       if (ptx.status !== 'completed') return refuse('LEDGER_REVERSED')
       const charged = typeof intent.amount === 'number' ? intent.amount : 0
-      const amount = checkRefundAmount(input.amountPaise, charged, sumManualRefunds(intent.manualRefundsPaise))
-      if (!amount.ok) return refuse(amount.code, 400)
+      // WS4-F (F2) / WS4-G — the gross a dispute holds back (confirmed on the row + pending verified LOST evidence on the intent,
+      // both read in THIS transaction) is not refundable; ambiguous evidence refuses the request
+      const cb = disputeChargebackGross({ row: ptx, chargedPaise: charged, entries: (intent as { disputeChargebacks?: unknown }).disputeChargebacks })
+      // (WS4-H — a full chargeback awaiting resolution reserves everything: refused as a chargeback under review)
+      const amount = checkRefundAmount(input.amountPaise, charged, sumManualRefunds(intent.manualRefundsPaise), cb.confirmedPaise + cb.pendingPaise, cb.blocked || cb.fullPending)
+      if (!amount.ok) return refuse(amount.code, amount.code === 'DISPUTE_CHARGEBACK_UNDER_REVIEW' ? 409 : 400)
 
       const holdSettlement = ptx.releaseStatus === 'pending'
       const now = FieldValue.serverTimestamp()
@@ -205,8 +216,9 @@ export async function completeManualRefund(input: {
         : fail(409, 'ALREADY_COMPLETED', 'This refund was already completed with a different reference.')
     }
     if (rec.status === 'cancelled') return fail(409, 'CANCELLED', 'This refund request was cancelled.')
-    // Maker-checker — no bypass: the Super Admin who requested the refund cannot complete it.
-    if (rec.requestedBy === input.adminUid) return fail(409, 'MAKER_CHECKER_REQUIRED', 'You requested this refund, so a different Super Admin must record its completion. This control cannot be bypassed.')
+    // PL-A5B — single Super Admin model: the requesting Super Admin may record the completion (the second-admin
+    // requirement made manual refunds impossible with one Super Admin). Every financial check below is unchanged; the
+    // audit row records the relation (same_admin / distinct_approver) and the authorization model.
 
     const regRef    = regsCol().doc(rec.registrationId)
     const intentRef = adminDb.collection('paymentIntents').doc(rec.orderId)
@@ -214,8 +226,11 @@ export async function completeManualRefund(input: {
     const walletRef = adminDb.collection('organizerRevenueWallets').doc(rec.organizerUid)
     const refRef    = adminDb.collection(MANUAL_REFUND_REFERENCES_COLLECTION).doc(reference)
     const payoutRef = adminDb.collection(TRANSFER_REFERENCES_COLLECTION).doc(reference)
-    const [regS, intentS, ptxS, walletS, refS, payoutRefS] = await Promise.all([
-      tx.get(regRef), tx.get(intentRef), tx.get(ptxRef), tx.get(walletRef), tx.get(refRef), tx.get(payoutRef),
+    // PL-A8B — the attendee's refund email for THIS manual refund (also every Cashfree refund: Cashfree payments are
+    // refunded through this workflow), read before any write and staged with the completion below
+    const emailRef  = attendeeOutboxRef(refundEmailOutboxId(rec.id))
+    const [regS, intentS, ptxS, walletS, refS, payoutRefS, emailS] = await Promise.all([
+      tx.get(regRef), tx.get(intentRef), tx.get(ptxRef), tx.get(walletRef), tx.get(refRef), tx.get(payoutRef), tx.get(emailRef),
     ])
     if (refS.exists || payoutRefS.exists) return fail(409, 'REFERENCE_IN_USE', 'This transfer reference is already recorded against another refund or payout. Nothing was recorded — investigate before retrying.')
 
@@ -242,7 +257,11 @@ export async function completeManualRefund(input: {
     const net = typeof ptx.netSettlementPaise === 'number' ? ptx.netSettlementPaise : 0
     const priorGross = typeof ptx.manualRefund?.refundedGrossPaise === 'number' ? ptx.manualRefund.refundedGrossPaise : 0
     const priorNet   = typeof ptx.manualRefund?.reversedNetPaise === 'number' ? ptx.manualRefund.reversedNetPaise : 0
-    const plan = planManualReversal({ chargedPaise: rec.chargedPaise, netPaise: net, alreadyRefundedGrossPaise: priorGross, refundGrossPaise: rec.amountPaise, alreadyReversedNetPaise: priorNet })
+    // WS4-C · C5 — ONE organizer-net cap: gateway partial refunds and dispute PARTIAL losses already reversed part of this net
+    // (gross and net); the writes keep updating ONLY manualRefund's own cumulative fields
+    const sharedGross = priorGross + gatewayPartialRefundedGross(ptx.gatewayPartialRefund) + disputePartialLostGross(ptx.disputePartialLoss)
+    const sharedNet = priorNet + partialReversedNet(ptx)
+    const plan = planManualReversal({ chargedPaise: rec.chargedPaise, netPaise: net, alreadyRefundedGrossPaise: sharedGross, refundGrossPaise: rec.amountPaise, alreadyReversedNetPaise: sharedNet })
 
     // The bucket holding THIS settlement's net, from its releaseStatus read in this transaction ('held' ⇒ it was
     // never released ⇒ pending; 'released' ⇒ available). Unknown ⇒ fail closed before any write.
@@ -315,7 +334,7 @@ export async function completeManualRefund(input: {
           // Nothing is left to settle: it stays held (never released — there is nothing to release).
           ? { manualRefundHold: { refundId: rec.id, heldAt: (ptx.manualRefundHold as { heldAt?: unknown }).heldAt ?? now, fullyRefunded: true } }
           // A partial refund: the remainder settles normally — unless another hold (a refund review) remains.
-          : { manualRefundHold: FieldValue.delete(), ...(ptx.releaseHold ? {} : { releaseStatus: 'pending' }) }
+          : { manualRefundHold: FieldValue.delete(), ...(ptx.releaseHold || (ptx as { cancellationHold?: unknown }).cancellationHold ? {} : { releaseStatus: 'pending' }) }
         : {}),
       updatedAt: now,
     })
@@ -332,6 +351,9 @@ export async function completeManualRefund(input: {
         : { paymentStatus: 'paid' }),
       updatedAt: now,
     })
+    // RD-B11 R1 — only a FULL refund (paymentStatus 'refunded') releases a pending paid registration's
+    // reserved seat, atomically with it and exactly once; a partial refund keeps the seat.
+    if (plan.fullyRefunded) stageRefundedReservationRelease(tx, regRef, regS.data() as Parameters<typeof stageRefundedReservationRelease>[2])
     tx.create(refRef, {
       reference, manualRefundId: rec.id, registrationId: rec.registrationId, organizerUid: rec.organizerUid,
       amountPaise: rec.amountPaise, method: rec.method, recordedBy: input.adminUid, createdAt: now,
@@ -349,12 +371,16 @@ export async function completeManualRefund(input: {
       entityType: 'registration', entityId: rec.registrationId, reason: input.note,
       changedFields: ['paymentStatus', 'manualRefunds'],
       before: { paymentStatus: 'refund_pending' }, after: { paymentStatus: plan.fullyRefunded ? 'refunded' : 'paid' },
-      metadata: { manualRefundId: rec.id, amountPaise: rec.amountPaise, reference, transferredOn: input.transferredOn, method: rec.method, requestedBy: rec.requestedBy, makerChecker: 'distinct_approver', ...accounting },
+      metadata: { manualRefundId: rec.id, amountPaise: rec.amountPaise, reference, transferredOn: input.transferredOn, method: rec.method, requestedBy: rec.requestedBy, completedBy: input.adminUid, makerChecker: approverRelation(rec.requestedBy, input.adminUid), authorizationModel: AUTHORIZATION_MODEL, ...accounting },
       correlation: { registrationId: rec.registrationId, orderId: rec.orderId, paymentId: rec.paymentId, organizerUid: rec.organizerUid, eventId: rec.eventSlug, refundId: rec.id },
     }, `manual_refund_completed_${rec.id}`)
+    // PL-A8B — the transfer is RECORDED COMPLETE (by a Super Admin, with its reference): the attendee is told, exactly once
+    stageAttendeeNotification(tx, emailRef.id, emailS,
+      { kind: 'attendee', notification: 'refund_completed', registrationId: rec.registrationId, refundId: rec.id, refundAmountPaise: rec.amountPaise, refundSource: 'manual' })
     const record: ManualRefundDocument = { ...rec, status: 'completed', completedBy: input.adminUid, reference, transferredOn: input.transferredOn, completionNote: input.note, accounting }
     return { ok: true, record, duplicate: false, full: plan.fullyRefunded }
   })
+  if (out.ok && !out.duplicate) scheduleAttendeeDelivery(refundEmailOutboxId(input.id))
 
   if (out.ok && !out.duplicate) {
     const c = clawback as { clawbackId: string; outstandingPaise: number } | null
@@ -369,6 +395,8 @@ export async function completeManualRefund(input: {
     if ((out as { full?: boolean }).full) {
       const r = out.record
       await writeAuditEntry(r.registrationId, 'refunded', input.adminUid, 'super_admin', r.organizerUid).catch(() => {})
+      // F-07 — a completed manual refund is refund evidence for the registration's cancellation liability (if any)
+      await reconcileCancellationLiabilityRefunds(r.registrationId, { uid: input.adminUid, role: 'super_admin' }).catch(() => {})
       void releaseRegistrationSessions(r.registrationId).catch(err => captureFinancialError(err, { scope: 'manual_refund.session_release_failed', registrationId: r.registrationId }))
       void detachTimingTagByRegistration(r.registrationId, input.adminUid, 'refunded').catch(() => {})
         .then(() => releaseIdentifier(r.registrationId, input.adminUid, 'refunded', { allowWhileTagged: true })).catch(() => {})
@@ -412,7 +440,7 @@ export async function cancelManualRefund(input: { id: string; adminUid: string; 
     if (ptx && rec.heldSettlement && ptx.manualRefundHold?.refundId === rec.id) {
       tx.update(ptxRef, {
         manualRefundHold: FieldValue.delete(),
-        ...(ptx.releaseStatus === 'held' && !ptx.releaseHold ? { releaseStatus: 'pending' } : {}),
+        ...(ptx.releaseStatus === 'held' && !ptx.releaseHold && !(ptx as { cancellationHold?: unknown }).cancellationHold ? { releaseStatus: 'pending' } : {}),
         updatedAt: now,
       })
     }

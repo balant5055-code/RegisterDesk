@@ -208,12 +208,17 @@ describe('the removal did not take the shared parts with it', () => {
     }
   })
 
-  it('/events still redirects to / — the compatibility contract is untouched', () => {
-    // A bare /events is exactly `/`; a /events?… request now carries its query to `/?…`
-    // (the discovery page's own filter contract), which the breadcrumb relied on.
-    const src = code(read('app/events/page.tsx'))
-    expect(src).toContain("redirect(query ? `/?${query}` : '/')")
-    expect(src).not.toContain('permanentRedirect')
+  it('/events?… still redirects to /?… — the filter contract is untouched (RD-SEO-EVENTS)', () => {
+    // A BARE /events is now the public event index; a /events?… request still carries its
+    // query to `/?…` (the discovery page's own filter contract), which the breadcrumb relies on.
+    // The redirect moved to middleware.ts so the index can stay an ISR prerender.
+    const mw = code(read('middleware.ts'))
+    expect(mw).toContain("pathname === '/events' && request.nextUrl.search")
+    expect(mw).toContain('new URL(`/${request.nextUrl.search}`, request.url), 307')
+    expect(mw).not.toContain('permanentRedirect')
+    const page = code(read('app/events/page.tsx'))
+    expect(page).toContain('listPublicEventIndex')
+    expect(page).not.toContain('searchParams')
   })
 
   it('protected surfaces that merely use the WORD platform are preserved', () => {

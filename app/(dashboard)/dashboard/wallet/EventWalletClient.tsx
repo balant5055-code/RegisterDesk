@@ -167,10 +167,10 @@ function ServiceCard({ svc, detail, closed, canSubmit, onRefund, onCarry }: {
           {refundable ? (
             <>
               <p className="flex items-center gap-1 text-[12.5px] text-foreground">
-                <span><span className="font-semibold">{qty(refundable.quantity)}</span> unused {unit} · up to <span className="font-semibold">{rupees(refundable.upperBoundPaise ?? 0)}</span></span>
+                <span><span className="font-semibold">{qty(refundable.quantity)}</span> unused {unit} · <span className="tabular-nums"><RefundAmount e={refundable} /></span></span>
                 <InfoTip label="How the refund is calculated" align="end">
                   Only unused units of this event&apos;s own purchase. Each is valued at the price you actually paid for it (incl. GST);
-                  units used first come from your earliest purchase. A Super Admin reviews and approves the amount.
+                  units used first come from your earliest purchase.{refundable.deduction ? ` A ${refundable.deduction.percent}% deduction applies to the total.` : ''} A Super Admin reviews and approves the amount.
                 </InfoTip>
               </p>
               <Valuation parts={refundable.valuation ?? []} />
@@ -194,6 +194,17 @@ function ServiceCard({ svc, detail, closed, canSubmit, onRefund, onCarry }: {
   )
 }
 
+// UCR-1 — the refund an organizer can expect: the gross value of the unused units, the 2% deduction, the net.
+const netOf = (e: { upperBoundPaise?: number; deduction?: { netPaise: number } | null }) => e.deduction?.netPaise ?? e.upperBoundPaise ?? 0
+function RefundAmount({ e }: { e: { upperBoundPaise?: number; deduction?: { percent: number; deductionPaise: number; netPaise: number } | null } }) {
+  if (!e.deduction) return <>up to <strong>{rupees(e.upperBoundPaise ?? 0)}</strong></>
+  return (
+    <>
+      {rupees(e.upperBoundPaise ?? 0)} − {e.deduction.percent}% ({rupees(e.deduction.deductionPaise)}) = <strong>{rupees(e.deduction.netPaise)}</strong>
+    </>
+  )
+}
+
 // ─── dialogs ───────────────────────────────────────────────────────────────────
 function RefundDialog({ view, services, onClose, onDone }: {
   view: View; services: EventServiceView[]; onClose: () => void; onDone: () => void
@@ -202,7 +213,7 @@ function RefundDialog({ view, services, onClose, onDone }: {
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const all = services.length > 1
-  const total = services.reduce((n, s) => n + (s.refund.eligible ? s.refund.upperBoundPaise ?? 0 : 0), 0)
+  const total = services.reduce((n, s) => n + (s.refund.eligible ? netOf(s.refund) : 0), 0)
   const submit = async () => {
     setBusy(true)
     const r = await call('/api/organizer/wallet/service-requests', {
@@ -220,16 +231,17 @@ function RefundDialog({ view, services, onClose, onDone }: {
             <li key={s.state.service} className="px-3 py-2.5">
               <div className="flex justify-between gap-3">
                 <span className="font-medium text-foreground">{SERVICE_LABEL[s.state.service]}</span>
-                <span className="tabular-nums text-foreground">{qty(s.refund.quantity)} unused · up to <strong>{rupees(s.refund.upperBoundPaise ?? 0)}</strong></span>
+                <span className="tabular-nums text-foreground">{qty(s.refund.quantity)} unused · <RefundAmount e={s.refund} /></span>
               </div>
               <Valuation parts={s.refund.valuation ?? []} />
             </li>
           ))}
         </ul>
-        {all && <p className="text-right text-[13px]">Estimated total: <strong>{rupees(total)}</strong></p>}
+        {all && <p className="text-right text-[13px]">Estimated refund: <strong>{rupees(total)}</strong></p>}
         <p className="text-[12.5px] text-muted-foreground">
-          The quantities and amounts are calculated by RegisterDesk from your paid orders. A Super Admin reviews the request and approves the
-          amount; the refund is then paid to you outside RegisterDesk and shows here as Refunded with its reference. Approved units can no longer be used.
+          The quantities and amounts are calculated by RegisterDesk from your paid orders{services.some(s => s.refund.eligible && s.refund.deduction) ? ', less a 2% deduction on WhatsApp, certificate and photo units' : ''}. A Super Admin
+          reviews the request and approves the amount; the refund is then paid back to your original payment and shows here as Refunded with its
+          reference. Approved units can no longer be used.
         </p>
         <label className="block space-y-1">
           <span className="text-[12.5px] text-muted-foreground">Note for the reviewer (optional)</span>
@@ -299,12 +311,17 @@ function RequestRow({ r }: { r: ServiceRequestView }) {
       </div>
       <p className="text-[12px] text-muted-foreground">
         {SERVICE_LABEL[r.service]} · submitted {fmtDate(r.createdAt)}
-        {r.kind === 'refund' && r.refundUpperBoundPaise !== null && <> · up to {rupees(r.refundUpperBoundPaise)}</>}
+        {r.kind === 'refund' && r.refundUpperBoundPaise !== null && !r.deduction && <> · up to {rupees(r.refundUpperBoundPaise)}</>}
+        {r.kind === 'refund' && r.deduction && <> · {rupees(r.deduction.grossPaise)} − {r.deduction.percent}% ({rupees(r.deduction.deductionPaise)}) = {rupees(r.deduction.netPaise)}</>}
         {r.approvedAmountPaise !== null && <> · approved {rupees(r.approvedAmountPaise)}</>}
         {r.status === 'processed' && r.refundedAmountPaise !== null && <> · refunded {rupees(r.refundedAmountPaise)}</>}
         {r.externalReference && <> · reference <span className="font-mono">{r.externalReference}</span></>}
       </p>
       {r.kind === 'refund' && r.status === 'approved' && <p className="text-[12px] text-muted-foreground">Approved — not refunded yet. It shows as Refunded once it is paid.</p>}
+      {r.kind === 'refund' && r.status === 'payout_initiated' && <p className="text-[12px] text-muted-foreground">Refund issued — waiting for the payment provider to confirm it.</p>}
+      {/* Financial remediation Phase 6 — a failed payout never silently loses the units. */}
+      {r.kind === 'refund' && (r.status === 'payout_failed' || r.status === 'review_required') && <p className="text-[12px] text-muted-foreground">The payout did not complete. Your units are held — not lost — while RegisterDesk resolves it.</p>}
+      {r.kind === 'refund' && r.status === 'reversed' && <p className="text-[12px] text-muted-foreground">Approval reversed — no money was paid, and the units are back on this event.</p>}
       {decided && decided.note && <p className="text-[12px] text-muted-foreground">Decision: {decided.note}</p>}
       {r.kind === 'refund' && r.window && <p className="text-[12px] text-muted-foreground">Requested {fmtDateTime(r.window.submittedAt)} · {r.window.submittedWithinWindow ? `within the 24-hour window (closed ${fmtDateTime(r.window.deadlineAt)})` : 'outside the refund window'}</p>}
     </li>
@@ -341,7 +358,7 @@ export function EventWalletClient() {
   const eligibleRefunds = useMemo(() => services.filter(s => s.refund.eligible), [services])
   // Whether the window has closed is the SERVER's verdict at read time, never the browser clock.
   const windowClosed = current?.view.refundWindowOpen === false
-  const refundableTotal = eligibleRefunds.reduce((n, s) => n + (s.refund.eligible ? s.refund.upperBoundPaise ?? 0 : 0), 0)
+  const refundableTotal = eligibleRefunds.reduce((n, s) => n + (s.refund.eligible ? netOf(s.refund) : 0), 0)
   const openRequests = current?.view.requests.filter(r => r.status === 'submitted').length ?? 0
   const done = () => { setRefundOf(null); setCarryOf(null); setReloadKey(k => k + 1) }
 
@@ -367,6 +384,8 @@ export function EventWalletClient() {
   }
 
   const ev = current?.detail.event
+  const endedNotClosed = !!ev && !!current && ev.phase === 'completed' && !current.view.closed
+    && (ev.lifecycle === 'published' || ev.lifecycle === 'registration_closed' || ev.lifecycle === 'unpublished')
   return (
     <div className="space-y-5">
       {header}
@@ -377,9 +396,17 @@ export function EventWalletClient() {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground">
-            <StatusChip tone={PHASE_TONE[ev.phase]}>{PHASE_LABEL[ev.phase]}</StatusChip>
+            {/* RBC-1 · past its dates but never closed: the Wallet tab says Completed, yet the refund window only
+                opens on a MANUAL closure (UCR-1) — say so instead of a chip that reads as "closed". */}
+            <StatusChip tone={PHASE_TONE[ev.phase]}>{endedNotClosed ? 'Ended · not closed' : PHASE_LABEL[ev.phase]}</StatusChip>
             <span>{dates(ev.startDate, ev.endDate)}</span>
           </div>
+          {endedNotClosed && (
+            <p className="flex items-start gap-2 rounded-xl border border-border bg-muted/30 px-4 py-3 text-[13px] text-muted-foreground">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
+              This event’s dates have passed, but it is still open. To request a refund of unused credits, open the event and choose Actions › Mark Complete — refund requests are then accepted for 24 hours.
+            </p>
+          )}
 
           <section aria-label="Summary" className="grid grid-cols-2 gap-3 xl:grid-cols-4">
             <Tile icon={Receipt} label="Paid for this event" value={measuredText(ev.paidPaise, rupees)} hint={`${current.detail.payments.filter(p => p.status === 'paid').length} verified payment(s)`} />
@@ -389,7 +416,7 @@ export function EventWalletClient() {
             <Tile icon={Sparkles} label="Requests" value={String(openRequests)} hint={openRequests === 1 ? 'awaiting review' : 'awaiting review'} />
             <Tile icon={CalendarDays} label="Refund window"
               value={current.view.refundDeadline ? fmtDate(current.view.refundDeadline) : current.view.closed ? 'Not recorded' : 'Not open'}
-              hint={current.view.refundDeadline ? (windowClosed ? `Closed at ${fmtTime(current.view.refundDeadline)}` : `Requests close at ${fmtTime(current.view.refundDeadline)}`) : current.view.closed ? 'Super Admin review needed' : 'Opens when the event is completed, cancelled or archived'}
+              hint={current.view.refundDeadline ? (windowClosed ? `Closed at ${fmtTime(current.view.refundDeadline)}` : `Requests close at ${fmtTime(current.view.refundDeadline)}`) : current.view.closed ? 'Super Admin review needed' : endedNotClosed ? 'Opens when you mark the event complete' : 'Opens when the event is completed, cancelled or archived'}
               info="Refund requests are available for 24 hours after the event is completed, cancelled, or archived." />
           </section>
 

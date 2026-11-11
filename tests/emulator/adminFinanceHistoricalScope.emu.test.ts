@@ -230,7 +230,13 @@ describeEmu('RD-ANALYTICS-12-07 · admin finance totals are complete past the ol
 
   it('11 · and it is excluded from an unbounded request too', async () => {
     const t = await computeAdminTotals({})
-    expect(t.settlementsPaise).toBe(H_SETTLE_AMT * H_SETTLE + R_SETTLE_AMT * R_SETTLE)
+    // RD-B11 · isolation — an UNBOUNDED request sums every paid settlement in the shared emulator,
+    // including other suites' leftovers, so the exact total is not this suite's to assert. What this
+    // case pins is that the null-paidAt anomaly (999,999,999 paise) is excluded: the total holds all
+    // of this suite's dated settlements and stays below that anomaly's amount.
+    const own = H_SETTLE_AMT * H_SETTLE + R_SETTLE_AMT * R_SETTLE
+    expect(t.settlementsPaise).toBeGreaterThanOrEqual(own)
+    expect(t.settlementsPaise - own).toBeLessThan(999_999_999)
   })
 
   // ─── Financial semantics are read, never recomputed ─────────────────────────

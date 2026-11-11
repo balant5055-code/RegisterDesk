@@ -16,7 +16,7 @@ import {
   decodeLeaderboardCursor, encodeLeaderboardCursor,
 } from '@/features/race-operations/utils/publicKeys'
 import {
-  getLeaderboard, searchRace,
+  getLeaderboard, searchRace, resultsArePublicFor,
 } from '@/features/race-operations/services/publicResults'
 
 const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
@@ -30,6 +30,8 @@ type Params = {
 
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
   const { eventSlug, passSlug } = await params
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
+  if (!(await resultsArePublicFor(eventSlug))) notFound()
   const board = await getLeaderboard(eventSlug, passSlug).catch(() => null)
   if (!board) return { title: 'Results not found — RegisterDesk' }
 
@@ -54,6 +56,8 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
 
 export default async function RaceLeaderboardPage({ params, searchParams }: Params) {
   const { eventSlug, passSlug } = await params
+  // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
+  if (!(await resultsArePublicFor(eventSlug))) notFound()
   const { q, after, before } = await searchParams
 
   const query = (q ?? '').trim()

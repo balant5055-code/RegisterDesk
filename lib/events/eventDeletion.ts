@@ -49,6 +49,7 @@ import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb }    from '@/lib/firebase/admin'
 import { storage }    from '@/features/platform-storage'
 import { captureError } from '@/lib/monitoring/sentry'
+import { deleteVerifiedRegistrationPage, completeDeletionAnchors, deletionGateHeld, type RegistrationDeletionBlock } from '@/lib/events/eventDeletionGate'
 
 /** Collections that must NEVER be deleted by this module. Asserted by tests. */
 export const RETAINED_COLLECTIONS = [
@@ -221,8 +222,11 @@ export interface StepProgress {
  * a cursor and come back. Nothing here is destructive beyond the single page it reports, and
  * re-running a page is safe: deleting an already-deleted document is a no-op in Firestore and
  * in the storage layer.
+ *
+ * Module-private (F-01 follow-up): it deletes registrations without verifying their money, so it is reachable
+ * only through runEventDeletion (gated) or the test-only runUngatedEventDeletionForTests.
  */
-export async function runDeletionStep(
+async function runDeletionStep(
   manifest: DeletionStep[],
   progress: StepProgress,
 ): Promise<{ progress: StepProgress; done: boolean }> {
@@ -324,22 +328,124 @@ export interface EventDeletionSummary {
   failures: string[]
 }
 
+export interface EventDeletionOptions<B> {
+  /**
+   * F-01 follow-up — run once, immediately before the ANCHOR documents (the draft, then `events/{slug}`) are
+   * deleted. A non-null result STOPS the deletion there: both anchors survive, so the event stays listed,
+   * discoverable and re-runnable (a retry re-runs every gate). Not a lock — see eventDeletionFinancialGuard.ts.
+   */
+  beforeAnchor?: () => Promise<B | null>
+}
+
+export type EventDeletionRun<B> = {
+  summary: EventDeletionSummary; progress: StepProgress; finished: boolean; blocked?: B
+  registrationsBlocked?: Array<{ code: RegistrationDeletionBlock; count: number }>
+}
+
 /**
  * Runs the whole manifest to completion within one invocation, bounded by `maxPages`.
  *
  * `ok` is false whenever ANY step failed, even if everything else succeeded — a partial
  * deletion must never be reported as a clean one. Safe to call again: every remaining step
  * re-runs against whatever is left, and steps whose data is already gone advance immediately.
+ *
+ * F-01 follow-up — ALWAYS gated: the caller must hold this event's deletion gate (lib/events/eventDeletionGate.ts,
+ * opened and marked destruction-started), or NOTHING is deleted. Registrations are deleted only through verified
+ * transactional pages (never one whose money is unsettled), a registrations failure STOPS the run instead of
+ * moving on, and the two anchors are deleted together with the gate's completion in one transaction.
  */
-export async function runEventDeletion(
+export async function runEventDeletion<B = unknown>(
   target:   DeletionTarget,
   maxPages = 400,
   start:    StepProgress = { step: 0, deleted: 0, failures: [] },
-): Promise<{ summary: EventDeletionSummary; progress: StepProgress; finished: boolean }> {
+  options:  EventDeletionOptions<B> = {},
+): Promise<EventDeletionRun<B>> {
+  let held = false
+  try {
+    held = await deletionGateHeld(target)
+  } catch (err) {
+    captureError(err, { scope: 'event_delete_step', area: 'event', step: 'gate' })
+  }
+  if (!held) {
+    return {
+      summary:  { ok: false, deleted: start.deleted, failures: [...start.failures, 'deletion gate: not open for this deletion; nothing was deleted'] },
+      progress: start, finished: false,
+    }
+  }
+  return runManifest(target, maxPages, start, options, true)
+}
+
+/**
+ * TEST ONLY — the ungated manifest engine (registrations deleted by plain batches, anchors as ordinary steps),
+ * kept for the retention / paging / idempotency tests that exercise the manifest itself and for simulating a
+ * legacy out-of-band deletion. Refuses to run outside Vitest; no application file may import it (asserted by
+ * tests/unit/eventDeletion.test.ts).
+ */
+export async function runUngatedEventDeletionForTests<B = unknown>(
+  target:   DeletionTarget,
+  maxPages = 400,
+  start:    StepProgress = { step: 0, deleted: 0, failures: [] },
+  options:  EventDeletionOptions<B> = {},
+): Promise<EventDeletionRun<B>> {
+  if (!process.env.VITEST) throw new Error('runUngatedEventDeletionForTests is a test helper and never runs in the application')
+  return runManifest(target, maxPages, start, options, false)
+}
+
+async function runManifest<B>(
+  target:   DeletionTarget,
+  maxPages: number,
+  start:    StepProgress,
+  options:  EventDeletionOptions<B>,
+  gated:    boolean,
+): Promise<EventDeletionRun<B>> {
   const manifest = buildDeletionManifest(target)
   let progress = start
+  let anchorChecked = false
 
   for (let i = 0; i < maxPages; i++) {
+    if (options.beforeAnchor && !anchorChecked && manifest[progress.step]?.label === 'eventDraft') {
+      anchorChecked = true
+      const blocked = await options.beforeAnchor()
+      if (blocked !== null) {
+        return {
+          summary:  { ok: false, deleted: progress.deleted, failures: [...progress.failures, 'deletion stopped before the event record: an open financial obligation appeared'] },
+          progress, finished: false, blocked,
+        }
+      }
+    }
+    if (gated) {
+      const step = manifest[progress.step]
+      if (step?.kind === 'query' && step.collection === 'registrations') {
+        let page: Awaited<ReturnType<typeof deleteVerifiedRegistrationPage>>
+        try {
+          page = await deleteVerifiedRegistrationPage(target)
+        } catch (err) {
+          captureError(err, { scope: 'event_delete_step', area: 'event', step: step.label })
+          const message = err instanceof Error ? err.message : 'unknown error'
+          return { summary: { ok: false, deleted: progress.deleted, failures: [...progress.failures, `${step.label}: ${message}`] }, progress, finished: false }
+        }
+        if ('blocked' in page) {
+          return {
+            summary:  { ok: false, deleted: progress.deleted, failures: [...progress.failures, 'deletion stopped at registrations: a registration still has unsettled money'] },
+            progress, finished: false, registrationsBlocked: page.blocked,
+          }
+        }
+        progress = page.done ? { ...progress, step: progress.step + 1 } : { ...progress, deleted: progress.deleted + page.deleted }
+        continue
+      }
+      if (step?.label === 'eventDraft') {
+        // The manifest ends [eventDraft, events]: both anchors and the gate's completion are ONE transaction.
+        try {
+          await completeDeletionAnchors(target)
+        } catch (err) {
+          captureError(err, { scope: 'event_delete_step', area: 'event', step: 'anchors' })
+          const message = err instanceof Error ? err.message : 'unknown error'
+          return { summary: { ok: false, deleted: progress.deleted, failures: [...progress.failures, `anchors: ${message}`] }, progress, finished: false }
+        }
+        progress = { ...progress, step: manifest.length, deleted: progress.deleted + 2 }
+        return { summary: { ok: progress.failures.length === 0, deleted: progress.deleted, failures: progress.failures }, progress, finished: true }
+      }
+    }
     const r = await runDeletionStep(manifest, progress)
     progress = r.progress
     if (r.done || progress.step >= manifest.length) {

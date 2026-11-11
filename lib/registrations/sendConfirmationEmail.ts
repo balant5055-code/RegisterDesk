@@ -52,13 +52,75 @@ export interface ConfirmationEmailArgs {
   financials?:    AttendeeFinancials | null
 }
 
+/**
+ * PL-A8B — what one attempt at an attendee email came to, for the durable outbox worker:
+ *   sent       the provider accepted it                                   → delivered
+ *   failed     a DEFINITE rejection / error                               → retried with backoff
+ *   unknown    no definite answer (it may have gone out)                  → never re-sent (terminal)
+ *   suppressed the provider deliberately did not send                     → terminal
+ *   skip       nothing to send (email not configured for the event, …)    → terminal, by design
+ * `error` is the provider's client-safe reason (EmailResult.error), never a raw diagnostic.
+ */
+export type AttendeeEmailOutcome =
+  | { kind: 'sent' } | { kind: 'failed'; error: string } | { kind: 'unknown' } | { kind: 'suppressed' } | { kind: 'skip'; reason: string }
+
 // ─── Sender ───────────────────────────────────────────────────────────────────
 
+/**
+ * The registration confirmation: the (free) email, then — INDEPENDENTLY — the attendee WhatsApp.
+ *
+ * RD-B6 Task 8 — WhatsApp used to be the last statement of the email path, so an event with no
+ * email configured (the early return below) or any error before the email was sent (provider
+ * lookup, token signing, branding, meeting access) silently skipped WhatsApp too. It is now
+ * handed off in a `finally`: it runs whatever happened to the email, and keeps all of its own
+ * guards (the event switch, the prepaid allowance, one attempt per registration). An email error
+ * still reaches the caller exactly as before.
+ */
 export async function sendConfirmationEmail(args: ConfirmationEmailArgs): Promise<void> {
+  try {
+    await sendConfirmationEmailOnly(args)
+  } finally {
+    // Paid channel, applied after the free email and only when the organizer enabled WhatsApp and
+    // the event has prepaid capacity. It never throws and never affects the registration or email.
+    // Scheduled with after() so the platform keeps the function alive until it finishes — a detached
+    // `void` here was frozen with the response and sent minutes late or never (2026-10-26).
+    await runAfterResponse(`whatsapp-confirmation ${args.registrationId}`, () => sendWhatsAppConfirmation({
+      registrationId: args.registrationId,
+      organizerUid:   args.organizerUid,
+      eventSlug:      args.eventSlug,
+      attendeeName:   args.attendeeName,
+      eventName:      args.eventName,
+      ticketCode:     args.ticketCode,
+    }))
+  }
+}
+
+/**
+ * The attendee confirmation WhatsApp for a registration — the ONE hand-off to the live WhatsApp sender for confirmations
+ * (its own guards: the event switch, the prepaid allowance, one attempt per registration). Used by sendConfirmationEmail
+ * above and, PL-A8B, by the durable outbox delivery of a paid confirmation (lib/notifications/attendeeDelivery). Never throws.
+ */
+export async function sendConfirmationWhatsApp(args: Pick<ConfirmationEmailArgs, 'registrationId' | 'organizerUid' | 'eventSlug' | 'attendeeName' | 'eventName' | 'ticketCode'>): Promise<void> {
+  await sendWhatsAppConfirmation({
+    registrationId: args.registrationId,
+    organizerUid:   args.organizerUid,
+    eventSlug:      args.eventSlug,
+    attendeeName:   args.attendeeName,
+    eventName:      args.eventName,
+    ticketCode:     args.ticketCode,
+  }).catch(() => undefined)
+}
+
+/** PL-A8B — the confirmation email alone (no WhatsApp), reporting its outcome. Same send, log and status writes. */
+export async function sendConfirmationEmailOutcome(args: ConfirmationEmailArgs): Promise<AttendeeEmailOutcome> {
+  return sendConfirmationEmailOnly(args)
+}
+
+async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<AttendeeEmailOutcome> {
   // RD-EMAIL-PROVIDER — resolved once: the transport used AND the transport logged.
   const emailProviderName = await resolveEventEmailProvider(args.eventSlug)
 
-  if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) return  // email not configured — skip silently
+  if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) return { kind: 'skip', reason: 'email_not_configured' }  // email not configured — skip silently
 
   const {
     registrationId, ticketCode, attendeeName, attendeeEmail,
@@ -141,6 +203,7 @@ export async function sendConfirmationEmail(args: ConfirmationEmailArgs): Promis
   // RD-COMMS-P2-D — the provider gave no definite answer: it may have been delivered. Recorded on the
   // log, which the manual retry then refuses to resend blindly.
   let emailDeliveryUnknown = false
+  let emailSuppressed = false
 
   try {
     const result = await notificationEngine.send(NotificationType.REGISTRATION_CONFIRMATION, {
@@ -169,6 +232,7 @@ export async function sendConfirmationEmail(args: ConfirmationEmailArgs): Promis
     if (!result.success) {
       emailFailureReason = result.error
       emailDeliveryUnknown = result.deliveryUnknown === true
+      emailSuppressed = result.suppressed === true
       console.error(`[email] Registration email failed for ${registrationId}:`, result.error)
     }
   } catch (err) {
@@ -202,18 +266,10 @@ export async function sendConfirmationEmail(args: ConfirmationEmailArgs): Promis
     registrationId,
     ...(emailDeliveryUnknown ? { deliveryUnknown: true } : {}),
   })
-
-  // Attendee WhatsApp confirmation (Phase G3.4) — paid channel, applied AFTER the
-  // free email and only when the organizer enabled WhatsApp + the wallet is funded.
-  // It never throws and never affects the registration or email. Scheduled with after() so the
-  // platform keeps the function alive until it finishes — a detached `void` here was frozen with
-  // the response and sent minutes late or never (2026-10-26). Outside a request it runs inline.
-  await runAfterResponse(`whatsapp-confirmation ${registrationId}`, () => sendWhatsAppConfirmation({
-    registrationId,
-    organizerUid,
-    eventSlug,
-    attendeeName,
-    eventName,
-    ticketCode,
-  }))
+  // RD-B6 Task 8 — the attendee WhatsApp is handed off by sendConfirmationEmail (above), in a
+  // `finally`, so it no longer depends on any of this.
+  return emailStatus === 'sent' ? { kind: 'sent' }
+    : emailSuppressed ? { kind: 'suppressed' }
+    : emailDeliveryUnknown ? { kind: 'unknown' }
+    : { kind: 'failed', error: emailFailureReason ?? 'not sent' }
 }

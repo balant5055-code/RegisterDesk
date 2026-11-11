@@ -17,7 +17,9 @@ import {
   NotCancelledError,
   UnauthorizedCancellationError,
   CapacityBlocksRestoreError,
+  PaymentNotApprovableError,
 } from '@/lib/firebase/firestore/registrations'
+import { PAID_APPROVAL_MESSAGE } from '@/lib/registrations/paidRejection'
 import { SessionError } from '@/lib/sessions/types'
 
 export interface RestoreRegistrationResponse {
@@ -52,6 +54,10 @@ export async function POST(
     }
     if (err instanceof UnauthorizedCancellationError) {
       return NextResponse.json({ success: false, error: 'Forbidden' }, { status: 403 })
+    }
+    // RD-B11 D1 — restoring confirms the registration; never for a refunded payment.
+    if (err instanceof PaymentNotApprovableError) {
+      return NextResponse.json({ success: false, error: PAID_APPROVAL_MESSAGE[err.reason], code: err.reason }, { status: 409 })
     }
     if (err instanceof CapacityBlocksRestoreError) {
       const msg = err.reason === 'LICENCE_INACTIVE'

@@ -17,6 +17,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import { FieldValue } from 'firebase-admin/firestore'
 // RD-EVENT-COMMERCE-05F — requests carry the Publish Agreement, as the wizard's always do.
 import { withPublishAgreement } from '../helpers/publishAgreement'
+import { ORGANIZER_AGREEMENT_VERSION } from '@/lib/legal/organizerAgreement'
 import crypto from 'node:crypto'
 import { NextRequest } from 'next/server'
 
@@ -64,6 +65,9 @@ vi.mock('@/lib/razorpay/client', () => ({
         h.orders.push(order)
         return order
       },
+      // Orphaned-payment backstop — the webhook now looks up an order no record matches; these orders exist only in this
+      // stub, so the answer is Razorpay's definite 'does not exist' (400 BAD_REQUEST_ERROR), exactly as the real API gives.
+      fetch: async () => { throw { statusCode: 400, error: { code: 'BAD_REQUEST_ERROR', description: 'The id provided does not exist' } } },
       fetchPayments: async (id: string) => {
         if (h.onFetch) { const f = h.onFetch; h.onFetch = null; await f() }   // RD-M4 — settle mid-lookup
         const mode = h.fetchPlan.shift() ?? 'normal'
@@ -484,7 +488,9 @@ describeEmu('RD-EVENT-COMMERCE-02 · prepaid services on real Firestore', () => 
   }, T)
 
   // ═══ RD-EVENT-COMMERCE-05F · the Publish Agreement is enforced on the SERVER ═══════════════
-  const AGREE = { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }
+  const ITEMS = { accurateInformation: true, settlementFeePolicy: true, termsOfService: true, privacyPolicy: true }
+  // RD-B7 Task 9 — the client sends the agreement version it displayed.
+  const AGREE = { ...ITEMS, version: ORGANIZER_AGREEMENT_VERSION }
 
   it('05F · no Razorpay order and no publication without the Publish Agreement — missing, partial or forged', async () => {
     const d = id('agree-none'); await seed(d, { serviceSelection: { whatsapp: 500, certificates: 0 } })
@@ -529,14 +535,14 @@ describeEmu('RD-EVENT-COMMERCE-02 · prepaid services on real Firestore', () => 
     if (typeof ok.body.slug === 'string') slugs.add(ok.body.slug)
     expect(ok.status).toBe(200)
     expect(h.orders).toHaveLength(1)
-    // Recorded atomically on the event AND the draft: the items, the documents, who — and NO version
-    // (none exists for organizers).
+    // Recorded atomically on the event AND the draft: the items, the documents, who, which event — and
+    // (RD-B7 Task 9) the agreement VERSION accepted.
     const ev = (await adminDb.doc(`events/${ok.body.slug}`).get()).data()!
     const dr = (await adminDb.doc(`users/${UID}/eventDrafts/${d}`).get()).data()!
     for (const rec of [ev.publishAgreement, dr.publishAgreement]) {
-      expect(rec).toMatchObject({ items: AGREE, documents: { termsOfService: '/terms', privacyPolicy: '/privacy' }, acceptedBy: UID })
+      expect(rec).toMatchObject({ items: ITEMS, documents: { termsOfService: '/terms', privacyPolicy: '/privacy' }, acceptedBy: UID,
+        organizerUid: UID, eventId: d, action: 'publish', version: ORGANIZER_AGREEMENT_VERSION })
       expect(rec.acceptedAt).toBeDefined()
-      expect(rec.version).toBeUndefined()
     }
     // A repeated submission neither re-publishes nor re-stamps consent.
     const stamp = JSON.stringify(ev.publishAgreement.acceptedAt)
@@ -554,12 +560,43 @@ describeEmu('RD-EVENT-COMMERCE-02 · prepaid services on real Firestore', () => 
       pricing: { ...base, eventType: 'free', whatsappEnabled: false, passes: [freePass] } })
     const three = { accurateInformation: true, termsOfService: true, privacyPolicy: true }
     expect((await json(await publish(req({ draftId: d, agreement: { accurateInformation: true, termsOfService: true } })))).status).toBe(422)
-    const r = await json(await publish(req({ draftId: d, agreement: three })))
+    const r = await json(await publish(req({ draftId: d, agreement: { ...three, version: ORGANIZER_AGREEMENT_VERSION } })))
     if (typeof r.body.slug === 'string') slugs.add(r.body.slug)
     expect(r.status).toBe(200)
     expect(h.orders).toHaveLength(0)
     const rec = (await adminDb.doc(`events/${r.body.slug}`).get()).data()!.publishAgreement
     expect(rec.items).toEqual(three)                                                          // nothing not asked for is recorded
+  }, T)
+
+  it('B7 · a stale or missing agreement VERSION is refused; forged identities / times are ignored; one log row per act', async () => {
+    const base = draftDoc('x').pricing as Record<string, unknown>
+    const freePass = { ...(base.passes as Record<string, unknown>[])[0], type: 'free', price: 0 }
+    const d = id('agree-b7')
+    await seed(d, { registrationCapacity: 100, serviceSelection: { whatsapp: 0, certificates: 0 },
+      pricing: { ...base, eventType: 'free', whatsappEnabled: false, passes: [freePass] } })
+    const three = { accurateInformation: true, termsOfService: true, privacyPolicy: true }
+    for (const version of [undefined, '2025-01-01', '', 1, null]) {
+      const r = await json(await publish(req({ draftId: d, agreement: { ...three, version } })))
+      expect(r.status, String(version)).toBe(409)
+      expect(r.body.reason).toBe('AGREEMENT_VERSION_STALE')
+    }
+    // Everything a caller could try to dictate is ignored: who accepted, for whom, which event, when.
+    const t0 = Date.now()
+    const forged = { ...three, version: ORGANIZER_AGREEMENT_VERSION, acceptedBy: 'someone-else', organizerUid: 'someone-else',
+      eventId: 'another-event', acceptedAt: '2020-01-01T00:00:00Z', action: 'admin' }
+    const ok = await json(await publish(req({ draftId: d, agreement: forged, acceptedBy: 'x', acceptedAt: 'y' })))
+    if (typeof ok.body.slug === 'string') slugs.add(ok.body.slug)
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+    const rec = (await adminDb.doc(`events/${ok.body.slug}`).get()).data()!.publishAgreement
+    expect(rec).toMatchObject({ items: three, version: ORGANIZER_AGREEMENT_VERSION, acceptedBy: UID, organizerUid: UID, eventId: d, action: 'publish' })
+    expect(rec.acceptedAt.toMillis()).toBeGreaterThanOrEqual(t0 - 5_000)        // the SERVER's clock
+    const log = await adminDb.collection('organizerAgreementAcceptances').where('eventId', '==', d).get()
+    expect(log.size).toBe(1)
+    expect(log.docs[0].data()).toMatchObject({ version: ORGANIZER_AGREEMENT_VERSION, acceptedBy: UID, action: 'publish', eventSlug: ok.body.slug })
+    // A repeated submission writes no second acceptance.
+    expect((await json(await publish(req({ draftId: d, agreement: forged })))).status).not.toBe(200)
+    expect((await adminDb.collection('organizerAgreementAcceptances').where('eventId', '==', d).get()).size).toBe(1)
+    for (const doc of log.docs) await doc.ref.delete()
   }, T)
 
   // ═══ RD-HIGH-1 · a paid capacity entitlement publishes its OWN event, exactly once ════════
@@ -823,13 +860,20 @@ describeEmu('RD-EVENT-COMMERCE-02 · prepaid services on real Firestore', () => 
     // The capacity comes back to 500 (the value A was priced against)…
     await adminDb.doc(`events/${slug}`).update({ totalCapacity: 500 })
     // …and A's ORIGINAL, valid payment is replayed, and a second one too.
-    for (const replay of [first.paymentId, null]) {
-      const r = replay
-        ? await json(await capConfirm(req({ eventId: d, orderId: A.body.orderId, razorpay_order_id: oA.id, razorpay_payment_id: replay, razorpay_signature: sign(oA.id, replay) })))
-        : (await capConfirmWith(d, A.body.orderId as string, oA)).res
-      expect(r.status).toBe(409)
-      expect(r.body.code).toBe('ORDER_NOT_PAYABLE')
-    }
+    // F-05b follow-up — both are answered PAYMENT_HELD WITH durable evidence: the original is THE hold's own payment (nothing
+    // new is written); the different verified payment gets its own payment-keyed duplicate. Neither is ever applied.
+    const holdBefore = (await adminDb.doc(`failedRefunds/license_hold_${A.body.orderId}`).get()).data()!
+    const replayed = await json(await capConfirm(req({ eventId: d, orderId: A.body.orderId, razorpay_order_id: oA.id, razorpay_payment_id: first.paymentId, razorpay_signature: sign(oA.id, first.paymentId) })))
+    expect(replayed.status).toBe(409)
+    expect(replayed.body.code).toBe('PAYMENT_HELD')
+    expect((await adminDb.collection('failedRefunds').where('paymentId', '==', first.paymentId).get()).docs.map(x => x.id)).toEqual([`license_hold_${A.body.orderId}`])
+    const second = await capConfirmWith(d, A.body.orderId as string, oA)
+    expect(second.res.status).toBe(409)
+    expect(second.res.body.code).toBe('PAYMENT_HELD')
+    const dup = (await adminDb.doc(`failedRefunds/license_dup_${second.paymentId}`).get()).data()
+    extraDocs.add(`failedRefunds/license_dup_${second.paymentId}`)
+    expect(dup).toMatchObject({ kind: 'license_duplicate_payment', status: 'open', paymentId: second.paymentId, creditedPaymentId: first.paymentId, licenseOrderId: A.body.orderId })
+    expect((await adminDb.doc(`failedRefunds/license_hold_${A.body.orderId}`).get()).data()).toEqual(holdBefore)   // the original hold is unchanged
     expect(await eventCap(slug)).toBe(500)                                                       // never 1,000
     const orderA = (await adminDb.doc(`licenseOrders/${A.body.orderId}`).get()).data()!
     expect(orderA.status).toBe('failed')

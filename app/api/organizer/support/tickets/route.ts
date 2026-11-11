@@ -13,6 +13,7 @@ import { checkRateLimit } from '@/lib/rateLimit'
 import { validateTicket } from '@/lib/support/types'
 import { createTicket, listOrganizerTickets } from '@/lib/support/service'
 import { parseMessageRequest, organizerCaller, supportErrorResponse, rateLimited, NO_STORE, IDEMPOTENCY_KEY_RE } from '@/lib/support/http'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeAnyWorkspace(req)
@@ -31,6 +32,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const parsed = await parseMessageRequest(req)
   if (!parsed.ok) return parsed.response
+  // RD-B11 D9 — attached screenshots are uploads: the platform File Uploads switch applies (it is
+  // read fresh and fails closed). A text-only message is not an upload and is never refused here.
+  if (parsed.files.length > 0) {
+    const refused = await uploadsRefusal()
+    if (refused) return refused
+  }
   const v = validateTicket(parsed.payload)
   if (!v.ok) return NextResponse.json({ error: 'Please fix the highlighted fields.', fields: v.errors, code: 'INVALID' }, { status: 400 })
   // Optional Idempotency-Key: a repeated submission (double click, network retry) returns the ticket

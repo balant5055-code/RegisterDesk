@@ -16,6 +16,8 @@
 // refund would take back, the refund is NOT executed: it needs a Super Admin decision (the policy
 // has no amount for a partial refund). Those cases are returned as `conflicts`.
 
+import { classifyOtherOrder, type OtherOrderFact, type OtherOrderEntry } from './licenceRefundOtherOrders'
+
 export interface RefundServiceLine { purchased: number; consumed: number; carriedOut: number; refunded: number }
 
 export interface LicenceRefundAssessmentInput {
@@ -38,6 +40,24 @@ export interface LicenceRefundAssessmentInput {
   } | null
   /** Historical wallet-paid licence portion (walletTransactions/license_<draftId>), else 0. */
   walletChargePaise: number
+  /**
+   * Financial remediation P1 — units CARRIED INTO this event from another event that may still be
+   * unused, per service (outstandingCarriedIn). A licence refund returns and retires only the order's
+   * own units; carried-in ones would be left on an event whose licence is gone. Any > 0 needs review.
+   */
+  carriedInOutstanding?: Record<string, number>
+  /**
+   * Financial remediation Phase 7 — the event's OTHER orders (capacity changes, add-ons), and per service
+   * kind the event's OWN purchased units still unused (from its canonical ledger). Whatever of those the
+   * activation order does not retire belongs to another order.
+   */
+  otherOrders?: OtherOrderFact[]
+  ownUnusedByKind?: Record<string, number>
+  /**
+   * Financial remediation Phase 8 — set when the event's delivered-photo history cannot establish the
+   * photo units used (history predates the record, or the records disagree). Never read as "unused".
+   */
+  photoHistoryProblem?: string | null
 }
 
 export type LicenceRefundConflictCode =
@@ -46,6 +66,9 @@ export type LicenceRefundConflictCode =
   | 'ACTIVATION_RECORD_MISSING'
   | 'UNCAPPED_EVENT'
   | 'LEGACY_LICENCE_IN_USE'
+  | 'CARRIED_IN_UNITS_OUTSTANDING'
+  | 'OTHER_PAID_ORDERS_OUTSTANDING'
+  | 'PHOTO_HISTORY_UNVERIFIED'
 
 export interface LicenceRefundConflict { code: LicenceRefundConflictCode; message: string }
 
@@ -61,9 +84,26 @@ export interface LicenceRefundAssessment {
   capacityChange:     boolean
   services:           Array<{ service: string; bought: number; retirable: number; consumed: number }>
   conflicts:          LicenceRefundConflict[]
+  /** Phase 7 — every other order of the event with its state (empty when none was assessed). */
+  otherOrders:        OtherOrderEntry[]
 }
 
 const int = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0)
+
+/**
+ * Pure. Carried-in units of one ledger line still usable — exactly what a licence refund would leave
+ * stranded. It uses the same reading as the existing retire rule (`retirable` above): use, carry-out
+ * and refunds count against the event's OWN purchase first, and the refund retires only own units
+ * still unused. Whatever remains beyond those is carried-in. For media, `consumed` is the stored-photo count.
+ */
+export function outstandingCarriedIn(l: { purchased: number; carriedIn: number; consumed: number; carriedOut: number; refunded: number }): number {
+  const carriedIn = int(l.carriedIn)
+  if (carriedIn === 0) return 0
+  const taken = int(l.consumed) + int(l.carriedOut) + int(l.refunded)
+  const remaining = Math.max(0, int(l.purchased) + carriedIn - taken)
+  const ownUnused = Math.max(0, int(l.purchased) - taken)
+  return Math.min(carriedIn, Math.max(0, remaining - ownUnused))
+}
 
 export function assessLicenceRefund(input: LicenceRefundAssessmentInput): LicenceRefundAssessment {
   const o = input.order
@@ -126,10 +166,39 @@ export function assessLicenceRefund(input: LicenceRefundAssessmentInput): Licenc
     }
   }
 
+  // ── Carried-in credits (Financial remediation P1) — never silently stranded ──
+  // Whether or not money moves, the refund ends the licence: units carried in from another event
+  // would stay on an event that can no longer use them. Nothing is refunded, destroyed or moved here
+  // — a Super Admin decides first.
+  for (const [k, units] of Object.entries(input.carriedInOutstanding ?? {})) {
+    if (int(units) > 0) {
+      conflicts.push({ code: 'CARRIED_IN_UNITS_OUTSTANDING', message: `${int(units).toLocaleString('en-IN')} ${k} unit(s) carried in from another event may still be unused. A licence refund neither refunds nor retires them, so they would be stranded on this event — decide what happens to them first.` })
+    }
+  }
+
+  // ── Other paid orders (Financial remediation Phase 7) — never refunded, retired or moved here ──
+  // The units the activation order retires come off the event's own unused units; anything left over
+  // belongs to another order. A blocking state refuses the refund for a Super Admin decision.
+  const leftover: Record<string, number> = {}
+  for (const [k, unused] of Object.entries(input.ownUnusedByKind ?? {})) {
+    const retired = services.find(s => s.service === k)?.retirable ?? 0
+    leftover[k] = Math.max(0, int(unused) - retired)
+  }
+  const otherOrders = (input.otherOrders ?? []).map(f => classifyOtherOrder(f, leftover))
+  const blocking = otherOrders.filter(o => o.blocking)
+  if (blocking.length) {
+    conflicts.push({ code: 'OTHER_PAID_ORDERS_OUTSTANDING', message: `${blocking.length} other order(s) of this event are not resolved: ${blocking.map(o => `${o.orderId} (${o.state})`).join(', ')}. A licence refund returns only the activation order — resolve each first.` })
+  }
+
+  // ── Delivered photos (Financial remediation Phase 8) — unknown history is never unused ──
+  if (input.photoHistoryProblem) {
+    conflicts.push({ code: 'PHOTO_HISTORY_UNVERIFIED', message: `The photo units used on this event cannot be established: ${input.photoHistoryProblem} A Super Admin must review the photo history before any photo unit is refunded or retired.` })
+  }
+
   return {
     gatewayRefundPaise, walletCreditPaise, totalRefundPaise, paidSeats, sold,
     capacityBefore, capacityAfter,
     capacityChange: capacityBefore !== null && capacityAfter !== null && capacityAfter < capacityBefore,
-    services, conflicts,
+    services, conflicts, otherOrders,
   }
 }

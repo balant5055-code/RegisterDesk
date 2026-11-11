@@ -21,7 +21,7 @@ import { FieldValue, FieldPath } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { captureError } from '@/lib/monitoring/sentry'
 import { readCursor, writeCursor } from '@/lib/reconciliation/cursor'
-import { releasableNetAfterManualRefunds } from '@/lib/refunds/manualRefundRules'
+import { releasableAmountPaise, releasableAmountAtRelease, type ReversalRowFact } from '@/lib/settlements/releaseAmount'
 
 export const RELEASE_ATTEMPTS_COLLECTION = 'settlementReleaseAttempts'
 
@@ -146,6 +146,9 @@ export type EvidenceSweepOutcome =
   | 'row_deleted' | 'row_reversed' | 'row_held' | 'still_eligible' | 'row_unreadable'
   | 'inconsistent_no_release_record' | 'inconsistent_multiple_release_records' | 'inconsistent_release_amount'
   | 'inconsistent_release_record_but_not_released' | 'unrecorded'
+  /** P2.2 · G5 — a refund recorded after the release changed the row, and the release-time amount cannot be
+   *  reconstructed from complete evidence: left OPEN, reported — neither confirmed nor called inconsistent */
+  | 'release_amount_unverifiable'
 
 /** One record (transactional, idempotent). Never throws. */
 export async function resolveConfirmedReleaseEvidence(ptxId: string): Promise<EvidenceSweepOutcome> {
@@ -169,11 +172,44 @@ export async function resolveConfirmedReleaseEvidence(ptxId: string): Promise<Ev
       if (releases.size === 0) return 'inconsistent_no_release_record'
       if (releases.size > 1) return 'inconsistent_multiple_release_records'
       const rel = releases.docs[0]
-      // RD-REFUND-MANUAL-01 — the release moves the net LESS any manual refund reversed before it (releaseFunds).
-      if (rel.get('amountPaise') !== releasableNetAfterManualRefunds(row.get('netSettlementPaise'), row.get('manualRefund')?.reversedNetPaise)) return 'inconsistent_release_amount'
+      // the release moves releasableAmountPaise(row) — the job's own amount: net LESS manual refunds AND gateway-confirmed
+      // partial refunds reversed before it (P2.1G correction: gateway partial reversals were ignored here)
+      // (a net that is not a number is never confirmed by an amount match — as before)
+      if (typeof row.get('netSettlementPaise') !== 'number') return 'inconsistent_release_amount'
+      let resolution = 'confirmed_release'
+      if (rel.get('amountPaise') !== releasableAmountPaise({ netSettlementPaise: row.get('netSettlementPaise'), manualRefund: row.get('manualRefund'), gatewayPartialRefund: row.get('gatewayPartialRefund') })) {
+        // P2.2 · G5 — the row's CURRENT amount differs: a refund recorded AFTER the release may have changed it. Compare
+        // with the amount AT release time, reconstructed only from complete, authoritative evidence (the reversal rows'
+        // commit times against releasedAt — see releasableAmountAtRelease); never guessed.
+        const ids = (v: unknown) => (Array.isArray((v as { refundIds?: unknown } | undefined)?.refundIds) ? ((v as { refundIds: unknown[] }).refundIds).filter((x): x is string => typeof x === 'string') : [])
+        const manualIds = ids(row.get('manualRefund')), partialIds = ids(row.get('gatewayPartialRefund'))
+        const regId = row.get('sourceId')
+        const refs = [
+          ...manualIds.map(id => adminDb.collection('platformTransactions').doc(`ptx_mrefund_${id}`)),
+          ...(typeof regId === 'string' && regId ? partialIds.map(id => adminDb.collection('platformTransactions').doc(`ptx_${regId}_partial_${id}`)) : []),
+        ]
+        const snaps = refs.length ? await tx.getAll(...refs) : []
+        const fact = (id: string): ReversalRowFact | null => {
+          const d = snaps.find(x => x.id === id)
+          if (!d || !d.exists) return null
+          const t = d.get('createdAt') as { toMillis?: () => number } | undefined
+          return { createdAtMs: typeof t?.toMillis === 'function' ? t.toMillis() : null, netSettlementPaise: d.get('netSettlementPaise') }
+        }
+        const relAt = rel.get('releasedAt') as { toMillis?: () => number } | undefined
+        const r = releasableAmountAtRelease({
+          netSettlementPaise: row.get('netSettlementPaise'), releasedAtMs: typeof relAt?.toMillis === 'function' ? relAt.toMillis() : null,
+          manualRefund: row.get('manualRefund'), gatewayPartialRefund: row.get('gatewayPartialRefund'),
+          manualRows: new Map(manualIds.map(id => [id, fact(`ptx_mrefund_${id}`)])),
+          partialRows: new Map(partialIds.map(id => [id, typeof regId === 'string' && regId ? fact(`ptx_${regId}_partial_${id}`) : null])),
+        })
+        if (r.state === 'no_reversals') return 'inconsistent_release_amount'                  // nothing explains the difference
+        if (r.state === 'ambiguous') return 'release_amount_unverifiable'
+        if (r.amountPaise !== rel.get('amountPaise')) return 'inconsistent_release_amount'
+        resolution = 'confirmed_release_before_later_refund'
+      }
       tx.update(ref, {
         status: 'resolved', lastOutcome: 'released', resolvedAt: FieldValue.serverTimestamp(), resolvedByReleaseId: rel.id,
-        resolution: 'confirmed_release',
+        resolution,
       })
       return 'resolved'
     })

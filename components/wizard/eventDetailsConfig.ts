@@ -541,6 +541,11 @@ export interface EventDetailsDraft {
   schedule:      EventSchedule
   organizer:     OrganizerInfo
   sponsors:      Sponsor[]
+  /**
+   * RD-PEOPLE-01 · 'canonical' once a sponsor editor has taken ownership of `sponsors` (see
+   * lib/events/eventPeople.ts). Set ONLY by a sponsor edit; absent on every event that never had one.
+   */
+  sponsorOwnership?: 'canonical'
   communication: CommunicationConfig
   support:       SupportConfig
   seo:           SeoConfig
@@ -771,6 +776,10 @@ export function normalizeEventDetailsDraft(raw: unknown): EventDetailsDraft {
       social: safeObj(b.organizer.social, p.organizer?.social),
     } as OrganizerInfo,
     sponsors: Array.isArray(p.sponsors) ? p.sponsors : b.sponsors,
+    // RD-PEOPLE-01 · carried through EVERY wizard save, so an unrelated edit never drops ownership
+    // (this normalizer rebuilds the object from known keys, so an undeclared field would be lost).
+    // Only the one valid value is kept; the key is omitted otherwise (never written as undefined).
+    ...(p.sponsorOwnership === 'canonical' ? { sponsorOwnership: 'canonical' as const } : {}),
     communication: {
       ...safeObj(b.communication, p.communication),
       confirmation: safeObj(b.communication.confirmation, p.communication?.confirmation),
@@ -787,6 +796,12 @@ export function normalizeEventDetailsDraft(raw: unknown): EventDetailsDraft {
       sponsor: safeObj(b.applications.sponsor, p.applications?.sponsor),
     } as ApplicationsConfig,
     typeDetails:  p.typeDetails !== undefined ? p.typeDetails : null,
+    // RD-EDIT-04 — the optional public-page lists are carried through every wizard save (they were
+    // dropped: this normalizer rebuilds the object from known keys). Only arrays; absent stays absent.
+    ...(Array.isArray(p.experience) ? { experience: p.experience } : {}),
+    ...(Array.isArray(p.timeline)   ? { timeline:   p.timeline }   : {}),
+    ...(Array.isArray(p.gallery)    ? { gallery:    p.gallery }    : {}),
+    ...(Array.isArray(p.faq)        ? { faq:        p.faq }        : {}),
   }
 }
 

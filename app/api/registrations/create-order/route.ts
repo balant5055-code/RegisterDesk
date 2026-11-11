@@ -10,7 +10,9 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminAuth }                 from '@/lib/firebase/admin'
-import { checkDuplicateRegistration } from '@/lib/registrations/duplicateCheck'
+import { checkDuplicateRegistration, findDuplicateWarning, resolveDuplicatePolicy } from '@/lib/registrations/duplicateCheck'
+import { validateTeamSubmission } from '@/lib/registrations/teamRegistration'
+import { resolveApprovalMode } from '@/lib/registrations/approvalMode'
 import { captureFinancialError }     from '@/lib/monitoring/sentry'
 import { checkRegistrationGate }     from '@/lib/registrations/gate'
 import { getEventBySlug }            from '@/lib/firebase/firestore/events'
@@ -19,7 +21,7 @@ import {
 } from '@/lib/firebase/firestore/paymentIntents'
 // RD-PAY-P0-2 — one registration attempt, one active order.
 import {
-  decideExistingIntent, normalizeIdempotencyKey, attemptClaimId, openAttemptFeeModel,
+  decideExistingIntent, normalizeIdempotencyKey, attemptClaimId, openAttemptFeeModel, teamFingerprint,
 } from '@/lib/registrations/paymentAttempt'
 import {
   resolveActivePaymentProviderForNewOrder, resolvePaymentProvider,
@@ -43,6 +45,8 @@ import { validateInviteCode }        from '@/app/api/registrations/validate-invi
 import { checkApprovedContactAccess, verifiedRegistrationEmails } from '@/lib/registrations/approvedContactAccess'
 import type { DecodedIdToken } from 'firebase-admin/auth'
 import { validateFormResponses, sanitizeFormResponses } from '@/lib/registrations/validateFormResponses'
+import { resolveSubmittedDocuments } from '@/lib/registrations/participantUploadsServer'
+import { documentsFingerprint } from '@/lib/registrations/participantUploads'
 import { resolveServerEligibility }  from '@/lib/registrations/ageEligibility'
 import type { RegistrationRules } from '@/components/wizard/registrationFormConfig'
 // RD-PAYMENT-02 Phase 4 — feature-gated canonical charge amount.
@@ -78,6 +82,10 @@ interface CreateOrderBody {
   // RD-WAIVER-01 — required on a waiver event: a literal `true` plus the hash of the wording shown.
   waiverAccepted?: unknown
   waiverTextHash?: unknown
+  // RD-B3 Task 5 — 'individual' | 'team' and the team's details. Untrusted: validated against the
+  // event's registration mode BEFORE any order is opened, so a refused entry is never charged.
+  registrationType?: unknown
+  team?:             unknown
 }
 
 export interface CreateOrderResponse {
@@ -336,6 +344,19 @@ export async function POST(
       : NextResponse.json({ error: 'A registration with this email address already exists.', reason: 'DUPLICATE_EMAIL' }, { status: 409 })
   }
 
+  // RD-B3 Task 5 · registration mode (Individual / Team Only / Both) — the SAME validator as /submit
+  // and the register page, before anything is charged. The validated team travels on the payment
+  // intent and is stamped on the registration at settlement (never re-read from a client).
+  const teamCheck = validateTeamSubmission(regRules, { registrationType: body.registrationType, team: body.team })
+  if (!teamCheck.ok) {
+    return NextResponse.json({ error: teamCheck.error, reason: teamCheck.code }, { status: 400 })
+  }
+  // RD-B3 Task 5 · Warn Only — a same-email / same-phone match is RECORDED, never refused.
+  const duplicateWarning = await findDuplicateWarning({
+    slug, email: attendee.email, phone: attendee.phone, policy: resolveDuplicatePolicy(regRules),
+    limitPerEmail: regRules?.limitPerEmail ?? false, limitPerMobile: regRules?.limitPerMobile ?? false,
+  })
+
   // ── 5c. Invite code validation (P0-1) ─────────────────────────────────────
   // submit/route.ts validates invite codes for free registrations; this mirrors
   // that check for paid registrations so the paid flow cannot bypass invite-only
@@ -360,6 +381,17 @@ export async function POST(
     return NextResponse.json({ error: acAccess.error, reason: acAccess.reason }, { status: acAccess.status })
   }
 
+  // ── 5z. RD-REG-DOCS-01 · participant documents, checked BEFORE any order exists ────
+  // All three upload controls read fresh; each File Upload value must reference a verified upload
+  // of THIS event and field with its token. The verified documents ride on the intent, and
+  // settlement attaches them exactly once, to the registration it creates. Uploads off ⇒ File
+  // Upload fields are left out of validation and storage.
+  const docs = await resolveSubmittedDocuments({
+    slug, eventData: event as unknown as Record<string, unknown>, sections: registrationForm?.sections ?? [],
+    conditionalRules: registrationForm?.conditionalRules, passId, responses: safeResponses, uid,
+  })
+  if (!docs.ok) return NextResponse.json({ error: docs.error, reason: docs.code }, { status: docs.status })
+
   // ── 6. Form validation ─────────────────────────────────────────────────────
   // Full validation (conditional + required + per-type formats + configured
   // rules) — the same rules the builder/client enforce — before charging.
@@ -367,7 +399,7 @@ export async function POST(
     // RD-RT4.0 — age eligibility enforced before any charge is created, from the
     // server-loaded pass + event date, through the same shared rule the client uses.
     const eligibility = resolveServerEligibility(event.eventDetails as Record<string, unknown>, pass)
-    const validationError = validateFormResponses(registrationForm, passId, safeResponses, eligibility)
+    const validationError = validateFormResponses({ ...registrationForm, sections: docs.sections }, passId, docs.validationResponses, eligibility)
     if (validationError) {
       return NextResponse.json(
         { error: validationError.message },
@@ -553,8 +585,10 @@ export async function POST(
             passId:         existing.passId,
             attendeeEmail:  existing.attendee.email,
             createdAtMs:    toMillis(existing.createdAt),
+            teamFingerprint: teamFingerprint((existing as { team?: unknown }).team),   // RD-B11 D6
+            documentsFingerprint: documentsFingerprint(existing.documents),           // RD-REG-DOCS-01
           },
-          { passId, amountPaise, attendeeEmail: normEmail, nowMs: Date.now() },
+          { passId, amountPaise, attendeeEmail: normEmail, nowMs: Date.now(), teamFingerprint: teamFingerprint(teamCheck.team), documentsFingerprint: documentsFingerprint(docs.documents) },
         )
 
         if (decision.kind === 'already_registered') {
@@ -732,8 +766,10 @@ export async function POST(
         // so nothing downstream changes.
         ...(attendee.phone?.trim() ? { phone: attendee.phone.trim() } : {}),
         // RD-RT4.0: sanitised — unknown keys never reach the payment intent either.
-        formResponses: safeResponses as Record<string, unknown>,
+        // RD-REG-DOCS-01: a document's value is its file name; its reference is in documents[].
+        formResponses: docs.responses as Record<string, unknown>,
       },
+      ...(docs.documents.length ? { documents: docs.documents } : {}),
       // RD-PAY-P0-1: GUEST CHECKOUT. `uid` is optional by design — it is set only when a
       // valid Firebase ID token was presented (step 1). It was previously passed
       // unconditionally, so every signed-out attendee sent `uid: undefined` and the write
@@ -747,6 +783,11 @@ export async function POST(
       ...(body.whatsappBroadcastOptIn === true ? { whatsappBroadcastOptIn: true } : {}),
       // RD-WAIVER-01 · validated above; absent for an event without a waiver.
       ...(waiverAcceptance ? { waiverAcceptance } : {}),
+      // RD-B4 Task 6 · the approval policy in force at checkout (settlement honours it).
+      approvalMode: resolveApprovalMode(event),
+      // RD-B3 Task 5 · validated above; absent for an individual entry / no Warn Only match.
+      ...(teamCheck.team ? { registrationType: 'team' as const, team: teamCheck.team } : {}),
+      ...(duplicateWarning ? { duplicateWarning } : {}),
       ...(inviteCode?.trim() ? { inviteCode: inviteCode.trim() } : {}),
       ...(appliedCouponCode ? {
         couponCode:     appliedCouponCode,

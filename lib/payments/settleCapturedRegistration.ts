@@ -37,12 +37,15 @@ import crypto           from 'crypto'
 import { FieldValue }   from 'firebase-admin/firestore'
 import { adminDb }      from '@/lib/firebase/admin'
 import { generateTicketCode, TicketCodeCollisionError } from '@/lib/registrations/ticketCode'
-import { buildCounterIncrement }     from '@/lib/firebase/firestore/registrationCounters'
+import { buildCounterIncrement, buildReservationDelta } from '@/lib/firebase/firestore/registrationCounters'
+import { seatsTaken, type CapacityCounter } from '@/lib/registrations/capacityReservation'
 import { stageDailyStatsIncrement }  from '@/lib/dashboard/dailyStatsAdmin'
 import { settlementRevenueBasisPaise } from '@/lib/registrations/revenueBasis'
 import { deriveStoredEventCapacity } from '@/lib/registrations/capacity'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock, LICENCE_INACTIVE } from '@/lib/licensing/licenceRegistrationBlock'
+import { deletionGateRef, settlementRefusedByDeletionGate, EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
+import { preSettlementRefundEvidence, pendingPreSettlementRefunds, reconcilePendingPreSettlementRefunds, REFUNDED_BEFORE_SETTLEMENT, REFUND_PENDING_AT_GATEWAY } from '@/lib/payments/preSettlementRefund'
 import { checkRegistrationGate }     from '@/lib/registrations/gate'
 import {
   CapacityExceededError,
@@ -51,11 +54,12 @@ import {
 } from '@/lib/firebase/firestore/registrations'
 import type { CouponDocument }       from '@/lib/coupons/types'
 import { validateInviteCode }        from '@/app/api/registrations/validate-invite-code/route'
-import {
-  markPaymentIntentFailed,
-  type PaymentIntentRecord,
-} from '@/lib/firebase/firestore/paymentIntents'
-import { sendConfirmationEmail }     from '@/lib/registrations/sendConfirmationEmail'
+import type { PaymentIntentRecord } from '@/lib/firebase/firestore/paymentIntents'
+import { paymentIntentFromData } from '@/lib/firebase/firestore/paymentIntents'
+import { upsertReconciliationCase } from '@/lib/payments/reconciliationCases'
+import { attendeeOutboxRef, confirmationOutboxId, deliverAttendeeNow, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
+import { resolveApprovalMode }       from '@/lib/registrations/approvalMode'
+import { readForAttach, attachableForSettlement, stageAttach } from '@/lib/registrations/participantUploadsServer'
 import { notifyPaymentReceived }     from '@/lib/notifications/inbox/notify'
 import { buildRegistrationLedgerAndCredit } from '@/lib/payments/registrationLedger'
 import { recordPlatformTransactionAndCredit } from '@/lib/firebase/firestore/platformTransactions'
@@ -106,6 +110,14 @@ export type SettlementOutcome =
 
 /** P0-1: invite re-validation failed inside the transaction. */
 /** RD-FIN-02 · R1 — the order carries a captured-payment hold: a Super Admin decides it, not settlement. */
+/** S-02 — the payment was refunded at the gateway before it was settled: never a registration; parked for review. */
+class RefundedBeforeSettlementError extends Error {
+  constructor(public readonly refundIds: string[], public readonly sources: string[]) { super(REFUNDED_BEFORE_SETTLEMENT); this.name = 'RefundedBeforeSettlementError' }
+}
+/** S-02b — the only refund evidence is a refund still PENDING at the gateway: nothing is written; settlement defers. */
+class RefundPendingAtGatewayError extends Error {
+  constructor(public readonly refundIds: string[]) { super(REFUND_PENDING_AT_GATEWAY); this.name = 'RefundPendingAtGatewayError' }
+}
 class HeldForReviewError extends Error {
   constructor(public readonly reason: string) { super(reason); this.name = 'HeldForReviewError' }
 }
@@ -158,33 +170,66 @@ export type CapturedHoldKind = 'duplicate_hold' | 'settlement_hold' | 'duplicate
 // The record deliberately stores identifiers rather than a copy of the attendee: the
 // authoritative payload already lives in paymentIntents/{orderId}, and duplicating PII into
 // a second collection would be a second thing to leak and a second thing to keep in step.
-async function recordCapturedHold(
+//
+// F-01 follow-up — ATOMIC. The intent's terminal state and this record used to be two writes (intent first): when
+// the second failed, the intent was terminal with no review record, and every replay stopped at the terminal guard
+// — a captured payment stranded behind a Sentry event. Now ONE transaction reads the intent and the record, then
+// marks the intent terminal (stamping `capturedHold`, the pointer to its record) and creates the record if absent:
+// both or neither. Neither ⇒ the intent is still open, so the caller DEFERS and the webhook replay / capture sweep
+// re-runs the whole settlement. An existing record (a replay, a concurrent refusal) is never overwritten — its
+// createdAt and any decision on it stay — and no second record is ever opened.
+type ParkResult = 'parked' | 'settled_elsewhere'
+async function parkCapturedPayment(
   orderId: string, paymentId: string, amount: number, reason: string,
   kind: CapturedHoldKind,
-  ctx: { eventSlug: string; attendeeEmail: string },
-): Promise<void> {
+  ctx: { eventSlug: string; attendeeEmail: string; organizerUid: string; failureReason: string; evidence?: Record<string, unknown> },
+): Promise<ParkResult> {
+  const intentRef = adminDb.collection('paymentIntents').doc(orderId)
   const ref = adminDb.collection('failedRefunds').doc(`${kind}_${orderId}`)
+  return adminDb.runTransaction(async tx => {
+    const [intentSnap, holdSnap] = await Promise.all([tx.get(intentRef), tx.get(ref)])
+    // RD-FIN-01 — never over a PAID intent: another path settled it meanwhile, so there is nothing to hold.
+    if (intentSnap.exists && intentSnap.get('status') === 'paid') return 'settled_elsewhere' as const
+    if (intentSnap.exists) {
+      tx.update(intentRef, {
+        status: 'registration_failed', failureReason: ctx.failureReason,
+        capturedHold: { holdId: ref.id, kind, paymentId },
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    }
+    if (!holdSnap.exists) {
+      tx.create(ref, {
+        orderId, paymentId, amountPaise: amount, reason,
+        eventSlug: ctx.eventSlug, attendeeEmail: ctx.attendeeEmail, organizerUid: ctx.organizerUid,
+        registrationId: null,
+        kind,
+        status:    'review',
+        ...(ctx.evidence ? { evidence: ctx.evidence } : {}),
+        createdAt: FieldValue.serverTimestamp(),
+      })
+    }
+    return 'parked' as const
+  })
+}
+
+/** Parks the payment; null when parked, otherwise the outcome to return (settled elsewhere, or DEFERRED). */
+async function parkOrDefer(
+  orderId: string, paymentId: string, amount: number, reason: string, kind: CapturedHoldKind,
+  ctx: { eventSlug: string; attendeeEmail: string; organizerUid: string; failureReason: string; intent: PaymentIntentRecord; evidence?: Record<string, unknown> },
+): Promise<SettlementOutcome | null> {
+  let parked: ParkResult
   try {
-    // `create` throws ALREADY_EXISTS rather than overwriting — that IS the idempotency,
-    // and it also preserves the original createdAt on a replay.
-    await ref.create({
-      orderId, paymentId, amountPaise: amount, reason,
-      eventSlug: ctx.eventSlug, attendeeEmail: ctx.attendeeEmail,
-      registrationId: null,
-      kind,
-      status:    'review',
-      createdAt: FieldValue.serverTimestamp(),
-    })
+    parked = await parkCapturedPayment(orderId, paymentId, amount, reason, kind, ctx)
   } catch (err) {
-    // ALREADY_EXISTS is the expected replay path and is not an error worth reporting.
-    const code = (err as { code?: number | string })?.code
-    if (code === 6 || code === 'already-exists') return
     captureFinancialError(err, {
       scope: `settleCaptured.${kind}_persist_failed`,
-      detail: 'CRITICAL: captured payment was not refunded and the review record could not be written',
+      detail: 'CRITICAL: captured payment refused and its review record could not be written — NOTHING was written (the intent stays open), so the webhook replay / capture sweep re-runs this settlement. Not refunded.',
       orderId, paymentId, amount, reason,
     })
+    await recordStrandedCapture(ctx.intent, orderId, paymentId, 'hold_not_recorded')
+    return { kind: 'deferred', reason: 'hold_not_recorded' }
   }
+  return parked === 'parked' ? null : settledElsewhere(orderId)
 }
 
 /**
@@ -235,7 +280,72 @@ export async function recordDuplicateRegistrationPayment(input: {
   return true
 }
 
-// RD-FIN-01 · markPaymentIntentFailed refused because the intent is already PAID — another
+// F-01 follow-up — a CAPTURED payment this call could neither settle nor park: nothing was written, the intent is
+// still open. The capture sweep re-runs it, but only within its 24 h window; so the caller that verified the capture
+// (signature, webhook payload or gateway read) records it NOW in the reconciliation case index, where the late pass
+// (registrationReconciliation.ts recoverStrandedCaptures) finds it after that window. The record is a POINTER, not
+// proof: the late pass re-verifies the capture at the gateway before it acts. Same row the sweep writes for the same
+// outcome (status 'actionable', reason 'deferred:<reason>'). Best-effort and never throws (upsertReconciliationCase).
+async function recordStrandedCapture(intent: PaymentIntentRecord, orderId: string, paymentId: string, reason: string): Promise<void> {
+  await upsertReconciliationCase({
+    orderId, organizerUid: intent.organizerUid ?? '', eventSlug: intent.eventSlug ?? '', eventName: intent.eventName ?? '',
+    attendeeName: intent.attendee?.name ?? '', attendeePhone: intent.attendee?.phone ?? '',
+    amountPaise: intent.amount ?? 0, currency: intent.currency ?? 'INR',
+    paymentState: 'captured', paymentId, status: 'actionable', reason: `deferred:${reason}`,
+  })
+}
+
+/**
+ * S-02b — the gateway reports this payment REFUNDED (a full refund) and it was never settled. It is never settled or
+ * credited: it is parked as a settlement hold ('refunded_before_settlement', Super Admin › Failed refunds — resolvable
+ * on the gateway's refund evidence), exactly as S-02 parks a refund recorded before settlement. Never refunded here.
+ *
+ *   • already settled by another path ⇒ reported (the post-settlement refund path owns it); an existing hold ⇒ held,
+ *     nothing written (never a second hold, never a rewritten reason);
+ *   • a refund on the intent still PENDING, with nothing else outstanding ⇒ the refund list is consulted once; if it is
+ *     still pending the call DEFERS (the refund may yet fail, and a failed refund must not leave a legitimate payment
+ *     parked) — stranded capture recorded, re-checked by the sweep / late pass.
+ */
+export async function parkRefundedAtGateway(args: {
+  orderId: string; paymentId: string; intent: PaymentIntentRecord; source: SettlementSource
+}): Promise<SettlementOutcome> {
+  const { orderId, paymentId, intent, source } = args
+  const intentRef = adminDb.collection('paymentIntents').doc(orderId)
+  const read = async () => { const s = await intentRef.get(); return s.exists ? (s.data() ?? {}) : null }
+  let data = await read()
+  if (!data) return { kind: 'deferred', reason: 'intent_missing' }
+  if (data.status === 'paid' && typeof data.registrationId === 'string' && data.registrationId) return { kind: 'already_settled', registrationId: data.registrationId }
+  const holds = await adminDb.getAll(
+    adminDb.collection('failedRefunds').doc(`settlement_hold_${orderId}`),
+    adminDb.collection('failedRefunds').doc(`duplicate_hold_${orderId}`),
+  )
+  const hold = holds.find(s => s.exists)
+  if (hold) return { kind: 'held', reason: hold.get('status') === 'review' ? 'HELD_FOR_REVIEW' : 'HOLD_DECISION_TAKEN' }
+  if (pendingPreSettlementRefunds(data).length) {
+    await reconcilePendingPreSettlementRefunds(orderId)
+    data = (await read()) ?? data
+    const ev = preSettlementRefundEvidence({ intent: data, refundRecords: [] })
+    if (ev.unsafe && ev.decision === 'defer') {
+      await recordStrandedCapture(intent, orderId, paymentId, REFUND_PENDING_AT_GATEWAY)
+      return { kind: 'deferred', reason: REFUND_PENDING_AT_GATEWAY }
+    }
+  }
+  captureFinancialError(`settlement_hold:${REFUNDED_BEFORE_SETTLEMENT}`, {
+    scope: `settleCaptured.${source}.refunded_at_gateway`,
+    detail: 'payment REFUNDED at the gateway before it was settled: parked for Super Admin review — never settled, never credited, NOT refunded here',
+    orderId, paymentId, amount: intent.amount,
+  })
+  const stamped = data.preSettlementRefunds && typeof data.preSettlementRefunds === 'object' ? Object.keys(data.preSettlementRefunds as object).sort() : []
+  const notParked = await parkOrDefer(orderId, paymentId, intent.amount, REFUNDED_BEFORE_SETTLEMENT, 'settlement_hold', {
+    eventSlug: intent.eventSlug, attendeeEmail: intent.attendee.email, organizerUid: intent.organizerUid,
+    failureReason: REFUNDED_BEFORE_SETTLEMENT, intent,
+    evidence: { refundIds: stamped, sources: ['gateway_payment_refunded'], paymentId, gatewayPaymentStatus: 'refunded', detectedBy: source },
+  })
+  if (notParked) return notParked
+  return { kind: 'held', reason: REFUNDED_BEFORE_SETTLEMENT }
+}
+
+// RD-FIN-01 · the park (parkCapturedPayment) refused because the intent is already PAID — another
 // path (verify / webhook / sweep) settled it. Report that settlement instead of a hold.
 async function settledElsewhere(orderId: string): Promise<SettlementOutcome> {
   const snap = await adminDb.collection('paymentIntents').doc(orderId).get()
@@ -328,9 +438,10 @@ export async function settleCapturedRegistration(args: {
       // RD-FIN-01 · the gate read above is OUTSIDE the transaction: a concurrent path may have
       // settled this intent meanwhile (e.g. it took the last seat — which is WHY the gate now
       // says full). A paid intent is never marked failed and never gets a hold.
-      if (!(await markPaymentIntentFailed(orderId, gateReason))) return settledElsewhere(orderId)
-      await recordCapturedHold(orderId, paymentId, intent.amount, `gate_blocked:${gateReason}`,
-        'settlement_hold', { eventSlug: intent.eventSlug, attendeeEmail: intent.attendee.email })
+      const notParked = await parkOrDefer(orderId, paymentId, intent.amount, `gate_blocked:${gateReason}`, 'settlement_hold', {
+        eventSlug: intent.eventSlug, attendeeEmail: intent.attendee.email, organizerUid: intent.organizerUid, failureReason: gateReason, intent,
+      })
+      if (notParked) return notParked
       return { kind: 'held', reason: gateReason, gateBlocked: true }
     }
   }
@@ -342,6 +453,8 @@ export async function settleCapturedRegistration(args: {
   const eventRef   = adminDb.collection('events').doc(intent.eventSlug)
   const licenceRef = adminDb.collection(EVENT_LICENSES_COLLECTION).doc(intent.eventSlug)
   const counterRef = adminDb.collection('registrationCounters').doc(intent.eventSlug)
+  // F-01 follow-up — the event-deletion gate (lib/events/eventDeletionGate.ts), read in the transaction below.
+  const deletionGate = deletionGateRef(intent.eventSlug)
   const regRef     = adminDb.collection('registrations').doc(crypto.randomUUID())
 
   const emailClaimRef = adminDb.collection('registrationClaims').doc(`${intent.eventSlug}_email_${normEmail}`)
@@ -359,6 +472,8 @@ export async function settleCapturedRegistration(args: {
   const registrationId = regRef.id
 
   // F1: retry loop — a ticket-code collision regenerates and retries.
+  // S-02b — the gateway's refund list is consulted at most once per call, and only for a pending pre-settlement refund
+  let pendingRefundReconciled = false
   for (let attempt = 0; attempt < 5; attempt++) {
     const ticketCode         = generateTicketCode()
     const ticketCodeClaimRef = adminDb.collection('ticketCodeClaims').doc(ticketCode)
@@ -366,14 +481,18 @@ export async function settleCapturedRegistration(args: {
     let alreadySettled = false
     let settledId      = ''
     let settledPaymentId: string | undefined
-    let capturedRawDetails: Record<string, unknown> = {}
+    // RD-B4 Task 6 — the status this settlement wrote ('pending' when the event requires approval).
+    let settledStatus: 'confirmed' | 'pending' = 'confirmed'
 
     try {
       await adminDb.runTransaction(async txn => {
         // Phase 1: the intent is the serialization point for EVERY settlement path, and
         // the gate for every side effect below — coupon consumption included.
         const intentSnap = await txn.get(intentRef)
-        const intentData = intentSnap.data() as PaymentIntentRecord | undefined
+        // PL-A8B — the attendee confirmation's outbox message, READ here (before any write) so it is staged at most once
+        const confirmOutboxSnap = await txn.get(attendeeOutboxRef(confirmationOutboxId(registrationId)))
+        // P2.2 · G10 — normalized (a legacy intent without `provider` reads as razorpay), never a raw cast
+        const intentData = paymentIntentFromData(intentSnap.data())
         if (!intentData) throw new Error('intent_vanished')
 
         if (intentData.status === 'paid' && intentData.registrationId) {
@@ -398,21 +517,47 @@ export async function settleCapturedRegistration(args: {
           if (hold) throw new HeldForReviewError(hold.get('status') === 'review' ? 'HELD_FOR_REVIEW' : 'HOLD_DECISION_TAKEN')
         }
 
+        // S-02 — refund evidence for THIS payment means it must not become a registration: a refund the webhook
+        // recorded before settlement (stamped on this intent — the refund's transaction reads and writes this same
+        // document, so the two serialize), any refund field already on the intent, or a registrationRefunds record of
+        // the payment in any non-failed state. Full, partial, contradictory or uncertain alike: the payment is parked
+        // for Super Admin review (never refunded here); nothing below — registration, seat, coupon, credit — happens.
+        const refundRecordsSnap = await txn.get(adminDb.collection('registrationRefunds').where('gatewayPaymentId', '==', paymentId).limit(20))
+        const refundEvidence = preSettlementRefundEvidence({
+          intent: intentData as unknown as Record<string, unknown>,
+          refundRecords: refundRecordsSnap.docs.map(d => ({ id: d.id, status: d.get('status'), gatewayPaymentId: d.get('gatewayPaymentId') })),
+        })
+        // S-02b — evidence that is ONLY a refund still pending at the gateway: its outcome is unknown, so the payment is
+        // neither settled (it may complete) nor parked (it may fail). Nothing is written; the call DEFERS (below).
+        if (refundEvidence.unsafe && refundEvidence.decision === 'defer') throw new RefundPendingAtGatewayError(refundEvidence.refundIds)
+        if (refundEvidence.unsafe) throw new RefundedBeforeSettlementError(refundEvidence.refundIds, refundEvidence.sources)
+
         // Phase 2: the base counter is deliberately NOT read here (GA-7C P1-4) — it is read
         // below only when a capacity limit actually gates this registration, so uncapped
         // settlements don't abort each other on a single hot document.
-        const [eventSnap, licenceSnap, emailClaimSnap, ticketClaimSnap] = await Promise.all([
+        const [eventSnap, licenceSnap, emailClaimSnap, ticketClaimSnap, deletionGateSnap] = await Promise.all([
           txn.get(eventRef), txn.get(licenceRef), txn.get(emailClaimRef), txn.get(ticketCodeClaimRef),
+          deletionGate ? txn.get(deletionGate) : Promise.resolve(null),
         ])
+        // F-01 follow-up — no new registration while the event is being permanently deleted. The deletion commits
+        // its gate BEFORE it reads or deletes anything, and this read conflicts with that write: a settlement
+        // either commits before the gate (its registration is then listed and verified by the deletion) or sees
+        // the gate here. Verify, webhook, sweep and orphaned-capture recovery all settle through this
+        // transaction. The captured payment is parked for Super Admin review (never refunded automatically).
+        if (settlementRefusedByDeletionGate(deletionGateSnap?.data())) throw new EventDeletionInProgressError()
         // RD-SA-COMMERCE-P1 — a suspended / cancelled / refunded licence takes no new seat. Read in
         // THIS transaction; the refusal parks the captured payment for Super Admin review (never an
         // automatic refund), exactly like a full event.
         if (licenceRegistrationBlock(licenceSnap.data())) throw new CapacityExceededError(LICENCE_INACTIVE)
         const phoneClaimSnap = phoneClaimRef ? await txn.get(phoneClaimRef) : null
         const couponSnap     = couponRef     ? await txn.get(couponRef)     : null
+        // RD-REG-DOCS-01 — the documents verified at create-order (permission checked there, before
+        // any money moved). Attached only if still unattached and this event's: never a refusal reason.
+        const attachReads = intent.documents?.length ? await readForAttach(txn, intent.eventSlug, intent.documents) : null
+        const attachedDocs = attachReads ? attachableForSettlement(attachReads, intent.eventSlug, intent.documents!) : []
 
         const eventData = eventSnap.data() as Record<string, unknown> | undefined
-        capturedRawDetails = (eventData?.eventDetails ?? {}) as Record<string, unknown>
+        // PL-A8B — the confirmation re-reads eventDetails at delivery (lib/notifications/attendeeDelivery)
 
         // P0-1: re-validate the invite code against LIVE accessControl. The code was stored
         // on the intent by create-order after its own validation, so this is a server-side
@@ -442,11 +587,11 @@ export async function settleCapturedRegistration(args: {
         let totalCount = 0, passCount = 0
         if (eventCapacity !== null || livePassCapacity !== null) {
           const counterSnap = await txn.get(counterRef)
-          const counterData = counterSnap.exists
-            ? counterSnap.data() as { totalCount?: number; passCounts?: Record<string, number> }
-            : null
-          totalCount = counterData?.totalCount ?? 0
-          passCount  = (counterData?.passCounts ?? {})[intent.passId] ?? 0
+          // RD-B11 R1 — confirmed AND reserved seats (paid registrations awaiting approval) are
+          // taken: a pending registration settled below reserves one, so this check bounds both.
+          const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, intent.passId)
+          totalCount = taken.event
+          passCount  = taken.pass
         }
         if (eventCapacity !== null && totalCount >= eventCapacity) throw new CapacityExceededError('EVENT_CAPACITY_FULL')
         if (livePassCapacity !== null && passCount >= livePassCapacity) throw new CapacityExceededError('PASS_CAPACITY_FULL')
@@ -461,6 +606,17 @@ export async function settleCapturedRegistration(args: {
           }
         }
 
+        // RD-B4 Task 6 · manual approval. Payment success does NOT bypass the event's approval
+        // policy: the policy snapshotted at checkout (create-order), else — an intent written before
+        // the snapshot existed — the live event, by the SAME rule /submit applies to free
+        // registrations. A pending registration is counted like a free pending one (pendingCount;
+        // seat and revenue are added by approveRegistration), is refused at check-in, and gets its
+        // confirmation email when approved. The payment itself is recorded exactly as before.
+        const approval = intent.approvalMode === 'manual' || intent.approvalMode === 'auto'
+          ? intent.approvalMode
+          : resolveApprovalMode(eventData)
+        settledStatus = approval === 'manual' ? 'pending' : 'confirmed'
+
         txn.set(regRef, {
           id:              registrationId,
           eventSlug:       intent.eventSlug,
@@ -469,8 +625,11 @@ export async function settleCapturedRegistration(args: {
           eventName:       intent.eventName,
           organizerUid:    intent.organizerUid,
           attendee:        intent.attendee,
-          status:          'confirmed',
+          status:          settledStatus,
           paymentStatus:   'paid',
+          // RD-B11 R1 — a paid registration awaiting approval holds its seat (released exactly once
+          // at approval / rejection / cancellation — lib/registrations/capacityReservation).
+          ...(settledStatus === 'pending' ? { capacityReserved: true } : {}),
           amount:          intent.amount,          // paise — from the intent, never a client
           // RD-FIN-02 B5 · attendee-borne fees inside `amount`, ONLY when present, so cancel /
           // restore / reconciliation reverse exactly the ticket base the counter added below.
@@ -499,6 +658,11 @@ export async function settleCapturedRegistration(args: {
           // from the intent snapshot. Money is already captured here, so settlement RECORDS — it
           // never refuses over the waiver; enforcement happened before any order existed.
           ...waiverRegistrationFields(resolveEventWaiver(eventData), intent.waiverAcceptance ?? null),
+          // RD-B3 Task 5 · the team entry and Warn Only match validated at create-order, from the
+          // intent snapshot. Recorded, never re-validated here: the money is already captured.
+          ...(intent.team ? { registrationType: 'team', team: intent.team } : {}),
+          ...(intent.duplicateWarning ? { duplicateWarning: intent.duplicateWarning } : {}),
+          ...(attachedDocs.length ? { documents: attachedDocs } : {}),
           registeredAt:    FieldValue.serverTimestamp(),
           updatedAt:       FieldValue.serverTimestamp(),
           ...(uidOverride ?? intent.uid ? { uid: uidOverride ?? intent.uid } : {}),
@@ -513,6 +677,8 @@ export async function settleCapturedRegistration(args: {
           ...(source === 'sweep'   ? { recoveredByWebhook: true, recoveredBySweep: true } : {}),
         })
 
+        stageAttach(txn, registrationId, attachedDocs)
+
         // Consume the coupon atomically with the registration. Reached only once per
         // intent, because the intent read above is the gate for this whole block.
         if (couponRef) {
@@ -524,17 +690,29 @@ export async function settleCapturedRegistration(args: {
         // Under organizer_pays these are identical; under attendee_pays this strips the
         // attendee-borne fees so dashboard revenue matches settlement.
         const counterRevenuePaise = settlementRevenueBasisPaise(intent)
-        txn.set(counterRef, buildCounterIncrement(intent.eventSlug, intent.passId, {
-          amountPaise: counterRevenuePaise,
-        }), { merge: true })
-        // RD-FIN-01 · the organizer daily rollup, in the SAME transaction as the counter —
-        // exactly as createRegistration does for free registrations. Online paid registrations
-        // were never written here, so the dashboard Today / month / trend / deltas and the
-        // analytics day series omitted every one of them, while cancelRegistration still
-        // reversed them on their original day (driving that day below its true value).
-        stageDailyStatsIncrement(txn, intent.organizerUid, intent.eventSlug, Date.now(), {
-          action: 'confirm', amountPaise: counterRevenuePaise,
-        })
+        if (settledStatus === 'pending') {
+          // RD-B4 Task 6 — exactly createRegistration's pending branch: not a seat or revenue yet.
+          // RD-B11 R1 — plus the seat RESERVATION (money was taken for it): counted against capacity
+          // until approval converts it, or a refund + rejection / cancellation releases it.
+          txn.set(counterRef, {
+            eventSlug:    intent.eventSlug,
+            pendingCount: FieldValue.increment(1),
+            ...buildReservationDelta(intent.passId, 1),
+            updatedAt:    FieldValue.serverTimestamp(),
+          }, { merge: true })
+        } else {
+          txn.set(counterRef, buildCounterIncrement(intent.eventSlug, intent.passId, {
+            amountPaise: counterRevenuePaise,
+          }), { merge: true })
+          // RD-FIN-01 · the organizer daily rollup, in the SAME transaction as the counter —
+          // exactly as createRegistration does for free registrations. Online paid registrations
+          // were never written here, so the dashboard Today / month / trend / deltas and the
+          // analytics day series omitted every one of them, while cancelRegistration still
+          // reversed them on their original day (driving that day below its true value).
+          stageDailyStatsIncrement(txn, intent.organizerUid, intent.eventSlug, Date.now(), {
+            action: 'confirm', amountPaise: counterRevenuePaise,
+          })
+        }
 
         txn.update(intentRef, {
           status: 'paid', registrationId, paymentId, updatedAt: FieldValue.serverTimestamp(),
@@ -546,6 +724,14 @@ export async function settleCapturedRegistration(args: {
         }
         if (regRules?.limitPerMobile && phoneClaimRef && normPhone) {
           txn.set(phoneClaimRef, { registrationId, eventSlug: intent.eventSlug, phone: normPhone, createdAt: FieldValue.serverTimestamp() })
+        }
+        // PL-A8B — the attendee confirmation is OWED from the instant the confirmed registration commits: staged in THIS
+        // transaction (references only — lib/notifications/attendeeOutbox), so a crash after the commit can no longer lose
+        // it, and a replayed settlement (which never reaches this point — the intent gate above) can never stage a second.
+        // A registration awaiting approval is not staged: its confirmation is sent when it is approved (unchanged).
+        if (settledStatus === 'confirmed') {
+          stageAttendeeNotification(txn, confirmationOutboxId(registrationId), confirmOutboxSnap,
+            { kind: 'attendee', notification: 'registration_confirmation', registrationId })
         }
       })
 
@@ -592,23 +778,18 @@ export async function settleCapturedRegistration(args: {
         }
       }
 
-      try {
-        await sendConfirmationEmail({
-          registrationId, ticketCode,
-          attendeeName:  intent.attendee.name,
-          attendeeEmail: intent.attendee.email,
-          eventName:     intent.eventName,
-          passName:      intent.passName,
-          rawDetails:    capturedRawDetails,
-          organizerUid:  intent.organizerUid,
-          eventSlug:     intent.eventSlug,
-          amountPaid:    intent.amount,
-          // RD-FEE-RESTORE-01 — the canonical record this capture was priced with. Present only
-          // when the pricing engine wrote one; null/absent keeps the email exactly as it is today.
-          financials:    intent.financials ?? null,
-        })
-      } catch (emailErr) {
-        captureFinancialError(emailErr, { scope: `settleCaptured.${source}.email_failed`, detail: 'non-fatal', registrationId })
+      // RD-B4 Task 6 — a registration awaiting approval gets its confirmation (and WhatsApp) when the
+      // organizer approves it, exactly as a free one does; nothing is sent now.
+      // PL-A8B — delivered NOW (awaited, as the inline send was) through the durable outbox message staged in the
+      // settlement transaction: the same template (REGISTRATION_CONFIRMATION, with the intent's financials and the event's
+      // details re-read from their records), the same WhatsApp hand-off, the same email log. If this process dies here,
+      // or the provider rejects it, the ops-alerts cron re-delivers it (lease + backoff); an outcome with no definite
+      // answer is never re-sent. Never throws, never touches the settlement.
+      if (settledStatus === 'confirmed') {
+        const delivery = await deliverAttendeeNow(confirmationOutboxId(registrationId))
+        if (delivery === 'retry' || delivery === 'failed') {
+          captureFinancialError(new Error(`confirmation email ${delivery}`), { scope: `settleCaptured.${source}.email_deferred`, detail: 'non-fatal — the outbox retries it', registrationId })
+        }
       }
 
       // Organizer Notification Center (best-effort; deduped per registration).
@@ -635,8 +816,29 @@ export async function settleCapturedRegistration(args: {
       // made by a Super Admin looking at the hold, not by this function.
       // RD-FIN-02 · R1 — already held: report it, write NOTHING (never a second hold).
       if (err instanceof HeldForReviewError)          return { kind: 'held', reason: err.reason }
+      // S-02b — a refund pending at the gateway: ask the gateway's refund list once (the fallback for a lost outcome
+      // webhook); if that settled a stamp, re-run this settlement against the new evidence. Otherwise DEFER — nothing
+      // was written, no registration / seat / credit — and record the stranded capture for the sweep / late pass.
+      if (err instanceof RefundPendingAtGatewayError) {
+        if (!pendingRefundReconciled) {
+          pendingRefundReconciled = true
+          const r = await reconcilePendingPreSettlementRefunds(orderId)
+          if (r.transitioned > 0) continue
+        }
+        captureFinancialError('settlement_deferred_refund_pending', {
+          scope: `settleCaptured.${source}.${REFUND_PENDING_AT_GATEWAY}`,
+          detail: 'captured payment with a refund still pending at the gateway: not settled, not parked, NOT refunded — re-checked by the sweep / late pass',
+          orderId, paymentId, refundIds: err.refundIds,
+        })
+        await recordStrandedCapture(intent, orderId, paymentId, REFUND_PENDING_AT_GATEWAY)
+        return { kind: 'deferred', reason: REFUND_PENDING_AT_GATEWAY }
+      }
+      if (err instanceof RefundedBeforeSettlementError) {
+        return holdForReview(REFUNDED_BEFORE_SETTLEMENT, 'settlement_hold', false, { refundIds: err.refundIds, sources: err.sources, paymentId })
+      }
       if (err instanceof DuplicateRegistrationError)  return holdForReview(err.reason, 'duplicate_hold')
       if (err instanceof CapacityExceededError)       return holdForReview(err.reason)
+      if (err instanceof EventDeletionInProgressError) return holdForReview(err.reason)
       if (err instanceof CouponExhaustedError)        return holdForReview('COUPON_EXHAUSTED')
       if (err instanceof InviteCodeError)             return holdForReview(err.reason)
 
@@ -657,6 +859,7 @@ export async function settleCapturedRegistration(args: {
         detail: 'left recoverable for the capture sweep — payment captured, NOT refunded',
         orderId, paymentId, eventSlug: intent.eventSlug,
       })
+      await recordStrandedCapture(intent, orderId, paymentId, 'transaction_error')
       return { kind: 'deferred', reason: 'transaction_error' }
     }
 
@@ -672,23 +875,27 @@ export async function settleCapturedRegistration(args: {
       reason: SettlementRefusal,
       kind: CapturedHoldKind = 'settlement_hold',
       gateBlocked = false,
+      /** S-02 — refund evidence recorded on a NEW hold (optional; absent for every other refusal). */
+      evidence?: Record<string, unknown>,
     ): Promise<SettlementOutcome> {
       captureFinancialError(`settlement_hold:${reason}`, {
         scope: `settleCaptured.${source}.${kind}`,
         detail: 'registration refused; payment captured and held for Super Admin review (NOT refunded)',
         orderId, paymentId, reason, amount: intent.amount,
       })
-      // Terminal FIRST, so the entry guard short-circuits any replay before it can reach
-      // this branch again and the hold write below stays the only side effect worth racing.
-      // RD-FIN-01 · unless another path settled it meanwhile — then there is nothing to hold.
-      if (!(await markPaymentIntentFailed(orderId, reason))) return settledElsewhere(orderId)
-      await recordCapturedHold(orderId, paymentId, intent.amount, reason, kind, {
-        eventSlug: intent.eventSlug, attendeeEmail: intent.attendee.email,
+      // Terminal AND recorded in one transaction (parkCapturedPayment), so the entry guard short-circuits a
+      // replay only once the review record exists. RD-FIN-01 · unless another path settled it meanwhile — then
+      // there is nothing to hold. A failed park writes nothing and DEFERS (the replay / sweep re-runs it).
+      const notParked = await parkOrDefer(orderId, paymentId, intent.amount, reason, kind, {
+        eventSlug: intent.eventSlug, attendeeEmail: intent.attendee.email, organizerUid: intent.organizerUid, failureReason: reason, intent,
+        ...(evidence ? { evidence } : {}),
       })
+      if (notParked) return notParked
       return gateBlocked ? { kind: 'held', reason, gateBlocked } : { kind: 'held', reason }
     }
   }
 
   // Unreachable — every iteration returns or continues.
+  await recordStrandedCapture(intent, orderId, paymentId, 'retries_exhausted')
   return { kind: 'deferred', reason: 'retries_exhausted' }
 }

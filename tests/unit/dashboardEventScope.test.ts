@@ -82,7 +82,9 @@ describe('1 · the global Event Selector decides the scope', () => {
     // immediately a scoped one: two full dashboard reads, and a visible flash of
     // workspace numbers under an event heading in between.
     expect(PAGE).toMatch(/if \(eventsLoading \|\| !user\) return/)
-    expect(PAGE).toMatch(/\}, \[attempt, selectedEventId, eventsLoading, user, getToken\]\)/)
+    expect(PAGE).toMatch(/\}, \[attempt, selectedEventId, eventsLoading, user, getToken, urlEventMissing\]\)/)
+    // RD-B1 — a link naming an unavailable event makes NO request (it would read workspace totals).
+    expect(PAGE).toMatch(/if \(urlEventMissing\) return/)
   })
 })
 

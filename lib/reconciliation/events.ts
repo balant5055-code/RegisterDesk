@@ -3,6 +3,8 @@
 //   registrationCounters/{eventSlug}.totalCount       = # confirmed registrations
 //   registrationCounters/{eventSlug}.checkedInCount   = # registrations checkedIn
 //   registrationCounters/{eventSlug}.passCounts[pid]  = # confirmed for that pass
+//   registrationCounters/{eventSlug}.reservedCount    = # PENDING registrations holding a reserved seat
+//   registrationCounters/{eventSlug}.reservedPassCounts[pid] = the same, for that pass   (RD-B11 R1)
 //
 // One projected scan per event (eventSlug is globally unique → single-field auto
 // index) computes all three, so reconcileEvents/reconcilePasses share the path and
@@ -14,7 +16,7 @@ import { captureError } from '@/lib/monitoring/sentry'
 import { mismatch, RECON_PAGE_DEFAULT, RECON_BUDGET_MS, RECON_CURSOR_FLUSH, type CounterMismatch, type ReconcileOptions, type ReconcileResult } from '@/lib/reconciliation/types'
 import { readCursor, writeCursor } from '@/lib/reconciliation/cursor'
 import { EVENT_STATS_VERSION } from '@/lib/registrations/types'
-import { getAttendanceShardSums, attendanceReconShardRef, sumConfirmedRevenueFromLedgerChecked } from '@/lib/firebase/firestore/registrationCounters'
+import { getAttendanceShardSums, attendanceReconShardRef, sumConfirmedRevenueFromLedgerChecked, ATTENDANCE_COUNTER_SHARDS } from '@/lib/firebase/firestore/registrationCounters'
 
 const COUNTERS = 'registrationCounters'
 
@@ -30,6 +32,49 @@ interface CounterData {
   statsVersion?: number; revenuePaise?: number; pendingCount?: number; cancelledCount?: number; rejectedCount?: number
   // EA-2 S2 per-pass attendance
   passCheckedInCounts?: Record<string, number>
+  // RD-B11 R1 — seats reserved by paid registrations awaiting approval (separate from confirmed)
+  reservedCount?: number; reservedPassCounts?: Record<string, number>
+}
+
+// ─── F-06 · the guarded write ───────────────────────────────────────────────────────────────────
+//
+// The aggregates above are computed OUTSIDE any transaction, AFTER the counter snapshot `c` was read. Writing their
+// absolute values blindly lost every live change that committed in between (a registration landing between the snapshot
+// and the counts made a field "mismatch"; one landing between the counts and the write was then OVERWRITTEN — an
+// oversell even on a counter that was correct). The repair is now applied only in a short transaction that re-reads the
+// counter and finds every PROTECTED field exactly as it was in the snapshot. Every live mutation of a registration's
+// status, pass, reservation or revenue changes one of these fields in the SAME transaction as the registration, so
+// "unchanged since the snapshot" ⇒ no counted registration changed since ⇒ the aggregates are exact. Any change ⇒
+// nothing is written (no partial repair) and the mismatches are reported 'concurrent_change'; the next quiet run
+// repairs. The transaction reads the counter, so it conflicts with — and serializes against — every live counter write.
+
+/** Fields the repair writes as ABSOLUTE values, recomputed from the registrations. */
+export const PROTECTED_COUNTER_FIELDS = ['totalCount', 'pendingCount', 'cancelledCount', 'rejectedCount', 'reservedCount', 'revenuePaise'] as const
+export const PROTECTED_COUNTER_MAPS = ['passCounts', 'reservedPassCounts'] as const
+const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+const asMap = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? v as Record<string, unknown> : {})
+/** Two count maps are equal when every pass id has the same count (a missing key counts as 0). */
+export function countMapsEqual(a: unknown, b: unknown): boolean {
+  const x = asMap(a), y = asMap(b)
+  for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) if (num(x[k]) !== num(y[k])) return false
+  return true
+}
+/** PURE — every protected counter field still holds its snapshot value (missing ⇒ 0; nested pass maps per key). */
+export function protectedCounterFieldsUnchanged(before: Record<string, unknown> | undefined, now: Record<string, unknown> | undefined): boolean {
+  if (!before || !now) return false
+  return PROTECTED_COUNTER_FIELDS.every(f => num(before[f]) === num(now[f]))
+    && PROTECTED_COUNTER_MAPS.every(f => countMapsEqual(before[f], now[f]))
+}
+/** The EFFECTIVE check-in values (base counter + every attendance shard), for the attendance guard. */
+function effectiveAttendance(base: Record<string, unknown> | undefined, shards: Array<Record<string, unknown> | undefined>) {
+  let checkedIn = num(base?.checkedInCount)
+  const pass: Record<string, number> = {}
+  for (const [k, v] of Object.entries(asMap(base?.passCheckedInCounts))) pass[k] = (pass[k] ?? 0) + num(v)
+  for (const s of shards) {
+    checkedIn += num(s?.checkedInCount)
+    for (const [k, v] of Object.entries(asMap(s?.passCheckedInCounts))) pass[k] = (pass[k] ?? 0) + num(v)
+  }
+  return { checkedIn, pass }
 }
 
 /** Exported for tests (RD-FIN-02). */
@@ -42,6 +87,8 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
   // against the EFFECTIVE value (base + shards) and repair via a corrective delta to
   // the recon shard — never an absolute base write (which would double-count).
   const shardSums = await getAttendanceShardSums(slug)
+  // F-06 — the effective attendance this run's corrections are computed against (compared again in the guarded write)
+  const attendanceSnapshot = effectiveAttendance(c as Record<string, unknown>, [shardSums as unknown as Record<string, unknown>])
   const effCheckedIn = (c.checkedInCount ?? 0) + shardSums.checkedInCount
   const effPassCI = (pid: string): number => (c.passCheckedInCounts?.[pid] ?? 0) + (shardSums.passCheckedInCounts[pid] ?? 0)
   const shardRepairs: Record<string, unknown> = {}
@@ -73,12 +120,16 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
 
   const passIds = [...new Set<string>([
     ...Object.keys(c.passCounts ?? {}),
+    ...Object.keys(c.reservedPassCounts ?? {}),
     ...Object.keys(c.passCheckedInCounts ?? {}),
     ...Object.keys(shardSums.passCheckedInCounts),
     ...configuredPassIds,
   ])]
 
-  const [total, pending, cancelled, rejected, checkedIn, revenuePaise, perPass] = await Promise.all([
+  // RD-B11 R1 — a reservation is held exactly while a registration is PENDING with capacityReserved
+  // (settlement sets it; approval converts it; a completed refund, rejection or cancellation clears it).
+  const reservedQ = regsCol.where('status', '==', 'pending').where('capacityReserved', '==', true)
+  const [total, pending, cancelled, rejected, checkedIn, revenuePaise, perPass, reserved] = await Promise.all([
     countQ(regsCol.where('status', '==', 'confirmed')),
     countQ(regsCol.where('status', '==', 'pending')),
     countQ(regsCol.where('status', '==', 'cancelled')),
@@ -89,16 +140,19 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
     sumConfirmedRevenueFromLedgerChecked(slug).then(r => { if (!r.ok) throw new Error('revenue_aggregate_failed'); return r.value }),
     // Per-pass confirmed + checked-in counts (bounded by pass count, all in parallel).
     Promise.all(passIds.map(async pid => {
-      const [pc, pci] = await Promise.all([
+      const [pc, pci, pr] = await Promise.all([
         countQ(regsCol.where('status', '==', 'confirmed').where('passId', '==', pid)),
         countQ(regsCol.where('checkedIn', '==', true).where('passId', '==', pid)),
+        countQ(reservedQ.where('passId', '==', pid)),
       ])
-      return [pid, pc, pci] as const
+      return [pid, pc, pci, pr] as const
     })),
+    countQ(reservedQ),
   ])
   const passCounts: Record<string, number> = {}
   const passCheckedIn: Record<string, number> = {}
-  for (const [pid, pc, pci] of perPass) { passCounts[pid] = pc; passCheckedIn[pid] = pci }
+  const passReserved: Record<string, number> = {}
+  for (const [pid, pc, pci, pr] of perPass) { passCounts[pid] = pc; passCheckedIn[pid] = pci; passReserved[pid] = pr }
 
   const out: CounterMismatch[] = []
   const repairs: Record<string, unknown> = {}
@@ -111,6 +165,8 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
     if ((c.pendingCount ?? 0) !== pending) { out.push(mismatch('event', slug, 'pendingCount', pending, c.pendingCount ?? 0, repair)); if (repair) repairs.pendingCount = pending }
     if ((c.cancelledCount ?? 0) !== cancelled) { out.push(mismatch('event', slug, 'cancelledCount', cancelled, c.cancelledCount ?? 0, repair)); if (repair) repairs.cancelledCount = cancelled }
     if ((c.rejectedCount ?? 0) !== rejected) { out.push(mismatch('event', slug, 'rejectedCount', rejected, c.rejectedCount ?? 0, repair)); if (repair) repairs.rejectedCount = rejected }
+    // RD-B11 R1 — reserved seats, reconciled on their own (never folded into totalCount / revenue).
+    if ((c.reservedCount ?? 0) !== reserved) { out.push(mismatch('event', slug, 'reservedCount', reserved, c.reservedCount ?? 0, repair)); if (repair) repairs.reservedCount = reserved }
     // EA-2 S2: per-pass checked-in — repaired alongside the event stats (not gated
     // on scope.passes) so statsVersion completeness always implies it is correct.
     const storedPassCI = c.passCheckedInCounts ?? {}
@@ -148,17 +204,50 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
         }
       }
     }
+    // RD-B11 R1 — per-pass reserved seats; nested map (merged per key) for the same reason as above.
+    const storedReserved = c.reservedPassCounts ?? {}
+    for (const pid of new Set([...Object.keys(storedReserved), ...Object.keys(passReserved)])) {
+      const exp = passReserved[pid] ?? 0, act = storedReserved[pid] ?? 0
+      if (exp !== act) {
+        out.push(mismatch('pass', `${slug}:${pid}`, 'reservedCount', exp, act, repair))
+        if (repair) {
+          const m = (repairs.reservedPassCounts ?? {}) as Record<string, unknown>
+          m[pid] = exp
+          repairs.reservedPassCounts = m
+        }
+      }
+    }
   }
 
-  if (repair && Object.keys(repairs).length > 0) {
-    repairs.updatedAt = FieldValue.serverTimestamp()
-    await adminDb.collection(COUNTERS).doc(slug).set(repairs, { merge: true })
-  }
-  // Attendance corrections go to the recon shard so the summed read becomes correct
-  // without double-counting the hot shards (GA-5 S3).
-  if (repair && Object.keys(shardRepairs).length > 0) {
-    shardRepairs.updatedAt = FieldValue.serverTimestamp()
-    await attendanceReconShardRef(slug).set(shardRepairs, { merge: true })
+  // F-06 — ONE guarded transaction for both writes (see the note above reconcileOneEvent). Attendance corrections still
+  // go to the recon shard as deltas (GA-5 S3), applied only if the EFFECTIVE attendance (base + every shard, each read in
+  // the transaction — a concurrent check-in writes one of them, so it conflicts) is still the snapshot's.
+  const counterNeeded = repair && Object.keys(repairs).length > 0
+  const shardNeeded = repair && Object.keys(shardRepairs).length > 0
+  if (counterNeeded || shardNeeded) {
+    const counterRef = adminDb.collection(COUNTERS).doc(slug)
+    const reconRef = attendanceReconShardRef(slug)
+    const shardRefs = shardNeeded
+      ? [...Array.from({ length: ATTENDANCE_COUNTER_SHARDS }, (_, i) => reconRef.parent.doc(String(i))), reconRef]
+      : []
+    const verdict = await adminDb.runTransaction(async txn => {
+      const now = await txn.get(counterRef)
+      const shardSnaps = shardRefs.length ? await Promise.all(shardRefs.map(r => txn.get(r))) : []
+      const nowData = now.exists ? now.data() as Record<string, unknown> : undefined
+      const counterOk = counterNeeded && protectedCounterFieldsUnchanged(c as Record<string, unknown>, nowData)
+      let shardOk = false
+      if (shardNeeded && nowData) {
+        const eff = effectiveAttendance(nowData, shardSnaps.map(s => (s.exists ? s.data() : undefined)))
+        shardOk = eff.checkedIn === attendanceSnapshot.checkedIn && countMapsEqual(eff.pass, attendanceSnapshot.pass)
+      }
+      if (counterOk) txn.set(counterRef, { ...repairs, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      if (shardOk) txn.set(reconRef, { ...shardRepairs, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      return { counterOk, shardOk }
+    })
+    for (const m of out) {
+      const attendance = m.field === 'checkedInCount'
+      if (attendance ? (shardNeeded && !verdict.shardOk) : (counterNeeded && !verdict.counterOk)) { m.repaired = false; m.skipped = 'concurrent_change' }
+    }
   }
   return out
 }

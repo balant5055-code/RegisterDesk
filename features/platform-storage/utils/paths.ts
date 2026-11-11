@@ -35,6 +35,7 @@ const TYPE_SEGMENT: Readonly<Record<StorageAssetType, string>> = {
   'event-photo-thumbnail': 'photos/thumbnail',
   'event-certificate':     'certificates',
   'event-certificate-template': 'certificates/templates',
+  'event-registration-document': 'registration-documents',
   'event-attendee-photo':  'attendee-photos',
   'event-certificate-photo-tmp': 'certificate-photos-tmp',
   'event-certificate-photo':     'certificate-photos',
@@ -50,7 +51,7 @@ const TYPE_SEGMENT: Readonly<Record<StorageAssetType, string>> = {
 const EVENT_SCOPED: ReadonlySet<StorageAssetType> = new Set<StorageAssetType>([
   'event-banner', 'event-photo-original', 'event-photo-medium', 'event-photo-thumbnail',
   'event-certificate', 'event-finisher-badge', 'event-report', 'event-branding-overlay',
-  'event-certificate-template',
+  'event-certificate-template', 'event-registration-document',
   'event-attendee-photo', 'event-certificate-photo-tmp', 'event-certificate-photo',
 ])
 
@@ -72,6 +73,7 @@ const DEFAULT_VISIBILITY: Readonly<Record<StorageAssetType, StorageVisibility>> 
   'event-certificate':     'SIGNED_URL',   // never PUBLIC — see validation.ts
   // The organizer's own design asset — private, exactly like the certificates it renders.
   'event-certificate-template': 'SIGNED_URL',
+  'event-registration-document': 'SIGNED_URL',   // never PUBLIC — see validation.ts
   // A photograph of an identifiable person on a named registration. SIGNED_URL, never
   // PUBLIC: the only readers are the owning attendee (short-lived signed URL, issued after
   // an ownership check) and the certificate renderer (server-side, by key).

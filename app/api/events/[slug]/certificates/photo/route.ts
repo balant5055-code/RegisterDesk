@@ -28,6 +28,7 @@
 // StorageService from server-side values only.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import { storage, buildObjectKey, generateObjectId } from '@/features/platform-storage'
 import {
   verifyCertificatePhotoGrant, setCertificatePhotoGrantKey, clearCertificatePhotoGrantKey,
@@ -175,6 +176,9 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const ctx = await context(req, slug, { write: true })
   if (ctx.error) return ctx.error
   if (!ctx.token) return fail('unauthorized')     // a capability may not write
+  // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). Viewing the existing photo is unaffected.
+  const uploadsOff = await uploadsRefusal()
+  if (uploadsOff) return uploadsOff
 
   const declared = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
   if (Number(req.headers.get('content-length') ?? '0') > ATTENDEE_PHOTO_MAX_BYTES) return fail('too_large')

@@ -8,6 +8,11 @@
 //
 // ═══ THE OUTCOMES THIS WORKFLOW OFFERS — and only these ══════════════════════
 //   record_review        — a review note (who, when, why). The hold STAYS. Always available.
+//   apply_partial_refund_and_release — PL-A5 · P2-03: ONE external partial refund, processed and counted and confirmed
+//                          by Razorpay: the organizer's proportional share is reversed from the PENDING bucket (the
+//                          F-09 / P1-B rule, lib/refunds/gatewayPartialReversal — negative row, cumulative
+//                          gatewayPartialRefund, clawback on a shortfall) and the hold is lifted to the normal release,
+//                          which then releases net − share. See evaluatePartialApply for every precondition.
 //   lift_hold_no_refund  — the hold is lifted (the transaction returns to 'pending', i.e. the NORMAL
 //                          T+2 release) ONLY when the evidence proves no refund money left:
 //                            • every refund on the hold is recorded FAILED,
@@ -19,9 +24,8 @@
 //                          here and no wallet changes; the hold's evidence is kept in releaseHoldHistory.
 //
 // ═══ DELIBERATELY NOT OFFERED ═════════════════════════════════════════════════
-// Releasing a settlement whose payment WAS partially refunded — whether by debiting the organizer the
-// refunded part, absorbing it as a platform loss, or "releasing anyway" — needs a business decision on
-// who bears a partial refund and a partial-ledger model that does not exist. Such a hold stays held;
+// Releasing a partially refunded settlement any OTHER way — absorbing the refund as a platform loss, "releasing
+// anyway", several partial refunds at once, or with contradictory evidence — is not offered. Such a hold stays held;
 // `record_review` documents the case. A settlement released BEFORE the refund was seen cannot be recalled
 // here either: it can only be reviewed.
 //
@@ -47,7 +51,10 @@ const donationCountedOf = (donation: Record<string, unknown> | undefined): numbe
 }
 import { classifyGatewayRefunds } from '@/lib/licensing/licenceRefundHold'
 import type { RegistrationRefundDocument } from '@/lib/refunds/types'
-import { evaluateLift, reviewsClosedByLift, attemptLiftState, type RefundHoldOutcome } from './refundHoldRules'
+import { evaluateLift, reviewsClosedByLift, attemptLiftState, evaluatePartialApply, type RefundHoldOutcome } from './refundHoldRules'
+import { prepareGatewayPartialReversal } from '@/lib/refunds/gatewayPartialReversal'
+import { readOperations, isInFlight } from '@/lib/refunds/refundOperations'
+import { releaseStatusAfterRefundHoldLift } from '@/lib/settlements/approvalHold'
 import { REFUND_HOLD_MIN_RELEASE_AGE_MS } from '@/lib/licensing/licenceRefundHold'
 export { REFUND_HOLD_OUTCOMES, isRefundHoldOutcome, evaluateLift, type RefundHoldOutcome } from './refundHoldRules'
 
@@ -70,6 +77,11 @@ export interface RefundHoldView {
   reviews: Array<{ requestId: string; by: string | null; at: string | null; reason: string | null }>
   /** Whether `lift_hold_no_refund` is possible on RegisterDesk's own records (the gateway is checked on submit). */
   liftable: { ok: boolean; why: string | null }
+  /**
+   * PL-A5B — whether `apply_partial_refund_and_release` is possible on RegisterDesk's own records: the SAME pure rule the
+   * decision runs (evaluatePartialApply). Razorpay's refund list is checked, and everything re-read, when it is submitted.
+   */
+  partialApplicable: { ok: boolean; why: string | null; refundId: string | null; amountPaise: number | null }
 }
 
 const iso = (v: unknown): string | null => v && typeof (v as { toDate?: () => Date }).toDate === 'function' ? (v as { toDate: () => Date }).toDate().toISOString() : null
@@ -116,6 +128,20 @@ async function buildView(ptxId: string, ptx: Record<string, unknown>): Promise<R
     holdAttemptIds, attemptBlock: attemptState.block,
     manualRefundHold: !!(ptx as { manualRefundHold?: unknown }).manualRefundHold,
   })
+  const counted = (intent?.gatewayRefundsPaise ?? {}) as Record<string, unknown>
+  const partial = evaluatePartialApply({
+    isDonation: !!donationId, ledgerStatus: ptx.status, releaseStatus: ptx.releaseStatus, alreadyReleased: hold.alreadyReleased === true,
+    manualRefundHold: !!(ptx as { manualRefundHold?: unknown }).manualRefundHold,
+    disputeHold: !!ptx.disputeHolds && typeof ptx.disputeHolds === 'object' && Object.keys(ptx.disputeHolds as object).length > 0,
+    refundInFlight: readOperations(intent?.refundOperations).some(isInFlight),
+    fullyRefunded: typeof intent?.gatewayRefundFullBy === 'string' && !!intent.gatewayRefundFullBy,
+    holdRefundIds,
+    records: [...records.entries()].map(([id, r]) => ({ id, status: r.status, amountPaise: r.amountPaise,
+      reviewReasons: Array.isArray(r.reviewReasons) ? r.reviewReasons.map(String) : (r.reviewRequired ? [String(r.reviewRequired)] : []) })),
+    counted, chargedPaise: typeof intent?.amount === 'number' ? intent.amount : 0,
+    // the gateway is read on submit; for the screen its agreement is not yet known — assumed, and re-checked then
+    gatewayProcessedTotalPaise: countedOf(intent),
+  })
   return {
     ptxId, registrationId: str(ptx.sourceId), organizerUid: str(ptx.organizerUid), eventSlug: str(ptx.entityId),
     orderId, paymentId, chargedPaise: num(donationId ? donation?.amountPaise : intent?.amount), netSettlementPaise: num(ptx.netSettlementPaise),
@@ -130,6 +156,7 @@ async function buildView(ptxId: string, ptx: Record<string, unknown>): Promise<R
     reviews: Object.entries(reviewsMap).map(([requestId, r]) => ({ requestId, by: str(r.by), at: iso(r.at), reason: str(r.reason) }))
       .sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')),
     liftable: lift.ok ? { ok: true, why: null } : { ok: false, why: lift.why },
+    partialApplicable: partial.ok ? { ok: true, why: null, refundId: partial.refundId, amountPaise: partial.amountPaise } : { ok: false, why: partial.why, refundId: null, amountPaise: null },
   }
 }
 
@@ -165,7 +192,9 @@ export async function getRefundHold(ptxId: string): Promise<RefundHoldView | nul
 }
 
 export type ResolveRefundHoldResult =
-  | { ok: true; outcome: RefundHoldOutcome; duplicate: boolean; releaseStatus: string }
+  | { ok: true; outcome: RefundHoldOutcome; duplicate: boolean; releaseStatus: string
+      /** PL-A5B — apply_partial_refund_and_release: the organizer net the existing reversal took (authoritative) */
+      reversalNetPaise?: number | null }
   | { ok: false; status: number; code: string; error: string; why?: string }
 
 /**
@@ -238,6 +267,27 @@ export async function resolveRefundHold(input: {
     gatewayEvidence = { refundsAtGateway: 'none' }
   }
 
+  // PL-A5 · P2-03 — Razorpay's OWN refunds of the payment (read-only), gathered outside the transaction: every live one
+  // must be processed; their total is compared with RegisterDesk's counted refunds IN the transaction.
+  let gatewayProcessedTotalPaise: number | null = null
+  if (input.outcome === 'apply_partial_refund_and_release') {
+    const pre = await ptxRef.get()
+    const paymentId = pre.exists ? str(pre.get('gatewayPaymentId')) : null
+    if (!pre.exists || !paymentId) return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Settlement transaction not found.' }
+    try {
+      const { razorpay } = await import('@/lib/razorpay/client')
+      const { REFUND_LIST_COUNT } = await import('@/lib/refunds/refundOperations')
+      const res = await razorpay.payments.fetchMultipleRefund(paymentId, { count: REFUND_LIST_COUNT }) as { items?: unknown }
+      const items = Array.isArray(res?.items) ? res.items as Array<{ status?: unknown; amount?: unknown }> : null
+      if (!items || items.length >= REFUND_LIST_COUNT) throw new Error('refund list unreadable or full')
+      const live = items.filter(r => r && r.status !== 'failed')
+      gatewayProcessedTotalPaise = live.every(r => r.status === 'processed' && typeof r.amount === 'number')
+        ? live.reduce((t, r) => t + (r.amount as number), 0) : null
+    } catch {
+      return { ok: false, status: 503, code: 'GATEWAY_UNVERIFIED', error: 'Razorpay could not confirm the refunds of this payment. Nothing was changed; try again later.' }
+    }
+  }
+
   return adminDb.runTransaction<ResolveRefundHoldResult>(async tx => {
     const [ptxSnap, prior] = await Promise.all([tx.get(ptxRef), tx.get(auditRef)])
     // Duplicate submission (same requestId): answered from the first decision; nothing changes again.
@@ -276,6 +326,67 @@ export async function resolveRefundHold(input: {
     const before = { releaseStatus: ptx.releaseStatus ?? null, ledgerStatus: ptx.status ?? null, refundIds: current, alreadyReleased: hold.alreadyReleased === true }
     const now = FieldValue.serverTimestamp()
     const correlation = { eventId: str(ptx.entityId) ?? undefined, organizerUid: str(ptx.organizerUid) ?? undefined, registrationId: str(ptx.sourceId) ?? undefined, orderId: orderId ?? undefined, paymentId: paymentId ?? undefined }
+
+    if (input.outcome === 'apply_partial_refund_and_release') {
+      const intent = intentSnap?.exists ? intentSnap.data() as Record<string, unknown> : {}
+      const registrationId = str(ptx.sourceId)
+      const evalOut = evaluatePartialApply({
+        isDonation: !!donationId, ledgerStatus: ptx.status, releaseStatus: ptx.releaseStatus, alreadyReleased: hold.alreadyReleased === true,
+        manualRefundHold: !!(ptx as { manualRefundHold?: unknown }).manualRefundHold,
+        disputeHold: !!ptx.disputeHolds && typeof ptx.disputeHolds === 'object' && Object.keys(ptx.disputeHolds as object).length > 0,
+        refundInFlight: readOperations(intent.refundOperations).some(isInFlight),
+        fullyRefunded: typeof intent.gatewayRefundFullBy === 'string' && !!intent.gatewayRefundFullBy,
+        holdRefundIds: current,
+        records: [...recordsById.entries()].map(([id, r]) => ({ id, status: r.status, amountPaise: r.amountPaise,
+          reviewReasons: Array.isArray(r.reviewReasons) ? r.reviewReasons.map(String) : (r.reviewRequired ? [String(r.reviewRequired)] : []) })),
+        counted: (intent.gatewayRefundsPaise ?? {}) as Record<string, unknown>,
+        chargedPaise: typeof intent.amount === 'number' ? intent.amount : 0,
+        gatewayProcessedTotalPaise,
+      })
+      if (!evalOut.ok || !registrationId) {
+        return { ok: false, status: 409, code: 'PARTIAL_NOT_APPLICABLE', why: evalOut.ok ? 'registration_unknown' : evalOut.why,
+          error: `This hold cannot be resolved by applying the partial refund (${evalOut.ok ? 'registration_unknown' : evalOut.why}). It stays held; record a review instead.` }
+      }
+      // READS of the existing reversal (registration, wallet, open payout requests) — still before any write
+      const prep = await prepareGatewayPartialReversal(tx, {
+        ptxRef, ptx: ptx as never, registrationId, refundId: evalOut.refundId, refundGrossPaise: evalOut.amountPaise,
+        chargedPaise: intent.amount as number, bucket: 'pending',
+      })
+      if (prep.kind !== 'apply') {
+        return { ok: false, status: 409, code: 'PARTIAL_NOT_APPLICABLE', why: prep.reason, error: `The partial refund could not be applied (${prep.reason}). It stays held; record a review instead.` }
+      }
+      // ── writes ──
+      const accounting = prep.stage(tx)
+      const statusAfter = releaseStatusAfterRefundHoldLift(ptx)
+      tx.set(ptxRef, {
+        releaseStatus: statusAfter,
+        releaseHold: FieldValue.delete(),
+        releaseHoldHistory: { [input.requestId]: {
+          hold: { reason: hold.reason ?? 'refund_review', refundIds: current, heldAt: hold.heldAt ?? null },
+          outcome: input.outcome, by: input.adminUid, at: now, reason: input.reason,
+          evidence: { refundId: evalOut.refundId, refundGrossPaise: evalOut.amountPaise, countedRefundsPaise: counted, gatewayProcessedTotalPaise, reversalNetPaise: accounting.reversalNetPaise ?? null },
+        } },
+        updatedAt: now,
+      }, { merge: true })
+      const r = recordsById.get(evalOut.refundId)!
+      tx.set(adminDb.doc(`${REGISTRATION_REFUNDS_COLLECTION}/${evalOut.refundId}`), {
+        // its side effect (the share) is now applied — the same terminal state P1-B's planned partial path writes
+        status: 'processed', processedAt: now,
+        reviewOpen: false,
+        reviewClosed: { at: now, by: input.adminUid, reason: input.reason, closedReasons: Array.isArray(r.reviewReasons) ? r.reviewReasons : [r.reviewRequired],
+          evidence: { outcome: input.outcome, requestId: input.requestId, ptxId: input.ptxId, partialReversal: accounting } },
+      }, { merge: true })
+      stageAdminAudit(tx, {
+        adminUid: input.adminUid, actorRole: 'super_admin', action: 'settlement.refund_hold_partial_applied',
+        entityType: 'settlement', entityId: input.ptxId, reason: input.reason,
+        changedFields: ['releaseStatus', 'releaseHold', 'releaseHoldHistory', 'gatewayPartialRefund'],
+        before, after: { ...before, releaseStatus: statusAfter },
+        metadata: { outcome: input.outcome, releaseStatusAfter: statusAfter, refundId: evalOut.refundId, refundGrossPaise: evalOut.amountPaise,
+          countedRefundsPaise: counted, gatewayProcessedTotalPaise, partialReversal: accounting },
+        correlation,
+      }, auditId)
+      return { ok: true, outcome: input.outcome, duplicate: false, releaseStatus: statusAfter, reversalNetPaise: accounting.reversalNetPaise ?? null }
+    }
 
     if (input.outcome === 'record_review') {
       tx.set(ptxRef, { releaseHoldReviews: { [input.requestId]: { by: input.adminUid, at: now, reason: input.reason } }, updatedAt: now }, { merge: true })
@@ -350,8 +461,11 @@ export async function resolveRefundHold(input: {
         updatedAt: now,
       })
     }
+    // F-01 — lifting the REFUND hold never lifts an approval or integrity hold: a row whose registration still
+    // awaits approval (approvalHold) or is missing and unverified (integrityHold) stays 'held', both untouched.
+    const statusAfterLift = releaseStatusAfterRefundHoldLift(ptx)
     tx.set(ptxRef, {
-      releaseStatus: 'pending',
+      releaseStatus: statusAfterLift,
       releaseHold: FieldValue.delete(),
       // The hold's evidence is never erased: it moves to the history with the decision.
       releaseHoldHistory: { [input.requestId]: {
@@ -365,10 +479,10 @@ export async function resolveRefundHold(input: {
       adminUid: input.adminUid, actorRole: 'super_admin', action: 'settlement.refund_hold_lifted',
       entityType: 'settlement', entityId: input.ptxId, reason: input.reason,
       changedFields: ['releaseStatus', 'releaseHold', 'releaseHoldHistory'],
-      before, after: { ...before, releaseStatus: 'pending' },
-      metadata: { outcome: input.outcome, releaseStatusAfter: 'pending', refundStatuses: Object.fromEntries(statuses), countedRefundsPaise: counted, ...gatewayEvidence, reviewsClosed: reviews.close, reviewsLeftOpen: reviews.keepOpen, ...(holdAttemptIds.length ? { attemptIds: holdAttemptIds, attemptsResolvedNone: attemptState.open } : {}) },
+      before, after: { ...before, releaseStatus: statusAfterLift },
+      metadata: { outcome: input.outcome, releaseStatusAfter: statusAfterLift, ...(statusAfterLift === 'held' ? { approvalHoldRemains: !!ptx.approvalHold, integrityHoldRemains: !!ptx.integrityHold } : {}), refundStatuses: Object.fromEntries(statuses), countedRefundsPaise: counted, ...gatewayEvidence, reviewsClosed: reviews.close, reviewsLeftOpen: reviews.keepOpen, ...(holdAttemptIds.length ? { attemptIds: holdAttemptIds, attemptsResolvedNone: attemptState.open } : {}) },
       correlation,
     }, auditId)
-    return { ok: true, outcome: input.outcome, duplicate: false, releaseStatus: 'pending' }
+    return { ok: true, outcome: input.outcome, duplicate: false, releaseStatus: statusAfterLift }
   })
 }

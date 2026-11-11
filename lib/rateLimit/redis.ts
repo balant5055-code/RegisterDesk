@@ -1,4 +1,8 @@
-// Distributed rate-limit adapter (RD-REDIS-REMOVE). Server-only.
+// Rate-limit adapter with a LEGACY "distributed" name (RD-REDIS-REMOVE). Server-only.
+//
+// ⚠ PL-A8 · P3-10 — despite the names checkDistributedRateLimit / DistributedRateLimit*, this limiter is NOT
+// distributed: it counts PER SERVERLESS INSTANCE (lib/rateLimit.ts). The names are kept only so call sites do not
+// change; do not rely on it for a global quota. A genuinely global limit needs a shared store (a separate decision).
 //
 // Upstash Redis was removed as an infrastructure dependency. It stored ZERO business
 // state and only provided cross-instance IP throttling — payment correctness (Firestore

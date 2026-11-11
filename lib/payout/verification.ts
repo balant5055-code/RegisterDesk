@@ -6,12 +6,13 @@
 
 import { adminDb } from '@/lib/firebase/admin'
 import type { OrganizerPayoutProfileDoc } from '@/lib/payout/types'
+// PL-A6 · P2-12 — the ONE readiness rule, shared with every organizer screen
+import { payoutProfileReadiness } from '@/lib/finance/organizerBalance'
 
 /** True only when the organizer has a payout profile with isVerified === true. */
 export async function isPayoutProfileVerified(organizerUid: string): Promise<boolean> {
   const snap = await adminDb.doc(`organizerPayoutProfiles/${organizerUid}`).get()
-  if (!snap.exists) return false
-  return (snap.data() as OrganizerPayoutProfileDoc).isVerified === true
+  return payoutProfileReadiness(snap.exists ? snap.data() as OrganizerPayoutProfileDoc : null).ready
 }
 
 export const PAYOUT_PROFILE_UNVERIFIED_MESSAGE =

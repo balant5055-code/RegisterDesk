@@ -43,11 +43,18 @@ describe('1. registration success — a soft 404 that cannot be a hard one, and 
 })
 
 describe('2. the /events redirect carries its query to the discovery page', () => {
-  const src = code(read('app/events/page.tsx'))
-  it('bare /events is `/`; /events?… is `/?…`; still a 307', () => {
-    expect(src).toContain("redirect(query ? `/?${query}` : '/')")
-    expect(src).toContain('await searchParams')
-    expect(src).not.toContain('permanentRedirect')
+  // RD-SEO-EVENTS — bare /events is now the public event index (a real page); /events?… still
+  // answers a 307 to /?…, from middleware.ts so the index is not rendered per request.
+  const mw = code(read('middleware.ts'))
+  it('/events?… is `/?…`; still a 307; bare /events is the index', () => {
+    expect(mw).toContain("pathname === '/events' && request.nextUrl.search")
+    expect(mw).toContain('new URL(`/${request.nextUrl.search}`, request.url), 307')
+    expect(mw).not.toContain('permanentRedirect')
+    expect(code(read('app/events/page.tsx'))).toContain('listPublicEventIndex')
+  })
+  it('the middleware matches exactly /events — never /events/{slug}', () => {
+    expect(mw).toMatch(/matcher: \[[^\]]*'\/events'[^\]]*\]/)
+    expect(mw).not.toMatch(/'\/events\/:|'\/events\/\(/)
   })
   it('the alias it now delivers is one the discovery page reads', () => {
     expect(code(read('lib/discovery/urlState.ts'))).toContain("typeAlias: 'type'")
@@ -55,10 +62,13 @@ describe('2. the /events redirect carries its query to the discovery page', () =
   })
 })
 
+// SEO-1 (2026-11-10) — superseded: the sitemap lists LIVE events only (lib/events/eventIndexability). Completed
+// events are still read, but only to decide whether /events has content; their pages answer noindex, follow.
 describe('3. the sitemap lists every lifecycle state the page serves as public, except cancelled', () => {
   it('queries the public set with one single-field clause', () => {
     const src = code(read('app/sitemap.ts'))
-    expect(src).toContain(".where('lifecycleStatus', 'in', ['published', 'registration_closed', 'completed'])")
+    expect(src).toContain(".where('lifecycleStatus', 'in', [...SITEMAP_LIFECYCLE])")
+    expect(src).toContain('if (!isIndexableLiveEvent(data)) continue')
     expect(src).not.toContain("'cancelled'")
     // Visibility and takedown are still applied in memory, as the page's own gate does.
     expect(src).toContain('if (isPrivate(data.visibility)) continue')
