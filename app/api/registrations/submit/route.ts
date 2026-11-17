@@ -36,9 +36,7 @@ import { validateFormResponses, sanitizeFormResponses } from '@/lib/registration
 import { resolveSubmittedDocuments, DocumentAttachError } from '@/lib/registrations/participantUploadsServer'
 import { resolveServerEligibility }  from '@/lib/registrations/ageEligibility'
 import { resolveAttendeeIdentity }   from '@/lib/registrations/attendeeIdentity'
-import { checkApprovedContactAccess, verifiedRegistrationEmails } from '@/lib/registrations/approvedContactAccess'
 import { validateTeamSubmission } from '@/lib/registrations/teamRegistration'
-import type { DecodedIdToken } from 'firebase-admin/auth'
 import type { IdentityField }        from '@/lib/registrations/attendeeIdentity'
 import type { RegistrationRules } from '@/components/wizard/registrationFormConfig'
 
@@ -112,14 +110,12 @@ export async function POST(
 
   // ── 1. Optional auth — guest registration is allowed ──────────────────────
   let uid: string | undefined
-  let decodedToken: DecodedIdToken | null = null
   const authHeader = req.headers.get('authorization') ?? ''
   const token      = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
   if (token) {
     try {
       const decoded = await adminAuth.verifyIdToken(token)
       uid = decoded.uid
-      decodedToken = decoded
     } catch {
       // Invalid token — fall through as guest; don't block
     }
@@ -323,26 +319,13 @@ export async function POST(
     }
   }
 
-  // ── 7a. Enforce requireLogin ───────────────────────────────────────────────
+  // ── 7a. GUEST REGISTRATION IS ALWAYS ALLOWED (product rule, 2026-11-16) ────
+  // No event setting can make sign-in, an attendee account, an email code or a Firebase login a
+  // condition of registering: the former "require sign-in" (registrationRules.requireLogin) and the
+  // approved-contact-list gate are NOT enforced here (nor in create-order). The stored settings are
+  // ignored. Every other check in this route — gate, waiver, terms, pricing, invite code, form
+  // validation, team mode, per-email / per-mobile limits, duplicates, capacity — is unchanged.
   const regRules = registrationForm?.registrationRules as RegistrationRules | undefined
-  if (regRules?.requireLogin && !uid) {
-    return NextResponse.json(
-      { success: false, reason: 'LOGIN_REQUIRED', error: 'You must be signed in to register for this event.' },
-      { status: 401 },
-    )
-  }
-
-  // ── 7a'. Approved Contact List (lib/registrations/approvedContactAccess) ────
-  // Only a VERIFIED email (attendee session or a verified sign-in) on the event's list may
-  // register, and only for itself. Same rule as create-order; fails closed.
-  const acAccess = checkApprovedContactAccess({
-    accessControl:  event.accessControl,
-    attendeeEmail:  attendee.email,
-    verifiedEmails: await verifiedRegistrationEmails(event.accessControl, decodedToken),
-  })
-  if (!acAccess.ok) {
-    return NextResponse.json({ success: false, reason: acAccess.reason, error: acAccess.error }, { status: acAccess.status })
-  }
 
   // ── 7b. Enforce limitPerMobile requires a phone ────────────────────────────
   // When the organizer enables phone-uniqueness, phone becomes required.

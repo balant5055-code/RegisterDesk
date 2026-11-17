@@ -106,7 +106,8 @@ export const ATTENDEE_TOPICS: SupportTopic[] = [
   {
     id:          'refunds',
     title:       'Refunds',
-    description: 'Refunds for a registration are issued by the event organiser under their own terms.',
+    // OWNER-APPROVED (decision B).
+    description: 'Each organiser publishes the refund terms for their event. The organiser requests a refund from RegisterDesk, which reviews it and pays approved refunds to the original payment method.',
     links: [{ label: 'Refund Policy', href: '/refund-policy' }],
   },
   {
@@ -139,7 +140,8 @@ export const PAYMENT_FACTS: { heading: string; body: string }[] = [
   },
   {
     heading: 'What you are charged',
-    body: 'Before payment opens you are shown an itemised total — the ticket price, any platform fee, GST on that fee, and the payment-gateway charge. The amount you confirm is the amount taken.',
+    // OWNER-APPROVED (decision A) — fees are itemised only where the event adds them (lib/fees/attendeeBreakdown).
+    body: 'Before payment you see the amount you will pay. Where the event adds fees, the ticket price, platform fee, GST and gateway charge are itemised. The amount you confirm is the amount taken.',
   },
   {
     heading: 'If a payment does not complete',
@@ -151,7 +153,8 @@ export const PAYMENT_FACTS: { heading: string; body: string }[] = [
   },
   {
     heading: 'Refunds',
-    body: 'Refunds are set and issued by the organiser of the event you registered for, under the terms published on that event. Contact the organiser first; the Refund Policy explains how the process works.',
+    // OWNER-APPROVED (decision B).
+    body: 'Each organiser publishes the refund terms for their event. To ask for a refund, contact the organiser of the event you registered for: they request it from their dashboard, the RegisterDesk team reviews it, and approved refunds are paid to the original payment method. The Refund Policy explains the process.',
   },
 ]
 

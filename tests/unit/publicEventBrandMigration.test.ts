@@ -185,11 +185,14 @@ describe('2. the public event scope carries no legacy brand colour', () => {
     // Phase 2 moved the orbs/mesh/card-glow onto the action ramp; the sports redesign
     // (Phase 2A) then retired SportsHero and HeroBackground, their only consumer, and the
     // block with them. What survives to pin is the absence — no ambient layer at all, on
-    // either ramp — and the two swiper bullets, which are still public-event-only.
+    // either ramp.
+    // RD-SEO-8D · SEO-35 — the two swiper bullets this used to count (2) were removed with the rest of
+    // the Swiper CSS: no component uses Swiper or any `.swiper-*` / `.hero-*-swiper` class, so they
+    // styled nothing. None is left, and nothing may paint the action ramp with `!important` instead.
     const css = read('app/globals.css')
     expect(css).not.toMatch(/rd-hero-orb|rd-hero-mesh|rd-hero-noise|rd-hero-cardglow|rdHeroDrift|rdHeroGlow/)
     expect(css).not.toContain('--primary-from-rgb')
-    expect(css.match(/background-color: var\(--action\) !important;/g) ?? []).toHaveLength(2)
+    expect(css.match(/background-color: var\(--action\) !important;/g) ?? []).toHaveLength(0)
     expect(css).not.toContain('background-color: var(--primary) !important;')
   })
 })

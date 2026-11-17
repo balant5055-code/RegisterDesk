@@ -45,6 +45,20 @@ export type AcceptanceRef =
   | { kind: 'broadcast'; jobId: string; recipientId: string }
   | { kind: 'registration'; registrationId: string; unitKey?: string }
   | { kind: 'certificate'; certificateId: string; registrationId: string }
+  /**
+   * Phase 5A.1 — a FREE platform → organizer message. It names the ONE log row the sender wrote
+   * (id `waorg_…`), so Meta's status webhook can settle that row's unknown outcome. It never points
+   * at anything billable: organizer WhatsApp is platform-funded.
+   */
+  | { kind: 'organizer'; logId: string }
+  /**
+   * Phase 5F.2 — an attendee's EVENT CANCELLATION WhatsApp: the registration and the cancellation it announces. The
+   * hold's unit key is DERIVED server-side from these (with the registration's own event slug), never carried here.
+   */
+  | { kind: 'event_cancel'; registrationId: string; cancelledAtMs: number }
+
+/** Phase 5A.1 — every organizer WhatsApp log row id starts with this; the callback must name one. */
+export const ORGANIZER_WA_LOG_PREFIX = 'waorg_'
 
 const SAFE = /^[A-Za-z0-9_.-]{1,160}$/
 
@@ -53,6 +67,8 @@ export function callbackDataFor(ref: AcceptanceRef): string {
     case 'broadcast':    return `rd1:bc:${ref.jobId}:${ref.recipientId}`
     case 'registration': return `rd1:reg:${ref.registrationId}${ref.unitKey ? `:${ref.unitKey}` : ''}`
     case 'certificate':  return `rd1:cert:${ref.certificateId}:${ref.registrationId}`
+    case 'organizer':    return `rd1:org:${ref.logId}`
+    case 'event_cancel': return `rd1:evc:${ref.registrationId}:${ref.cancelledAtMs}`
   }
 }
 
@@ -65,6 +81,10 @@ export function parseCallbackData(raw: unknown): AcceptanceRef | null {
     return { kind: 'registration', registrationId: p[2], ...(p.length === 4 ? { unitKey: p[3] } : {}) }
   }
   if (p[1] === 'cert' && p.length === 4 && SAFE.test(p[2]) && SAFE.test(p[3])) return { kind: 'certificate', certificateId: p[2], registrationId: p[3] }
+  if (p[1] === 'org' && p.length === 3 && SAFE.test(p[2]) && p[2].startsWith(ORGANIZER_WA_LOG_PREFIX)) return { kind: 'organizer', logId: p[2] }
+  if (p[1] === 'evc' && p.length === 4 && SAFE.test(p[2]) && /^[1-9][0-9]{0,15}$/.test(p[3]) && Number.isSafeInteger(Number(p[3]))) {
+    return { kind: 'event_cancel', registrationId: p[2], cancelledAtMs: Number(p[3]) }
+  }
   return null
 }
 
@@ -94,7 +114,7 @@ export interface MessageAcceptanceInput {
   eventSlug:    string
   eventName:    string
   wamid:        string
-  templateKey:  'registration_confirmation' | 'certificate_ready'
+  templateKey:  'registration_confirmation' | 'certificate_ready' | 'event_cancelled'
   /**
    * RD-COMMS-P2-A — the send attempt's FUNDING HOLD (lib/whatsapp/funding.ts): the prepaid unit
    * `usage/{unitKey}` on the event's ledger (`draftId`), or the legacy debit `holdLedgerId`. The

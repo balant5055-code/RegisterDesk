@@ -294,6 +294,19 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
       const results = await Promise.all([1, 2, 3].map(() => notifyServicePurchase(`${P}_notify`)))
       expect(results.filter(r => r === 'sent')).toHaveLength(1)
       expect(results.filter(r => r === 'duplicate')).toHaveLength(2)
+      // EMAIL-REL-3 — the organizer copy is a durable outbox notice (one per order): delivered by the outbox worker
+      const { deliverOutboxMessage, NOTIFICATION_OUTBOX } = await import('@/lib/notifications/outbox')
+      const notice = `svc_purchase_${P}_notify`
+      expect((await adminDb.collection(NOTIFICATION_OUTBOX).doc(notice).get()).get('template')).toBe('service_purchased')
+      // outside a request scope the immediate delivery runs fire-and-forget: wait for whichever driver holds it
+      let status: unknown
+      for (let i = 0; i < 50; i++) {
+        status = (await adminDb.collection(NOTIFICATION_OUTBOX).doc(notice).get()).get('status')
+        if (status === 'sent') break
+        if (status === 'pending') await deliverOutboxMessage(notice)
+        await new Promise(r => setTimeout(r, 100))
+      }
+      expect(status).toBe('sent')
       expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASED').map(s => s.to)).toEqual([`${P}@example.test`])
       expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASE_ADMIN').map(s => s.to.toLowerCase()).sort())
         .toEqual([support.toLowerCase(), `${P}-sa1@example.test`, `${P}-sa2@example.test`].sort())

@@ -17,6 +17,7 @@ import type {
 } from '@/components/wizard/eventDetailsConfig'
 import type { PassAvailability } from '@/lib/registrations/types'
 import type { MilestoneAlert, ResolvedMilestoneAlert } from '@/lib/events/milestoneAlerts'
+import type { ImageDimensions } from '@/lib/media/imageDimensions'
 
 export interface PassPublic {
   id:                  string
@@ -144,6 +145,8 @@ export interface EventDetailProps {
    *  summary was really showing a truncated copy of the About section. */
   shortDesc:        string
   bannerUrl:        string
+  /** RD-SEO-8F.2 · SEO-32 — the banner's stored intrinsic size, when it is known and valid (lib/media/imageDimensions); else null. */
+  bannerDims?:      ImageDimensions | null
   logoUrl:          string
   gallery:          MediaAsset[]
   promoVideoUrl:    string

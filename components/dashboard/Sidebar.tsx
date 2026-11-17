@@ -303,7 +303,11 @@ export function Sidebar({ open, onClose, displayName, email, initial }: SidebarP
         height={1254}
         unoptimized
         className="size-[26px] shrink-0 object-contain"
-        priority
+        // RD-SEO-8D · SEO-04 — eager, not `priority`: the mark is above the fold, but a preload at
+        // high fetch priority for a ~2.4 MB SVG competed with the dashboard's own first paint.
+        // fetchPriority="low": React 19's own preload hint for a non-lazy image carries it.
+        loading="eager"
+        fetchPriority="low"
       />
       {!collapsed && <span className="truncate text-fs-md font-semibold tracking-tight text-foreground">RegisterDesk</span>}
     </Link>

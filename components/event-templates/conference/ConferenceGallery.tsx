@@ -73,8 +73,12 @@ export function ConferenceGallery({ gallery, index, tone = 'white' }: { gallery:
 
       {open !== null && (
         <div role="dialog" aria-modal="true" aria-label="Photo viewer" className="fixed inset-0 z-[80] flex items-center justify-center bg-black/90 p-4" onClick={close}>
+          {/* RD-SEO-8D · SEO-38 — the enlarged photo IS the dialog's content, so it needs a text
+              alternative (it had alt=""). The stored record carries only a file name, which is not
+              a description, so the alt states what is verifiably true: which conference photo it is.
+              The grid thumbnails keep alt="": their buttons already carry "View photo N". */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={images[open]!.value} alt="" className="max-h-[85vh] max-w-full rounded-panel object-contain" onClick={e => e.stopPropagation()} />
+          <img src={images[open]!.value} alt={`Conference photo ${open + 1} of ${images.length}`} className="max-h-[85vh] max-w-full rounded-panel object-contain" onClick={e => e.stopPropagation()} />
           <p className="absolute bottom-5 left-1/2 -translate-x-1/2 text-fs-sm tabular-nums text-white/70">{open + 1} / {images.length}</p>
           <button type="button" aria-label="Close" onClick={close} className="absolute right-4 top-4 flex size-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20">
             <X className="size-5" aria-hidden />

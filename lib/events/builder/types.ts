@@ -162,6 +162,8 @@ export interface EventPricingDraft {
   whatsappEnabled:         boolean
   smsEnabled:              boolean
   certEnabled:             boolean
+  /** Phase 5F.2 — the OPTIONAL event-cancellation WhatsApp for this event. Absent ⇒ off (every existing event). */
+  whatsappCancellationEnabled?: boolean
   advancedSettings: {
     taxes:     unknown[]
     fees:      unknown[]

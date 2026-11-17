@@ -159,9 +159,12 @@ describe('Custom: how registration works', () => {
     expect(html).not.toContain('SECRET-INV-55')
     expect(JSON.stringify(props(event('custom', null, { accessControl: { type: 'invite_code', inviteCode: { code: 'SECRET-INV-55' } } })))).not.toContain('SECRET-INV-55')
   })
-  it('approved contacts → told, never the list', () => {
+  // Product rule (2026-11-16): the approved-contact list no longer restricts registration, so the page presents the event
+  // as OPEN (no "invited guests only" line) — and still never exposes the list.
+  it('approved contacts → shown as open registration, never the list', () => {
     const ev = event('custom', null, { accessControl: { type: 'approved_contacts', approvedContacts: ['guest-private@x.invalid'] } })
-    expect(text(page(ev))).toContain('invited guests on the organizer’s list')
+    expect(text(page(ev))).not.toContain('invited guests on the organizer’s list')
+    expect(props(ev)).toMatchObject({ registrationAccess: 'open' })
     expect(page(ev) + JSON.stringify(props(ev))).not.toContain('guest-private@x.invalid')
   })
   it('manual approval: from Access Control, else from the form’s approval rule', () => {

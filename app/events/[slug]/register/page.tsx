@@ -15,6 +15,7 @@ import { buildRegisterHref }   from '@/lib/events/registerHref'
 import type { Metadata }       from 'next'
 import { buildMetadata }       from '@/lib/marketing/seo'
 import { ToastProvider } from '@/components/ui/Toast'
+import { AuthProvider }  from '@/components/auth/AuthProvider'
 import { RegisterClient }      from './RegisterClient'
 import { explicitFeeModel }    from '@/lib/fees/explicitFeeModel'
 import { resolveEventWaiver }  from '@/lib/registrations/waiver'
@@ -36,6 +37,7 @@ import type {
 } from '@/components/wizard/registrationFormConfig'
 import { passAgeLimits } from '@/lib/passes/passRaceRules'
 import { resolveRegistrationMode } from '@/lib/registrations/teamRegistration'
+import { assetDimensions } from '@/lib/media/imageDimensions'
 
 // RD-LAUNCH-07 — registration links are shared constantly (WhatsApp, Slack, DMs) and
 // previously produced a preview with no title, description or image at all. Built from
@@ -436,6 +438,8 @@ export default async function RegisterPage({
   const rawCover  = rawMedia?.coverBanner as Record<string, unknown> | null | undefined
   const bannerUrl = (typeof rawCover?.value === 'string' && rawCover.value.trim())
     || (typeof rawMedia?.bannerUrl === 'string' ? rawMedia.bannerUrl : '')
+  // RD-SEO-8F.2 · SEO-32 — the stored size of the CURRENT poster only (never the legacy field's); null when absent or malformed.
+  const bannerDims = typeof rawCover?.value === 'string' && rawCover.value.trim() ? assetDimensions(rawCover) : null
 
   const rawVenue    = rawDetails?.venue as Record<string, unknown> | null
   const venueType   = typeof rawVenue?.type === 'string' ? rawVenue.type : 'physical'
@@ -468,14 +472,21 @@ export default async function RegisterPage({
 
   // RD-REGISTRATION-UX — public routes have no ToastProvider in any ancestor layout,
   // so the duplicate-registration toast is mounted here, exactly as the success page does.
+  //
+  // RD-SEO-07 — the organizer session is provided HERE, around the form only, not at the app root.
+  // It is OPTIONAL: a guest registers with no session at all (the token only lets the server link a
+  // signed-in user's own registration and warn about their own duplicates). The blocked, waitlist and
+  // success screens never read it, so they load no Firebase.
   return (
     <ToastProvider>
+    <AuthProvider>
       <RegisterClient
         eventSlug={slug}
         eventName={eventName}
         startDate={startDate}
         startTime={startTime}
         bannerUrl={bannerUrl}
+        bannerDims={bannerDims}
         venueName={venueName}
         venueCity={venueCity}
         venueType={venueType}
@@ -495,7 +506,6 @@ export default async function RegisterPage({
         sections={sections}
         conditionalRules={conditionalRules}
         approvalMode={approvalMode}
-        requireLogin={regRules?.requireLogin ?? false}
         requiresInviteCode={requiresInviteCode}
         termsUrl={termsUrl}
         refundPolicyUrl={refundPolicyUrl}
@@ -519,6 +529,7 @@ export default async function RegisterPage({
           && explicitFeeModel(rawPricing) === 'customer_pays'
         }
       />
+    </AuthProvider>
     </ToastProvider>
   )
 }

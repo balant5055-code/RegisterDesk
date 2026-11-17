@@ -35,6 +35,7 @@ import type {
   CustomEmailParams,
 } from '@/lib/email/provider'
 import { NotificationChannel } from './channels'
+import type { RegistrationPendingApprovalParams } from './templates/pendingApproval'
 
 // Params for the event-review family. The engine owns the template (subject +
 // HTML) for these; callers pass only the business facts.
@@ -61,6 +62,8 @@ export interface WalletRechargedEmailParams {
   organizerName:   string
   amountPaise:     number
   newBalancePaise: number
+  /** EMAIL-REL-3 — the payment / order reference of the credit (shown when present). */
+  reference?:      string
 }
 
 /**
@@ -116,6 +119,8 @@ export interface ServicePurchasedEmailParams {
   purchasedAt:    string
   balances:       ServicePurchaseBalance[]
   walletUrl:      string
+  /** EMAIL-REL-3 — the order ACTIVATED the event's licence (its first purchase): the email says so. */
+  licenceActivation?: boolean
 }
 
 /** Wallet-02 — the same purchase, for the platform support inbox (branding.supportEmail). */
@@ -167,6 +172,8 @@ export const NotificationType = {
   EVENT_CANCELLED:          'EVENT_CANCELLED',
   EVENT_UPDATED:            'EVENT_UPDATED',
   REFUND_SUCCESS:           'REFUND_SUCCESS',
+  /** EMAIL-REL-2 — paid, awaiting organizer approval: payment received, NOT confirmed (no ticket) */
+  REGISTRATION_PENDING_APPROVAL: 'REGISTRATION_PENDING_APPROVAL',
   WAITLIST_JOINED:          'WAITLIST_JOINED',
   WAITLIST_SPOT_AVAILABLE:  'WAITLIST_SPOT_AVAILABLE',
   CERTIFICATE_READY:        'CERTIFICATE_READY',
@@ -271,6 +278,7 @@ export type NotificationPayloadMap = {
   EVENT_CANCELLED:           EventCancelledEmailParams
   EVENT_UPDATED:             EventUpdatedEmailParams
   REFUND_SUCCESS:            RefundConfirmationEmailParams
+  REGISTRATION_PENDING_APPROVAL: RegistrationPendingApprovalParams
   WAITLIST_JOINED:           WaitlistJoinedEmailParams
   WAITLIST_SPOT_AVAILABLE:   SpotAvailableEmailParams
   CERTIFICATE_READY:         CertificateEmailParams
@@ -332,6 +340,7 @@ export const NOTIFICATION_META: Record<NotificationType, NotificationMeta> = {
   EVENT_CANCELLED:           ATTENDEE(),
   EVENT_UPDATED:             ATTENDEE(),
   REFUND_SUCCESS:            ATTENDEE(),
+  REGISTRATION_PENDING_APPROVAL: ATTENDEE(),
   WAITLIST_JOINED:           ATTENDEE(),
   WAITLIST_SPOT_AVAILABLE:   ATTENDEE(),
   CERTIFICATE_READY:         ATTENDEE(),

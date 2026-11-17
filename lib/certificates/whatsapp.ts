@@ -24,6 +24,8 @@ import { writeEmailLog } from '@/lib/email-logs/write'
 import { validatePhoneNumber } from '@/lib/communication/phone'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { captureError } from '@/lib/monitoring/sentry'
+import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
+import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 
 export interface CertificateWhatsAppArgs {
@@ -82,6 +84,14 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
     status: 'skipped', provider: 'meta', channel: 'whatsapp', recipientPhone: phone,
     costPaise: 0, error: reason, registrationId: args.registrationId,
   })
+  // Phase 5B — the STOP suppression row: same shape as a skip, one deterministic row per certificate.
+  const logOptedOut = (email: string, phone: string) => void writeEmailLog({
+    organizerUid: args.organizerUid, eventId: args.eventSlug, eventSlug: args.eventSlug,
+    eventName: args.eventName, templateKey: 'certificate_ready', recipientEmail: email,
+    recipientName: args.attendeeName, subject: `WhatsApp: Certificate ready — ${args.eventName}`,
+    status: 'skipped', provider: 'meta', channel: 'whatsapp', recipientPhone: phone,
+    costPaise: 0, error: WHATSAPP_OPTED_OUT_REASON, registrationId: args.registrationId,
+  }, { id: `waoptout_wa_cert_${args.certificateId}`.slice(0, 400) })
   try {
     const provider = await getMetaProvider()
     if (!provider) return
@@ -108,6 +118,14 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
     const phoneCheck = validatePhoneNumber(phone)
     if (!phoneCheck.valid) return
     const normalizedPhone = phoneCheck.normalizedPhone as string
+
+    // Phase 5B — STOP, read fresh BEFORE any funding is reserved: an opted-out number gets no
+    // certificate WhatsApp, no hold, no charge — one 'skipped' row (deterministic id, so a regenerated
+    // certificate rewrites it rather than adding another). The certificate itself is unaffected.
+    if (await isWhatsAppNumberOptedOut(normalizedPhone)) {
+      logOptedOut(email, normalizedPhone)
+      return
+    }
 
     // RD-EVENT-COMMERCE-02 — the event's prepaid WhatsApp allowance first (see
     // lib/registrations/sendWhatsAppConfirmation.ts for the rule): reserve before the send,
@@ -142,6 +160,14 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
     )
     if (!resolved.ok) { await giveBack(); return }
 
+    // Phase 5B — STOP re-read IMMEDIATELY before the Meta call; opted out ⇒ the hold just taken is
+    // handed back and nothing is sent. (A read failure throws → the catch hands the hold back.)
+    if (await isWhatsAppNumberOptedOut(normalizedPhone)) {
+      await giveBack()
+      logOptedOut(email, normalizedPhone)
+      return
+    }
+
     // From the provider call on, only a DEFINITE refusal hands the hold back.
     releaseOnError = async () => undefined
     const result = await provider.sendTemplate({ ...resolved.message, callbackData: callbackDataFor({ kind: 'certificate', certificateId: args.certificateId, registrationId: args.registrationId }) })
@@ -150,13 +176,18 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
       // RD-CLOSE — an UNKNOWN outcome (no HTTP status) gets the deterministic row the acceptance
       // record upgrades if Meta's webhook proves the message accepted; a definite refusal keeps its own.
       // RD-COMMS-P2-A — and an unknown outcome KEEPS its hold (the webhook settles against it).
-      if (result.httpStatus !== undefined) await giveBack()
-      if (result.httpStatus === undefined) {
+      // Phase 5A — "unknown" includes a Meta 5xx (shared rule: isWhatsAppDeliveryUncertain); only a 4xx
+      // is a definite refusal that hands the hold back.
+      const uncertain = isWhatsAppDeliveryUncertain(result)
+      if (!uncertain) await giveBack()
+      if (uncertain) {
         void adminDb.collection('emailLogs').doc(unknownLogId(unitKey)).set({
           organizerUid: args.organizerUid, eventId: args.eventSlug, eventSlug: args.eventSlug, eventName: args.eventName,
           templateKey: 'certificate_ready', recipientEmail: email, recipientName: args.attendeeName,
           subject: `WhatsApp: Certificate ready — ${args.eventName}`, status: 'failed', provider: 'meta', channel: 'whatsapp',
-          recipientPhone: normalizedPhone, costPaise: 0, error: result.error ?? 'WhatsApp send failed', deliveryUnknown: true,
+          recipientPhone: normalizedPhone, costPaise: 0, error: describeUncertainWhatsAppOutcome(result), deliveryUnknown: true,
+          // Phase 5A.1 — the reason is now a plain sentence; Meta's HTTP status and text are kept here.
+          providerResponse: `HTTP ${result.httpStatus ?? '-'} · code ${result.code ?? '-'} · ${result.providerMessage ?? result.error ?? 'unknown'}`,
           registrationId: args.registrationId, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
         }, { merge: true }).catch(err => console.error('[certificate] unknown-outcome log write failed', err))
         return
@@ -167,9 +198,8 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
         recipientName: args.attendeeName, subject: `WhatsApp: Certificate ready — ${args.eventName}`,
         status: 'failed', provider: 'meta', channel: 'whatsapp', recipientPhone: normalizedPhone,
         costPaise: 0, error: result.error ?? 'WhatsApp send failed', registrationId: args.registrationId,
-        // RD-INTEG — no HTTP status ⇒ Meta never answered: indeterminate, not failed (same rule
-        // as the registration confirmation).
-        ...(result.httpStatus === undefined ? { deliveryUnknown: true } : {}),
+        // RD-INTEG — uncertain outcomes returned above; this row is a DEFINITE refusal (a 4xx), so it
+        // carries no deliveryUnknown flag (Phase 5A: same shared rule as the registration confirmation).
       })
       return
     }

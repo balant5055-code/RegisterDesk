@@ -253,8 +253,9 @@ describe('nothing outside WhatsApp failure handling moved', () => {
   })
 
   it('the send path still classifies unknown structurally', () => {
+    // Phase 5A — through the shared structural rule (no status, or a Meta 5xx), never by error text
     expect(read('lib/registrations/sendWhatsAppConfirmation.ts'))
-      .toContain('const deliveryUnknown = result.httpStatus === undefined')
+      .toContain('const deliveryUnknown = isWhatsAppDeliveryUncertain(result)')
   })
 
   it('the broadcast job is not part of this change', () => {

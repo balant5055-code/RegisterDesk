@@ -134,6 +134,9 @@ export interface RegistrationDocument {
   checkedInWorkspaceUid?: string  // workspace the check-in belongs to
   checkedInSource?: string    // 'qr' | 'manual' | 'search' | 'bulk' | 'walkin'
   registeredAt:  unknown       // Firestore Timestamp
+  /** PAID_AT-1 — when the payment was taken (settlement commit time unless documented gateway capture evidence); absent on legacy registrations */
+  paidAt?:       unknown       // Firestore Timestamp
+  paidAtSource?: 'gateway_capture' | 'settlement'
   updatedAt:     unknown       // Firestore Timestamp
   uid?:          string        // Firebase Auth uid if attendee was signed in
   // Email delivery fields
@@ -153,6 +156,10 @@ export interface RegistrationDocument {
                         // RD-EVENT-COMMERCE-02 — the event's PREPAID WhatsApp allowance is used up and its
                         // exhaustion policy is 'block'. Recorded (and logged) — never a silent skip.
                         | 'skipped_allowance_exhausted'
+                        // Phase 5B — the attendee's number replied STOP: the confirmation was SUPPRESSED (Meta
+                        // never called, nothing reserved or charged). A distinct value because every other
+                        // skip names a different cause (no phone / balance / capacity). Additive only.
+                        | 'skipped_opted_out'
   whatsappSentAt?:        unknown  // Firestore Timestamp — set when successfully sent
   whatsappMessageId?:     string   // Meta wamid when sent
   whatsappFailureReason?: string   // normalized reason when failed / skipped

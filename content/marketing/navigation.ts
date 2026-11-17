@@ -30,7 +30,7 @@ export const PRIMARY_NAV: NavMenu[] = [
     id: 'solutions', title: 'Solutions', description: 'Built for every event type.',
     groups: [{ id: 'verticals', items: [
       { id: 'sports',      title: 'Sports Events',      description: 'Tournaments, races, check-in, results', iconKey: 'sports',     href: '/solutions/sports' },
-      { id: 'conferences', title: 'Conferences',        description: 'Sessions, delegates, attendance',       iconKey: 'sessions',   href: '/solutions/conferences' },
+      { id: 'conferences', title: 'Conferences',        description: 'Agendas, delegates, badges',            iconKey: 'sessions',   href: '/solutions/conferences' },
       { id: 'schools',     title: 'Schools & Colleges', description: 'Campus events, fests, certificates',    iconKey: 'education',   href: '/solutions/schools' },
       { id: 'corporate',   title: 'Corporate Events',   description: 'Private events, controlled access',     iconKey: 'corporate',  href: '/solutions/corporate' },
       { id: 'fundraisers', title: 'Fundraisers & NGOs', description: 'Donations, 80G receipts, donor CRM',    iconKey: 'fundraiser', href: '/solutions/fundraisers' },

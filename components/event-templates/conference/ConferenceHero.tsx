@@ -7,7 +7,7 @@
 
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
-import { motion } from 'framer-motion'
+import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { ArrowRight, CalendarDays, ChevronRight, MapPin, MonitorPlay, Ticket } from 'lucide-react'
 import { buildEventBreadcrumbs } from '@/lib/events/breadcrumbs'
 import { cn } from '@/lib/utils/cn'
@@ -125,11 +125,6 @@ export function ConferenceHero({
     showAttendeeCount && totalAttendees > 0 && { val: totalAttendees, label: 'Attending' },
   ].filter(Boolean) as { val: number; label: string }[]
 
-  const fadein = (delay = 0) => ({
-    initial:    { opacity: 0, y: 16 },
-    animate:    { opacity: 1, y: 0  },
-    transition: { duration: 0.6, delay, ease: [0.25, 0, 0, 1] as const },
-  })
 
   const rail = [
     { Icon: CalendarDays, label: multiDay ? 'Dates' : 'Date', value: dateLabel, sub: timeLabel },
@@ -174,7 +169,7 @@ export function ConferenceHero({
           className={cn(EVENT_CONTAINER, 'relative pb-[calc(var(--stage-screen-h,9rem)+2rem)] pt-10 text-center sm:pt-12 lg:pt-14')}
           style={{ ['--stage-screen-h' as string]: 'clamp(4.5rem, 8vw, 7.5rem)' }}
         >
-          <motion.div {...fadein(0)} className="flex flex-wrap items-center justify-center gap-2.5">
+          <HeroIn delay={0} className="flex flex-wrap items-center justify-center gap-2.5">
             <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-fs-2xs font-semibold uppercase tracking-[0.2em] text-ink-on-media/85">
               <span aria-hidden className="size-1.5 rounded-full" style={{ backgroundImage: 'var(--action-gradient)' }} />
               {eventSubtype ? `${eventSubtype} · Conference` : 'Conference'}
@@ -183,33 +178,32 @@ export function ConferenceHero({
               <span aria-hidden className={cn('size-1.5 rounded-full', registrationOpen ? 'bg-success' : 'bg-white/40')} />
               {registrationOpen ? 'Registration open' : 'Registration closed'}
             </span>
-          </motion.div>
+          </HeroIn>
 
-          <motion.h1
-            {...fadein(0.05)}
+          <HeroIn as="h1" variant="rise" delay={0.05}
             className="mx-auto mt-6 max-w-[22ch] text-balance text-[clamp(2rem,3.7vw,3.5rem)] font-semibold leading-[1.05] tracking-[-0.035em] text-ink-on-media"
           >
             {title}
-          </motion.h1>
+          </HeroIn>
 
           {tagline && (
-            <motion.p {...fadein(0.1)} className="mx-auto mt-4 max-w-[56ch] text-fs-md leading-relaxed text-ink-on-media/70">
+            <HeroIn as="p" delay={0.1} className="mx-auto mt-4 max-w-[56ch] text-fs-md leading-relaxed text-ink-on-media/70">
               {tagline}
-            </motion.p>
+            </HeroIn>
           )}
 
           {stats.length > 0 && (
-            <motion.p {...fadein(0.13)} className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 text-fs-sm text-ink-on-media/60">
+            <HeroIn as="p" delay={0.13} className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 text-fs-sm text-ink-on-media/60">
               {stats.map(({ val, label }, i) => (
                 <span key={label} className="inline-flex items-center gap-5">
                   {i > 0 && <span aria-hidden className="size-1 rounded-full bg-white/25" />}
                   <span><span className="font-semibold tabular-nums text-ink-on-media">{val.toLocaleString('en-IN')}</span> {label.toLowerCase()}</span>
                 </span>
               ))}
-            </motion.p>
+            </HeroIn>
           )}
 
-          <motion.div {...fadein(0.18)} className="mt-8 flex flex-wrap items-center justify-center gap-3">
+          <HeroIn delay={0.18} className="mt-8 flex flex-wrap items-center justify-center gap-3">
             {registrationOpen && activePasses.length > 0 ? (
               <Link
                 href="#tickets"
@@ -227,11 +221,11 @@ export function ConferenceHero({
             <a href="#schedule" className="inline-flex h-12 items-center rounded-full border border-white/20 bg-white/[0.04] px-6 text-fs-sm font-semibold text-ink-on-media transition-colors hover:border-white/45 hover:bg-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">
               View programme
             </a>
-          </motion.div>
+          </HeroIn>
 
           {/* Countdown — one slim glass strip */}
           {registrationOpen && !cd.done && (
-            <motion.div {...fadein(0.22)} className="mt-6 flex justify-center">
+            <HeroIn delay={0.22} className="mt-6 flex justify-center">
               <div className="inline-flex items-center gap-4 rounded-full border border-white/10 bg-white/[0.05] py-2 pl-5 pr-2 backdrop-blur-sm">
                 <span className="text-fs-2xs font-semibold uppercase tracking-[0.16em] text-ink-on-media/55">
                   {hasClose ? 'Closes in' : 'Opens in'}
@@ -250,17 +244,14 @@ export function ConferenceHero({
                   ))}
                 </span>
               </div>
-            </motion.div>
+            </HeroIn>
           )}
         </div>
       </div>
 
       {/* ── The stage screen — straddles the dark/light edge ────────────────── */}
       <div className={cn(EVENT_CONTAINER, 'relative z-[2] -mt-[clamp(4.5rem,8vw,7.5rem)]')}>
-        <motion.div
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.8, delay: 0.15, ease: [0.25, 0, 0, 1] }}
+        <HeroIn variant="rise" delay={0.15} rise={24}
           className="mx-auto max-w-[34rem] rounded-[1.25rem] border border-white/10 bg-white/[0.06] p-1.5 shadow-[0_50px_100px_-40px_rgb(11_21_51_/_0.75)] backdrop-blur-md sm:p-2"
         >
           <div className="relative aspect-[16/9] overflow-hidden rounded-[1rem] bg-hero-ink">
@@ -271,7 +262,7 @@ export function ConferenceHero({
                 <img aria-hidden alt="" src={bannerUrl} className="absolute inset-0 size-full scale-110 object-cover opacity-60 blur-2xl" />
                 <div aria-hidden className="absolute inset-0 bg-hero-ink/55" />
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={bannerUrl} alt={title} className="relative size-full object-contain" />
+                <img src={bannerUrl} alt={title} fetchPriority="high" className="relative size-full object-contain" />
               </>
             ) : (
               <div aria-hidden className="absolute inset-0 flex items-center justify-center" style={{ backgroundImage: 'var(--action-gradient)' }}>
@@ -279,13 +270,12 @@ export function ConferenceHero({
               </div>
             )}
           </div>
-        </motion.div>
+        </HeroIn>
       </div>
 
       {/* ── The info bar ────────────────────────────────────────────────────── */}
       <div className={cn(EVENT_CONTAINER, 'relative mt-8 sm:mt-10')}>
-        <motion.div
-          {...fadein(0.3)}
+        <HeroIn delay={0.3}
           className="grid overflow-hidden rounded-[1.25rem] border border-border/70 bg-card shadow-[0_20px_50px_-36px_rgb(11_21_51_/_0.5)] md:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,1.45fr)] md:divide-x md:divide-border/70 max-md:divide-y max-md:divide-border/70"
         >
           {rail.map(({ Icon, label, value, sub }) => (
@@ -325,7 +315,7 @@ export function ConferenceHero({
               </div>
             )}
           </div>
-        </motion.div>
+        </HeroIn>
       </div>
     </section>
   )

@@ -10,8 +10,16 @@
 
 import { adminDb } from '@/lib/firebase/admin'
 import { resolveAccountStatus, type AccountStatus } from '@/lib/admin/organizerTypes'
+import { STAFF_COLLECTION } from '@/lib/staff/types'
 
-export type OrganizerStatusCode = 'ORGANIZER_SUSPENDED' | 'ORGANIZER_BANNED'
+export type OrganizerStatusCode = 'ORGANIZER_SUSPENDED' | 'ORGANIZER_BANNED' | 'STAFF_CREDENTIAL'
+
+/**
+ * RD-STAFF-SEC-02 H1 — a gate STAFF credential is never an organizer. It has no `users/{uid}` profile, so
+ * before this it read as an 'active' organizer here (missing doc → active, by design for real organizers)
+ * and could publish a donation campaign as a phantom workspace of its own.
+ */
+export const STAFF_ORGANIZER_REFUSAL = 'A staff account cannot perform organizer actions.'
 
 /**
  * The ONE thing a moderated organizer is told, by every enforcement point.
@@ -29,6 +37,7 @@ export const MODERATION_DENIAL_MESSAGE =
 const MESSAGES: Record<OrganizerStatusCode, string> = {
   ORGANIZER_SUSPENDED: MODERATION_DENIAL_MESSAGE,
   ORGANIZER_BANNED:    MODERATION_DENIAL_MESSAGE,
+  STAFF_CREDENTIAL:    STAFF_ORGANIZER_REFUSAL,
 }
 
 /** Typed error thrown by assertOrganizerActive when the account is not active. */
@@ -40,8 +49,12 @@ export class OrganizerStatusError extends Error {
 }
 
 /** Reads the effective account status (missing field → 'active'). */
-export async function getOrganizerAccountStatus(uid: string): Promise<AccountStatus> {
-  const snap = await adminDb.doc(`users/${uid}`).get()
+export async function getOrganizerAccountStatus(uid: string, preloaded?: unknown): Promise<AccountStatus> {
+  // Phase 1B-1: verifyCaller may hand over the users/{uid} snapshot it already read while
+  // classifying the principal, so the seam reads the document ONCE. Only a genuine
+  // snapshot-like object is accepted — anything else (e.g. an Array.map index, which is
+  // what `uids.map(isModerated)` passes) falls back to the read below, exactly as before.
+  const snap = isSnapshotLike(preloaded) ? preloaded : await adminDb.doc(`users/${uid}`).get()
   if (!snap.exists) return 'active'
   // RD-ORGANIZER-SIGNUP-02 · one resolver, so a 'pending' document reports 'pending'
   // instead of being flattened to 'active'. assertOrganizerActive below is deliberately
@@ -52,10 +65,17 @@ export async function getOrganizerAccountStatus(uid: string): Promise<AccountSta
 }
 
 /**
- * Throws OrganizerStatusError if the organizer is suspended or banned.
- * Resolves silently when active (or when the field/doc is absent).
+ * Throws OrganizerStatusError if the organizer is suspended or banned — or (H1) if the uid is a gate STAFF
+ * credential, which is never an organizer. Resolves silently when active (or when the field/doc is absent).
+ *
+ * The staff check reads `staffAccounts/{uid}` — the profile every staff credential owns (a removed one keeps
+ * a tombstone, so it stays recognisable). Every caller passes the WORKSPACE uid it is acting for; a staff
+ * member working an employer's gate resolves to the employer, which has no staff profile, so only a staff
+ * credential acting AS ITSELF is refused.
  */
 export async function assertOrganizerActive(uid: string): Promise<void> {
+  const staffSnap = await adminDb.collection(STAFF_COLLECTION).doc(uid).get()
+  if (staffSnap.exists) throw new OrganizerStatusError('STAFF_CREDENTIAL')
   const status = await getOrganizerAccountStatus(uid)
   if (status === 'suspended') throw new OrganizerStatusError('ORGANIZER_SUSPENDED')
   if (status === 'banned')    throw new OrganizerStatusError('ORGANIZER_BANNED')
@@ -105,6 +125,13 @@ export const MODERATED_STATUSES: ReadonlySet<AccountStatus> = new Set<AccountSta
  * active and is never blocked here. Same for a grandfathered organizer whose doc
  * predates accountStatus.
  */
-export async function isModerated(uid: string): Promise<boolean> {
-  return MODERATED_STATUSES.has(await getOrganizerAccountStatus(uid))
+export async function isModerated(uid: string, preloaded?: unknown): Promise<boolean> {
+  return MODERATED_STATUSES.has(await getOrganizerAccountStatus(uid, preloaded))
+}
+
+/** A users/{uid} snapshot handed over by the caller (exists flag + data()). */
+function isSnapshotLike(v: unknown): v is { exists: boolean; data(): unknown } {
+  return typeof v === 'object' && v !== null
+    && typeof (v as { exists?: unknown }).exists === 'boolean'
+    && typeof (v as { data?: unknown }).data === 'function'
 }

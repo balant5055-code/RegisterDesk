@@ -20,6 +20,7 @@ import { LinkAccountDialog } from '@/components/auth/LinkAccountDialog'
 import { EASE } from '@/components/auth/authMotion'
 import { ROUTES } from '@/config/navigation'
 import { redirectFromSearch, withRedirect } from '@/lib/auth/redirectTarget'
+import { ATTENDEE_SIGN_IN_PATH, isAttendeePrincipalUser, signOutDefaultAppPrincipal } from '@/lib/auth/attendeePrincipalClient'
 import { formatPhoneNumber, validatePhoneNumber } from '@/lib/communication/phone'
 import { DEFAULT_DIAL_CODE, callingDigitsForDialCode } from '@/lib/communication/countryCodes'
 import {
@@ -425,6 +426,16 @@ export default function LoginPage({
   // lands on the dashboard (or a same-origin redirect); an unverified user is sent
   // through the existing email-OTP flow. Shared by password + social sign-in.
   const routeAfterAuth = async (emailVerified: boolean) => {
+    // Attendee Auth Batch A (E5) · an ATTENDEE account (a principal claim on its token) that signed in
+    // here is never treated as an organizer: no dashboard, no organizer email verification (send-otp also
+    // refuses it server-side). Sign out the DEFAULT app only and go to the attendee sign-in page. Shared
+    // by password, social and account-link sign-in, so every path is covered.
+    const current = auth.currentUser
+    if (current && await isAttendeePrincipalUser(current)) {
+      await signOutDefaultAppPrincipal(auth)
+      router.replace(ATTENDEE_SIGN_IN_PATH)
+      return
+    }
     if (emailVerified) {
       // C-1: honor a same-origin redirect (e.g. back to a login-required register form).
       router.push(safeRedirectTarget() ?? ROUTES.DASHBOARD)

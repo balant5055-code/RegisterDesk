@@ -17,6 +17,9 @@ import { registrationOrderId } from '@/lib/registrations/cancellationLiability'
 import { sendConfirmationEmailOutcome, sendConfirmationWhatsApp, type AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
 import { sendRefundEmailForRefund } from '@/lib/registrations/sendRefundEmail'
 import { sendApprovalEmailOutcome } from '@/lib/registrations/sendApprovalEmail'
+import { sendRejectionEmailOutcome } from '@/lib/registrations/sendRejectionEmail'
+import { sendCancellationEmailOutcome } from '@/lib/registrations/sendCancellationEmail'
+import { confirmationSkipReason, stateNoticeSkipReason, confirmationPreferenceSkip } from '@/lib/registrations/confirmationEligibility'
 import type { AttendeeFinancials } from '@/lib/fees/attendeeBreakdown'
 import type { AttendeeAudience } from './attendeeOutbox'
 
@@ -26,18 +29,41 @@ type Reg = {
   attendee?: { name?: string; email?: string }
 } & Record<string, unknown>
 
-/** PURE — may a confirmation still be sent for this registration? null = yes, else the skip reason. */
-export function confirmationSkipReason(reg: Reg | null): string | null {
-  if (!reg) return 'registration_missing'
-  if (reg.status !== 'confirmed') return `registration_${reg.status ?? 'unknown'}`
-  if (reg.paymentStatus === 'refunded' || reg.paymentStatus === 'refund_pending') return `payment_${reg.paymentStatus}`
-  if (!reg.attendee?.email || !reg.ticketCode || !reg.eventSlug || !reg.organizerUid) return 'registration_incomplete'
-  return null
-}
+// EMAIL-REL-1 — the eligibility rules live in lib/registrations/confirmationEligibility (pure; also used by the manual
+// retry and resend paths). Re-exported so existing importers keep their path.
+export { confirmationSkipReason, stateNoticeSkipReason }
 
 export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<AttendeeEmailOutcome> {
+  // Phase 5F.2 — the optional event-cancellation WhatsApp (its own gates, STOP, prepaid hold, acceptance)
+  if (a.notification === 'event_cancelled_whatsapp') {
+    const { deliverEventCancelledWhatsApp } = await import('@/lib/whatsapp/eventCancellation')
+    return deliverEventCancelledWhatsApp(a)
+  }
+  // EMAIL-REL-2 — the event-level notices, the paid pending-approval acknowledgement and the donation receipt
+  // (lib/notifications/attendeeNoticeDelivery: each re-checks its own eligibility now, and logs)
+  if (a.notification === 'donation_receipt' || a.notification === 'event_cancelled' || a.notification === 'event_updated' || a.notification === 'registration_pending_approval') {
+    const n = await import('./attendeeNoticeDelivery')
+    if (a.notification === 'donation_receipt') return n.deliverDonationReceipt(a)
+    if (a.notification === 'event_cancelled') return n.deliverEventCancelled(a)
+    if (a.notification === 'event_updated') return n.deliverEventUpdated(a)
+    return n.deliverPendingApproval(a)
+  }
   if (a.notification === 'refund_completed') {
     return sendRefundEmailForRefund({ registrationId: a.registrationId, refundId: a.refundId, amountPaise: a.refundAmountPaise })
+  }
+  // EMAIL-REL-1 — the rejection / cancellation notice: sent only while the registration is STILL in that state.
+  if (a.notification === 'registration_rejected' || a.notification === 'registration_cancelled') {
+    const expected = a.notification === 'registration_rejected' ? 'rejected' : 'cancelled'
+    const snap = await adminDb.collection('registrations').doc(a.registrationId).get()
+    const skip = stateNoticeSkipReason(snap.exists ? snap.data() as Reg : null, expected)
+    if (skip) return { kind: 'skip', reason: skip }
+    // EMAIL-REL-2 — only the notice of the CURRENT cancellation is sent (cancel → restore → cancel: the first notice, if
+    // still undelivered, is superseded — it would otherwise go out with the second cancellation's reason)
+    if (a.notification === 'registration_cancelled') {
+      const current = (snap.get('cancellation') as { noticeId?: unknown } | undefined)?.noticeId
+      if (typeof current === 'string' && current !== a.cancellationId) return { kind: 'skip', reason: 'superseded_by_a_later_cancellation' }
+    }
+    return expected === 'rejected' ? sendRejectionEmailOutcome(a.registrationId) : sendCancellationEmailOutcome(a.registrationId)
   }
   const snap = await adminDb.collection('registrations').doc(a.registrationId).get()
   const reg = snap.exists ? snap.data() as Reg : null
@@ -45,6 +71,12 @@ export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<
   if (skip || !reg) return { kind: 'skip', reason: skip ?? 'registration_missing' }
   // PL-A8C — an approved registration: the existing approval email; its WhatsApp is the approval queue's (unchanged)
   if (a.notification === 'registration_approved') return sendApprovalEmailOutcome(a.registrationId)
+  // EMAIL-REL-5 — the organizer's "Registration Confirmations" EMAIL setting, decided at delivery (the one place every
+  // confirmation passes: free submit, walk-in, import, settlement). The message is still staged because it also
+  // carries the attendee WhatsApp confirmation, which this email setting does not govern. Paid → always sent.
+  const emailPrefSkip = reg.organizerUid
+    ? confirmationPreferenceSkip((await adminDb.collection('users').doc(reg.organizerUid).get()).get('communications'), reg)
+    : null
 
   const eventSnap = await adminDb.collection('events').doc(reg.eventSlug as string).get()
   const rawDetails = (eventSnap.get('eventDetails') ?? {}) as Record<string, unknown>
@@ -61,7 +93,7 @@ export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<
   }
   let outcome: AttendeeEmailOutcome
   try {
-    outcome = await sendConfirmationEmailOutcome(args)
+    outcome = emailPrefSkip ? { kind: 'skip', reason: emailPrefSkip } : await sendConfirmationEmailOutcome(args)
   } finally {
     // As the inline path did (sendConfirmationEmail's `finally`): attempted whatever happened to the email. Its own
     // guard sends it at most once per registration, so a retried email never sends a second WhatsApp. Never throws.

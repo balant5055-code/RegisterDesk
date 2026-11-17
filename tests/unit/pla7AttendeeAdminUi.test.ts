@@ -71,7 +71,12 @@ describe('P2-13 · a ticket never contradicts the entry gate', () => {
     expect(page).toContain('ticket-qr-void')
     expect(page).toContain('ticket-void-banner')
     const route = src('app/api/tickets/[registrationId]/pdf/route.ts')
-    expect(route).toMatch(/ticketValidity\(reg\)\.pdfStatus/)
+    // M2-10 — the route still decides through ticketValidity (M0), now via the shared public-ticket verdict, which voids
+    // everything M0 voids AND every other non-usable registration (pending, rejected, waitlisted, no ticket code)
+    expect(route).toMatch(/const validity = ticketValidity\(reg\)/)
+    expect(route).toMatch(/status:\s+pdfStatusWord\(access, validity\.pdfStatus\)/)
+    expect(route).toMatch(/voided:\s+!access\.usable/)
+    expect(src('lib/tickets/publicTicketAccess.ts')).toContain("if (ticketValidity({ status, paymentStatus }).voided) return { usable: false, ticketCode, block: 'voided' }")
     const pdf = src('lib/tickets/pdf.ts')
     expect(pdf).toMatch(/case 'refunded'/)
     expect(pdf).toMatch(/NOT VALID/)

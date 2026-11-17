@@ -139,7 +139,7 @@ const netCharged = () => debits.reduce((n, d) => n + d.amountPaise, 0) - release
 
 beforeEach(() => {
   walletBalance = 10_000; sendOutcome = 'ok'
-  registration = { attendee: { name: 'Balaganapathy NT', phone: '+919080452223', email: 'a@b.c' }, ticketCode: 'TK-1' }
+  registration = { status: 'confirmed', eventSlug: 'evt-fixture', organizerUid: 'org-fixture', attendee: { name: 'Balaganapathy NT', phone: '+919080452223', email: 'a@b.c' }, ticketCode: 'TK-1' }
   eventDoc = { pricing: { whatsappEnabled: true } }
   debits.length = 0; releases.length = 0; acceptedWamids.clear(); holds.clear()
   collectionsWritten.length = 0; registrationUpdates.length = 0; providerSends.length = 0

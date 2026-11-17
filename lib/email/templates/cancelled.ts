@@ -23,8 +23,8 @@ export function eventCancelledTemplate(p: EventCancelledEmailParams): { subject:
     </div>
 
     <p style="margin:0;font-size:13.5px;color:#6b7280;line-height:1.7;">
-      If you made a payment, please allow 5&ndash;10 business days for the refund to appear.
-      Contact the event organiser directly if you have any questions.
+      If you paid for this registration, the organiser will contact you about a refund &mdash; this email does not
+      mean a refund has been issued. Contact the event organiser directly if you have any questions.
     </p>
   `
 

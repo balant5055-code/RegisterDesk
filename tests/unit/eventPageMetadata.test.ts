@@ -98,7 +98,17 @@ describe('JSON-LD never prints a private meeting link', () => {
   })
 
   it('a physical event keeps its Place location', async () => {
+    const withVenue = event('custom', { venueType: 'physical' }) as { eventDetails: { venue: Record<string, unknown> } }
+    withVenue.eventDetails.venue.physical = { name: 'Hall A', city: 'Chennai' }
+    h.event = withVenue
+    expect((await jsonLd()).location).toMatchObject({ '@type': 'Place', name: 'Hall A' })
+  })
+
+  // RD-SEO-8C · SEO-05 — a physical event whose venue the organizer did not describe used to publish
+  // `{ Place, address: { addressCountry: 'IN' } }`, a location that says nothing but a default. It now
+  // publishes no location rather than an invented one.
+  it('a physical event with NO venue details publishes no location at all', async () => {
     h.event = event('custom', { venueType: 'physical' })
-    expect((await jsonLd()).location).toMatchObject({ '@type': 'Place' })
+    expect((await jsonLd()).location).toBeUndefined()
   })
 })

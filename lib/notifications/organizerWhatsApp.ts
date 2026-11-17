@@ -12,10 +12,27 @@ import {
   hasWhatsAppTemplate,
   resolveWhatsAppTemplateByType,
 } from '@/lib/whatsapp'
+import { randomUUID } from 'node:crypto'
 import { writeEmailLog } from '@/lib/email-logs/write'
+import type { WriteEmailLogInput } from '@/lib/email-logs/types'
+import { recordOrganizerSendOutcome, createOrganizerPendingRow } from './organizerWhatsAppReconcile'
+import { callbackDataFor, ORGANIZER_WA_LOG_PREFIX } from '@/lib/whatsapp/acceptance'
+import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
 import { validatePhoneNumber } from '@/lib/communication/phone'
 import { getCommunicationConfig } from '@/lib/communications/resolveCommunicationConfig'
 import { resolveOrganizerRecipients } from '@/lib/organizer/recipients'
+import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
+
+/** Batch 7.2 (M-4) — the STOP record could not be read: fail CLOSED (not sent), with this reason on the skip row. */
+export const ORGANIZER_WA_CONSENT_UNVERIFIED = 'Not sent — WhatsApp consent (STOP) could not be verified'
+
+/**
+ * Batch 7.2 (M-4) — the number's STOP state, read fresh (the one shared record, keyed by the shared normalisation
+ * whatsappPhoneKey — the same check every attendee path applies). 'error' = the read failed (the caller fails closed).
+ */
+async function organizerStopState(normalizedPhone: string): Promise<'ok' | 'opted_out' | 'error'> {
+  try { return (await isWhatsAppNumberOptedOut(normalizedPhone)) ? 'opted_out' : 'ok' } catch { return 'error' }
+}
 import type { NotificationType } from './catalog'
 
 export interface OrganizerWhatsAppArgs {
@@ -103,6 +120,16 @@ export async function sendOrganizerWhatsApp(args: OrganizerWhatsAppArgs): Promis
     }
     const normalizedPhone = check.normalizedPhone as string
 
+    // ── Batch 7.2 (M-4): STOP — the number replied STOP (or the record cannot be read) ⇒ not sent, a skip row records
+    // why. This channel is free (nothing is reserved or charged on it), so the check is before anything else
+    // happens; it is read AGAIN immediately before the Meta call below. A later START / UNSTOP lifts it (same record).
+    const stop1 = await organizerStopState(normalizedPhone)
+    if (stop1 !== 'ok') {
+      console.warn(`${T} STOP @ organizerWhatsApp.ts STOP check: ${stop1 === 'opted_out' ? 'number opted out (STOP)' : 'consent lookup failed — fail closed'} · ${maskPhone(normalizedPhone)} → skipped (Meta NOT called)`)
+      logResult(args, contact.email, normalizedPhone, 'skipped', { error: stop1 === 'opted_out' ? WHATSAPP_OPTED_OUT_REASON : ORGANIZER_WA_CONSENT_UNVERIFIED })
+      return
+    }
+
     // ── STEP 4b: build the template message from the registry (normalized recipient)
     const resolved = resolveWhatsAppTemplateByType(args.type, normalizedPhone, args.variables)
     if (!resolved.ok) {
@@ -117,10 +144,34 @@ export async function sendOrganizerWhatsApp(args: OrganizerWhatsAppArgs): Promis
       `${T} STEP 6  POST /${provider.phoneNumberId}/messages → Meta` +
       ` · Template=${resolved.message.templateName}` +
       ` · apiVersion=${provider.apiVersion}` +
-      ` · Original=${contact.phone}` +
-      ` · Normalized=${normalizedPhone}`,
+      // Batch 7.2 (L-16) — masked: the full number is personal data and never reaches the console
+      ` · Recipient=${maskPhone(normalizedPhone)}`,
     )
-    const result = await provider.sendTemplate(resolved.message)
+    // ── Batch 7.2 (M-4): STOP re-read IMMEDIATELY before the provider submission (a STOP that arrived while the message
+    // was being prepared is honoured). Opted out, or the read failed ⇒ nothing is sent; the skip row records why.
+    const stop2 = await organizerStopState(normalizedPhone)
+    if (stop2 !== 'ok') {
+      console.warn(`${T} STOP @ organizerWhatsApp.ts STOP re-check before send: ${stop2 === 'opted_out' ? 'number opted out (STOP)' : 'consent lookup failed — fail closed'} → skipped (Meta NOT called)`)
+      logResult(args, contact.email, normalizedPhone, 'skipped', { error: stop2 === 'opted_out' ? WHATSAPP_OPTED_OUT_REASON : ORGANIZER_WA_CONSENT_UNVERIFIED })
+      return
+    }
+    // Phase 5A — a THROWN send (connection interrupted mid-request) is an uncertain outcome like any other
+    // transport failure: logged as delivery UNKNOWN instead of leaving no log row at all (same mapping as
+    // the attendee senders).
+    // Phase 5A.1 — the id of the ONE log row this message gets, chosen BEFORE the send and handed to
+    // Meta as callback data. Meta echoes it on every status webhook, which is how an UNKNOWN outcome
+    // (5xx, timeout) is later settled on this exact row (organizerWhatsAppReconcile). No billing.
+    const logId = `${ORGANIZER_WA_LOG_PREFIX}${randomUUID().replace(/-/g, '')}`
+    // Phase 5A.2 — the row exists BEFORE Meta is called: a PENDING ('queued') row under that id, so a
+    // status webhook that beats the provider response always finds it (organizerWhatsAppReconcile).
+    // A failed pending write does not block the notification: the outcome step below creates the row.
+    // Phase 5A.3 — written with the stale-pending marker, so a row whose process ends before step 8
+    // is later marked UNKNOWN by sweepStaleOrganizerWhatsAppPending instead of staying pending forever.
+    const pendingRow = buildLogRow(args, contact.email, contact.phone, 'queued')
+    const pendingWritten = await createOrganizerPendingRow(logId, pendingRow)
+    if (!pendingWritten) console.warn(`${T} pending log row not written — the outcome step will create it`)
+    const result = await provider.sendTemplate({ ...resolved.message, callbackData: callbackDataFor({ kind: 'organizer', logId }) })
+      .catch((err: unknown) => ({ success: false as const, error: err instanceof Error ? err.message : 'transport failure', httpStatus: undefined, code: undefined, providerMessage: undefined, messageId: undefined, status: undefined }))
 
     if (result.success) {
       console.info(`${T} STEP 7  Meta response OK ✓ · httpStatus=200 status=${result.status ?? 'accepted'} providerMessageId=${result.messageId}`)
@@ -144,12 +195,22 @@ export async function sendOrganizerWhatsApp(args: OrganizerWhatsAppArgs): Promis
       : `HTTP ${result.httpStatus ?? '-'} · code ${result.code ?? '-'} · ${result.providerMessage ?? result.error ?? 'unknown'}`
 
     // ── STEP 8: communication log written ──────────────────────────────────────
-    logResult(args, contact.email, contact.phone, result.success ? 'sent' : 'failed', {
-      error:            result.success ? undefined : result.error,
-      messageId:        result.messageId,
-      providerResponse,
-    })
-    console.info(`${T} STEP 8  Communication log written ✓ · status=${result.success ? 'sent' : 'failed'}`)
+    // Phase 5A — an uncertain outcome (no verdict, unreadable answer, or Meta 5xx) is recorded as
+    // delivery UNKNOWN, not as a definite failure (shared rule: isWhatsAppDeliveryUncertain). This
+    // platform → organizer channel is free and never auto-resent, so there is no hold to keep.
+    // Phase 5A.2 — the provider response UPDATES the pending row in a transaction. If Meta's webhook
+    // already recorded the acceptance (or delivery) on it, that is authoritative and the sender's
+    // response is not applied over it.
+    const written = await recordOrganizerSendOutcome(logId, pendingRow, result.success
+      ? { status: 'sent', providerMessageId: result.messageId }
+      : {
+          status:          'failed',
+          error:           isWhatsAppDeliveryUncertain(result) ? describeUncertainWhatsAppOutcome(result) : result.error,
+          providerResponse,
+          deliveryUnknown: isWhatsAppDeliveryUncertain(result),
+        },
+    ).catch((err: unknown) => { console.error(`${T} outcome not recorded — the pending row stays for the webhook:`, err); return 'error' as const })
+    console.info(`${T} STEP 8  Communication log written ✓ · status=${result.success ? 'sent' : 'failed'} · ${written}`)
   } catch (err) {
     console.error(`${T} STOP @ organizerWhatsApp.ts EXCEPTION (not swallowed — logged for tracing):`, err)
   }
@@ -162,11 +223,23 @@ function logResult(
   organizerEmail: string,
   organizerPhone: string,
   status: 'sent' | 'failed' | 'skipped',
-  extra?: { error?: string; messageId?: string; providerResponse?: string },
-): void {
+  extra?: { error?: string; messageId?: string; providerResponse?: string; deliveryUnknown?: boolean },
+): Promise<string> {
   // writeEmailLog (LS2.1) strips any undefined key, so undefined messageId /
   // providerResponse / error are safely omitted rather than rejected by Firestore.
-  void writeEmailLog({
+  // Skip rows are still written without being awaited, as before (a send's row: see recordOrganizerSendOutcome).
+  return writeEmailLog(buildLogRow(args, organizerEmail, organizerPhone, status, extra))
+}
+
+/** The organizer WhatsApp log row (one shape for skip rows, the pending row and the outcome). */
+function buildLogRow(
+  args:  OrganizerWhatsAppArgs,
+  organizerEmail: string,
+  organizerPhone: string,
+  status: 'queued' | 'sent' | 'failed' | 'skipped',
+  extra?: { error?: string; messageId?: string; providerResponse?: string; deliveryUnknown?: boolean },
+): WriteEmailLogInput {
+  return {
     organizerUid:   args.organizerUid,
     eventId:        args.eventSlug ?? '',
     eventSlug:      args.eventSlug ?? '',
@@ -183,5 +256,7 @@ function logResult(
     providerMessageId: extra?.messageId,
     providerResponse:  extra?.providerResponse,
     error:             extra?.error,
-  })
+    // Additive flag only when true (status stays 'failed' for every existing consumer).
+    ...(extra?.deliveryUnknown ? { deliveryUnknown: true } : {}),
+  }
 }

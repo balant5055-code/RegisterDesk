@@ -50,7 +50,9 @@ const LIST     = code(read('components/checkin/workspace/SearchResults.tsx'))
  */
 const TXN = (() => {
   const start = SCAN.indexOf('adminDb.runTransaction')
-  const end   = SCAN.indexOf('const checkedInAt', start)
+  // RD-CHECKIN-AUDIT M1 — ends at the transaction's own last statement: the responses after it (a refusal
+  // mid-scan answers `{ status: 422 }`) are not writes, and must not be mistaken for one.
+  const end   = SCAN.indexOf("return { kind: 'admitted' }", start)
   return SCAN.slice(start, end > start ? end : undefined)
 })()
 
@@ -240,9 +242,13 @@ describe('7 — offline cannot assign an identifier', () => {
   })
 
   it('no value is ever sent or minted offline; the replay skips the prompt', () => {
-    expect(OFFLINE).not.toContain('identifierValue')
-    expect(OFFLINE).not.toContain('allocateIdentifier')
-    expect(OFFLINE).toContain('skipIdentifier: true')
+    // RD-CHECKIN-AUDIT H2 — the replay itself now lives in lib/checkin/offlineSync; both files are held to it.
+    const SYNC = code(read('lib/checkin/offlineSync.ts'))
+    for (const src of [OFFLINE, SYNC]) {
+      expect(src).not.toContain('identifierValue')
+      expect(src).not.toContain('allocateIdentifier')
+    }
+    expect(SYNC).toContain('skipIdentifier: true')
   })
 
   it('the cache carries presence, and the event-level requirement, to decide it', () => {

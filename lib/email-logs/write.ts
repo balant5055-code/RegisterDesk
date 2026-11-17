@@ -1,7 +1,7 @@
 // Server-only helpers for writing to the emailLogs collection.
 // Never import from client components.
 
-import { FieldValue }  from 'firebase-admin/firestore'
+import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb }     from '@/lib/firebase/admin'
 import type { WriteEmailLogInput, EmailLogStatus } from './types'
 import { recipientPhoneKeyFields } from '@/lib/whatsapp/recipientKey'
@@ -12,11 +12,15 @@ const COLLECTION = 'emailLogs'
  * Creates a new emailLogs document.
  * Returns the document ID so callers can update it later (e.g. on retry).
  * Never throws — failures are swallowed to avoid breaking the primary flow.
+ *
+ * Phase 5A.1 — `opts.id` writes the row under an id the caller chose BEFORE the send (organizer
+ * WhatsApp names it in Meta's callback data so the status webhook can find this exact row).
+ * Without it the id is generated, exactly as before.
  */
-export async function writeEmailLog(input: WriteEmailLogInput): Promise<string> {
+export async function writeEmailLog(input: WriteEmailLogInput, opts?: { id?: string }): Promise<string> {
   try {
     const now = FieldValue.serverTimestamp()
-    const ref = adminDb.collection(COLLECTION).doc()
+    const ref = opts?.id ? adminDb.collection(COLLECTION).doc(opts.id) : adminDb.collection(COLLECTION).doc()
     // LS2.1: NEVER write undefined — the Admin SDK rejects undefined values and
     // the throw was being swallowed, silently dropping failed/skipped log rows.
     // Omit any undefined key (providerMessageId, providerResponse, error, …).
@@ -41,7 +45,11 @@ export async function writeEmailLog(input: WriteEmailLogInput): Promise<string> 
 export async function updateEmailLog(
   logId:    string,
   status:   EmailLogStatus,
-  opts?: { providerMessageId?: string; error?: string; deliveryUnknown?: boolean },
+  opts?: {
+    providerMessageId?: string; error?: string; deliveryUnknown?: boolean
+    /** EMAIL-REL-1 — one entry appended to the log's `retries` history (who retried, how, with what outcome). */
+    retry?: { by: string; via: 'outbox'; outcome: string; outboxId?: string }
+  },
 ): Promise<void> {
   if (!logId) return
   try {
@@ -51,6 +59,7 @@ export async function updateEmailLog(
       ...(opts?.error             ? { error:             opts.error             } : {}),
       // RD-COMMS-P2-D — set only when the provider gave no definite answer (never cleared here).
       ...(opts?.deliveryUnknown   ? { deliveryUnknown:   true                   } : {}),
+      ...(opts?.retry ? { retries: FieldValue.arrayUnion({ ...opts.retry, at: Timestamp.now() }) } : {}),
       updatedAt: FieldValue.serverTimestamp(),
     })
   } catch (err) {

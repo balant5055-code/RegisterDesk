@@ -62,6 +62,22 @@ export async function findMetaTemplate(name: string, language: string): Promise<
   return (res.data.data ?? []).find(t => t.name === name && t.language === language) ?? null
 }
 
+/**
+ * Phase 5F.2 — EVERY template Meta returns for this name (all languages), for a verification that must see the WHOLE
+ * answer: findMetaTemplate above keeps the first (name, language) match, which cannot tell "one" from "several". A
+ * paged answer (more than one page) is refused as incomplete rather than judged on part of it. Throws when Meta
+ * cannot be asked or does not answer (the caller changes nothing then).
+ */
+export async function listMetaTemplatesByName(name: string): Promise<MetaTemplateNode[]> {
+  const c = await client()
+  if (!c) throw new Error('Meta is not configured')
+  const res = await c.graph.get<{ data?: MetaTemplateNode[]; paging?: { next?: string } }>(`${c.waba}/message_templates`, { name, fields: FIELDS, limit: '100' })
+  if (!res.ok) throw new Error(describe(res.error))
+  if (!Array.isArray(res.data?.data)) throw new Error('Meta returned no template list.')
+  if (res.data.paging?.next) throw new Error('Meta returned more templates than one page; the answer is incomplete.')
+  return res.data.data
+}
+
 /** The template's current state at Meta. */
 export async function getMetaTemplate(templateId: string): Promise<{ ok: true; node: MetaTemplateNode } | { ok: false; error: string; notFound: boolean }> {
   const c = await client()

@@ -317,7 +317,7 @@ describe('purchase notifications', () => {
     expect(n).not.toMatch(/customClaims|\.admin === true/)
     // after() inside a request; outside a request scope (scripts, direct handler calls) it falls back.
     expect(n).toContain('try { after(() => notifyServicePurchase(orderId)) }')
-    expect(n).toContain("if (!order || order.status !== 'paid') return 'not_paid'")
+    expect(n).toContain("if (!order || order.status !== 'paid') return { kind: 'not_paid' }")   // EMAIL-REL-3: shared context
     expect(n).toContain('await claim.create(')
     expect(n).toContain("dedupeId: `purchase-${orderId}`")
     // The activation email is no longer sent twice (the old LICENSE_PURCHASED email was replaced).

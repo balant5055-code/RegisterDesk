@@ -17,6 +17,16 @@ import { stageAdminAudit, type AdminAuditParams } from '@/lib/admin/audit'
 import { AGREEMENT_ACCEPTANCES_COLLECTION, type buildAgreementRecord } from '@/lib/legal/organizerAgreement'
 import { REVIEW_HISTORY, buildReviewHistoryEntry, isReviewHistoryAction, reviewActorRole, revisedSections } from './reviewHistory'
 import { deletionGateRef, restoreGateDecision } from './eventDeletionGate'
+import { REFUND_WINDOW_CLOSURE_FIELD, closureRecordToWrite, refundWindowFactsOf } from '@/lib/events/refundRequestWindow'
+
+/**
+ * RD-RRW — the transitions that record the event's FIRST manual closure for the Event Wallet service-refund window
+ * (lib/events/refundRequestWindow). A manual closure records it with this transition's own closure stamp; a restore records
+ * the closure it is about to undo (the restore clears the archive stamp, so it is captured first). The automatic
+ * review-deadline cancellation (expire_review) is not a manual closure and records nothing — the organizer's later
+ * archive does. Written once and never overwritten.
+ */
+const REFUND_WINDOW_RECORDING_ACTIONS: ReadonlySet<string> = new Set(['complete', 'cancel', 'archive', 'close_review', 'restore'])
 import {
   readReviewDeadline, newChangesDeadline, enterActionRequired, markReminders, nextDeadlineStep,
   nextDeadlineAt, reviewDeadlinePassed, currentDueAt, type ReviewDeadline,
@@ -85,7 +95,7 @@ const eventNameOf = (d: Record<string, unknown>): string => {
 }
 
 /** RD-B6 Task 8 — the service switches approval carries from the reviewed draft to the live event. */
-export const APPROVAL_SYNCED_SERVICE_FLAGS = ['whatsappEnabled', 'certEnabled', 'smsEnabled'] as const
+export const APPROVAL_SYNCED_SERVICE_FLAGS = ['whatsappEnabled', 'certEnabled', 'smsEnabled', 'whatsappCancellationEnabled'] as const
 
 export async function applyLifecycleTransition(
   uid:           string,
@@ -458,7 +468,7 @@ export async function applyLifecycleTransition(
     // RD-B6 Task 8 — approval copies no CONTENT (what was reviewed is what goes live), but the
     // operational SERVICE SWITCHES do follow the reviewed draft: while an event is pending review the
     // License & Services switches write only the draft, and every sender reads the LIVE document — so
-    // a switch changed while pending was silently lost at approval. Exactly these three flags, only
+    // a switch changed while pending was silently lost at approval. Exactly these flags (5F.2 added the cancellation WhatsApp one), only
     // when the draft holds a real boolean (anything else leaves the live value as it is), read from
     // THIS transaction's snapshot and written with the approval in the same transaction. Never a
     // price, pass, quantity or prepaid balance.
@@ -511,11 +521,23 @@ export async function applyLifecycleTransition(
       eventUpdate.reviewClosure = closure
       entryDueAt = deadline?.actionDueAt ?? null
       if (storedCycle) {
+        // RD-RRW — the notice states THIS event's deadline, from the shared rule over the live document as this
+        // transition leaves it (an earlier recorded closure, the locked hours, the policy or an override all apply).
+        // An automatic closure starts no window (UCR-1): the notice then states no deadline.
+        const refundDeadline = source === 'organizer'
+          ? refundWindowFactsOf({ ...(eventData ?? {}), cancelledAt: nowMs, reviewClosure: { source } }).effective.deadlineMs
+          : null
         closureNotice = reviewClosedNotice({
           organizerUid: uid, draftId: eventId, cycleId: storedCycle, eventName: eventNameOf(fresh0),
           changesComment: typeof fresh0.changesComment === 'string' ? fresh0.changesComment : '', source, closedAtMs: nowMs,
+          refundDeadlineMs: refundDeadline,
         })
       }
+    }
+    // RD-RRW — record the FIRST manual closure (and the window hours then in force) on the live event, once.
+    if (eventRef && eventExists && eventData && REFUND_WINDOW_RECORDING_ACTIONS.has(action)) {
+      const record = closureRecordToWrite(eventData, action === 'restore' ? null : now, ms => Timestamp.fromMillis(ms))
+      if (record) eventUpdate[REFUND_WINDOW_CLOSURE_FIELD] = { ...record, recordedBy: action }
     }
     if (historyRef && eventExists && isReviewHistoryAction(action)) {
       const role = reviewActorRole(action)

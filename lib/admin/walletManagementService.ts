@@ -25,7 +25,10 @@ import * as mediaRefundRepo from '@/features/media-credits/repositories/refundRe
 import { CREDIT_REFUND_STATUSES, type CreditRefundStatus } from '@/features/media-credits/types'
 import { EVENT_SERVICE_ALLOWANCES, viewOf, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
 import { getAdminServiceFigures, reconcileServiceRefunds, type AdminServiceFigures } from '@/lib/wallet/serviceRequests'
-import { eventClosedAtMs, type RequestableService } from '@/lib/wallet/serviceRequestRules'
+import { isClosedLifecycle, type RequestableService } from '@/lib/wallet/serviceRequestRules'
+// RD-RRW — the Super Admin view reads the window through the SAME reader the submission check uses
+import { refundWindowSummary } from '@/lib/events/refundRequestWindow'
+import { effectiveLifecycleStatus } from '@/lib/events/listingTabs'
 import { SERVICE_KINDS, type ServiceKind } from '@/lib/licensing/serviceAllowances'
 import {
   ledgerSign, reconcileCommunicationWallet, reconcileTopupsPage, reconcileTopupRecordsPage,
@@ -411,12 +414,13 @@ export async function getEventWalletDetail(input: { draftId?: string | null; slu
   const failed = failedAll === null || unknown === null ? null : Math.max(0, failedAll - unknown)
   return {
     event: row, draftId, slug, organizerUid: owner,
-    // The SAME closure instant the refund window runs from (first closure after the last restore).
-    closedAt: ev ? (() => {
-      const ms = (v: unknown) => { const s = iso(v); return s ? Date.parse(s) : null }
-      const c = eventClosedAtMs({ completedAt: ms(ev.completedAt), cancelledAt: ms(ev.cancelledAt), archivedAt: ms(ev.archivedAt), restoredAt: ms(ev.restoredAt) })
-      return c === null ? null : new Date(c).toISOString()
-    })() : null,
+    // RD-RRW — the SAME closure instant and deadline the organizer's submission is judged by (shared reader over the
+    // live document: recorded first closure, automatic-cancellation exclusion, locked hours, policy, override). Before
+    // RD-RRW this view ignored the automatic-cancellation rule and could show a closure the server did not use.
+    ...(() => {
+      const w = ev ? refundWindowSummary(ev, effectiveLifecycleStatus(ev), isClosedLifecycle(effectiveLifecycleStatus(ev)), Date.now()) : null
+      return { closedAt: w?.closedAt ?? null, refundWindow: w }
+    })(),
     serviceLedger: ledger ? 'present' : 'not_applicable',
     orders,
     requests: [...reqSnap.docs.map(reqView), ...inSnap.docs.map(reqView)].filter(r => r && true),

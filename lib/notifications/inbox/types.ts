@@ -73,4 +73,11 @@ export interface NotificationFeedResponse {
   notifications: NotificationView[]
   nextCursor:    string | null
   unreadCount:   number          // unread within the scanned window (capped)
+  /** Batch 6.1 (NC-4) — the categories THIS caller may see (the filter chips render exactly these). */
+  visibleCategories?: NotificationCategory[]
+  /**
+   * Batch 6.1 (NC-6) — a filtered page reached its bounded scan without filling: more notifications exist further
+   * back (`nextCursor`), so an empty or short page means "none in the most recent ones checked", not "none at all".
+   */
+  scanLimited?: boolean
 }

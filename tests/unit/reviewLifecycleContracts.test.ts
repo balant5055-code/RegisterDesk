@@ -97,12 +97,24 @@ describe('deadline notices (pure)', async () => {
     const closedAt = Date.parse('2026-10-28T06:00:00Z')
     const n = reviewClosedNotice({ ...base, source: 'organizer', closedAtMs: closedAt })
     expect(n.intro).toMatch(/never refunds anything automatically/i)
-    expect(n.intro).toMatch(/within 24 hours of closure/)
+    // RD-RRW — the generic copy names the event's own window (24 hours unless the event sets another)…
+    expect(n.intro).toMatch(/within the event's refund request window \(24 hours after closure unless the event sets a different window/)
+    expect(n.intro).not.toMatch(/within 24 hours of closure/)
     expect(n.intro).toMatch(/registration capacity cannot be moved/)
     expect(n.intro.length).toBeLessThanOrEqual(1000)                       // the outbox caps intro at 1000
     expect(n.path).toBe('/dashboard/wallet')
+    // …and with no event deadline passed, the default window (closure + 24 h) is stated, as before
     expect(n.facts.find(f => f.label === 'Refund requests until')?.value).toBe(new Date(closedAt + 24 * 3_600_000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) + ' IST')
     expect(n.inbox?.actionRequired).toBe(false)
+    // RD-RRW — the event's own deadline (from the shared rule) is the one stated
+    const own = closedAt + 72 * 3_600_000
+    expect(reviewClosedNotice({ ...base, source: 'organizer', closedAtMs: closedAt, refundDeadlineMs: own }).facts.find(f => f.label === 'Refund requests until')?.value)
+      .toBe(new Date(own).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) + ' IST')
+    // RD-RRW · UCR-1 — an AUTOMATIC closure starts no window: no deadline is promised (it used to state closure + 24 h)
+    const auto = reviewClosedNotice({ ...base, source: 'deadline_expired', closedAtMs: closedAt })
+    expect(auto.facts.find(f => f.label === 'Refund requests until')).toBeUndefined()
+    expect(auto.facts.find(f => f.label === 'Refund requests')?.value).toMatch(/archive the event/)
+    expect(auto.intro.length).toBeLessThanOrEqual(1000)
   })
 })
 

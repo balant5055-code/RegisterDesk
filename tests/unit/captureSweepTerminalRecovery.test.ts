@@ -85,10 +85,10 @@ describe('payment selection is deterministic and order-scoped', () => {
     expect(SWEEP).toContain("p.currency === 'INR'")
   })
 
-  it('7 · no paymentId can arrive from a caller — the sweep takes only a limit', () => {
-    expect(SWEEP).toContain('recoverCapturedPaymentIntents(limitN = 200)')
+  it('7 · no paymentId can arrive from a caller — the sweep takes only a limit (R-B: and an optional deadline)', () => {
+    expect(SWEEP).toMatch(/recoverCapturedPaymentIntents\(\s*limitN = 200,\s*opts: \{ deadlineAtMs\?: number \| null \} = \{\},\s*\)/)
     expect(SWEEP).not.toContain('paymentId:  string')
-    expect(CRON).toContain('recoverCapturedPaymentIntents(200)')
+    expect(CRON).toContain('recoverCapturedPaymentIntents(200, { deadlineAtMs })')
   })
 
   it('8 · no matching payment ⇒ the intent is left untouched', () => {

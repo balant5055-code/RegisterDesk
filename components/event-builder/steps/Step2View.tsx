@@ -85,12 +85,14 @@ const VISIBILITY_OPTIONS: VisibilityOption[] = [
   {
     id: 'private',
     name: 'Private Event',
-    badge: { label: 'Invite Only', className: 'bg-emerald-50 text-emerald-700' },
-    description: 'Only invited people can access and register.',
+    badge: { label: 'Link Only', className: 'bg-emerald-50 text-emerald-700' },
+    // Product rule (2026-11-16): private only UNLISTS the event (direct link, not indexed). Registration is restricted
+    // only by an invite code (Access step) — never by an approved-contact list or a sign-in.
+    description: 'Only people you share the link with can find it.',
     features: [
       'Not visible in search',
-      'Invite only via link or code',
-      'Restrict access to approved people',
+      'Not listed on event pages',
+      'Add an invite code to restrict registration',
       'Great for member-only events',
     ],
     tip:       'Best for member events, internal meetings and private programs.',

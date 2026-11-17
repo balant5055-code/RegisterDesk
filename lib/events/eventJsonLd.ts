@@ -24,6 +24,7 @@ import type { EventDetailsDraft } from '@/components/wizard/eventDetailsConfig'
 import type { PassPublic } from '@/components/event-templates/types'
 import type { PassAvailability as SeatRecord } from '@/lib/registrations/types'
 import { passAvailability } from '@/lib/passes/passView'
+import { nowLocalInTz, resolvePassSaleState, windowKey } from '@/lib/registrations/salesWindow'
 import { stripMarkdown } from '@/components/event-templates/shared/ui/RichText'
 import { publicOnlineVenue, eventImageUrls } from '@/lib/events/eventPageProps'
 import { seoPerformers } from '@/lib/events/eventPeople'
@@ -106,11 +107,24 @@ export function eventDateTime(
   return `${day}T${clock}:00${utcOffsetFor(day, clock, timeZone) ?? ''}`
 }
 
-/** A sales boundary as stored on a pass (date or ISO) → schema.org `validFrom`. */
+/** `YYYY-MM-DDTHH:mm` — the datetime-local form the wizard stores for a timed sales boundary. */
+const LOCAL_DATETIME_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/
+
+/**
+ * A sales boundary as stored on a pass or the registration window (date, datetime-local, or a
+ * full ISO instant) → schema.org `validFrom`.
+ *
+ * RD-SEO-8C · SEO-18 — a datetime-local value ("2026-11-20T09:00") is a wall-clock time in the
+ * EVENT's zone (lib/registrations/salesWindow `windowKey`). It used to be passed through as written,
+ * with no offset, which a reader takes as UTC or as its own local time. It now carries the event's
+ * offset like every other date in this markup.
+ */
 function validFromOf(value: string | undefined, timeZone: string | undefined): string | undefined {
   const v = value?.trim() ?? ''
   if (!v) return undefined
   if (DATE_RE.test(v)) return eventDateTime(v, '00:00', '00:00', timeZone)
+  const local = LOCAL_DATETIME_RE.exec(v)
+  if (local) return eventDateTime(local[1], local[2], '00:00', timeZone)
   return Number.isNaN(new Date(v).getTime()) ? undefined : v
 }
 
@@ -238,29 +252,44 @@ function offerFor(pass: PassPublic, ctx: EventJsonLdContext, eventUrl: string, t
   const seat = ctx.availability[pass.id]
   // `unlimited: true` — the capacity question is answered by the seat record below, which is
   // the authoritative public figure; passAvailability supplies the lifecycle / status /
-  // visibility / sales-window rules the booking page applies.
+  // visibility rules the booking page applies.
+  //
+  // RD-SEO-8C · SEO-18 — the SALES WINDOW is no longer read through passAvailability, which
+  // treats a date-only boundary as UTC midnight. What actually refuses a booking is the gate
+  // (lib/registrations/gate.ts), and it compares local date-times in the EVENT's zone
+  // (lib/registrations/salesWindow), so near midnight the two could disagree — for India, for
+  // five and a half hours each side of every opening and closing day. The window now comes from
+  // the gate's own resolver: the page's stamped `saleState` when present (eventPageProps resolves
+  // it once, server-side, with that resolver), otherwise the resolver itself, here, with the
+  // gate's own zone fallback. Nothing about real availability changes; only the markup's reading.
   const view = passAvailability({
     price: 0, unlimited: true, capacity: null, sold: 0,
     status: pass.status ?? 'active',
-    salesStartDate: pass.salesStartDate ?? null,
-    salesEndDate:   pass.salesEndDate   ?? null,
+    salesStartDate: null,
+    salesEndDate:   null,
     visibility:     pass.visibility     ?? null,
   }, now, false, ctx.lifecycleStatus ?? null)
 
   // Not offered to the public at all → no Offer, rather than a misleading one.
   if (view.kind === 'inactive' || view.kind === 'hidden') return null
 
+  const gateZone  = tz?.trim() || 'UTC'
+  const nowLocal  = nowLocalInTz(gateZone, new Date(now))
+  const saleState = pass.saleState ?? resolvePassSaleState(pass, nowLocal)
+
   let availability = 'InStock'
   let validFrom: string | undefined
-  if (view.kind === 'event-closed' || view.kind === 'closed') {
+  if (view.kind === 'event-closed' || saleState === 'ended') {
     availability = 'Discontinued'
   } else if (seat?.status === 'sold_out') {
     availability = 'SoldOut'
-  } else if (view.kind === 'scheduled') {
+  } else if (saleState === 'scheduled') {
     validFrom = validFromOf(pass.salesStartDate, tz)
   } else if (!ctx.registrationOpen) {
-    const opensOn = ctx.registrationOpensOn
-    const opensLater = !!opensOn && DATE_RE.test(opensOn) && Date.parse(`${opensOn}T00:00:00Z`) > now
+    // Same comparison as the gate's event-level window: local wall-clock in the event's zone.
+    const opensOn = ctx.registrationOpensOn?.trim()
+    const opensLater = !!opensOn && (DATE_RE.test(opensOn) || LOCAL_DATETIME_RE.test(opensOn))
+      && nowLocal < windowKey(opensOn, 'start')
     if (opensLater) validFrom = validFromOf(opensOn, tz)
     else availability = 'Discontinued'
   } else if (seat?.status === 'low') {
@@ -290,8 +319,27 @@ export function eventImages(ed: EventDetailsDraft): string | string[] | undefine
   const { bannerUrl, logoUrl } = eventImageUrls(ed)
   const share = ed.seo?.shareImageUrl?.trim()
   const images = [...new Set([bannerUrl, isWebUrl(share) ? share : ''].map(u => u?.trim()).filter(isWebUrl))]
-  if (images.length === 0) return logoUrl?.trim() || undefined
+  // RD-SEO-8C · SEO-31 — the logo fallback passes the SAME web-URL check as every other image:
+  // a stored relative path, data: URI or bare file name is not an image a crawler can fetch.
+  if (images.length === 0) return isWebUrl(logoUrl) ? logoUrl.trim() : undefined
   return images.length === 1 ? images[0] : images
+}
+
+/**
+ * RD-SEO-8C · SEO-16 — the ONE image for an event's social cards (Open Graph / Twitter): the
+ * organizer's Social Share Image, else the cover banner, else the logo — each only when it is a
+ * web URL. The event page used this order inline; results and gallery pages now share it.
+ * Undefined when the event has none, so the caller falls back to the site image.
+ */
+export function eventSocialImage(ed: EventDetailsDraft | null | undefined): string | undefined {
+  if (!ed) return undefined
+  const { bannerUrl, logoUrl } = eventImageUrls(ed)
+  return [ed.seo?.shareImageUrl, bannerUrl, logoUrl].map(u => u?.trim()).find(isWebUrl)
+}
+
+/** RD-SEO-8C · SEO-05 — the stable schema.org `@id` of an event: its canonical URL + `#event`. */
+export function eventEntityId(baseUrl: string, slug: string): string {
+  return `${baseUrl}/events/${slug}#event`
 }
 
 /** Cap on performers listed — the markup describes the line-up, it does not replace the page. */
@@ -329,7 +377,13 @@ export function buildEventJsonLd(ed: EventDetailsDraft, ctx: EventJsonLdContext)
   const cancelled = ctx.lifecycleStatus === 'cancelled'
   const finished  = ctx.indexState === 'ended' || ctx.indexState === 'completed'
 
-  const place = {
+  // RD-SEO-8C · SEO-05 — a venue the organizer did not describe is NOT published. It used to emit
+  // `{ Place, address: { addressCountry: 'IN' } }` — a location that says nothing but the default
+  // country — whenever the venue had no name, street, city, region or PIN. Now the Place exists only
+  // when at least one of those real fields does, and the 'IN' default applies only alongside them.
+  const venueParts = [venueName(physical?.name), physical?.addressLine1, physical?.city, physical?.state, physical?.pincode]
+    .map(v => (typeof v === 'string' ? v.trim() : ''))
+  const place = venueParts.some(Boolean) ? {
     '@type': 'Place',
     name:    venueName(physical?.name) || physical?.city || undefined,
     address: {
@@ -340,13 +394,18 @@ export function buildEventJsonLd(ed: EventDetailsDraft, ctx: EventJsonLdContext)
       postalCode:      physical?.pincode,
       addressCountry:  physical?.country || 'IN',
     },
-  }
+  } : undefined
   // Exactly `{ @type, url }`: the event page itself stands in when the link is not public.
   const virtual = { '@type': 'VirtualLocation', url: online?.meetingUrl?.trim() || eventUrl }
 
   const website = organizer?.website?.trim()
   const startDate = eventDateTime(ed.schedule?.startDate, ed.schedule?.startTime, '00:00', tz)
-  const endRaw    = eventDateTime(ed.schedule?.endDate,   ed.schedule?.endTime,   '23:59', tz)
+  // RD-SEO-8C · SEO-18 — a SINGLE-DAY event stores no end date (the wizard leaves it blank, and
+  // getEventDays reads a missing end date as the start day). Its end is therefore that same day
+  // at its stored end time — not "no end", which dropped endDate from every one-day event. A real
+  // multi-day end date is used exactly as stored; no date is ever invented beyond the start day.
+  const endDay    = ed.schedule?.endDate?.trim() || ed.schedule?.startDate
+  const endRaw    = eventDateTime(endDay,                 ed.schedule?.endTime,   '23:59', tz)
   // An end that is not after the start (a mistyped end time, measured on a live event: 09:00 →
   // 03:00 the same day) is invalid Event markup. Omit it — start-only is valid — rather than
   // publish a range search engines reject or guess a correction.
@@ -354,6 +413,9 @@ export function buildEventJsonLd(ed: EventDetailsDraft, ctx: EventJsonLdContext)
   return compactJsonLd({
     '@context':  'https://schema.org',
     '@type':     eventSchemaType(ctx.eventType),
+    // RD-SEO-8C · SEO-05 — the event's stable identity. The results pages describe the SAME event
+    // by referring to this id (they no longer publish a second SportsEvent of their own).
+    '@id':       eventEntityId(ctx.baseUrl, ctx.slug),
     name:        ed.info?.name?.trim() || 'Event',
     description: ed.info?.shortDesc?.trim() || clipText(stripMarkdown(ed.info?.fullDesc), 5000),
     image:       eventImages(ed),

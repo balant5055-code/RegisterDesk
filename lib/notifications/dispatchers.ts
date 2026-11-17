@@ -9,6 +9,7 @@
 import type { EmailProvider, EmailResult } from '@/lib/email/provider'
 import type { NotificationType, NotificationPayloadMap } from './catalog'
 import { renderReviewEmail } from './templates/review'
+import { renderPendingApprovalEmail } from './templates/pendingApproval'
 import {
   renderLicensePurchasedEmail,
   renderOrganizerRegisteredEmail,
@@ -54,6 +55,7 @@ export const EMAIL_DISPATCHERS: { [T in NotificationType]: EmailDispatcher<T> } 
   EVENT_CANCELLED:           (p, x) => p.sendEventCancelledEmail(x),
   EVENT_UPDATED:             (p, x) => p.sendEventUpdatedEmail(x),
   REFUND_SUCCESS:            (p, x) => p.sendRefundConfirmationEmail(x),
+  REGISTRATION_PENDING_APPROVAL: (p, x) => p.sendCustomEmail(renderPendingApprovalEmail(x)),
   WAITLIST_JOINED:           (p, x) => p.sendWaitlistJoinedEmail(x),
   WAITLIST_SPOT_AVAILABLE:   (p, x) => p.sendSpotAvailableEmail(x),
   CERTIFICATE_READY:         (p, x) => p.sendCertificateEmail(x),

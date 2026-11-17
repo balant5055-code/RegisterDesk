@@ -1,23 +1,25 @@
 // POST /api/organizer/email-logs/[logId]/retry
 //
 // Re-sends the email for a failed log entry and updates the log status.
+//
+// EMAIL-REL-1 — the retry no longer sends a confirmation of its own. It re-reads the registration on the server, refuses
+// unless it is STILL eligible (lib/registrations/confirmationEligibility — never a cancelled / rejected / refunded /
+// refund-pending / unpaid registration), then re-arms and delivers the registration's ONE outbox message
+// (reg_confirm_{registrationId}): already delivered ⇒ not sent again; delivering right now ⇒ refused; delivery re-checks
+// eligibility. Every attempt is appended to the log's `retries` history.
 // Supports: registration_submitted (ticket email) and registration_approved (ticket email).
 // Other template keys return 422 (not yet retryable).
 
 import { NextRequest, NextResponse }  from 'next/server'
 import { FieldValue }                  from 'firebase-admin/firestore'
 import { adminDb }                      from '@/lib/firebase/admin'
-import { fmtEmailDate } from '@/lib/email'
-import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
-import { resolveEventEmailProvider } from '@/lib/email/resolveEventProvider'
+import { notificationEngine, NotificationChannel } from '@/lib/notifications'
 import { authorizeWorkspace }            from '@/lib/team/workspace'
-import { signTicketToken }             from '@/lib/tickets/generate'
 import { updateEmailLog }              from '@/lib/email-logs/write'
-import { getEventBySlug }              from '@/lib/firebase/firestore/events'
 import type { EmailLog }               from '@/lib/email-logs/types'
 import type { RegistrationDocument }   from '@/lib/registrations/types'
-import { getEmailAppUrl } from '@/lib/email/appUrl'
-import { meetingAccessForRegistration } from '@/lib/registrations/meetingAccess'
+import { rearmConfirmationForRetry, deliverAttendeeNow } from '@/lib/notifications/attendeeOutbox'
+import { confirmationSkipReason, confirmationRefusalMessage } from '@/lib/registrations/confirmationEligibility'
 
 export interface RetryEmailLogResponse {
   success: boolean
@@ -78,7 +80,7 @@ export async function POST(
   // RD-COMMS-P2-D — the claim moved the row to 'queued'. ANY unexpected error from here on releases
   // it back to 'failed' (still retryable) — it used to stay 'queued' forever, never retryable again.
   try {
-    return await resend(logId, log)
+    return await resend(logId, log, uid, authz.callerUid || uid)
   } catch (err) {
     console.error('[email-logs/retry] unexpected error — claim released:', err)
     await updateEmailLog(logId, 'failed', { error: 'Retry could not be completed' })
@@ -86,95 +88,51 @@ export async function POST(
   }
 }
 
-async function resend(logId: string, log: EmailLog): Promise<NextResponse<RetryEmailLogResponse>> {
-  // ── 6. Load registration + event ───────────────────────────────────────────
+async function resend(logId: string, log: EmailLog, uid: string, callerUid: string): Promise<NextResponse<RetryEmailLogResponse>> {
+  const refuse = async (status: 'failed' | 'skipped', httpStatus: number, error: string, outcome: string, extra: { deliveryUnknown?: boolean; outboxId?: string } = {}) => {
+    await updateEmailLog(logId, status, { error, ...(extra.deliveryUnknown ? { deliveryUnknown: true } : {}), retry: { by: callerUid, via: 'outbox', outcome, ...(extra.outboxId ? { outboxId: extra.outboxId } : {}) } })
+    return NextResponse.json({ success: false, error }, { status: httpStatus })
+  }
+
+  // ── 6. EMAIL-REL-1 — the AUTHORITATIVE registration, read now on the server. The email log, its old payload and anything
+  //       the browser sent prove nothing about whether the attendee is still registered. ────────────────────────────────
+  if (typeof log.registrationId !== 'string' || !log.registrationId) return refuse('skipped', 422, 'This log entry names no registration.', 'no_registration')
   const regSnap = await adminDb.collection('registrations').doc(log.registrationId).get()
-  if (!regSnap.exists) {
-    // Release the claim so the entry stays retryable rather than stuck 'queued'.
-    await updateEmailLog(logId, 'failed', { error: 'Registration not found' })
-    return NextResponse.json({ success: false, error: 'Registration not found' }, { status: 404 })
-  }
+  if (!regSnap.exists) return refuse('failed', 404, 'Registration not found', 'registration_missing')
   const reg = regSnap.data() as RegistrationDocument
+  if (reg.organizerUid !== uid) return refuse('failed', 403, 'Forbidden', 'forbidden')
+  const ineligible = confirmationSkipReason(reg as unknown as Record<string, unknown>)
+  if (ineligible) return refuse('skipped', 409, confirmationRefusalMessage(ineligible), ineligible)
 
-  const event    = await getEventBySlug(reg.eventSlug)
-  const rawDet   = (event?.eventDetails as Record<string, unknown> | null) ?? {}
-  const schedule = rawDet.schedule as Record<string, unknown> | null
-  const startDate = typeof schedule?.startDate === 'string' ? schedule.startDate : ''
-  const startTime = typeof schedule?.startTime === 'string' ? schedule.startTime : ''
-
-  const venueRaw  = rawDet.venue as Record<string, unknown> | null
-  const venueType = typeof venueRaw?.type === 'string' ? venueRaw.type : ''
-  const physical  = venueRaw?.physical as Record<string, unknown> | null
-  const online    = venueRaw?.online   as Record<string, unknown> | null
-  const venueName = venueType === 'online'
-    ? (typeof online?.platform === 'string' ? online.platform : 'Online')
-    : (typeof physical?.name   === 'string' ? physical.name   : '')
-  const venueCity = venueType !== 'online'
-    ? (typeof physical?.city   === 'string' ? physical.city   : '')
-    : ''
-
-  const baseUrl = getEmailAppUrl()
-  const pdfToken = signTicketToken(log.registrationId)
-  const pdfUrl   = `${baseUrl}/api/tickets/${log.registrationId}/pdf${pdfToken ? `?token=${encodeURIComponent(pdfToken)}` : ''}`
-
-  // RD-EMAIL-PROVIDER — retry must leave through the SAME transport a fresh send would.
-  const emailProviderName = await resolveEventEmailProvider(reg.eventSlug)
-
-  // RD-MEETING-ACCESS-01 — a retried confirmation carries the joining details the original would
-  // have, under the same entitlement rule (the registration read above, server-side).
-  const meetingAccess = await meetingAccessForRegistration({
-    registrationId: log.registrationId, eventSlug: reg.eventSlug, eventDetails: rawDet, registration: reg,
-  })
-
-  // ── 7. Re-send (templateKey already validated during the claim) ────────────
-  let emailStatus: 'sent' | 'failed' = 'failed'
-  let errorMsg: string | undefined
-  let deliveryUnknown = false
-  let providerMessageId: string | undefined
-
-  try {
-    const result = await notificationEngine.send(NotificationType.REGISTRATION_CONFIRMATION, {
-      to:             reg.attendee.email,
-      attendeeName:   reg.attendee.name,
-      eventName:      reg.eventName,
-      eventDate:      fmtEmailDate(startDate) || startDate,
-      eventTime:      startTime  || undefined,
-      venueName:      venueName  || undefined,
-      venueCity:      venueCity  || undefined,
-      ticketCode:     reg.ticketCode,
-      passName:       reg.passName,
-      registrationId: log.registrationId,
-      ticketPageUrl:  `${baseUrl}/tickets/${log.registrationId}`,
-      pdfDownloadUrl: pdfUrl,
-      meetingAccess:  meetingAccess ?? undefined,
-    }, emailProviderName)
-    emailStatus         = result.success ? 'sent' : 'failed'
-    providerMessageId   = result.messageId
-    if (!result.success) { errorMsg = result.error; deliveryUnknown = result.deliveryUnknown === true }
-  } catch (err) {
-    errorMsg = err instanceof Error ? err.message : 'Unknown error'
-    console.error('[email-logs/retry] send error:', err)
+  // ── 7. ONE logical notification: the registration's outbox message `reg_confirm_{id}`. The retry re-arms it and delivers
+  //       THAT message — so a confirmation the outbox already delivered is never sent twice, a retry never runs alongside
+  //       the cron (the lease), and delivery re-checks eligibility against the registration once more. ──────────────────
+  const notification = log.templateKey === 'registration_approved' ? 'registration_approved' : 'registration_confirmation'
+  const rearm = await rearmConfirmationForRetry(log.registrationId, notification, callerUid)
+  if (rearm.kind === 'already_delivered') {
+    return refuse('skipped', 409, 'This confirmation was already delivered by a later attempt, so it is not sent again.', 'already_delivered', { outboxId: rearm.id })
   }
+  if (rearm.kind === 'not_resendable') {
+    return refuse('failed', 409, rearm.reason === 'suppressed'
+      ? 'The email provider suppressed this address, so the confirmation is not resent.'
+      : 'Delivery status unknown — this email may already have been delivered, so it is not resent automatically.',
+    rearm.reason, { deliveryUnknown: rearm.reason === 'unconfirmed', outboxId: rearm.id })
+  }
+  if (rearm.kind === 'in_progress') return refuse('failed', 409, 'This confirmation is being delivered right now. Try again in a few minutes.', 'in_progress', { outboxId: rearm.id })
 
-  // ── 8. Update log entry ────────────────────────────────────────────────────
-  await updateEmailLog(logId, emailStatus === 'sent' ? 'sent' : 'failed', {
-    providerMessageId,
-    error: errorMsg,
-    // RD-COMMS-P2-D — an unknown outcome is flagged, so a later retry does not resend it blindly.
-    ...(deliveryUnknown ? { deliveryUnknown: true } : {}),
-  })
-
-  // ── 9. Update registration emailStatus ────────────────────────────────────
-  adminDb.collection('registrations').doc(log.registrationId).update({
-    emailStatus,
-    ...(emailStatus === 'sent' ? { emailSentAt: FieldValue.serverTimestamp() } : {}),
-  }).catch(e => console.error('[email-logs/retry] Failed to persist emailStatus:', e))
-
-  if (emailStatus === 'sent') {
+  // ── 8. Deliver the re-armed message now (the sender writes its own email log and the registration's emailStatus) ──
+  const outcome = await deliverAttendeeNow(rearm.id)
+  if (outcome === 'sent') {
+    await updateEmailLog(logId, 'sent', { retry: { by: callerUid, via: 'outbox', outcome, outboxId: rearm.id } })
     return NextResponse.json({ success: true })
   }
-  return NextResponse.json(
-    { success: false, error: errorMsg ?? 'Email delivery failed' },
-    { status: 502 },
-  )
+  if (outcome === 'skipped') return refuse('skipped', 409, 'This registration is no longer eligible for a confirmation, so it was not sent.', outcome, { outboxId: rearm.id })
+  if (outcome === 'unconfirmed') {
+    return refuse('failed', 502, 'The email provider gave no definite answer, so the confirmation is not resent automatically.', outcome, { deliveryUnknown: true, outboxId: rearm.id })
+  }
+  if (outcome === 'busy') return refuse('failed', 409, 'This confirmation is being delivered right now. Try again in a few minutes.', outcome, { outboxId: rearm.id })
+  // 'retry' / 'failed': the message stays on the outbox ('retry' — the cron keeps trying) or is exhausted ('failed').
+  return refuse('failed', 502, outcome === 'retry'
+    ? 'Email delivery failed. It will be retried automatically.'
+    : 'Email delivery failed.', outcome, { outboxId: rearm.id })
 }

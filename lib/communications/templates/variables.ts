@@ -28,8 +28,8 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
   v('SupportEmail',      'Support email',       'support@registerdesk.app',     'system'),
   v('EventName',         'Event name',          'TechConf 2026',                'event'),
   v('ReviewNote',        'Review note',         'Please add a venue address.',  'event'),
-  v('LicenseName',       'License name',        'Professional',                 'billing'),
-  v('Amount',            'Amount',              '₹1,499',                       'billing'),
+  v('LicenseName',       'License name',        'Capacity licence',             'billing'),   // PRICING-RECON — not a retired plan
+  v('Amount',            'Amount',              '₹1,770',                       'billing'),
   v('InvoiceNumber',     'Invoice number',      'INV-2026-000123',              'billing'),
   v('SettlementId',      'Settlement id',       'STL-2026-00045',               'billing'),
   v('AccountHolderName', 'Account holder name', 'Priya Sharma',                 'billing'),

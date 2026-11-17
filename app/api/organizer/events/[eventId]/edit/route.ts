@@ -23,7 +23,8 @@ import { NextRequest, NextResponse }  from 'next/server'
 import { FieldValue }                 from 'firebase-admin/firestore'
 import { adminDb }                    from '@/lib/firebase/admin'
 import { authorizeWorkspace }         from '@/lib/team/workspace'
-import { findForbiddenEditKeys, requiresAttendeeNotification } from '@/lib/events/editing/fieldClassification'
+import { findForbiddenEditKeys, requiresAttendeeNotification, relevantImpactfulFields } from '@/lib/events/editing/fieldClassification'
+import { queueEventUpdateNotice } from '@/lib/notifications/attendeeEventNotices'
 import { buildEventEditUpdate, extractEditableSnapshot, pickPayload } from '@/lib/events/editing/applyEdit'
 import { writeEditHistory }           from '@/lib/events/editing/editHistory'
 import {
@@ -248,5 +249,22 @@ export async function PATCH(
     })
   }
 
-  return NextResponse.json({ success: true, notificationRequired, impactfulFields, changedFields })
+  // ── 8. EMAIL-REL-2 — tell confirmed attendees about a material change of a LIVE event (date / time / venue / joining
+  //       details only; filtered to the fields the venue type uses). Durable notice, created once per distinct change;
+  //       honours the organizer's "event updates" setting. Never fails the save.
+  let attendeeUpdate: string | null = null
+  if (isPublished && slug && impactfulFields.length > 0) {
+    const before = beforeSnapshot as Record<string, unknown>, after = afterSnapshot as Record<string, unknown>
+    const venueTypes = [before.venueType, after.venueType].map(v => (typeof v === 'string' ? v : undefined))
+    const fields = relevantImpactfulFields(impactfulFields, venueTypes.every(v => v === undefined)
+      ? [(((d.eventDetails as Record<string, unknown> | undefined)?.venue as Record<string, unknown> | undefined)?.type as string | undefined)]
+      : venueTypes)
+    attendeeUpdate = await queueEventUpdateNotice({
+      eventSlug: slug, organizerUid: uid,
+      eventName: String(((d.eventDetails as Record<string, unknown> | undefined)?.info as Record<string, unknown> | undefined)?.name ?? ''),
+      impactfulFields: fields, before, after,
+    })
+  }
+
+  return NextResponse.json({ success: true, notificationRequired, impactfulFields, changedFields, ...(attendeeUpdate ? { attendeeUpdate } : {}) })
 }

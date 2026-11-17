@@ -102,6 +102,24 @@ export async function readPreviewRows(cutoff: Timestamp): Promise<{ rows: Previe
   return { rows, complete: probeSnap.size <= PREVIEW_SCAN_CAP }
 }
 
+/**
+ * PURE — the preview's totals over classified rows: the eligible count and amount, and the withheld rows by kind. The ONE
+ * place these totals are added up — computeReleasePreview (the Release Engine tiles) and the event-wise breakdown
+ * (lib/settlements/releaseBreakdown.ts) both call it, so the breakdown reconciles with the tiles by construction.
+ */
+export function summarizePreviewRows(rows: ReadonlyArray<Pick<PreviewRow, 'classification' | 'amountPaise'>>) {
+  let eligibleCount = 0
+  let eligiblePaise = 0
+  const withheld = { awaitingApproval: { transactions: 0, amountPaise: 0 }, integrity: { transactions: 0, amountPaise: 0 }, disputeHeld: { transactions: 0, amountPaise: 0 } }
+  for (const r of rows) {
+    const bucket = r.classification === 'dispute_held' ? withheld.disputeHeld : r.classification === 'awaiting_approval' ? withheld.awaitingApproval : r.classification === 'integrity' ? withheld.integrity : null
+    if (bucket) { bucket.transactions += 1; bucket.amountPaise += r.amountPaise; continue }
+    eligibleCount += 1
+    eligiblePaise += r.amountPaise
+  }
+  return { eligibleCount, eligiblePaise, withheld }
+}
+
 /** The release preview (a failure of the bounded eligible scan or the approval evidence THROWS — never an empty preview). */
 export async function computeReleasePreview(): Promise<ReleasePreviewResponse> {
   const cutoff = await releaseCutoff()
@@ -121,15 +139,7 @@ export async function computeReleasePreview(): Promise<ReleasePreviewResponse> {
   const eligibleSnap = { docs: preview.rows }
 
   // the rows as the job will treat them (readPreviewRows): eligible, or withheld by kind
-  let eligibleCount = 0
-  let eligiblePaise = 0
-  const withheld = { awaitingApproval: { transactions: 0, amountPaise: 0 }, integrity: { transactions: 0, amountPaise: 0 }, disputeHeld: { transactions: 0, amountPaise: 0 } }
-  for (const r of preview.rows) {
-    const bucket = r.classification === 'dispute_held' ? withheld.disputeHeld : r.classification === 'awaiting_approval' ? withheld.awaitingApproval : r.classification === 'integrity' ? withheld.integrity : null
-    if (bucket) { bucket.transactions += 1; bucket.amountPaise += r.amountPaise; continue }
-    eligibleCount += 1
-    eligiblePaise += r.amountPaise
-  }
+  const { eligibleCount, eligiblePaise, withheld } = summarizePreviewRows(preview.rows)
   const held = await readHeldSettlementBreakdown()
   const rh = await adminDb.collection('operationsMetrics').doc('release-funds').get().then(s => (s.exists ? s.get('releaseHealth') as Record<string, unknown> | undefined : undefined), () => undefined)
   const isoMs = (v: unknown) => (typeof v === 'number' ? new Date(v).toISOString() : null)

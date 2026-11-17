@@ -106,9 +106,11 @@ describe('transactional paths record an unknown outcome; the manual retry never 
   it('the retry route refuses a delivery-unknown log, records a new unknown, and never strands a claim', () => {
     const src = read('app/api/organizer/email-logs/[logId]/retry/route.ts')
     expect(src).toMatch(/deliveryUnknown === true\) \{\s*return \{ ok: false as const, status: 409/)
-    expect(src).toContain('...(deliveryUnknown ? { deliveryUnknown: true } : {}),')
+    // EMAIL-REL-1 — the retry delivers through the outbox; a new no-definite-answer result is still recorded as unknown
+    expect(src).toContain('...(extra.deliveryUnknown ? { deliveryUnknown: true } : {})')
+    expect(src).toMatch(/if \(outcome === 'unconfirmed'\) \{[\s\S]{0,200}deliveryUnknown: true/)
     // every unexpected error after the claim releases it back to 'failed'
-    expect(src).toMatch(/try \{\s*return await resend\(logId, log\)\s*\} catch \(err\) \{[\s\S]{0,200}updateEmailLog\(logId, 'failed'/)
+    expect(src).toMatch(/try \{\s*return await resend\(logId, log, uid, authz\.callerUid \|\| uid\)\s*\} catch \(err\) \{[\s\S]{0,200}updateEmailLog\(logId, 'failed'/)
   })
   it('email never touches the communication balance or WhatsApp capacity (billing is WhatsApp/SMS-only)', () => {
     const billing = read('lib/communications/billing.ts')

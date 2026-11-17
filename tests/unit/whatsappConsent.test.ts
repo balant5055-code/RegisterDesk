@@ -144,7 +144,14 @@ describe('enforcement wiring', () => {
     expect(wh).toContain('if (rec.created.length) after(() => routeInboundBatch(rec.created))')
   })
   it('TRANSACTIONAL WhatsApp never reads broadcast consent', () => {
-    for (const f of ['lib/registrations/sendWhatsAppConfirmation.ts', 'lib/certificates/whatsapp.ts', 'lib/whatsapp/funding.ts', 'lib/communications/billing.ts', 'lib/whatsapp/acceptance.ts']) {
+    // Phase 5B — transactional senders now honour STOP (the ONE opt-out record) through
+    // isWhatsAppNumberOptedOut only; they still never read the broadcast OPT-IN. Funding, billing and
+    // acceptance never touch consent at all.
+    for (const f of ['lib/registrations/sendWhatsAppConfirmation.ts', 'lib/certificates/whatsapp.ts', 'lib/email-logs/whatsappRetry.ts']) {
+      expect(read(f), f).not.toMatch(/whatsappBroadcastSendBlock|hasWhatsAppBroadcastConsent|whatsappConsentStatus|whatsappBroadcastConsent/)
+      expect(read(f), f).toContain("import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'")
+    }
+    for (const f of ['lib/whatsapp/funding.ts', 'lib/communications/billing.ts', 'lib/whatsapp/acceptance.ts']) {
       expect(read(f), f).not.toMatch(/broadcastConsent|whatsappBroadcastOptOuts|whatsappBroadcastSendBlock|hasWhatsAppBroadcastConsent/)
     }
   })

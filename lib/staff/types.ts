@@ -53,8 +53,26 @@ export const PASSWORD_MAX = 128
 export const MAX_STAFF_ACCOUNTS = 200
 
 export const STAFF_COLLECTION  = 'staffAccounts'
-/** Deterministic-id lock collection that makes a username globally unique. */
+/**
+ * Deterministic-id lock collection that makes a username globally unique.
+ *
+ * ═══ RD-STAFF-SEC-02 L3 — THE PRIVACY TRADE-OFF, DOCUMENTED (not redesigned) ═══
+ * Uniqueness is GLOBAL because the username IS the sign-in identifier: the login form derives the Auth email
+ * from it alone (staffEmailForUsername), with no workspace in the address and no server round-trip. The cost:
+ * creating an account answers "That username is already taken" for a name another organizer uses, which
+ * discloses that the name exists somewhere on the platform (never which workspace, never anything else).
+ * The future alternative is a WORKSPACE-SCOPED username (e.g. an address that also carries a workspace code,
+ * and a login form that asks for it) — which would change every existing staff credential's sign-in, so it is
+ * a migration, deliberately out of this remediation's scope.
+ */
 export const STAFF_USERNAME_COLLECTION = 'staffUsernames'
+/**
+ * RD-STAFF-SEC-02 L2 — `staffQuotas/{organizerUid}` holds `{ count }`, the workspace's LIVE staff accounts. It is
+ * read and written in the SAME transaction that claims the username, so concurrent creations serialise on it and
+ * the cap can never be exceeded (a query-count inside a transaction does not lock the documents that do not exist
+ * yet, so it could not). Server-only: the Firestore rules default-deny it.
+ */
+export const STAFF_QUOTA_COLLECTION = 'staffQuotas'
 
 /**
  * Normalises an organizer-typed username.
@@ -119,7 +137,12 @@ export function passwordProblem(raw: string): PasswordProblem | null {
   return null
 }
 
-export type StaffStatus = 'active' | 'suspended'
+/**
+ * RD-STAFF-SEC-02 M2 — 'removed' is a TOMBSTONE: the account was deleted (no Auth user, no grant, no username
+ * lock), and the profile is kept ONLY so historical check-ins still name the operator who performed them. It is
+ * never listed, never editable, never authorizes anything.
+ */
+export type StaffStatus = 'active' | 'suspended' | 'removed'
 
 /**
  * `staffAccounts/{staffId}` — the operator's PROFILE. Grants nothing.
@@ -146,6 +169,9 @@ export interface StaffAccountDocument {
   lastLoginAt:  unknown | null
   /** Set when a password was issued or reset by the organizer and not yet changed. */
   mustChangePassword: boolean
+  /** M2 — when / by whom the account was removed (status 'removed' only). */
+  removedAt?:   unknown
+  removedBy?:   string
 }
 
 /** What a client is ever told about a staff account. No credential material. */

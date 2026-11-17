@@ -170,7 +170,8 @@ function registrationRules(form: unknown, confirmationMode: string | null): Admi
   const r = rec(rec(form).registrationRules)
   return [
     { label: 'Confirmation',                  value: confirmationMode ?? 'auto',                 enforcement: 'enforced' },
-    { label: 'Require sign-in',               value: yes(r.requireLogin),                       enforcement: 'enforced' },
+    // Product rule (2026-11-16): guest registration is always allowed — a stored "require sign-in" is never applied.
+    { label: 'Require sign-in',               value: yes(r.requireLogin),                       enforcement: 'platform_disabled' },
     { label: 'One registration per email',    value: yes(r.limitPerEmail),                      enforcement: 'enforced' },
     { label: 'One registration per mobile',   value: yes(r.limitPerMobile),                     enforcement: 'enforced' },
     { label: 'Waitlist',                      value: yes(r.waitlistEnabled) + (num(r.waitlistCapacity) !== null ? ` (cap ${num(r.waitlistCapacity)})` : ''), enforcement: 'platform_disabled' },

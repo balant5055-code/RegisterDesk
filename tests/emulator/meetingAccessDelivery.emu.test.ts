@@ -158,21 +158,23 @@ describeEmu('RD-MEETING-ACCESS-01 · joining-details delivery (real Firestore)',
     expect(last().meetingAccess).toMatchObject({ joinUrl: JOIN, passcode: PASS })
   }, T)
 
-  it('ticket resend: confirmed → delivered; pending / waitlisted → ticket without them; refunded → refused as before', async () => {
+  it('ticket resend: confirmed → delivered with them; pending / waitlisted → refused (EMAIL-REL-1); refunded → refused as before', async () => {
     const { slug } = ids('rs')
     await seedEvent(slug, { type: 'online', online: online() })
-    for (const [suffix, over, expected] of [
-      ['ok',   { status: 'confirmed' },   'yes'],
-      ['pend', { status: 'pending' },     'no'],
-      ['wait', { status: 'waitlisted' },  'no'],
-    ] as const) {
+    const ok = `rmeet-rs-ok-${P}`
+    await seedReg(ok, slug, { status: 'confirmed' })
+    h.sent = []
+    expect(await resend.resendRegistrationTicketEmail(ok)).toEqual({ ok: true })
+    expect(last().type).toBe('TICKET_RESENT')
+    expect(last().meetingAccess).toMatchObject({ joinUrl: JOIN })
+    // EMAIL-REL-1 — a ticket email to an UNCONFIRMED registration is a misleading confirmation: refused, nothing sent
+    // (it used to send the ticket, merely without the joining details).
+    for (const [suffix, over] of [['pend', { status: 'pending' }], ['wait', { status: 'waitlisted' }]] as const) {
       const reg = `rmeet-rs-${suffix}-${P}`
       await seedReg(reg, slug, over)
       h.sent = []
-      expect(await resend.resendRegistrationTicketEmail(reg)).toEqual({ ok: true })
-      expect(last().type).toBe('TICKET_RESENT')
-      if (expected === 'yes') expect(last().meetingAccess, suffix).toMatchObject({ joinUrl: JOIN })
-      else expect(last().meetingAccess, suffix).toBeUndefined()
+      expect(await resend.resendRegistrationTicketEmail(reg), suffix).toMatchObject({ ok: false, status: 422 })
+      expect(h.sent, suffix).toHaveLength(0)
     }
     const refunded = `rmeet-rs-ref-${P}`
     await seedReg(refunded, slug, { paymentStatus: 'refunded' })

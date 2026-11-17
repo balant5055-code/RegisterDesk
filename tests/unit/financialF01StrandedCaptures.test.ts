@@ -112,7 +112,8 @@ describe('1 · a stranded capture is durable, re-verified, isolated per case —
   })
 
   it('each case is isolated: a throw is recorded on that case and re-scheduled, and the run continues', () => {
-    expect(lateFn).toMatch(/for \(const doc of due\) \{\n\s*try \{[\s\S]{0,300}\} catch \(err\) \{\n\s*out\.failures\+\+/)
+    // R-B — the loop also stops STARTING strands past the cron's deadline (they stay due); each started case keeps its own try
+    expect(lateFn).toMatch(/for \(const \[idx, doc\] of due\.entries\(\)\) \{[\s\S]{0,400}?try \{[\s\S]{0,300}\} catch \(err\) \{\n\s*out\.failures\+\+/)
     expect(lateFn).toContain('strandedAttempts: FieldValue.increment(1), strandedChecks: FieldValue.increment(1), strandedLastError: message,')
     expect(lateFn).toContain(': { strandedNextCheckAt: at(nowMs + STRANDED_RECHECK_MS) }),')
   })
@@ -163,14 +164,19 @@ describe('1 · a stranded capture is durable, re-verified, isolated per case —
     expect(lateFn).toContain("cases.where('status', '==', 'actionable').orderBy(FieldPath.documentId()).limit(STRANDED_ADOPT_PAGE)")
     expect(lateFn).toContain('for (let scanned = 0; scanned < STRANDED_ADOPT_SCAN_CAP;) {')
   })
-  it('the cron runs it LAST and isolated, after every drain', () => {
+  it('the cron runs it LATE and isolated, after every drain', () => {
     const cron = code('app/api/cron/registration-reconciliation/route.ts')
-    const ledger = cron.indexOf('const ledgerSweep = await recoverUncreditedRegistrations(500)')
-    const lateAt = cron.indexOf('strandedCaptures = await recoverStrandedCaptures(25)')
-    for (const drain of ['retryPendingRegistrationFinancials(100)', 'retryPendingRefundLedgerReversals(100)', 'retryPendingRefundHoldClosures(100)']) {
+    // Batch 7.1 (M-5) — the drains now receive the cron's deadline
+    const ledger = cron.indexOf('({ deadlineAtMs }) => recoverUncreditedRegistrations(500, { deadlineAtMs })')
+    const lateAt = cron.indexOf('recoverStrandedCaptures(25, Date.now(), { deadlineAtMs })')
+    expect(lateAt).toBeGreaterThan(0)
+    for (const drain of ['retryPendingRegistrationFinancials(100, { deadlineAtMs })', 'retryPendingRefundLedgerReversals(100, { deadlineAtMs })', 'retryPendingRefundHoldClosures(100, { deadlineAtMs })']) {
+      expect(cron.indexOf(drain), drain).toBeGreaterThan(0)
       expect(cron.indexOf(drain), drain).toBeLessThan(lateAt)
     }
+    expect(ledger).toBeGreaterThan(0)
     expect(ledger).toBeLessThan(lateAt)
-    expect(cron.slice(lateAt - 40, lateAt + 200)).toMatch(/try \{\n\s*strandedCaptures = await recoverStrandedCaptures\(25\)\n\s*\} catch \(err\) \{/)
+    // R-B — isolated by its OWN step (runStep's failure boundary — financialF01CronIsolation proves a throw stops nothing)
+    expect(cron.slice(lateAt - 200, lateAt)).toMatch(/runStep\(steps, budget, 'strandedCaptures'/)
   })
 })

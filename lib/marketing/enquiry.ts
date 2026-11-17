@@ -125,7 +125,7 @@ export function escapeHtml(value: string): string {
  * support inbox, not to a customer, so it prioritises having every detail in one place
  * over presentation.
  */
-export function buildEnquiryEmailHtml(e: EnquiryInput, receivedAt: string): string {
+export function buildEnquiryEmailHtml(e: EnquiryInput, receivedAt: string, enquiryId?: string): string {
   const row = (label: string, value?: string) =>
     value
       ? `<tr><td style="padding:6px 12px 6px 0;color:#64748b;font:500 13px system-ui,sans-serif;white-space:nowrap;vertical-align:top">${escapeHtml(label)}</td>`
@@ -150,6 +150,8 @@ export function buildEnquiryEmailHtml(e: EnquiryInput, receivedAt: string): stri
     '<p style="margin:20px 0 6px;font:600 13px system-ui,sans-serif;color:#0f172a">Message</p>',
     `<div style="white-space:pre-wrap;padding:12px;border:1px solid #e2e8f0;border-radius:8px;font:400 13px system-ui,sans-serif;color:#0f172a">${escapeHtml(e.message)}</div>`,
     `<p style="margin:20px 0 0;font-size:12px;color:#64748b">Reply directly to <a href="mailto:${escapeHtml(e.workEmail)}">${escapeHtml(e.workEmail)}</a>.</p>`,
+    // Phase 5D — the stored record's reference, so staff can locate it (enquiries/{id}). Absent ⇒ unchanged output.
+    enquiryId ? `<p style="margin:8px 0 0;font-size:12px;color:#64748b">Enquiry reference: ${escapeHtml(enquiryId)}</p>` : '',
     '</div>',
   ].join('')
 }

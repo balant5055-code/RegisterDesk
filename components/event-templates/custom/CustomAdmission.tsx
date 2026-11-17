@@ -233,7 +233,6 @@ export function CustomAdmission({ admission, passes, availability, slug, isFreeE
                 <KeyRound className="size-3.5 text-hero-accent-rule" />
               </span>
               {registrationAccess === 'invite_code' && <li>An invite code from the organizer is required to register.</li>}
-              {registrationAccess === 'approved_contacts' && <li>Registration is open to invited guests on the organizer’s list.</li>}
               {approvalRequired && <li>Registrations are confirmed once the organizer approves them.</li>}
             </ul>
           )}

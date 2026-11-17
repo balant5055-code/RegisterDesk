@@ -14,7 +14,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue }                 from 'firebase-admin/firestore'
 import { adminDb }         from '@/lib/firebase/admin'
 import { authorizeWorkspace }         from '@/lib/team/workspace'
-import { sendRejectionEmail }         from '@/lib/registrations/sendRejectionEmail'
+import { scheduleAttendeeDelivery }   from '@/lib/notifications/attendeeOutbox'
 import {
   rejectRegistration,
   RegistrationNotFoundError, UnauthorizedCancellationError,
@@ -71,11 +71,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<BulkRejectRes
   // which left the counter untouched (pending/rejected drift) and leaked held
   // session seats. Sequential to avoid contending one event's counter doc.
   const rejectedIds: string[] = []
+  const noticeIds:   string[] = []   // EMAIL-REL-1 — each staged in its own rejection transaction
   const results:  { id: string; success: boolean; reason?: string }[] = []
 
   for (const id of registrationIds) {
     try {
-      await rejectRegistration(id, uid)
+      const { notificationOutboxId } = await rejectRegistration(id, uid, { notifyAttendee: true })
+      if (notificationOutboxId) noticeIds.push(notificationOutboxId)
       rejectedIds.push(id)
       results.push({ id, success: true })
     } catch (err) {
@@ -98,12 +100,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<BulkRejectRes
   // ── 4. Audit (fire-and-forget) ─────────────────────────────────────────────
   void writeBulkAudit(rejectedIds, 'rejected', callerUid, uid)
 
-  // ── 5. Rejection emails (fire-and-forget, one per registrant) ──────────────
-  for (const id of rejectedIds) {
-    sendRejectionEmail(id).catch(err =>
-      console.error(`[bulk-reject] Failed to send rejection email for ${id}:`, err),
-    )
-  }
+  // ── 5. Rejection emails — durable: one outbox notice per rejected registration (staged in its transaction), delivered
+  //       after the response; the ops-alerts cron delivers any the after() run did not reach ──
+  scheduleAttendeeDelivery(...noticeIds)
 
   // (per-item results were already recorded in the rejection loop above)
   const failed = results.filter(r => !r.success).length

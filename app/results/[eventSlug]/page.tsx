@@ -34,6 +34,10 @@ import { getEventResults, resultsArePublicFor } from '@/features/race-operations
 import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { canExposePublicEvent } from '@/lib/events/publicVisibility'
 import { isContentTakenDown } from '@/lib/admin/moderation'
+import { serializeJsonLd, socialImages } from '@/lib/marketing/seo'
+import { resultsEventContext, resultsWebPageJsonLd } from '@/lib/events/resultsStructuredData'
+// RD-SEO-8E · SEO-12 — the shared env-derived base URL (lib/env), not a page-local copy of it.
+import { BASE_URL } from '@/lib/env'
 
 /**
  * The event's public name, or null when the public may not see this event at all.
@@ -52,7 +56,6 @@ async function publicEventName(slug: string): Promise<string | null> {
   return typeof details?.info?.name === 'string' ? details.info.name : 'This event'
 }
 
-const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
 
 export const revalidate = 300
 
@@ -69,27 +72,31 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
     // page has nothing to index yet.
     if (name) {
       return {
-        title: `${name} — Results — RegisterDesk`,
+        title: `${name} — Results | RegisterDesk`,   // RD-SEO-8E · SEO-34 — same shape as the published title
         description: `Results for ${name} have not been published yet.`,
         robots: { index: false, follow: true },
       }
     }
-    return { title: 'Results not found — RegisterDesk' }
+    return { title: 'Results not found | RegisterDesk' }
   }
 
-  const title = `${event.eventName} — Results`
+  // RD-SEO-8C · SEO-16 — branded like every other public page, and the social card carries the
+  // event's own public image (share image → banner → logo, web URLs only) or the site image; it
+  // used to declare `summary_large_image` with no image at all.
+  const title = `${event.eventName} — Results | RegisterDesk`
   const description =
     `Official results for ${event.eventName}. `
     + `${event.races.length === 1 ? '1 race' : `${event.races.length} races`}. `
     + 'Search by bib number or participant name.'
   const url = `${BASE_URL}/results/${eventSlug}`
+  const images = socialImages((await resultsEventContext(eventSlug)).image)
 
   return {
     title, description,
     metadataBase: new URL(BASE_URL),
     alternates: { canonical: url },
-    openGraph: { type: 'website', url, siteName: 'RegisterDesk', title, description },
-    twitter:   { card: 'summary_large_image', title, description },
+    openGraph: { type: 'website', url, siteName: 'RegisterDesk', locale: 'en_IN', title, description, images: images.og },
+    twitter:   { card: 'summary_large_image', title, description, images: images.twitter },
   }
 }
 
@@ -151,22 +158,25 @@ export default async function EventResultsPage({ params }: Params) {
   const date = fmtDate(event.eventDate)
   const totalFinishers = event.races.reduce((n, r) => n + r.finisherCount, 0)
 
-  // JSON-LD: a SportsEvent whose results are published. Emitted only with data we actually
-  // hold, so nothing is fabricated for search engines.
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type':    'SportsEvent',
-    name:       event.eventName,
-    url:        `${BASE_URL}/results/${eventSlug}`,
-    ...(event.eventDate ? { startDate: event.eventDate } : {}),
-    eventStatus: 'https://schema.org/EventScheduled',
-  }
+  // JSON-LD — RD-SEO-8C · SEO-05: this page as a WebPage ABOUT the event, which it refers to by the
+  // event page's stable @id and canonical URL. It used to publish its own SportsEvent (status
+  // EventScheduled for a finished race, no location, this page's URL as the event's), a second
+  // event entity contradicting the one on /events/{slug}. See lib/events/resultsStructuredData.
+  const jsonLd = resultsWebPageJsonLd({
+    url:         `${BASE_URL}/results/${eventSlug}`,
+    name:        `${event.eventName} — Results`,
+    description: `Official results for ${event.eventName}.`,
+    eventName:   event.eventName,
+    event:       await resultsEventContext(eventSlug),
+  })
 
   return (
     <ResultsShell>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        // RD-SEO-8A · SEO-01 — the event name is organizer-written: escaped so no name can
+        // close this element (stored XSS). The JSON a parser reads back is unchanged.
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
       />
 
       <ResultsBreadcrumb items={[

@@ -227,11 +227,12 @@ describe('the footer is navigable', () => {
     expect(depth).toBe(0)
   })
 
-  it('states the three index groups', () => {
-    for (const g of ['Discover', 'Solutions', 'Company']) {
+  // RD-SEO-8B · SEO-03 (owner-approved, 2026-11-16) — a fourth group, Platform, carries the six live commercial pages.
+  // It is NOT the retired /platform section: no footer link may point into /platform (asserted below).
+  it('states the four index groups', () => {
+    for (const g of ['Discover', 'Platform', 'Solutions', 'Company']) {
       expect(html, `missing group: ${g}`).toContain(`>${g}</h3>`)
     }
-    expect(html, 'the Platform column is still rendered').not.toContain('>Platform</h3>')
     expect(html, 'a footer link still points into /platform').not.toContain('href="/platform')
   })
 })
@@ -299,13 +300,13 @@ describe('the mobile footer', () => {
     }
   })
 
-  it('the index is a three-line LEDGER — label track beside the links from sm', () => {
+  it('the index is a four-line LEDGER — label track beside the links from sm (RD-SEO-8B · SEO-03 added Platform)', () => {
     // 2026-09-23 ledger pass (owner: "mobile and other screens look bad"). Each group is
     // one ruled line; from sm the label takes a fixed track so every line's links start on
     // the same edge, and below sm the label sits above its links.
     expect(src).toContain('sm:grid-cols-[8.5rem_1fr] sm:items-baseline')
     expect(src).toContain('divide-y divide-border/50')
-    expect((src.match(/<IndexRow /g) ?? []).length).toBe(3)
+    expect((src.match(/<IndexRow /g) ?? []).length).toBe(4)
   })
 
   it('the signature and the index share ONE row on desktop (compact pass)', () => {
@@ -330,7 +331,8 @@ describe('the mobile footer', () => {
     }
     const DISCOVER = 4, COMPANY = 4
     const expected =
-      DISCOVER + COMPANY + fromNav('platform') + fromNav('solutions') + FOOTER_LEGAL.length
+      // RD-SEO-8B · SEO-03 — the Platform line is the registry's 'product' menu (the six commercial pages).
+      DISCOVER + COMPANY + fromNav('product') + fromNav('solutions') + FOOTER_LEGAL.length
     expect((html.match(/<a\b/g) ?? [])).toHaveLength(expected)
     // No accordion, no drawer, no disclosure — height was won from spacing, not from hiding.
     for (const el of ['<details', '<summary', '<button', 'aria-expanded']) {

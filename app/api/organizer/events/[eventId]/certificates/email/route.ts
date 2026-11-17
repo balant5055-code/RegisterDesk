@@ -76,6 +76,11 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   // A provider/config failure is an upstream problem, not a server bug — 502, with the
   // reason the service already produced, so the UI can show something useful.
+  // Phase 5E — the organizer's "Certificate emails" setting is off: nothing was sent, and saying "success" would
+  // be false. A 409 with the reason, recorded on the certificate as 'skipped'.
+  if (result.reason === 'suppressed') {
+    return NextResponse.json({ success: false, suppressed: true, error: result.error }, { status: 409 })
+  }
   if (!result.success && !result.skipped) {
     return NextResponse.json({ success: false, error: result.error ?? 'Email failed' }, { status: 502 })
   }

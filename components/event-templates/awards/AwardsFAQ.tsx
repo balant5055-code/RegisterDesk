@@ -50,8 +50,9 @@ function buildFAQs(nominationRules?: string, judgingProcess?: string): FAQEntry[
     },
     {
       id:       'refund',
-      question: 'What is the ticket refund or transfer policy?',
-      answer:   'Tickets may be transferred to another guest up to 48 hours before the event. Refunds are available up to 14 days before the ceremony date. Please review the full refund policy for details.',
+      // OWNER-APPROVED refund process (decision B) — never terms the organiser did not publish.
+      question: 'What is the ticket refund policy?',
+      answer:   'This event’s refund terms are set by its organiser. To ask for a refund, contact the organiser, who can request one from RegisterDesk; approved refunds are paid to the original payment method.',
     },
   ]
 }

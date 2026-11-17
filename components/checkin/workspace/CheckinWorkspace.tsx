@@ -34,6 +34,7 @@ import {
 import { useAuth } from '@/components/auth/AuthProvider'
 import { ticketCodeFromQr } from '@/lib/checkin/qr'
 import { useOfflineCheckin } from '@/lib/checkin/useOfflineCheckin'
+import OfflineRecoveryPanel from '@/components/checkin/workspace/OfflineRecoveryPanel'
 import { cn } from '@/lib/utils/cn'
 import QrScanner from '@/components/checkin/QrScanner'
 import IdentifierPrompt from '@/components/checkin/IdentifierPrompt'
@@ -84,6 +85,11 @@ const ERROR_COPY: Record<string, string> = {
   EVENT_NOT_ACCEPTING_CHECKINS:  'This event is not accepting check-ins.',
   UNAUTHORIZED:                  'You cannot check in this ticket.',
   IDENTIFIER_REQUIRES_ONLINE:    'This attendee needs a number assigned, which requires a connection.',
+  // RD-CHECKIN-AUDIT Gap B — a handover replay the server refused. Retry releases the approval and returns the
+  // scan to the recovery list for a fresh one.
+  HANDOVER_EXPIRED:              'The handover approval expired. Retry to approve it again.',
+  HANDOVER_INVALID:              'The handover approval is not valid for this scan. Retry to approve it again.',
+  HANDOVER_NOT_PERMITTED:        'This account can no longer sync another operator’s scans.',
 }
 
 const IDENTIFIER_ERROR_COPY: Record<string, string> = {
@@ -207,6 +213,12 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
     // guard it would fire one cache request with an empty slug and record a
     // spurious cache error on every mount.
     token:     ctx ? (token ?? '') : '',
+    // RD-CHECKIN-AUDIT H2 — a fresh credential per sync: the one captured at load expires after an hour,
+    // which is how long an offline shift lasts. And each queued scan is owned by the operator who made it.
+    getToken:    ctx ? getToken : undefined,
+    operatorUid: user?.uid ?? null,
+    operatorName: user?.displayName ?? null,
+    eventName:   ctx?.eventName,
     onSynced:  () => { void load({ quiet: true }) },
   })
 
@@ -537,7 +549,9 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
         <p role="status" className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-2.5 text-fs-sm">
           <span className="text-muted-foreground">
             {offline.pendingCount} queued {offline.pendingCount === 1 ? 'scan' : 'scans'} waiting to be confirmed
-            {offline.conflictCount > 0 && <> · {offline.conflictCount} needed review</>}
+            {offline.authRequired
+              ? <> · sign in again to finish syncing — nothing has been lost</>
+              : offline.retryScheduled && <> · the server could not be reached, retrying automatically</>}
           </span>
           <button
             type="button"
@@ -549,6 +563,46 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
           </button>
         </p>
       )}
+
+      {/* RD-CHECKIN-AUDIT H2 — every conflict is listed with who, where and why, and can be sent back to the
+          server. Nothing is dropped: a conflict stays here until it is retried and the server accepts it. */}
+      {offline.conflicts.length > 0 && (
+        <section aria-label="Queued scans that need review" className="rounded-xl border border-border bg-card px-4 py-3 text-fs-sm">
+          <p className="font-semibold text-foreground">
+            {offline.conflicts.length} queued {offline.conflicts.length === 1 ? 'scan needs' : 'scans need'} review
+          </p>
+          <ul className="mt-2 flex flex-col gap-2">
+            {offline.conflicts.map(c => (
+              <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                <span className="min-w-0">
+                  <span className="font-medium text-foreground">{c.attendeeName}</span>
+                  <span className="text-muted-foreground"> · {c.eventName ?? c.eventSlug} · {c.ticketCode}</span>
+                  <span className="block text-fs-2xs text-muted-foreground">
+                    {ERROR_COPY[c.message ?? ''] ?? c.message ?? 'Refused by the server.'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => c.id != null && offline.retryConflict(c.id)}
+                  disabled={!online || offline.syncing}
+                  className="shrink-0 rounded-lg border border-border px-3 py-1.5 text-fs-2xs font-semibold disabled:opacity-50"
+                >
+                  Retry
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* RD-CHECKIN-AUDIT Gap B — other operators' scans, per operator and event: kept for their next session,
+          or — when the server confirms that operator was removed — offered for an owner / manager handover. */}
+      <OfflineRecoveryPanel
+        groups={offline.recovery}
+        online={online}
+        check={offline.checkRecovery}
+        approve={offline.approveHandover}
+      />
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start">
         {/* ── Primary operation column ───────────────────────────────────── */}

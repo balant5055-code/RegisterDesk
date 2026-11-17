@@ -34,6 +34,9 @@ import { draftIdForEventSlug } from '@/lib/licensing/serviceAllowanceLedger'
 import { reserveWhatsAppFunding, releaseWhatsAppFunding, confirmationHoldLedgerId } from '@/lib/whatsapp/funding'
 import { acceptConfirmation } from '@/lib/registrations/whatsappConfirmationAcceptance'
 import { callbackDataFor } from '@/lib/whatsapp/acceptance'
+import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
+import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
+import { whatsappConfirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from '@/lib/registrations/confirmationEligibility'
 
 /** The template this retry supports. Anything else is refused by the route. */
 export const RETRYABLE_WHATSAPP_TEMPLATE_KEY = 'registration_confirmation'
@@ -56,8 +59,12 @@ export type WhatsAppRetryResult =
         | 'send_unknown'          // RD-COMMS-P2-A — Meta never answered THIS attempt: delivery unknown
         | 'allowance_exhausted'   // RD-EVENT-COMMERCE-02 — prepaid allowance used up (no legacy balance covers it)
         | 'allowance_required'    // RD-COMMS-P1 — no WhatsApp capacity (and no legacy balance covers it)
+        | 'opted_out'             // Phase 5B — the number replied STOP: suppressed, Meta not called, nothing charged
+        | 'registration_ineligible' // Batch 7.2 (H-1) — cancelled / refunded / not confirmed NOW: suppressed, nothing charged
       /** Normalized, organizer-safe message. Never contains credentials. */
       error: string
+      /** Batch 7.2 (H-1) — for 'registration_ineligible': the eligibility rule's reason (e.g. registration_cancelled). */
+      skipReason?: string
       /** Meta Graph error code, when the failure came from the provider. */
       code?: number
       httpStatus?: number
@@ -163,6 +170,13 @@ export async function retryWhatsAppConfirmation(
     return { ok: false, reason: 'already_sent', error: 'This WhatsApp confirmation was already delivered.' }
   }
 
+  // Batch 7.2 (H-1) — THE confirmation eligibility rule, on the registration just read (never the log row): a cancelled,
+  // rejected, pending, refunded, refund-pending or unpaid registration is never told it is confirmed. Checked again on a
+  // fresh read immediately before Meta is called (below), after funding — a cancellation or refund committed meanwhile
+  // hands the hold back and sends nothing.
+  const ineligible = whatsappConfirmationSkipReason(reg as unknown as NoticeRegistration)
+  if (ineligible) return { ok: false, reason: 'registration_ineligible', error: confirmationRefusalMessage(ineligible), skipReason: ineligible }
+
   // ═══ UNKNOWN IS NOT A LICENCE TO RESEND ════════════════════════════════════
   // 'unknown' means the Meta request timed out, so RegisterDesk never learned whether the
   // message was accepted. A blind retry here is exactly the double-message risk: if Meta did
@@ -197,6 +211,14 @@ export async function retryWhatsAppConfirmation(
   }
   const normalizedPhone = phoneCheck.normalizedPhone as string
 
+  // Phase 5B — STOP, read fresh BEFORE any funding is reserved. A retry can never bypass a STOP, however
+  // long ago the original was queued. The registration's recorded outcome is left as it is (it still
+  // describes the ORIGINAL attempt — e.g. an 'unknown' one may have been delivered); the route records
+  // this attempt as suppressed. A read failure throws → the route answers send_failed, nothing sent.
+  if (await isWhatsAppNumberOptedOut(normalizedPhone)) {
+    return { ok: false, reason: 'opted_out', error: WHATSAPP_OPTED_OUT_REASON }
+  }
+
   // A retry is a NEW message: its own unit key (per-attempt nonce from the route's claim).
   const unitKey = opts?.attemptNonce && /^[A-Za-z0-9_-]{1,64}$/.test(opts.attemptNonce)
     ? `wa_reg_${args.registrationId}__r_${opts.attemptNonce}`
@@ -230,6 +252,25 @@ export async function retryWhatsAppConfirmation(
     return { ok: false, reason: 'template_unresolved', error: resolved.error }
   }
 
+  // Batch 7.2 (H-1) — the registration re-read at the send boundary (after funding, just before the final STOP read and
+  // the Meta call): cancelled or refunded since the first check ⇒ the hold is handed back, nothing is sent or charged.
+  // A read failure fails CLOSED the same way (hold handed back, then propagates — route: send_failed).
+  const nowIneligible = await adminDb.collection('registrations').doc(args.registrationId).get()
+    .then(s => whatsappConfirmationSkipReason((s.exists ? s.data() : null) as NoticeRegistration | null))
+    .catch(async (err: unknown) => { await giveBack(); throw err })
+  if (nowIneligible) {
+    await giveBack()
+    return { ok: false, reason: 'registration_ineligible', error: confirmationRefusalMessage(nowIneligible), skipReason: nowIneligible }
+  }
+
+  // Phase 5B — STOP re-read IMMEDIATELY before the Meta call; opted out ⇒ the hold just taken is handed
+  // back and nothing is sent. A read failure hands the hold back too, then propagates (route: send_failed).
+  const stoppedNow = await isWhatsAppNumberOptedOut(normalizedPhone).catch(async (err: unknown) => { await giveBack(); throw err })
+  if (stoppedNow) {
+    await giveBack()
+    return { ok: false, reason: 'opted_out', error: WHATSAPP_OPTED_OUT_REASON }
+  }
+
   // RD-CLOSE — callback data lets the status webhook recover this acceptance if persistence fails.
   // A throw is a transport failure like any other: the outcome is unknown, never "failed".
   const result = await provider.sendTemplate({ ...resolved.message, callbackData: callbackDataFor({ kind: 'registration', registrationId: args.registrationId, unitKey }) })
@@ -242,8 +283,9 @@ export async function retryWhatsAppConfirmation(
     // RD-COMMS-P2-A · A6 — no HTTP status ⇒ Meta never answered: delivery is UNKNOWN, exactly as the
     // live path records it. Not "failed" — that is what let the next retry go out with no
     // confirmation and double-message the attendee. The hold is KEPT for Meta's webhook to settle.
-    if (result.httpStatus === undefined) {
-      const error = `Delivery status unknown — no response from Meta (${result.error ?? 'transport failure'})`
+    // Phase 5A — a Meta 5xx is UNKNOWN too (shared rule: isWhatsAppDeliveryUncertain); only a 4xx refuses.
+    if (isWhatsAppDeliveryUncertain(result)) {
+      const error = describeUncertainWhatsAppOutcome(result)
       recordStatus(args.registrationId, 'unknown', { reason: error })
       return { ok: false, reason: 'send_unknown', error, providerResponse }
     }

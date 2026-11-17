@@ -60,9 +60,10 @@ import { refundAmountFor, refundBaseFor, serviceChargeFor } from '@/features/med
 import {
   REFUND_INELIGIBLE_COPY, evaluateRefundEligibility, type RefundIneligibleReason,
 } from '@/features/media-credits/utils/refundEligibility'
-// MC-11 · every one of these swallows its own failures; see the module header.
+// MC-11 / Phase 5C · DURABLE refund notices (the notification outbox); see the module header. A notice is
+// staged in the transition's own transaction or enqueued idempotently — never a detached send.
 import {
-  notifyRefundApproved, notifyRefundPaid, notifyRefundRejected, notifyRefundRequested,
+  stageRefundNotice, deliverRefundNotices, enqueueRefundNotice, refundNoticeId,
   type RefundNotice,
 } from '@/features/media-credits/services/refundNotifications'
 import {
@@ -334,14 +335,18 @@ export async function createRefundRequest(
     //    "they cannot disappear because of later uploads" true rather than merely likely.
     lotRepo.reserveLotInTx(tx, purchase.purchaseId)
 
+    // Phase 5C · the notice is staged WITH the request (a write, never a send): it exists if and only if
+    // the request does. The id is new per request, so it cannot collide.
+    await stageRefundNotice(tx, 'requested', refundId, {
+      organizerUid: input.organizerUid, credits: remaining, refundAmountPaise, purchaseId: purchase.purchaseId,
+    })
+
     return created
   })
 
-  // Fire and forget. A refund request that was accepted must not fail because an email did.
-  void notifyRefundRequested({
-    organizerUid: doc.organizerUid, credits: doc.credits,
-    refundAmountPaise: doc.refundAmountPaise, purchaseId: doc.purchaseId,
-  })
+  // Delivered after the commit, outside the transaction; the outbox retries it. A refund request that was
+  // accepted never fails because an email did.
+  deliverRefundNotices(refundNoticeId('requested', refundId))
 
   return toDetailDto(doc)
 }
@@ -442,15 +447,18 @@ export async function rejectRefund(input: DecideInput): Promise<void> {
     // lot invisible to FIFO forever — credits the organizer owns and can see but can never
     // spend on a photo.
     lotRepo.restoreLotInTx(tx, refund.purchaseId, refund.lotSeqAtRequest)
-    return {
+    const notice: RefundNotice = {
       organizerUid: refund.organizerUid, credits: refund.credits,
       refundAmountPaise: refund.refundAmountPaise, purchaseId: refund.purchaseId,
     }
+    // Phase 5C · staged in THIS transaction, on the branch that rejects — once per refund (a replay returned
+    // above). A write, never a send: a send inside would re-run on every Firestore retry.
+    await stageRefundNotice(tx, 'rejected', input.refundId, { ...notice, note: input.note ?? null })
+    return notice
   })
 
-  // Outside the transaction: a send inside one would re-run on every Firestore retry.
-  // Null on a replay, so a double-click does not email the organizer twice.
-  if (notified) void notifyRefundRejected({ ...notified, note: input.note ?? null })
+  // Null on a replay, so a double-click delivers nothing new (the first commit already staged it).
+  if (notified) deliverRefundNotices(refundNoticeId('rejected', input.refundId))
 }
 
 // ─── RD-MC-REFUND-V2-P3 · the organizer withdrawing their own request ────────
@@ -614,18 +622,18 @@ export async function approveRefund(input: DecideInput): Promise<ApproveResult> 
     if (lotDebit) lotRepo.applyDebitsInTx(tx, [lotDebit])
 
     refundRepo.decideInTx(tx, r.refundId, 'approved', input.adminUid, input.note ?? null)
+    // Phase 5C · staged in THIS transaction, on the branch that approves — once per refund (a replay
+    // returned above). A write, never a send.
+    await stageRefundNotice(tx, 'approved', r.refundId, {
+      organizerUid: r.organizerUid, credits: r.credits, refundAmountPaise: r.refundAmountPaise, purchaseId: r.purchaseId,
+    })
     return r
   })
 
   // Only when THIS call did the approving. A replay re-enters with a refund that is already
-  // `approved` and returns it unchanged from the transaction, so the organizer is not
-  // emailed twice for one decision.
-  if (refund.status === 'requested') {
-    void notifyRefundApproved({
-      organizerUid: refund.organizerUid, credits: refund.credits,
-      refundAmountPaise: refund.refundAmountPaise, purchaseId: refund.purchaseId,
-    })
-  }
+  // `approved` and returns it unchanged from the transaction (nothing staged), so the organizer is
+  // not emailed twice for one decision.
+  if (refund.status === 'requested') deliverRefundNotices(refundNoticeId('approved', refund.refundId))
 
   if (refund.status === 'settled') {
     return {
@@ -656,6 +664,13 @@ export async function settleApprovedRefund(refundId: string): Promise<ApproveRes
   if (!claim.claimed) {
     if (claim.reason === 'already_settled') {
       // Idempotent success: the money is out, and saying so is the honest answer.
+      // Phase 5C · a replay also makes sure the paid notice exists (a crash between markSettled and its
+      // enqueue is recovered here); the deterministic id makes this a no-op when it already does.
+      const s = claim.refund!
+      await enqueueRefundNotice('paid', refundId, {
+        organizerUid: s.organizerUid, credits: s.credits, refundAmountPaise: s.refundAmountPaise,
+        purchaseId: s.purchaseId, gatewayRefundId: s.gatewayRefundId,
+      })
       return {
         refundId,
         refundAmountPaise: claim.refund!.refundAmountPaise,
@@ -692,8 +707,9 @@ export async function settleApprovedRefund(refundId: string): Promise<ApproveRes
       amountPaise: refund.refundAmountPaise,
     })
     await refundRepo.markSettled(refundId, out.gatewayRefundId, out.response)
-    // The money has actually left. Fire and forget — see refundNotifications' header.
-    void notifyRefundPaid({
+    // The money has actually left. Phase 5C · the paid notice is enqueued durably (idempotent id; never
+    // throws, so it can neither fail nor repeat the payout) — see refundNotifications' header.
+    await enqueueRefundNotice('paid', refundId, {
       organizerUid: refund.organizerUid, credits: refund.credits,
       refundAmountPaise: refund.refundAmountPaise, purchaseId: refund.purchaseId,
       gatewayRefundId: out.gatewayRefundId,

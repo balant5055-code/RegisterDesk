@@ -394,98 +394,10 @@ body {
   background-image: var(--primary-gradient-hover);
 }
 
-/* ─── Swiper: hero carousel ─────────────────────────────────────────────── */
-/* Extra bottom space so built-in dots appear below the slide cards */
-.hero-swiper {
-  padding-bottom: 44px !important;
-}
-
-.hero-swiper .swiper-pagination {
-  display: flex !important;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  bottom: 10px !important;
-  left: 0;
-  width: 100%;
-}
-
-.hero-swiper .swiper-pagination-bullet {
-  width: 6px !important;
-  height: 6px !important;
-  border-radius: 9999px !important;
-  background-color: var(--muted-foreground) !important;
-  opacity: 0.35 !important;
-  margin: 0 !important;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: width 220ms ease, opacity 220ms ease, background-color 220ms ease,
-    border-radius 220ms ease !important;
-}
-
-.hero-swiper .swiper-pagination-bullet-active {
-  width: 20px !important;
-  border-radius: 4px !important;
-  background-color: var(--action) !important;
-  opacity: 1 !important;
-}
-
-/* ─── Hero image carousel — external pagination ─────────────────────── */
-/* Dots are rendered in a div OUTSIDE the Swiper so they appear below
-   the slide without being clipped by overflow:hidden on the image. */
-.hero-ext-pagination {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.hero-ext-pagination .swiper-pagination-bullet {
-  display: block;
-  width: 6px !important;
-  height: 6px !important;
-  border-radius: 9999px !important;
-  background-color: var(--muted-foreground) !important;
-  opacity: 0.35 !important;
-  margin: 0 !important;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: width 220ms ease, opacity 220ms ease, background-color 220ms ease,
-    border-radius 220ms ease !important;
-}
-
-.hero-ext-pagination .swiper-pagination-bullet-active {
-  width: 22px !important;
-  border-radius: 4px !important;
-  background-color: var(--action) !important;
-  opacity: 1 !important;
-}
-
-/* ─── Cinematic hero slider ─────────────────────────────────────────── */
-/* Force Swiper to fill its absolute-positioned parent container */
-.hero-cin-swiper,
-.hero-cin-swiper .swiper-wrapper,
-.hero-cin-swiper .swiper-slide {
-  height: 100% !important;
-}
-
-/* Ken Burns slow zoom — restarts cleanly each time a slide becomes active.
-   Inactive slides reset to scale(1) so the zoom re-plays from the start
-   the next time that slide becomes .swiper-slide-active. */
-@keyframes kenBurns {
-  from { transform: scale(1);    }
-  to   { transform: scale(1.10); }
-}
-
-/* Apply animation only while the slide is the active (visible) one */
-.hero-cin-swiper .swiper-slide-active .ken-burns {
-  animation: kenBurns 8s ease-in-out forwards;
-}
-
-/* Reset all other slides so animation restarts when they become active again */
-.hero-cin-swiper .swiper-slide:not(.swiper-slide-active) .ken-burns {
-  animation: none;
-  transform: scale(1);
-}
+/* RD-SEO-8D · SEO-35 — the Swiper carousel rules (.hero-swiper, .hero-ext-pagination, .hero-cin-swiper,
+   .ken-burns / @keyframes kenBurns) were removed: no component uses Swiper or any of these classes any
+   more (its CSS import was already dropped from app/layout.tsx), so they shipped on every page and
+   styled nothing. The `swiper` package is still in package.json — removing it needs owner approval. */
 
 /* ─── HeroCarousel custom animations ───────────────────────────────────── */
 @keyframes speedStreak {
@@ -577,6 +489,11 @@ body {
   animation: rdHeroBackdropDrift calc(var(--hero-autoplay) + 1400ms) linear forwards;
 }
 [data-hero-stage][data-paused='true'] [data-hero-backdrop] > img { animation-play-state: paused; }
+/* RD-SEO-8D · SEO-24 — a backdrop the stage has not ARMED is not drawn at all (HeroStage publishes
+   data-armed, e.g. "0 1"). display:none gives its lazy next/image no box, so the browser does not
+   fetch it; the first photograph is never hidden. Absolute positioning: no layout shift. */
+[data-hero-stage]:not([data-armed~='1']) [data-hero-backdrop='1'],
+[data-hero-stage]:not([data-armed~='2']) [data-hero-backdrop='2'] { display: none; }
 
 /* Paper grain over the photograph: an inline SVG turbulence tile, 160px, repeated.
    Static by design — a moving grain is film, a still grain is print. */
@@ -760,4 +677,31 @@ body {
 @keyframes rdAuroraLogo {
   0%, 100% { transform: translate3d(0, 0, 0); }
   50%      { transform: translate3d(2px, 2px, 0); }
+}
+
+/* ─── RD-SEO-8D · SEO-08 — event-hero entrance, CSS-driven ─────────────────────────────
+   The event-template heroes used framer-motion `initial={{ opacity: 0 }}`, which framer renders
+   into the SERVER HTML as `style="opacity:0"`: the title, banner and calls to action stayed
+   invisible until JavaScript hydrated — and forever if it failed — and the LCP element could not
+   paint before hydration. A CSS animation runs from the first paint with no JavaScript at all.
+     .rd-hero-rise — the LCP candidates (title, banner): TRANSFORM ONLY, never transparent, so they
+                     paint on the first frame; the slide is the entrance.
+     .rd-hero-fade — secondary rows (badges, meta, calls to action): a short fade + rise that
+                     completes on its own (fill-mode both) whether or not JavaScript runs.
+   Stagger with --rd-hero-delay. Inert under prefers-reduced-motion: everything simply appears. */
+@media (prefers-reduced-motion: no-preference) {
+  .rd-hero-rise {
+    animation: rdHeroRise 520ms cubic-bezier(0.25, 0.46, 0.45, 0.94) var(--rd-hero-delay, 0ms) both;
+  }
+  .rd-hero-fade {
+    animation: rdHeroFade 520ms cubic-bezier(0.25, 0.46, 0.45, 0.94) var(--rd-hero-delay, 0ms) both;
+  }
+}
+@keyframes rdHeroRise {
+  from { transform: translateY(var(--rd-hero-rise, 16px)); }
+  to   { transform: none; }
+}
+@keyframes rdHeroFade {
+  from { opacity: 0; transform: translateY(var(--rd-hero-rise, 16px)); }
+  to   { opacity: 1; transform: none; }
 }

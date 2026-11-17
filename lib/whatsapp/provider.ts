@@ -148,6 +148,13 @@ export class MetaWhatsAppProvider implements WhatsAppProvider {
         retriable:       res.error.retriable,
       }
     }
+    // Phase 5A — a 2xx whose body could not be read (the client yields null) used to THROW here. Meta
+    // answered "OK" but the wamid that would prove acceptance is lost: the outcome is UNCERTAIN, so it
+    // is reported WITHOUT an httpStatus — exactly how every sender recognises an unknown outcome
+    // (lib/whatsapp/failureReason isWhatsAppDeliveryUncertain): hold kept, never auto-resent.
+    if (!res.data || typeof res.data !== 'object') {
+      return { success: false, error: 'Meta answered, but its response could not be read', retriable: false }
+    }
     const msg = res.data.messages?.[0]
     return { success: true, messageId: msg?.id, status: msg?.message_status ?? 'accepted' }
   }

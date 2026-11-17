@@ -32,6 +32,7 @@ import {
 import type { EventDetailResponse, EventPeopleSummary, SponsorDetail } from '@/app/api/organizer/events/[eventId]/route'
 import type { EventEditPayload } from '@/types/events'
 import { EventCapacityManager } from '@/components/dashboard/EventCapacityManager'
+import { EventRefundWindowSettings } from '@/components/dashboard/EventRefundWindowSettings'
 import EventActionsPanel from '../EventActionsPanel'
 import { countGallery, GALLERY_URL_MAX, GALLERY_UPLOAD_MAX } from '@/lib/events/galleryLimits'
 import { eventEditorPath, type EditorSection } from '@/lib/events/editorPath'
@@ -691,6 +692,8 @@ export default function SettingsTab({ event, eventId, token, onSuccess }: Settin
           License &amp; Services.
         </p>
       </Section>
+      {/* RD-RRW — the Event Wallet service-refund request window (its own route; locked after the first closure). */}
+      <EventRefundWindowSettings eventId={eventId} token={token} />
 
       {/* ══ E · Event status & actions ══════════════════════════════════════
           The SAME panel as the header's Actions menu (flat mode): every lifecycle action, its

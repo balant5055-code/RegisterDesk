@@ -23,6 +23,7 @@ import { adminDb }                         from '@/lib/firebase/admin'
 import { authorizeWorkspace }              from '@/lib/team/workspace'
 import { notificationEngine, NotificationChannel } from '@/lib/notifications'
 import { resendRegistrationTicketEmail }   from '@/lib/registrations/resendTicketEmail'
+import { scheduleAttendeeDelivery }        from '@/lib/notifications/attendeeOutbox'
 import {
   cancelRegistration, restoreRegistration, checkInRegistration,
   RegistrationNotFoundError, UnauthorizedCancellationError,
@@ -148,6 +149,10 @@ export async function POST(
   const results: BulkActionResult[] = []
   const succeededIds: string[] = []
 
+  // EMAIL-REL-2 — each cancellation stages its attendee notice in ITS OWN transaction (the Phase 1 notice): a notice
+  // exists only for a registration that was actually cancelled, one per cancellation, and one recipient's delivery
+  // never blocks another's (each message is delivered and retried on its own).
+  const noticeIds: string[] = []
   for (const id of registrationIds) {
     try {
       if (action === 'check_in') {
@@ -157,7 +162,8 @@ export async function POST(
           continue
         }
       } else if (action === 'cancel') {
-        await cancelRegistration(id, uid, { source: 'organizer_bulk', actorUid: callerUid, reason: cancelReason })
+        const { notificationOutboxId } = await cancelRegistration(id, uid, { source: 'organizer_bulk', actorUid: callerUid, reason: cancelReason, notifyAttendee: true })
+        if (notificationOutboxId) noticeIds.push(notificationOutboxId)
       } else { // restore
         await restoreRegistration(id, uid)
       }
@@ -173,6 +179,9 @@ export async function POST(
     const auditAction: AuditAction = action === 'check_in' ? 'checked_in' : action === 'cancel' ? 'cancelled' : 'restored'
     void writeBulkAudit(succeededIds, auditAction, uid)
   }
+
+  // delivered after the response; the ops-alerts cron delivers any the after() run does not reach
+  scheduleAttendeeDelivery(...noticeIds)
 
   const failed = results.filter(r => !r.success).length
   return NextResponse.json({

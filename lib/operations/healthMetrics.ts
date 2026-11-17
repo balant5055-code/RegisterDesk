@@ -234,7 +234,23 @@ export interface BroadcastHealth {
    *  confirmed send (suppressed or no definite provider answer). Optional: older fixtures omit it. */
   notificationEmailsFailed?: number
   notificationEmailsUnconfirmed?: number
+  /** Phase 5F.3 — event-cancellation notices (outbox counts; optional: absent when they could not be read). */
+  cancellationEmailsFailed?: number
+  cancellationEmailsUnconfirmed?: number
+  cancellationWhatsAppFailed?: number
+  cancellationWhatsAppUnconfirmed?: number
+  cancellationWhatsAppCapacitySkipped?: number
+  /** The platform switch and the Meta approval evidence freshness (server time). */
+  cancellationWhatsAppEnabled?: boolean
+  cancellationWhatsAppApproval?: string
+  cancellationWhatsAppApprovalRemainingMs?: number
+  /** 5F.3.1 (F2) — the capacity-skip figure is a LOWER BOUND (the reason breakdown is bounded). */
+  cancellationWhatsAppSkipBreakdownPartial?: boolean
+  /** 5F.3.1 (F3) — which cancellation monitoring reads FAILED this time (absent ⇒ all read). Never zeros in disguise. */
+  cancellationMonitoringUnavailable?: CancellationMonitoringCategory[]
 }
+/** 5F.3.1 — the cancellation monitoring categories that can be individually unavailable. */
+export type CancellationMonitoringCategory = 'notice_counts' | 'platform_setting'
 export interface CronHealthEntry {
   cronName: string
   lastSuccessAt: string | null
@@ -292,6 +308,8 @@ const CRON_NAMES = [
   'media-credit-sessions',
   // RD-REVIEW-02 — event review deadlines: reminders, Action Required and automatic closure.
   'review-deadlines',
+  // EMAIL-REL-4 — the two one-time organizer onboarding reminders.
+  'onboarding-reminders',
 ]
 
 // GA-7E S1: expected execution interval per cron, used to detect a cron that has STOPPED FIRING —
@@ -316,6 +334,7 @@ export const CRON_INTERVAL_MS: Record<string, number> = {
   'registration-reconciliation': 10 * MIN, 'wallet-reconciliation': 10 * MIN, 'donation-reconciliation': 10 * MIN,
   'reminders': 10 * MIN, 'ops-alerts': 10 * MIN,
   'review-deadlines': 10 * MIN,
+  'onboarding-reminders': 10 * MIN,
   'media-credit-reconciliation': 10 * MIN,
   'media-credit-sessions': 10 * MIN,
   // RD-PRINT-P8 (W6) — ID-badge purchase and billing-round recovery.
@@ -562,7 +581,10 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
   ])
   // F-09 — debt and reserved exposure as AMOUNTS (aggregates; a failed read is -1, never 0)
   const debtP = readDebtTotals().catch(() => null)
+  // Phase 5F.3 — event-cancellation notice signals, read alongside (lazy, fail-soft: absent on any error)
+  const cancelP = cancellationNoticeSignals()
   const [fin, wh, bc, tally, crons, run, held, captured, stranded, debt, sweepModes, disputeHeld, releaseEngine] = await Promise.all([financialP, webhookP, broadcastP, integrityP, cronP, runP, heldP, capturedP, strandedP, debtP, sweepP, disputeHeldP, releaseP])
+  const cancelSignals = await cancelP
   const integrity = run && tsToMillis(run.finishedAt) >= now - DATA_INTEGRITY_WINDOW_MS
     ? (() => {
       const m = run.mismatchesByType ?? {}, u = run.unverifiableByType ?? {}
@@ -605,7 +627,7 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
       settlementsHeldForDispute: disputeHeld, releaseEngine,
     },
     webhook: { pendingDeliveries: wh[0], failedDeliveries: wh[1], exhaustedRetries: wh[1], oldestPendingAt: wh[2] },
-    broadcast: { scheduled: bc[0], sending: bc[1], failed: bc[2], stuckSending: bc[3], notificationEmailsFailed: bc[4], notificationEmailsUnconfirmed: bc[5] },
+    broadcast: { scheduled: bc[0], sending: bc[1], failed: bc[2], stuckSending: bc[3], notificationEmailsFailed: bc[4], notificationEmailsUnconfirmed: bc[5], ...(cancelSignals ?? {}) },
     dataIntegrity: {
       eventMismatches: integrity.event, passMismatches: integrity.pass,
       campaignMismatches: integrity.campaign, sessionMismatches: integrity.session,
@@ -617,6 +639,48 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
     crons,
     generatedAt: new Date(now).toISOString(),
   }
+}
+
+/**
+ * Phase 5F.3 — event-cancellation notice signals for the health record: outbox counts (lib/notifications/
+ * cancellationMonitoring — read-only, create-once messages, so replays never inflate them) and the cancellation
+ * WhatsApp platform switch + Meta approval freshness (server time; nothing is verified, extended or enabled here).
+ * Loaded lazily and fail-soft — 5F.3.1 (F3): the two reads fail INDEPENDENTLY and a failure is NAMED in
+ * `cancellationMonitoringUnavailable` ('notice_counts' | 'platform_setting') instead of silently omitting fields, so
+ * "could not be read" is never shown as zero. Nothing here throws, and nothing here touches delivery.
+ */
+async function cancellationNoticeSignals(): Promise<Partial<BroadcastHealth>> {
+  const unavailable: CancellationMonitoringCategory[] = []
+  const out: Partial<BroadcastHealth> = {}
+  try {
+    const { getCancellationNoticeHealth } = await import('@/lib/notifications/cancellationMonitoring')
+    const counts = await getCancellationNoticeHealth()
+    Object.assign(out, {
+      cancellationEmailsFailed: counts.email.failed, cancellationEmailsUnconfirmed: counts.email.unconfirmed,
+      cancellationWhatsAppFailed: counts.whatsapp.failed, cancellationWhatsAppUnconfirmed: counts.whatsapp.unconfirmed,
+      cancellationWhatsAppCapacitySkipped: counts.whatsapp.skippedCapacity,
+      // 5F.3.1 (F2) — the capacity figure comes from the bounded reason breakdown: say when it is a lower bound
+      cancellationWhatsAppSkipBreakdownPartial: counts.breakdown.partial,
+    })
+  } catch {
+    unavailable.push('notice_counts')
+  }
+  try {
+    const [{ readCancellationWhatsAppPlatform }, { approvalFreshness }] = await Promise.all([
+      import('@/lib/whatsapp/eventCancellation'), import('@/lib/whatsapp/eventCancellationPolicy'),
+    ])
+    const platform = await readCancellationWhatsAppPlatform()
+    if (platform.loadFailed) throw new Error('platform setting unreadable')
+    const fresh = approvalFreshness(platform)
+    Object.assign(out, {
+      cancellationWhatsAppEnabled: platform.parsed.state === 'ok' && platform.parsed.config.enabled,
+      cancellationWhatsAppApproval: fresh.state, cancellationWhatsAppApprovalRemainingMs: fresh.remainingMs,
+    })
+  } catch {
+    unavailable.push('platform_setting')
+  }
+  if (unavailable.length) out.cancellationMonitoringUnavailable = unavailable
+  return out
 }
 
 // ─── Alert rules (Phase G.4 requirement 4) ─────────────────────────────────────
@@ -702,6 +766,30 @@ export function evaluateAlerts(h: OperationsHealth): OperationalAlert[] {
   // its recipient. A warning: the in-app item exists; the outbox doc's lastError names who and why.
   if ((h.broadcast.notificationEmailsFailed ?? 0) > 0) push('notification_emails_failed', 'warning', `${h.broadcast.notificationEmailsFailed} notification email(s) failed after every retry (notificationOutbox status 'failed' — see lastError).`)
   if ((h.broadcast.notificationEmailsUnconfirmed ?? 0) > 0) push('notification_emails_unconfirmed', 'warning', `${h.broadcast.notificationEmailsUnconfirmed} notification email(s) were suppressed or got no definite answer from the email provider and were not re-sent (notificationOutbox status 'unconfirmed').`)
+  // Phase 5F.3 — event-cancellation notices (subsets of the totals above, named so the mandatory email stands out)
+  const b = h.broadcast
+  if ((b.cancellationEmailsFailed ?? 0) > 0) push('cancellation_emails_failed', 'warning', `${b.cancellationEmailsFailed} mandatory event-cancellation email(s) failed after every retry — the attendee was not told by email.`)
+  if ((b.cancellationEmailsUnconfirmed ?? 0) > 0) push('cancellation_emails_unconfirmed', 'warning', `${b.cancellationEmailsUnconfirmed} event-cancellation email(s) got no definite answer from the email provider (not re-sent).`)
+  if ((b.cancellationWhatsAppCapacitySkipped ?? 0) > 0) {
+    // 5F.3.1 (F2) — the figure comes from a bounded breakdown: when partial it is "at least", never the whole total
+    const n = b.cancellationWhatsAppCapacitySkipped!
+    push('cancellation_whatsapp_capacity_skipped', 'warning', b.cancellationWhatsAppSkipBreakdownPartial
+      ? `At least ${n} event-cancellation WhatsApp message(s) were skipped for lack of prepaid capacity — a partial count: the reason breakdown covers only the first 5,000 skipped messages, so the real number may be higher (organizers can retry once capacity is added).`
+      : `${n} event-cancellation WhatsApp message(s) were skipped for lack of prepaid capacity (organizers can retry once capacity is added).`)
+  }
+  // 5F.3.1 (F3) — monitoring that could not be READ is reported as such (one warning, naming what), never as zero
+  if (b.cancellationMonitoringUnavailable && b.cancellationMonitoringUnavailable.length > 0) {
+    const what = b.cancellationMonitoringUnavailable.map(c => c === 'notice_counts' ? 'cancellation notice counts' : 'the cancellation WhatsApp platform setting').join(' and ')
+    push('cancellation_monitoring_unavailable', 'warning', `Could not read ${what} — these figures are UNAVAILABLE right now, not zero. Delivery is not affected; check again shortly.`)
+  }
+  if ((b.cancellationWhatsAppFailed ?? 0) > 0) push('cancellation_whatsapp_failed', 'warning', `${b.cancellationWhatsAppFailed} event-cancellation WhatsApp message(s) failed after every retry.`)
+  if ((b.cancellationWhatsAppUnconfirmed ?? 0) > 0) push('cancellation_whatsapp_unconfirmed', 'warning', `${b.cancellationWhatsAppUnconfirmed} event-cancellation WhatsApp message(s) got no definite answer from WhatsApp (never re-sent).`)
+  if (b.cancellationWhatsAppEnabled === true && b.cancellationWhatsAppApproval === 'expiring') {
+    push('cancellation_whatsapp_approval_expiring', 'warning', `The event-cancellation WhatsApp template approval expires in ${Math.max(1, Math.round((b.cancellationWhatsAppApprovalRemainingMs ?? 0) / 3_600_000))} h — a Super Admin must verify it with Meta again (Admin → WhatsApp Templates).`)
+  }
+  if (b.cancellationWhatsAppEnabled === true && b.cancellationWhatsAppApproval !== undefined && !['fresh', 'expiring'].includes(b.cancellationWhatsAppApproval)) {
+    push('cancellation_whatsapp_blocked', 'critical', `Event-cancellation WhatsApp is switched on but BLOCKED: the template approval is ${b.cancellationWhatsAppApproval.replace(/_/g, ' ')}. A Super Admin must verify it with Meta again (Admin → WhatsApp Templates); re-verifying does not turn sending back on by itself.`)
+  }
   if (h.webhook.failedDeliveries > 10) push('webhook_failures', 'warning', `${h.webhook.failedDeliveries} webhook deliveries have failed (>10).`)
   const failedCrons = h.crons.filter(c => c.failedWithin24h)
   if (failedCrons.length > 0) push('cron_failure', 'critical', `Cron failure in the last 24h: ${failedCrons.map(c => c.cronName).join(', ')}.`)

@@ -1,6 +1,6 @@
 import Link from 'next/link'
 import {
-  CheckCircle, ShieldCheck, RefreshCcw, Headphones,
+  CheckCircle, ShieldCheck, Headphones,
   Bookmark, Ticket, Lock, Users,
 } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
@@ -14,7 +14,6 @@ import { TAX_INCLUSIVE_NOTE_SHORT, FEES_ADDED_AT_CHECKOUT_NOTE_SHORT } from '@/l
 const trustSignals = [
   { icon: <CheckCircle className="size-3 text-action" aria-hidden />, text: 'Instant Confirmation' },
   { icon: <ShieldCheck className="size-3 text-action" aria-hidden />, text: 'Secure Payments' },
-  { icon: <RefreshCcw  className="size-3 text-action" aria-hidden />, text: 'Easy Refunds' },
   { icon: <Headphones  className="size-3 text-action" aria-hidden />, text: '24×7 Support' },
 ]
 

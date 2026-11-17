@@ -93,10 +93,14 @@ export const TICKET_SECRET = required(
 export const RECEIPT_TOKEN_SECRET =
   optional('RECEIPT_TOKEN_SECRET') || TICKET_SECRET
 
-// ATTENDEE_SESSION_SECRET signs the attendee_session cookie. Optional — falls
-// back to TICKET_SECRET so single-secret deployments still work.
-export const ATTENDEE_SESSION_SECRET =
-  optional('ATTENDEE_SESSION_SECRET') || TICKET_SECRET
+// ATTENDEE_SESSION_SECRET signs the attendee_session cookie and the certificate-photo grant, and is the
+// base of the attendee keyed identifiers (lib/security/serverKeys). Attendee Auth Batch F (F2): it is
+// the attendee's OWN secret — there is NO fallback to TICKET_SECRET (or any other application secret).
+// Not boot-fatal, so organizer, ticket and payment routes are never taken down by its absence; instead
+// every attendee use re-checks it (lib/security/serverKeys · attendeeSessionSecret) and FAILS CLOSED
+// when it is missing or weaker than 32 characters: no attendee session is issued or accepted.
+// Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+export const ATTENDEE_SESSION_SECRET = optional('ATTENDEE_SESSION_SECRET')
 
 // PAYOUT_PII_SECRET keys the AES-256-GCM encryption of stored payout PII (PAN /
 // account number / IFSC). Optional — falls back to TICKET_SECRET so single-secret
@@ -179,7 +183,9 @@ export const META_API_VERSION          = optional('META_API_VERSION', 'v21.0')
 export const ADMIN_UIDS = optional('ADMIN_UIDS')
 
 // Base URL for Open Graph / SEO meta tags on public pages.
-export const BASE_URL = optional('NEXT_PUBLIC_BASE_URL', 'https://registerdesk.in').replace(/\/$/, '')
+// RD-SEO-8F.1 · SEO-12 — the ONE public base URL (lib/seo/canonicalBase): NEXT_PUBLIC_BASE_URL normalized to an origin,
+// else https://registerdesk.in. Re-exported under its historical name so every existing importer is unchanged.
+export { PUBLIC_BASE_URL as BASE_URL } from '@/lib/seo/canonicalBase'
 
 // Sentry DSN for error monitoring. Optional — when unset, lib/monitoring/sentry.ts
 // degrades to console.error only (never throws, never blocks business logic).

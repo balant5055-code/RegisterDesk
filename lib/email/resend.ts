@@ -97,12 +97,17 @@ export class ResendProvider implements EmailProvider {
   private readonly client:    Resend
   private readonly fromEmail: string
   private readonly fromName:  string
+  /** EMAIL-REL-5 — the platform reply-to, set by the notification engine from Business Configuration (null = none). */
+  private defaultReplyTo: string | null = null
 
   constructor(client: Resend, fromEmail: string, fromName: string) {
     this.client    = client
     this.fromEmail = fromEmail
     this.fromName  = fromName
   }
+
+  /** EMAIL-REL-5 — the engine passes the validated platform reply-to before dispatching (never a request value). */
+  setDefaultReplyTo(address: string | null): void { this.defaultReplyTo = address }
 
   // The single transport primitive every method funnels through — the same shape as
   // SESProvider.send, so the two providers cannot diverge on suppression or result shape.
@@ -138,6 +143,7 @@ export class ResendProvider implements EmailProvider {
           subject,
           html,
           ...(opts?.headers     ? { headers: opts.headers }         : {}),
+          ...(this.defaultReplyTo ? { replyTo: this.defaultReplyTo } : {}),   // EMAIL-REL-5
           ...(opts?.attachments ? { attachments: opts.attachments } : {}),
         }),
         new Promise<never>((_, reject) =>

@@ -36,6 +36,7 @@ import {
   processWhatsAppBroadcastChunk, WHATSAPP_BROADCAST_JOBS, type WhatsAppBroadcastJob,
 } from '@/lib/broadcasts/whatsappJob'
 import { sweepBroadcastSettlements } from '@/lib/broadcasts/settlementSweep'
+import { sweepStaleOrganizerWhatsAppPending } from '@/lib/notifications/organizerWhatsAppReconcile'
 
 export const dynamic     = 'force-dynamic'
 export const maxDuration = 60
@@ -92,6 +93,20 @@ async function handle(req: NextRequest): Promise<NextResponse> {
     }
   }
 
+  // Phase 5A.3 — free organizer WhatsApp rows left PENDING by a process that ended before recording
+  // the provider response are marked UNKNOWN (never resent, nothing billed). A separate, guarded stage:
+  // it reads and writes only those emailLogs rows and does not touch any broadcast job or campaign.
+  let organizerPending: Awaited<ReturnType<typeof sweepStaleOrganizerWhatsAppPending>> | null = null
+  if (depth === 0 && Date.now() - start < CRON_BUDGET_MS) {
+    try { organizerPending = await sweepStaleOrganizerWhatsAppPending() } catch (err) {
+      captureError(err, { scope: 'cron.whatsapp_broadcasts.organizer_pending', area: 'notifications' })
+    }
+    // Reported in the response and here; the recorded cron detail keeps its established shape.
+    if (organizerPending && (organizerPending.markedUnknown || organizerPending.errored)) {
+      console.info('[cron/whatsapp-broadcasts] organizer pending sweep:', JSON.stringify(organizerPending))
+    }
+  }
+
   const chain = shouldChain({ advanced, nonTerminal, depth })
   if (chain === 'dispatched') after(() => triggerChain(SELF_PATH, depth))
 
@@ -103,7 +118,7 @@ async function handle(req: NextRequest): Promise<NextResponse> {
   }).catch(() => {})
 
   await flushMonitoring()   // deliver captured events before the serverless run ends
-  return NextResponse.json({ scanned: jobs.length, durationMs, advanced, busy, errored, depth, chain, settlement, jobs: outcomes })
+  return NextResponse.json({ scanned: jobs.length, durationMs, advanced, busy, errored, depth, chain, settlement, organizerPending, jobs: outcomes })
 }
 
 export const GET  = handle

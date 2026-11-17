@@ -1,117 +1,186 @@
 'use client'
 
-import { useState }     from 'react'
-import { useRouter }    from 'next/navigation'
-import { Mail, KeyRound, Loader2, ShieldCheck, ArrowLeft } from 'lucide-react'
+// Attendee sign-in — email → one-time code.
+//
+// M1-2:
+//   • the code length, resend wait and code lifetime come from GET /api/attendee/auth/policy
+//     (security config), not a hard-coded six — the server's verify-otp uses the same value;
+//   • "Resend code" is offered after the configured wait. The server's per-email cooldown,
+//     hourly cap and per-IP limits stay authoritative; the countdown is only presentation;
+//   • the form never says a code was sent — request-otp answers the same for every email;
+//   • `?next=` is read from window.location inside an effect (no useSearchParams, so no
+//     Suspense boundary) and validated by lib/attendee/nextPath — only portal paths survive;
+//   • an attendee who already has a valid session goes straight to that destination;
+//   • no code can be verified until the policy has LOADED: while it loads, or if it fails, the
+//     code field and verify button are disabled, and a failure shows an alert with Retry.
+// Request and verify payloads are unchanged: { email } and { email, otp }.
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { AttendeeLoginForm } from '@/components/attendee/AttendeeLoginForm'
+import { attendeeNextFromSearch, registerEventSlug, ATTENDEE_HOME } from '@/lib/attendee/nextPath'
+import { consumeRecentExpiryRedirect, resetAttendeeLoginRedirect } from '@/lib/attendee/sessionExpiry'
+import {
+  DEFAULT_LOGIN_POLICY, MESSAGES, parseLoginPolicy, sanitizeCodeInput, isCompleteCode,
+  resendSecondsLeft, requestOtpOutcome, verifyOtpOutcome, isAuthenticatedSession,
+  type AttendeeLoginPolicy,
+} from '@/lib/attendee/loginPolicy'
+// Attendee Auth Batch C — OPTIONAL email + password sign-in for attendees who created an account (separate, in-memory
+// 'rd-attendee' Firebase app; exchanged at once for the same attendee cookie session). Email code stays the default.
+import { signInAttendeeWithPassword } from '@/lib/attendee/passwordClient'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 export default function AttendeeLoginPage() {
   const router = useRouter()
-  const [step,   setStep]   = useState<'email' | 'otp'>('email')
-  const [email,  setEmail]  = useState('')
-  const [otp,    setOtp]    = useState('')
-  const [busy,   setBusy]   = useState(false)
-  const [error,  setError]  = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [step,       setStep]       = useState<'email' | 'otp'>('email')
+  const [email,      setEmail]      = useState('')
+  const [code,       setCode]       = useState('')
+  const [busy,       setBusy]       = useState(false)
+  const [error,      setError]      = useState<string | null>(null)
+  const [notice,     setNotice]     = useState<string | null>(null)
+  const [policy,     setPolicy]     = useState<AttendeeLoginPolicy>(DEFAULT_LOGIN_POLICY)
+  const [policyState, setPolicyState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [acceptedAt, setAcceptedAt] = useState<number | null>(null)
+  const [now,        setNow]        = useState(() => Date.now())
+  const [next,       setNext]       = useState<string>(ATTENDEE_HOME)
+  const [mode,       setMode]       = useState<'code' | 'password'>('code')
+  const [password,   setPassword]   = useState('')
 
-  async function requestOtp() {
-    if (!EMAIL_RE.test(email.trim())) { setError('Enter a valid email address.'); return }
+  // The ONE navigation after a successful sign-in (email code or password): only to the validated destination.
+  const finishSignIn = useCallback(() => router.replace(next), [router, next])
+
+  // The login policy. 'ready' ONLY on a 2xx with a body: until then — and after any failure —
+  // verification stays disabled. A newer load supersedes an older one (Retry while in flight).
+  const policyLoad = useRef(0)
+  const loadPolicy = useCallback(() => {
+    const id = ++policyLoad.current
+    setPolicyState('loading')
+    fetch('/api/attendee/auth/policy', { cache: 'no-store' })
+      .then(res => { if (!res.ok) throw new Error('policy'); return res.json() })
+      .then(body => {
+        if (id !== policyLoad.current) return
+        setPolicy(parseLoginPolicy(body))
+        setPolicyState('ready')
+      })
+      .catch(() => { if (id === policyLoad.current) setPolicyState('error') })
+  }, [])
+
+  // Destination + policy + "already signed in?" — once, after mount. Deferred so no setState
+  // runs synchronously in the effect body.
+  useEffect(() => {
+    let cancelled = false
+    const t = setTimeout(() => {
+      const destination = attendeeNextFromSearch(window.location.search)
+      setNext(destination)
+
+      loadPolicy()
+
+      // M1-3 loop breaker: arriving here from an expiry redirect moments ago means a portal API
+      // just refused the session — do NOT bounce straight back on /me's word; show the form.
+      const cameFromExpiry = consumeRecentExpiryRedirect()
+      // M-1: the once-only expiry redirect has done its job — login has rendered. Release its
+      // latch so that, if the attendee goes Back into the portal without signing in, the shell
+      // can send them here again instead of waiting forever on a redirect it is not allowed to
+      // make. Done here (inside the deferred, cancellable mount work — never in cleanup) and
+      // AFTER the marker above is consumed, so the one-time "don't auto-forward" skip stands.
+      resetAttendeeLoginRedirect()
+      fetch('/api/attendee/me', { cache: 'no-store' })
+        .then(res => res.json())
+        .then(body => { if (!cancelled && !cameFromExpiry && isAuthenticatedSession(body)) router.replace(destination) })
+        .catch(() => { /* not signed in — stay on the form */ })
+    }, 0)
+    return () => { cancelled = true; clearTimeout(t) }
+  }, [router, loadPolicy])
+
+  // Countdown tick — only while a wait is running.
+  const resendIn = resendSecondsLeft(acceptedAt, now, policy.resendAfterSeconds)
+  useEffect(() => {
+    if (resendIn <= 0) return
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [resendIn])
+
+  const requestCode = useCallback(async (isResend: boolean) => {
+    const trimmed = email.trim()
+    if (!EMAIL_RE.test(trimmed)) { setError(MESSAGES.invalidEmail); return }
     setBusy(true); setError(null)
     try {
-      const res = await fetch('/api/attendee/auth/request-otp', {
+      // Attendee Auth Batch E (G2) — arriving from a require-sign-in event's registration page, the event is sent
+      // along so an APPROVED CONTACT of that event (who may have no history yet) can receive a code. Only the slug
+      // of an allow-listed registration destination is ever sent; the server decides everything else.
+      const eventSlug = registerEventSlug(next)
+      const res  = await fetch('/api/attendee/auth/request-otp', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email: email.trim() }),
+        body: JSON.stringify(eventSlug ? { email: trimmed, eventSlug } : { email: trimmed }),
       })
-      if (!res.ok) {
-        const b = await res.json().catch(() => null) as { error?: string } | null
-        throw new Error(b?.error ?? 'Could not send the code. Please try again.')
-      }
-      setStep('otp')
-      setNotice('If that email is registered, a 6-digit code is on its way.')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Something went wrong')
+      const body = await res.json().catch(() => null)
+      const out  = requestOtpOutcome(res.status, body, isResend)
+      if (!out.ok) { setError(out.error); return }
+      const t = Date.now()
+      setAcceptedAt(t); setNow(t)
+      setNotice(out.notice)
+      if (!isResend) { setStep('otp'); setCode('') }
+    } catch {
+      setError(MESSAGES.network)
+    } finally { setBusy(false) }
+  }, [email, next])
+
+  async function verifyCode() {
+    if (policyState !== 'ready') return          // never verify against an unloaded policy
+    if (!isCompleteCode(code, policy.codeLength)) { setError(`Enter the ${policy.codeLength}-digit code.`); return }
+    setBusy(true); setError(null)
+    try {
+      const res  = await fetch('/api/attendee/auth/verify-otp', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: email.trim(), otp: code }),
+      })
+      const body = await res.json().catch(() => null)
+      const out  = verifyOtpOutcome(res.status, body)
+      if (!out.ok) { setError(out.error); return }
+      finishSignIn()
+    } catch {
+      setError(MESSAGES.network)
     } finally { setBusy(false) }
   }
 
-  async function verifyOtp() {
-    if (!/^\d{6}$/.test(otp.trim())) { setError('Enter the 6-digit code.'); return }
+  // Batch C — email + password (attendee accounts only). Messages never say whether the email has an account.
+  async function passwordSignIn() {
+    const trimmed = email.trim()
+    if (!EMAIL_RE.test(trimmed)) { setError(MESSAGES.invalidEmail); return }
+    if (!password) { setError('Enter your password.'); return }
     setBusy(true); setError(null)
     try {
-      const res = await fetch('/api/attendee/auth/verify-otp', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email: email.trim(), otp: otp.trim() }),
-      })
-      const b = await res.json().catch(() => null) as { authenticated?: boolean; error?: string } | null
-      if (!res.ok || !b?.authenticated) throw new Error(b?.error ?? 'Invalid or expired code.')
-      router.replace('/attendee')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Something went wrong')
+      const out = await signInAttendeeWithPassword(trimmed, password)
+      if (!out.ok) { setError(out.error); return }
+      setPassword('')
+      finishSignIn()
     } finally { setBusy(false) }
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-7 shadow-sm">
-        <div className="mb-5 text-center">
-          <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-xl text-primary-foreground shadow-sm" style={{ backgroundImage: 'var(--primary-gradient)' }} aria-hidden>
-            <ShieldCheck className="size-6" aria-hidden />
-          </div>
-          <h1 className="text-[19px] font-bold tracking-tight text-foreground">Attendee sign in</h1>
-          <p className="mt-1 text-[13px] text-muted-foreground">
-            {step === 'email' ? 'Use the email you registered or donated with.' : `Enter the code sent to ${email}.`}
-          </p>
-        </div>
-
-        {step === 'email' ? (
-          <form onSubmit={e => { e.preventDefault(); void requestOtp() }} className="space-y-3">
-            <label className="block">
-              <span className="mb-1 block text-[12.5px] font-medium text-muted-foreground">Email</span>
-              <div className="relative">
-                <Mail className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-                <input
-                  type="email" inputMode="email" autoComplete="email" autoFocus
-                  value={email} onChange={e => setEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  className="w-full rounded-lg border border-border bg-background py-2.5 pl-9 pr-3 text-[14px] text-foreground outline-none focus:ring-2 focus:ring-primary/30"
-                />
-              </div>
-            </label>
-            {error && <p className="text-[13px] text-destructive">{error}</p>}
-            <button type="submit" disabled={busy}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-[14px] font-semibold text-primary-foreground shadow-sm transition-opacity hover:opacity-90 disabled:opacity-60"
-              style={{ backgroundImage: 'var(--primary-gradient)' }}>
-              {busy && <Loader2 className="size-4 animate-spin" />} Send code
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={e => { e.preventDefault(); void verifyOtp() }} className="space-y-3">
-            {notice && <p className="rounded-lg bg-muted/50 px-3 py-2 text-[12.5px] text-muted-foreground">{notice}</p>}
-            <label className="block">
-              <span className="mb-1 block text-[12.5px] font-medium text-muted-foreground">6-digit code</span>
-              <div className="relative">
-                <KeyRound className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-                <input
-                  type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={6} autoFocus
-                  value={otp} onChange={e => setOtp(e.target.value.replace(/\D/g, ''))}
-                  placeholder="123456"
-                  className="w-full rounded-lg border border-border bg-background py-2.5 pl-9 pr-3 text-[15px] tracking-[0.3em] text-foreground outline-none focus:ring-2 focus:ring-primary/30"
-                />
-              </div>
-            </label>
-            {error && <p className="text-[13px] text-destructive">{error}</p>}
-            <button type="submit" disabled={busy}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-[14px] font-semibold text-primary-foreground shadow-sm transition-opacity hover:opacity-90 disabled:opacity-60"
-              style={{ backgroundImage: 'var(--primary-gradient)' }}>
-              {busy && <Loader2 className="size-4 animate-spin" />} Verify &amp; continue
-            </button>
-            <button type="button" onClick={() => { setStep('email'); setOtp(''); setError(null) }}
-              className="inline-flex w-full items-center justify-center gap-1.5 text-[13px] font-medium text-muted-foreground hover:text-foreground">
-              <ArrowLeft className="size-3.5" aria-hidden /> Use a different email
-            </button>
-          </form>
-        )}
-      </div>
-    </div>
+    <AttendeeLoginForm
+      step={step}
+      email={email}
+      code={code}
+      codeLength={policy.codeLength}
+      busy={busy}
+      error={error}
+      notice={notice}
+      resendIn={resendIn}
+      policyState={policyState}
+      onRetryPolicy={loadPolicy}
+      onEmailChange={setEmail}
+      onCodeChange={v => setCode(sanitizeCodeInput(v, policy.codeLength))}
+      onRequest={() => void requestCode(false)}
+      onVerify={() => void verifyCode()}
+      onResend={() => { if (resendIn === 0) void requestCode(true) }}
+      onChangeEmail={() => { setStep('email'); setCode(''); setError(null); setNotice(null); setAcceptedAt(null) }}
+      mode={mode}
+      password={password}
+      onModeChange={m => { setMode(m); setError(null); setNotice(null) }}
+      onPasswordChange={setPassword}
+      onPasswordSignIn={() => void passwordSignIn()}
+    />
   )
 }

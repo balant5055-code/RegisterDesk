@@ -59,10 +59,19 @@ export async function writeNotification(input: WriteNotificationInput): Promise<
     const prepared = prepareNotification(input)
     if (!prepared) return ''
 
-    // De-dupe: if a deterministic id was supplied and already exists, skip.
+    // Batch 6.1 (NC-5) — de-dupe ATOMICALLY: a deterministic id is CREATED, never overwritten. The old read-then-set
+    // let two concurrent writers both see "absent" and the second `set` reset an already-read item to unread (and
+    // re-stamp createdAt). create() fails with ALREADY_EXISTS instead — that is the "already recorded" answer. Same ids,
+    // same workspace path; auto-id notifications (no dedupeId) cannot collide and keep the plain write.
     if (input.dedupeId) {
-      const existing = await prepared.ref.get()
-      if (existing.exists) return prepared.ref.id
+      try {
+        await prepared.ref.create(prepared.data)
+      } catch (err) {
+        const code = (err as { code?: unknown }).code
+        if (code === 6 || code === 'already-exists' || /already exists/i.test(String((err as Error)?.message))) return prepared.ref.id
+        throw err
+      }
+      return prepared.ref.id
     }
 
     await prepared.ref.set(prepared.data)

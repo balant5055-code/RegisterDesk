@@ -555,7 +555,12 @@ export async function finalizePendingRegistrationRefund(
    * and lib/payments/registrationCreditGuard.ts read it as the total, equal to the charge). Without it (legacy callers)
    * the amount of this refund is written, which is the same whenever it is the only refund of the payment.
    */
-  opts: { claimRecord?: boolean; orderId?: string | null } = {},
+  /**
+   * R-A — `operationId`: the refund OPERATION the caller reserved for this refund (the Super Admin route). With
+   * `orderId`, the transition ALSO counts the refund on the intent and closes that operation (planFullRefundCount), so
+   * a full refund the gateway processed at once is accounted even if its refund.processed webhook never arrives.
+   */
+  opts: { claimRecord?: boolean; orderId?: string | null; operationId?: string | null } = {},
 ): Promise<FinalizeRefundOutcome> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
   const recRef = refundsCol().doc(refund.refundId)
@@ -581,9 +586,22 @@ export async function finalizePendingRegistrationRefund(
     }
     const countedOthers = intentSnap?.exists ? cumulativeCountedExcept(intentSnap.get('gatewayRefundsPaise'), refund.refundId) : 0
     const cumulative = countedOthers + refund.amountPaise
+    // R-A — the AUTHORITATIVE tally commits with the transition: before this, only the registration (and its mirror)
+    // was written here and the intent was counted solely by the refund.processed webhook — a lost webhook left the
+    // refund uncounted on the intent and its operation 'initiated' (refundOpsInFlight → a stale payout exposure).
+    // Idempotent per refund id: a webhook that counted it first makes this a duplicate (nothing counted twice), and a
+    // webhook arriving later finds it counted. Contention with accumulatePaymentRefund serializes on the intent doc.
+    let mirrorPaise: number | null = null
+    if (intentRef && intentSnap?.exists) {
+      const count = planFullRefundCount(intentSnap.data() as Parameters<typeof planFullRefundCount>[0], refund, opts.operationId ?? null)
+      if (count) tx.set(intentRef, { ...count, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      // R-F · B — the mirror follows what the AUTHORITY holds after this write, never `countedOthers + amount` blindly:
+      // a refund the tally declined (a manual refund on the payment, an amount it does not accept) is not mirrored
+      mirrorPaise = planFinalizeMirror(intentSnap.get('gatewayRefundsPaise'), refund, count, (regSnap.data() as { gatewayRefundedPaise?: unknown }).gatewayRefundedPaise)
+    }
     tx.update(regRef, {
       paymentStatus: 'refunded', refundId: refund.refundId, refundAmount: cumulative,
-      ...(intentSnap?.exists ? { gatewayRefundedPaise: cumulative } : {}),
+      ...(mirrorPaise !== null ? { gatewayRefundedPaise: mirrorPaise } : {}),
       refundedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
     })
     // RD-B11 R1 — the completed full refund releases a pending paid registration's reserved seat,
@@ -635,6 +653,74 @@ export type PaymentRefundAccumulation =
   | { kind: 'manual_conflict'; priorPaise: number; totalPaise: number; fullBy: string | null; settlementHeld?: boolean; settlementAlreadyReleased?: boolean }
   | { kind: 'refund_failed'; fullBy: null }
   | { kind: 'no_intent'; fullBy: null }
+
+/**
+ * P1-B · R-A — the intent patch that marks the refund OPERATION a gateway refund belongs to as processed (no longer
+ * reserved), with `refundOpsInFlight` recomputed (PL-A5 · P2-02: still in flight only if ANOTHER operation of the
+ * payment is). Empty when the refund has no operation or it is already processed. ONE definition, used by both
+ * writers that complete a refund — accumulatePaymentRefund (webhook / partial route) and finalizePendingRegistrationRefund
+ * (the full-refund transition) — so an operation is closed the same way whichever of them commits first.
+ */
+function operationProcessedPatch(rawOps: unknown, refundId: string, noteOperationId: string | null): { op: RefundOperation | null; patch: Record<string, unknown> } {
+  const op = findOperation(rawOps, refundId, noteOperationId)
+  if (!op || op.status === 'processed') return { op, patch: {} }
+  return {
+    op,
+    patch: {
+      refundOperations: { [op.operationId]: { status: 'processed', refundId, processedAtMs: Date.now() } },
+      refundOpsInFlight: readOperations(rawOps).some(o => o.operationId !== op.operationId && isInFlight(o)),
+    },
+  }
+}
+
+/**
+ * R-A · PURE (apart from the operation's processed timestamp) — what a FULL-refund transition must write to the
+ * payment's intent, the authoritative refund tally, in the same transaction that marks the registration refunded.
+ * Same counting rule as accumulatePaymentRefund (refundPolicy.accumulateRefund, keyed by the gateway refund id):
+ *   • 'full'      → count it once (gatewayRefundsPaise.{refundId}), record gatewayRefundFullBy, close its operation;
+ *   • 'duplicate' → already counted (the webhook's accumulatePaymentRefund got there first): count NOTHING, only close
+ *                   the operation if it is somehow still open;
+ *   • anything else (partial / exceeds / after-full) or a manual refund on the payment → null: the intent is left to
+ *     accumulatePaymentRefund, whose review path (hold + flag) is the only place those cases are handled.
+ * Returns null when there is nothing to write.
+ */
+export function planFullRefundCount(
+  intent: { amount?: unknown; gatewayRefundsPaise?: unknown; manualRefundsPaise?: unknown; refundOperations?: unknown },
+  refund: { refundId: string; amountPaise: number },
+  operationId: string | null,
+): Record<string, unknown> | null {
+  const charged = typeof intent.amount === 'number' && Number.isInteger(intent.amount) ? intent.amount : 0
+  const counted = (intent.gatewayRefundsPaise && typeof intent.gatewayRefundsPaise === 'object' ? intent.gatewayRefundsPaise : {}) as Record<string, unknown>
+  const acc = accumulateRefund(counted, refund.refundId, refund.amountPaise, charged)
+  const { patch: opPatch } = operationProcessedPatch(intent.refundOperations, refund.refundId, operationId)
+  if (acc.kind === 'duplicate') return Object.keys(opPatch).length > 0 ? opPatch : null
+  const manual = !!intent.manualRefundsPaise && typeof intent.manualRefundsPaise === 'object' && Object.keys(intent.manualRefundsPaise).length > 0
+  if (acc.kind !== 'full' || manual) return null
+  return { gatewayRefundsPaise: { [refund.refundId]: refund.amountPaise }, gatewayRefundFullBy: refund.refundId, ...opPatch }
+}
+
+/**
+ * R-F · B · PURE — the registration mirror (gatewayRefundedPaise) the full-refund transition may write, or null to leave
+ * it as it is. The mirror is the sum of the AUTHORITATIVE tally after this transaction:
+ *   • the refund counted NOW (`count` carries it) → the tally's other refunds + this amount;
+ *   • the refund ALREADY counted (the webhook counted it first) → the tally recomputed, never incremented again;
+ *   • the refund DECLINED by the tally (a manual refund on the payment, a partial / exceeding / after-full amount) →
+ *     null: an amount the authority did not accept is never mirrored (before R-F it was: `countedOthers + amount`);
+ *   • never LOWERS a higher mirror (it may hold a refund whose count was lost — R-E flags it for review).
+ */
+export function planFinalizeMirror(
+  counted: unknown, refund: { refundId: string; amountPaise: number },
+  count: Record<string, unknown> | null, existingMirror: unknown,
+): number | null {
+  const map = (counted && typeof counted === 'object' && !Array.isArray(counted) ? counted : {}) as Record<string, unknown>
+  const valid = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+  const countedNow = !!(count?.gatewayRefundsPaise as Record<string, unknown> | undefined)?.[refund.refundId]
+  const already = valid(map[refund.refundId])
+  if (!countedNow && !already) return null
+  const total = cumulativeCountedExcept(map, refund.refundId) + (already ? map[refund.refundId] as number : refund.amountPaise)
+  if (typeof existingMirror === 'number' && existingMirror > total) return null
+  return total
+}
 
 /** P1-B — the ledger-row fields that block release independently of a refund operation's own hold. */
 const INDEPENDENT_HOLD_FIELDS = ['manualRefundHold', 'cancellationHold', 'approvalHold', 'integrityHold'] as const
@@ -712,19 +798,21 @@ export async function accumulatePaymentRefund(
     const intent = intentSnap.data() as { amount?: unknown; registrationId?: unknown; gatewayRefundsPaise?: Record<string, unknown>; gatewayRefundFullBy?: unknown; manualRefundsPaise?: Record<string, unknown>; refundOperations?: unknown }
     // P1-B — the refund OPERATION this gateway refund belongs to (RegisterDesk initiated it), if any: it is marked
     // processed — no longer reserved — in the SAME write that counts the refund, so nothing is counted twice.
-    const op = findOperation(intent.refundOperations, refundId, opts.noteOperationId ?? null)
-    const opPatch = op && op.status !== 'processed'
-      ? {
-          refundOperations: { [op.operationId]: { status: 'processed', refundId, processedAtMs: Date.now() } },
-          // PL-A5 · P2-02 — still in flight only if ANOTHER operation of this payment is
-          refundOpsInFlight: readOperations(intent.refundOperations).some(o => o.operationId !== op.operationId && isInFlight(o)),
-        } : {}
+    const { op, patch: opPatch } = operationProcessedPatch(intent.refundOperations, refundId, opts.noteOperationId ?? null)
     // P1-B review — the registration MIRRORS the payment's cumulative counted gateway refunds (gatewayRefundedPaise),
     // written with the counter in this transaction (so a duplicate event, which counts nothing, changes nothing and an
     // in-flight operation is never in it). Read before any write; a registration that no longer exists is not created.
     const mirrorRef = typeof intent.registrationId === 'string' && intent.registrationId ? adminDb.collection('registrations').doc(intent.registrationId) : null
-    const mirrorExists = mirrorRef ? (await tx.get(mirrorRef)).exists : false
-    const mirror = (total: number) => { if (mirrorRef && mirrorExists) tx.update(mirrorRef, { gatewayRefundedPaise: total, updatedAt: FieldValue.serverTimestamp() }) }
+    const mirrorSnap = mirrorRef ? await tx.get(mirrorRef) : null
+    const mirrorExists = !!mirrorSnap?.exists
+    // Batch 7.3 (L-1) — the mirror is NEVER LOWERED, the same rule as planFinalizeMirror: a higher legacy mirror may hold
+    // a refund whose count was lost, which R-E keeps and flags for review; this counter write must not erase it.
+    const existingMirror = mirrorExists ? mirrorSnap!.get('gatewayRefundedPaise') : undefined
+    const mirror = (total: number) => {
+      if (!mirrorRef || !mirrorExists) return
+      if (typeof existingMirror === 'number' && existingMirror > total) return
+      tx.update(mirrorRef, { gatewayRefundedPaise: total, updatedAt: FieldValue.serverTimestamp() })
+    }
     const charged = typeof intent.amount === 'number' && Number.isInteger(intent.amount) ? intent.amount : 0
     const fullBy = typeof intent.gatewayRefundFullBy === 'string' ? intent.gatewayRefundFullBy : null
     const acc = accumulateRefund(intent.gatewayRefundsPaise, refundId, amountPaise, charged)
@@ -987,12 +1075,19 @@ export async function closeRefundHoldAfterFullRefund(args: { orderId: string; re
     const closeId = `full_refund_${String(intent.gatewayRefundFullBy)}`
     const hold = ptx.releaseHold
     const evidence = { gatewayRefundFullBy: intent.gatewayRefundFullBy, countedRefundsPaise: countedTotal, chargedPaise: charged, ledgerStatus: 'refunded' }
+    // R-D — the payout-protection rule planOperationHoldLift already applies: closing the REFUND hold never clears a hold
+    // that is independent of it (an approval hold — a paid registration still awaiting approval —, a manual-refund,
+    // cancellation or integrity hold, a dispute hold). The refund hold is removed; the row stays 'held' while another
+    // hold remains. (A reversed row is never released either way — this keeps its status truthful.)
+    const raw = ptxSnap.data() as Record<string, unknown>
+    const disputes = !!raw.disputeHolds && typeof raw.disputeHolds === 'object' && Object.keys(raw.disputeHolds as object).length > 0
+    const independent = disputes || INDEPENDENT_HOLD_FIELDS.some(k => !!raw[k])
     tx.set(ptxRef, {
       releaseHold: FieldValue.delete(),
-      ...(ptx.releaseStatus === 'held' ? { releaseStatus: 'pending' } : {}),
+      ...(ptx.releaseStatus === 'held' && !independent ? { releaseStatus: 'pending' } : {}),
       releaseHoldHistory: { [closeId]: {
         hold: { reason: hold.reason ?? 'refund_review', refundIds: Array.isArray(hold.refundIds) ? hold.refundIds : [], heldAt: hold.heldAt ?? null, alreadyReleased: hold.alreadyReleased === true },
-        outcome: 'closed_full_refund', by: 'system:full_refund', at: now, evidence,
+        outcome: 'closed_full_refund', by: 'system:full_refund', at: now, evidence, independentHold: independent,
       } },
       updatedAt: now,
     }, { merge: true })

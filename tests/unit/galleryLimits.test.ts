@@ -152,7 +152,8 @@ describe('RD-GALLERY-01 · wiring (source contracts)', () => {
     expect(UI).toContain("origin: 'upload' })")
     expect(UI).toContain("{ source: 'url', value: v, origin: 'url' }")
     expect(UI).toContain('const invalid = validateFile(f, GALLERY_LIMIT)')
-    expect(UI).toContain('const { dataUrl, ext } = await compressGalleryImage(f)')
+    // RD-SEO-8F.2 · SEO-32 — the compressor also returns the canvas size, stored (when valid) beside the upload.
+    expect(UI).toContain('const { dataUrl, ext, width, height } = await compressGalleryImage(f)')
     expect(UI).not.toContain('/* skip failed images */')
     expect(UI).toContain('data-testid="gallery-notices"')
   })

@@ -110,11 +110,16 @@ describe('Phase 2 · B1 · distinct intents and no cross-page FAQ duplicates', a
     expect(`${s.seo.title} ${s.hero.headline}`).not.toMatch(/marathon/i)
     expect(s.breadcrumbLabel).toBe('Sports Events')
   })
-  it('/solutions/conferences covers per-session capacity, session check-in, tracks, applications and badges', () => {
+  // RD-SEO-8E · SEO-09 — supersedes "covers per-session capacity, session check-in, tracks, applications and
+  // badges". Re-verified against the code: no screen sends a session selection or calls session check-in, and
+  // no organizer screen can open speaker/sponsor applications — tests/unit/phase8eContentBrand pins those facts
+  // and bans the claims. The page still covers what IS shipped.
+  it('/solutions/conferences covers the agenda, tracks, speakers, sponsors, badges, check-in and certificates', () => {
     const c = JSON.stringify(SOLUTION_PAGES.conferences).toLowerCase()
-    for (const topic of ['per-session capacity', 'session check-in', 'tracks', 'speaker', 'sponsor', 'delegate badges']) {
+    for (const topic of ['multi-track', 'tracks', 'speaker', 'sponsor', 'delegate badges', 'qr', 'certificates', 'coupons']) {
       expect(c, topic).toContain(topic)
     }
+    for (const gone of ['per-session capacity', 'session check-in', 'applications']) expect(c, gone).not.toContain(gone)
   })
   it('/solutions/fundraisers covers fundraising events, charity runs, galas and linked campaigns', () => {
     const f = JSON.stringify(SOLUTION_PAGES.fundraisers).toLowerCase()

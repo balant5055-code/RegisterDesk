@@ -164,8 +164,10 @@ describe('P2-2 · resend + drawer delivery state', () => {
   it('the resend service claims transactionally, releases on a definite failure, keeps on ambiguity', () => {
     const s = src('lib/registrations/resendTicketEmail.ts')
     expect(s).toMatch(/export const RESEND_WINDOW_MS = 2 \* 60_000/)
-    expect(s).toMatch(/const claimed = await adminDb\.runTransaction\(async tx => \{[\s\S]{0,300}tx\.update\(regRef, \{ ticketResendClaimedAt: Timestamp\.now\(\) \}\)/)
-    expect(s).toMatch(/if \(!claimed\) return \{ ok: false, error: RESEND_TOO_SOON, status: 429 \}/)
+    expect(s).toMatch(/const claimed = await adminDb\.runTransaction\(async tx => \{[\s\S]{0,600}tx\.update\(regRef, \{ ticketResendClaimedAt: Timestamp\.now\(\) \}\)/)
+    // EMAIL-REL-1 — eligibility is re-checked on the registration read INSIDE the claim transaction
+    expect(s).toMatch(/const fresh = await tx\.get\(regRef\)\s*\n\s*const now = confirmationSkipReason\(/)
+    expect(s).toMatch(/if \(claimed === 'too_soon'\) return \{ ok: false, error: RESEND_TOO_SOON, status: 429 \}/)
     expect(s).toMatch(/if \(emailStatus === 'failed' && !ambiguous\) await regRef\.update\(\{ ticketResendClaimedAt: FieldValue\.delete\(\) \}\)/)
   })
   it('the organizer route exposes status only, behind the same authorization + ownership', () => {
@@ -196,7 +198,11 @@ describe('P2-3 · P3 fixes', () => {
     expect(src('app/events/[slug]/register/RegisterClient.tsx')).toContain('paymentRequired={!isFreeCheckout}')
   })
   it('void tickets: no "present this QR", no Share', () => {
-    expect(src('app/tickets/[registrationId]/page.tsx')).toContain("{isCancelled ? 'This ticket is not valid for entry' : 'Present this QR code or ticket code at the entry gate'}")
+    // M2-10 — withheld for every ticket that is not usable (a superset of the voided ones: notUsable = !access.usable)
+    const page = src('app/tickets/[registrationId]/page.tsx')
+    expect(page).toMatch(/const notUsable\s+= !access\.usable/)
+    expect(page).toContain("{notUsable ? 'This ticket is not valid for entry' : 'Present this QR code or ticket code at the entry gate'}")
+    expect(page).toContain('cancelled={notUsable}')
     expect(src('app/tickets/[registrationId]/TicketActions.tsx')).toMatch(/\{!cancelled && \(\s*<button type="button" onClick=\{\(\) => void share\(\)\}/)
   })
   it('finance overview exact; console negatives via the shared formatter; mobile overflow fixes', () => {

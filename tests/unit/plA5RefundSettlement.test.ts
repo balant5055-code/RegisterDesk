@@ -114,7 +114,8 @@ describe('source contracts', () => {
     expect(FINALIZER).not.toMatch(/payments\.refund\(/)
     expect(FINALIZER).toMatch(/await import\('@\/app\/api\/webhooks\/razorpay\/route'\)/)
     expect(FINALIZER).toMatch(/c\.kind !== 'manual'/)
-    expect(CRON).toMatch(/import\('@\/lib\/refunds\/pendingRefundFinalizer'\)\s*\.then\(m => m\.finalizeStalledRefunds\(\)\)\s*\.catch\(/)
+    // R-B — isolated by its own step (runStep), given only what is left of the run's budget
+    expect(CRON).toMatch(/runStep\(steps, budget, 'refundFinalizer'[\s\S]{0,200}import\('@\/lib\/refunds\/pendingRefundFinalizer'\)\.then\(m => m\.finalizeStalledRefunds\(\{ budgetMs \}\)\)/)
   })
   it('P2-05 · the retry route checks disputes, claims, in-flight operations and the refundable balance BEFORE claiming', () => {
     const claimTx = RETRY.slice(RETRY.indexOf('const claim = await adminDb.runTransaction'), RETRY.indexOf("txn.update(docRef, { status: 'retrying'"))

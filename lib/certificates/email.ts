@@ -7,7 +7,7 @@
 import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { resolveEventEmailProvider } from '@/lib/email/resolveEventProvider'
 import { captureError } from '@/lib/monitoring/sentry'
-import { getSettings, recordCertificateEmail, claimCertificateEmail } from './firestore'
+import { getSettings, recordCertificateEmail, claimCertificateEmail, CERTIFICATE_EMAILS_DISABLED_MESSAGE } from './firestore'
 import type { EmailClaimIntent } from './firestore'
 import { BULK_LEASE_MS as EMAIL_LEASE_MS } from './constants'
 import { replaceVariables }  from './placeholders'
@@ -29,7 +29,8 @@ export interface EmailCertificateResult {
    * discriminant makes the distinction structural, so rewording a message cannot silently
    * reclassify a certificate. Absent on a real send and on a real failure.
    */
-  reason?: 'already_sent' | 'busy' | 'needs_review' | 'not_failed' | 'not_found'
+  /** Phase 5E — `suppressed`: the organizer turned certificate emails off (recorded as 'skipped'; nothing sent). */
+  reason?: 'already_sent' | 'busy' | 'needs_review' | 'not_failed' | 'not_found' | 'suppressed'
 }
 
 const DEFAULT_SUBJECT = 'Your Certificate - {{eventName}}'
@@ -92,6 +93,10 @@ export async function emailCertificate(
         return { success: false, skipped: true, error: 'A previous delivery attempt did not complete. This certificate needs review before it is sent again.', reason: 'needs_review' }
       case 'not_failed':
         return { success: true, skipped: true, reason: 'not_failed' }
+      // Phase 5E — the organizer's preference is off: recorded by the claim, the provider never called. Not a
+      // success (nothing reached the attendee) and not a retryable failure (retrying cannot change it).
+      case 'suppressed':
+        return { success: false, skipped: true, error: CERTIFICATE_EMAILS_DISABLED_MESSAGE, reason: 'suppressed' }
       default:
         return { success: false, skipped: false, error: 'Certificate not found', reason: 'not_found' }
     }

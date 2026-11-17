@@ -17,7 +17,7 @@ import { buildMetadata } from '@/lib/marketing/seo'
  *  keeps the landing page off the database on every hit. */
 export const revalidate = 300
 
-const TITLE = 'Race Results — RegisterDesk'
+const TITLE = 'Race Results | RegisterDesk'   // RD-SEO-8E · SEO-34 — the inner-page separator
 const DESCRIPTION =
   'Official race results. Search by bib number or participant name to find your finish time, '
   + 'chip time and overall position.'

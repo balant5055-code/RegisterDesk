@@ -58,9 +58,16 @@ export function lastDayOf(eventDetails: unknown): { lastDay: string | null; time
 /** PURE — where this event stands for search engines at `now`. */
 export function eventIndexState(ev: IndexSubject | null | undefined, now: Date = new Date()): EventIndexState {
   if (!ev || !canExposePublicEvent(ev.lifecycleStatus) || isContentTakenDown(ev.moderationStatus ?? undefined)) return 'not_public'
+  // RD-SEO-8D (Phase 8C follow-up) — PRIVATE is decided BEFORE cancelled / completed. It used to come
+  // after them, so a finished or cancelled invite-only event reported 'completed' / 'cancelled' and
+  // its page answered `noindex, follow` — letting crawlers follow the links of a page that must not be
+  // advertised at all. An invite-only event stays `noindex, nofollow` (eventRobots) whatever its
+  // lifecycle. Nothing else moves: a private event was never 'live', so the sitemap and the event
+  // index (isIndexableLiveEvent) are unchanged, and private events publish no structured data.
+  // Access is unchanged too — this decides the robots directive, not who may open the page.
+  if (ev.visibility === 'private') return 'private'
   if (ev.lifecycleStatus === 'cancelled') return 'cancelled'
   if (ev.lifecycleStatus === 'completed') return 'completed'
-  if (ev.visibility === 'private') return 'private'
   if (!LIVE_LIFECYCLE.has(String(ev.lifecycleStatus))) return 'not_public'
   const { lastDay, timeZone } = lastDayOf(ev.eventDetails)
   return lastDay !== null && lastDay < todayInZone(timeZone, now) ? 'ended' : 'live'
@@ -73,6 +80,20 @@ export function eventRobots(state: EventIndexState): { index: boolean; follow: b
   if (state === 'live') return undefined
   if (state === 'private') return { index: false, follow: false }
   return { index: false, follow: true }
+}
+
+/**
+ * RD-SEO-8A · SEO-02 — the robots directive for an event's public photo-gallery pages.
+ *
+ * An invite-only event is `noindex, nofollow` on its own page (above); its galleries answer
+ * the same, whatever the lifecycle — a completed private event is still private, and its
+ * photos are exactly what must not surface in search. This is NOT an access control: the
+ * gallery stays reachable by link for invitees (lib/events/publicEventAccess), as the event
+ * page does. A public event's gallery keeps its own rule, passed in as `indexable`.
+ */
+export function galleryRobots(isPrivate: boolean, indexable: boolean): { index: boolean; follow: boolean } {
+  if (isPrivate) return { index: false, follow: false }
+  return indexable ? { index: true, follow: true } : { index: false, follow: true }
 }
 
 /** Lifecycle states the sitemap query asks Firestore for (the date and visibility are checked in memory). */

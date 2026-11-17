@@ -1,5 +1,17 @@
-// Server-only. "Approved Contact List" registration access — the ONE rule, shared by
-// POST /api/registrations/submit (free) and POST /api/registrations/create-order (paid).
+// Server-only. "Approved Contact List" helpers.
+//
+// ═══ PRODUCT RULE (2026-11-16) — NOT A REGISTRATION GATE ═════════════════════
+// Every event allows guest registration. submit / create-order NO LONGER call
+// checkApprovedContactAccess / verifiedRegistrationEmails: the list does not restrict who may register,
+// and no email code, sign-in or account is ever required to register. A typed email is still never
+// treated as verified identity — it simply grants nothing. `approvedContactEmails` remains in use for
+// the OPTIONAL attendee-portal code eligibility (lib/attendee/approvedContactEligibility) and the admin
+// preview. The registration-check functions below are kept only so their pure tests document the rule
+// that applied before; they must not be re-wired into a registration path without a product decision.
+//
+// ─── Historical description (before 2026-11-16) ──────────────────────────────
+// The ONE rule, formerly shared by POST /api/registrations/submit (free) and
+// POST /api/registrations/create-order (paid).
 //
 // ═══ WHY THIS EXISTS ═════════════════════════════════════════════════════════
 // The event builder offers "Only pre-approved contacts can register" and stores the list at
@@ -9,9 +21,13 @@
 // ═══ IDENTITY: ONLY A VERIFIED EMAIL COUNTS ══════════════════════════════════
 // The attendee email in a registration request is typed by the client, so matching it against
 // the list alone would let anyone register by typing an approved person's address. Eligibility
-// is decided from an email the platform has VERIFIED, from the two mechanisms that already exist:
-//   • the attendee session (Email OTP → HMAC-signed httpOnly cookie, server-revocable), and
-//   • a Firebase ID token whose `email_verified` claim is true.
+// is decided from an email the platform has VERIFIED through the ATTENDEE flow only:
+//   • the attendee session (Email OTP → HMAC-signed httpOnly cookie, server-revocable — and, since
+//     Attendee Auth Batch F, epoch-checked so a revoked session never counts).
+// Attendee Auth Batch E (D3): a Firebase ID token — an ORGANIZER / staff credential — no longer
+// counts, even with `email_verified`. Organizer credentials are never treated as attendee
+// credentials; an organizer who is also an approved contact verifies by attendee email code like
+// everyone else (Batch E · G2 lets an approved contact receive that code without prior history).
 // The registration must also be FOR that verified email — an approved contact cannot register
 // someone else under their own verification.
 //
@@ -22,7 +38,7 @@
 
 import type { DecodedIdToken } from 'firebase-admin/auth'
 import { normalizeEmail } from '@/lib/attendee/identity'
-import { verifyAttendeeSession } from '@/lib/attendee/auth'
+import { requireAttendee } from '@/lib/attendee/auth'
 
 export type ApprovedContactCheck =
   | { ok: true }
@@ -87,19 +103,22 @@ export function checkApprovedContactAccess(input: {
 /**
  * The emails this request has VERIFIED. Reads the attendee session cookie only when the event
  * actually uses approved contacts, so open / invite-code checkouts do no extra work.
+ *
+ * Attendee Auth Batch E (D3): ONLY the attendee session counts (guard form — valid, unexpired,
+ * not revoked, usable email). `_decodedToken` (a Firebase ID token) is accepted for call-site
+ * compatibility and deliberately IGNORED: an organizer/staff credential is never attendee identity.
  */
 export async function verifiedRegistrationEmails(
   accessControl: unknown,
-  decodedToken:  DecodedIdToken | null | undefined,
+  _decodedToken: DecodedIdToken | null | undefined,
 ): Promise<string[]> {
+  void _decodedToken   // D3 — intentionally unused: a Firebase token is never attendee identity
   if (!isApprovedContactsMode(accessControl)) return []
-  const out: string[] = []
-  if (decodedToken?.email && decodedToken.email_verified === true) out.push(decodedToken.email)
   try {
-    const session = await verifyAttendeeSession()
-    if (session?.normalizedEmail) out.push(session.normalizedEmail)
+    const session = await requireAttendee()
+    return session ? [session.normalizedEmail] : []
   } catch {
     // no request cookie context / unreadable session ⇒ no verified identity from it (fail closed)
+    return []
   }
-  return out
 }

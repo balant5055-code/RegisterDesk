@@ -1,7 +1,7 @@
-// "Approved Contact List" access is enforced by BOTH registration endpoints — the free path
-// (POST /api/registrations/submit) and the paid path (POST /api/registrations/create-order) —
-// from a VERIFIED email only (attendee OTP session, or a Firebase token with email_verified),
-// for the verified person only, and fails closed. Open and invite-code events are unchanged.
+// PRODUCT RULE (2026-11-16): every event allows guest registration. The "Approved Contact List" is NOT a
+// registration gate on either endpoint — the free path (POST /api/registrations/submit) or the paid path
+// (POST /api/registrations/create-order): no session, token or email code is needed, whoever registers. Open
+// events are unchanged, and invite-code events still require their CODE (a code, not a sign-in).
 //
 // Stubbed (as tests/emulator/checkoutFeeSnapshot does): the registration gate, rate limiters, fee
 // plan, payment provider (no real gateway call) and confirmation email. The attendee session is
@@ -21,6 +21,8 @@ const h = vi.hoisted(() => ({ session: null as null | { sessionId: string; email
 vi.mock('@/lib/attendee/auth', async orig => ({
   ...(await orig<typeof import('@/lib/attendee/auth')>()),
   verifyAttendeeSession: async () => h.session,
+  // Attendee Auth Batch E — approved contacts and the require-sign-in check read the GUARD form.
+  requireAttendee: async () => h.session,
 }))
 vi.mock('@/lib/platform/pricing/resolver', async orig => ({
   ...(await orig<typeof import('@/lib/platform/pricing/resolver')>()),
@@ -131,93 +133,56 @@ describeEmu('approved-contact access control — submit + create-order', () => {
     for (const u of authUids) await adminAuth.deleteUser(u).catch(() => null)
   }, T)
 
-  // ─── paid path: create-order ────────────────────────────────────────────────
+  // ─── PRODUCT RULE (2026-11-16): the approved-contact list is NOT a registration gate ─────────────────────
+  // Every event allows guest registration. These cases supersede the former "verified approved contact only"
+  // refusals: with NO attendee session, NO Firebase token, an unlisted or mismatched email, or an empty list,
+  // a guest registers on BOTH paths — and nothing (no account, no profile) is created on their behalf.
 
-  it('create-order: no verified identity → refused, no order created', async () => {
-    const slug = await seedEvent('co-none', { type: 'approved_contacts', approvedContacts: CONTACTS, confirmationMode: 'auto' }, true)
+  it('create-order (paid): a guest with NO identity at all gets an order on an approved-contact event', async () => {
+    const slug = await seedEvent('co-guest', { type: 'approved_contacts', approvedContacts: CONTACTS, confirmationMode: 'auto' }, true)
     const before = h.orders.length
     const r = await call(createOrder, 'create-order', slug, APPROVED)
-    expect(r.status).toBe(403)
-    expect(r.body.reason).toBe('APPROVED_CONTACT_VERIFICATION_REQUIRED')
-    expect(h.orders.length).toBe(before)
-  }, T)
-
-  it('create-order: a verified but UNLISTED email is refused; the list is never revealed', async () => {
-    const slug = await seedEvent('co-unlisted', { type: 'approved_contacts', approvedContacts: CONTACTS }, true)
-    sessionFor('stranger@rd.test')
-    const r = await call(createOrder, 'create-order', slug, 'stranger@rd.test')
-    expect(r.status).toBe(403)
-    expect(r.body.reason).toBe('NOT_APPROVED_CONTACT')
-    expect(JSON.stringify(r.body)).not.toMatch(/approved\.person|token\.person|9000000/i)
-  }, T)
-
-  it('create-order: a verified approved contact cannot register a DIFFERENT email', async () => {
-    const slug = await seedEvent('co-mismatch', { type: 'approved_contacts', approvedContacts: CONTACTS }, true)
-    sessionFor(APPROVED)
-    const r = await call(createOrder, 'create-order', slug, 'someone.else@rd.test')
-    expect(r.status).toBe(403)
-    expect(r.body.reason).toBe('APPROVED_CONTACT_EMAIL_MISMATCH')
-  }, T)
-
-  it('create-order: a listed contact verified by attendee session succeeds (case-insensitive)', async () => {
-    const slug = await seedEvent('co-ok', { type: 'approved_contacts', approvedContacts: CONTACTS }, true)
-    sessionFor(APPROVED.toUpperCase())
-    const r = await call(createOrder, 'create-order', slug, APPROVED)
     expect(r.status, JSON.stringify(r.body)).toBe(200)
+    expect(h.orders.length).toBe(before + 1)
   }, T)
 
-  it('create-order: a Firebase sign-in counts only when its email is verified', async () => {
-    const UNVERIFIED = `unverified.${P}@rd.test`
-    const slug = await seedEvent('co-token', { type: 'approved_contacts', approvedContacts: [
-      ...CONTACTS, { id: 'c4', name: 'Listed Unverified', mobileNumber: '', email: UNVERIFIED, memberId: 'M4', addedAt: '' },
-    ] }, true)
-    // listed + email_verified → accepted
+  it('create-order (paid): an UNLISTED email, a mismatched session and an empty list all proceed — and never reveal the list', async () => {
+    const listed = await seedEvent('co-unlisted', { type: 'approved_contacts', approvedContacts: CONTACTS }, true)
+    const r1 = await call(createOrder, 'create-order', listed, 'stranger@rd.test')
+    expect(r1.status, JSON.stringify(r1.body)).toBe(200)
+    expect(JSON.stringify(r1.body)).not.toMatch(/approved\.person|token\.person|9000000/i)
+    sessionFor(APPROVED)                                                         // a session for one email, registering another
+    expect((await call(createOrder, 'create-order', listed, 'someone.else@rd.test')).status).toBe(200)
+    h.session = null
+    const empty = await seedEvent('co-empty', { type: 'approved_contacts', approvedContacts: [CONTACTS[1]] }, true)
+    expect((await call(createOrder, 'create-order', empty, 'anyone@rd.test')).status).toBe(200)
+  }, T)
+
+  it('create-order: a Firebase token is irrelevant — with or without one, a guest proceeds; no account / profile is created', async () => {
+    const slug = await seedEvent('co-token', { type: 'approved_contacts', approvedContacts: CONTACTS }, true)
     const vUid = `${P}-tok-v`
-    await adminAuth.createUser({ uid: vUid, email: `token.person@rd.test`, emailVerified: true })
+    await adminAuth.createUser({ uid: vUid, email: 'token.person@rd.test', emailVerified: true })
     authUids.push(vUid)
-    const ok = await call(createOrder, 'create-order', slug, 'token.person@rd.test', { token: await idToken(vUid) })
-    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
-    // listed, but the sign-in's email is NOT verified → no verified identity → refused
-    const uUid = `${P}-tok-u`
-    await adminAuth.createUser({ uid: uUid, email: UNVERIFIED, emailVerified: false })
-    authUids.push(uUid)
-    const no = await call(createOrder, 'create-order', slug, UNVERIFIED, { token: await idToken(uUid) })
-    expect(no.status).toBe(403)
-    expect(no.body.reason).toBe('APPROVED_CONTACT_VERIFICATION_REQUIRED')
+    expect((await call(createOrder, 'create-order', slug, 'token.person@rd.test', { token: await idToken(vUid) })).status).toBe(200)
+    expect((await call(createOrder, 'create-order', slug, 'no.token@rd.test')).status).toBe(200)
+    expect((await adminDb.doc(`users/${vUid}`).get()).exists).toBe(false)              // no organizer profile
+    expect((await adminDb.doc(`attendees/${vUid}`).get()).exists).toBe(false)          // no attendee account
+    expect(await adminAuth.getUserByEmail('no.token@rd.test').catch(() => null)).toBeNull()   // no Firebase identity for the guest
   }, T)
 
-  it('create-order: an empty / emails-missing list fails closed', async () => {
-    const slug = await seedEvent('co-empty', { type: 'approved_contacts', approvedContacts: [CONTACTS[1]] }, true)
-    sessionFor(APPROVED)
-    const r = await call(createOrder, 'create-order', slug, APPROVED)
-    expect(r.status).toBe(403)
-    expect(r.body.reason).toBe('APPROVED_CONTACTS_UNAVAILABLE')
+  it('submit (free): a guest with no identity, an unlisted guest and a listed guest all register', async () => {
+    const slug = await seedEvent('sb-guest', { type: 'approved_contacts', approvedContacts: CONTACTS }, false)
+    for (const email of [APPROVED, 'stranger@rd.test', 'third.person@rd.test']) {
+      const r = await call(submit, 'submit', slug, email)
+      expect(r.status, `${email} ${JSON.stringify(r.body)}`).toBeLessThan(300)
+    }
+    expect(await registrationsFor(slug)).toBe(3)
+    expect(await adminAuth.getUserByEmail('stranger@rd.test').catch(() => null)).toBeNull()
   }, T)
 
-  // ─── free path: submit ──────────────────────────────────────────────────────
-
-  it('submit: an unlisted verified email is refused and no registration is written', async () => {
-    const slug = await seedEvent('sb-unlisted', { type: 'approved_contacts', approvedContacts: CONTACTS }, false)
-    sessionFor('stranger@rd.test')
-    const r = await call(submit, 'submit', slug, 'stranger@rd.test')
-    expect(r.status).toBe(403)
-    expect(r.body.reason).toBe('NOT_APPROVED_CONTACT')
-    expect(await registrationsFor(slug)).toBe(0)
-  }, T)
-
-  it('submit: no verified identity is refused', async () => {
-    const slug = await seedEvent('sb-none', { type: 'approved_contacts', approvedContacts: CONTACTS }, false)
-    const r = await call(submit, 'submit', slug, APPROVED)
-    expect(r.status).toBe(403)
-    expect(r.body.reason).toBe('APPROVED_CONTACT_VERIFICATION_REQUIRED')
-    expect(await registrationsFor(slug)).toBe(0)
-  }, T)
-
-  it('submit: a listed, verified contact registers', async () => {
-    const slug = await seedEvent('sb-ok', { type: 'approved_contacts', approvedContacts: CONTACTS }, false)
-    sessionFor(APPROVED)
-    const r = await call(submit, 'submit', slug, APPROVED)
-    expect(r.status, JSON.stringify(r.body)).toBeLessThan(300)
+  it('submit (free): an empty / emails-missing list does not block a guest either', async () => {
+    const slug = await seedEvent('sb-empty', { type: 'approved_contacts', approvedContacts: [CONTACTS[1]] }, false)
+    expect((await call(submit, 'submit', slug, 'anyone@rd.test')).status).toBeLessThan(300)
     expect(await registrationsFor(slug)).toBe(1)
   }, T)
 

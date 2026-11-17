@@ -13,7 +13,11 @@ import AttendeeShell      from '@/components/attendee/AttendeeShell'
 
 export function AttendeeLayoutShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname()
-  const isLogin  = pathname === '/attendee/login'
+  // Attendee Auth Batch B — account creation is a signed-OUT page too: like sign-in it renders without the portal
+  // shell (which would otherwise demand a session and redirect to sign-in) and owns its own <main>.
+  // Attendee Auth Batch C — "Forgot password" and "Choose a new password" are signed-out pages as well.
+  const isLogin  = pathname === '/attendee/login' || pathname === '/attendee/signup'
+    || pathname === '/attendee/forgot' || pathname === '/attendee/reset'
 
   return (
     <ToastProvider>

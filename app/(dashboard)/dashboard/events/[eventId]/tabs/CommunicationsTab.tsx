@@ -16,6 +16,7 @@ import { COMMUNICATION_USAGE_HREF } from '@/lib/wallet/communicationBalance'
 import { withEventParam } from '@/lib/events/eventContext'
 import { increaseLimitHref } from '@/lib/wallet/purchaseIntent'
 import { LICENSE_SERVICES_CTA } from '@/lib/communications/capacity'
+import { CancellationNoticesCard } from './CancellationNoticesCard'
 
 // RD-COMMS-01 Phase 2B: SMS availability comes from the canonical capability SSOT. SMS has
 // no transport, so it can never be "Active" — it renders as Unavailable and is never priced.
@@ -119,7 +120,7 @@ function CommunicationActivity({ state, eventSlug }: {
               <ActivityFigure label="Delivered" value={n(state.delivered)} tone="verify" hint="Confirmed by the provider" />
               <ActivityFigure label="Failed" value={n(state.failed)} tone={state.failed > 0 ? 'critical' : 'neutral'} hint="Rejected or bounced" />
               {state.unknown !== undefined && state.unknown > 0 && (
-                <ActivityFigure label="Status unknown" value={n(state.unknown)} tone="pending" hint="No answer from the provider — not counted as failed" />
+                <ActivityFigure label="Unknown" value={n(state.unknown)} tone="pending" hint="No answer from the provider — not counted as failed" />
               )}
             </dl>
             {state.channels && (
@@ -221,6 +222,9 @@ export default function CommunicationsTab({ event, token }: Props) {
 
       {/* §14 · 3 · what has actually happened */}
       <CommunicationActivity state={activity} eventSlug={eventSlug} />
+
+      {/* Phase 5F.3 — this event's cancellation notices (email always; WhatsApp when switched on) */}
+      {event.draftId && <CancellationNoticesCard draftId={event.draftId} token={token} />}
 
       {/* §14 · 2 · are my channels available */}
       <section aria-labelledby="comm-channels-h" className="space-y-3">

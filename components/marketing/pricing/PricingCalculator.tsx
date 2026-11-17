@@ -18,6 +18,7 @@ import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from
 import Link from 'next/link'
 import { AlertCircle, ArrowRight, Minus, Plus, RotateCw } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
+import { appEntryPrefetch } from '@/lib/marketing/cta'
 import { marketingButton } from '@/lib/marketing/theme'
 import { formatPaise } from '@/lib/licensing/capacityPricing'
 import { SERVICE_KINDS, SERVICE_LABELS, type ServiceKind } from '@/lib/licensing/serviceAllowances'
@@ -372,6 +373,7 @@ function ReadyCalculator({ config, selection, onSelection, ctaHref, ctaLabel }: 
 
       <Link
         href={ctaHref}
+        prefetch={appEntryPrefetch(ctaHref)}
         className={cn(marketingButton({ variant: 'primary', size: 'md' }), 'mt-6 h-11 w-full justify-center gap-2 rounded-[var(--radius-control)]')}
         style={{ backgroundImage: 'var(--action-gradient)' }}
       >

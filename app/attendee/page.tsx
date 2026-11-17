@@ -1,43 +1,56 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useRouter }           from 'next/navigation'
 import Link                    from 'next/link'
 import { ClipboardList, Ticket, Heart, Award, ChevronRight } from 'lucide-react'
 import { cn }                  from '@/lib/utils/cn'
 import { AttendeePageHeader, ErrorState, fmtDate, fmtINR, StatusBadge } from '@/components/attendee/ui'
-import type { Page, AttendeeRegistration, AttendeeTicket, AttendeeDonation, AttendeeCertificate } from '@/lib/attendee/data'
+import type { AttendeeSummary } from '@/lib/attendee/data'
+import { loadAttendeeDashboard, type DashboardLists } from '@/lib/attendee/dashboardLoad'
+import { currentAttendeeLocation } from '@/lib/attendee/sessionExpiry'
 
-interface Loaded {
-  registrations: AttendeeRegistration[]
-  tickets:       AttendeeTicket[]
-  donations:     AttendeeDonation[]
-  certificates:  AttendeeCertificate[]
-}
-
-async function fetchList<T>(path: string): Promise<T[]> {
-  const res = await fetch(path, { cache: 'no-store' })
-  if (!res.ok) throw new Error('Failed to load your account data.')
-  return ((await res.json()) as Page<T>).items
-}
+// P-1: the totals come from /api/attendee/summary (server-side COUNT aggregation — accurate
+// past any page size), and "Recent activity" needs only the newest few of each list, so the
+// lists are fetched with a small limit instead of up to 100 records each.
+//
+// M1-3: the load lives in lib/attendee/dashboardLoad — if any of its four requests answers 401
+// the attendee is sent ONCE to /attendee/login?next=<this page>; other failures behave as before.
+type Loaded = DashboardLists
 
 export default function AttendeeDashboard() {
-  const [data,    setData]    = useState<Loaded | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error,   setError]   = useState<string | null>(null)
+  const [data,         setData]         = useState<Loaded | null>(null)
+  const [summary,      setSummary]      = useState<AttendeeSummary | null>(null)
+  const [loading,      setLoading]      = useState(true)
+  const [error,        setError]        = useState<string | null>(null)
+  const [summaryError, setSummaryError] = useState<string | null>(null)
+
+  const router  = useRouter()
+  const mounted = useRef(false)
+  const loadId  = useRef(0)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   const load = useCallback(() => {
-    setLoading(true); setError(null)
-    Promise.all([
-      fetchList<AttendeeRegistration>('/api/attendee/registrations'),
-      fetchList<AttendeeTicket>('/api/attendee/tickets'),
-      fetchList<AttendeeDonation>('/api/attendee/donations'),
-      fetchList<AttendeeCertificate>('/api/attendee/certificates'),
-    ])
-      .then(([registrations, tickets, donations, certificates]) =>
-        setData({ registrations, tickets, donations, certificates }))
-      .catch(e => setError(e instanceof Error ? e.message : 'Failed to load'))
-      .finally(() => setLoading(false))
-  }, [])
+    const id = ++loadId.current
+    setLoading(true); setError(null); setSummaryError(null)
+    void loadAttendeeDashboard({
+      replace:     href => router.replace(href),
+      currentPath: () => currentAttendeeLocation(),
+      isCurrent:   () => mounted.current && id === loadId.current,
+    }).then(out => {
+      if (out.kind !== 'loaded') return   // leaving for login, or stale — keep the loading state
+      // The totals fail independently: a failed count is shown as unavailable, never as 0,
+      // and does not hide recent activity.
+      setSummary(out.summary)
+      setSummaryError(out.summaryError)
+      if (out.lists) setData(out.lists)
+      setError(out.listsError)
+      setLoading(false)
+    })
+  }, [router])
 
   // Deferred so the fetch's setState calls don't run synchronously in the effect.
   useEffect(() => {
@@ -46,10 +59,10 @@ export default function AttendeeDashboard() {
   }, [load])
 
   const cards = [
-    { label: 'Registrations', href: '/attendee/registrations', icon: ClipboardList, count: data?.registrations.length },
-    { label: 'Tickets',       href: '/attendee/tickets',       icon: Ticket,        count: data?.tickets.length },
-    { label: 'Donations',     href: '/attendee/donations',     icon: Heart,         count: data?.donations.length },
-    { label: 'Certificates',  href: '/attendee/certificates',  icon: Award,         count: data?.certificates.length },
+    { label: 'Registrations', href: '/attendee/registrations', icon: ClipboardList, count: summary?.registrations },
+    { label: 'Tickets',       href: '/attendee/tickets',       icon: Ticket,        count: summary?.tickets },
+    { label: 'Donations',     href: '/attendee/donations',     icon: Heart,         count: summary?.donations },
+    { label: 'Certificates',  href: '/attendee/certificates',  icon: Award,         count: summary?.certificates },
   ]
 
   return (
@@ -69,13 +82,20 @@ export default function AttendeeDashboard() {
             </div>
             <div>
               <p className="text-[24px] font-bold leading-none text-foreground">
-                {loading ? <span className="inline-block h-6 w-8 animate-pulse rounded bg-muted" /> : (c.count ?? 0)}
+                {loading ? <span className="inline-block h-6 w-8 animate-pulse rounded bg-muted" /> : (c.count ?? '—')}
               </p>
               <p className="mt-1 text-[13px] text-muted-foreground">{c.label}</p>
             </div>
           </Link>
         ))}
       </div>
+
+      {!loading && summaryError && !error && (
+        <p className="mt-3 flex items-center gap-2 text-[12.5px] text-muted-foreground" role="status">
+          {summaryError}
+          <button type="button" onClick={load} className="font-medium text-foreground underline-offset-2 hover:underline">Retry</button>
+        </p>
+      )}
 
       {error && <div className="mt-5"><ErrorState message={error} onRetry={load} /></div>}
 

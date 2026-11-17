@@ -2,6 +2,7 @@
 // Public — no auth required. Submits a speaker application for an event.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { emailUrl } from '@/lib/email/appUrl'
 import { FieldValue }                from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { getEventBySlug }            from '@/lib/firebase/firestore/events'
@@ -12,7 +13,8 @@ import { checkPolicy, RATE_POLICY } from '@/lib/rateLimit/policies'
 import { getClientIp } from '@/lib/rateLimit'
 import type { SpeakerApplicationInput } from '@/lib/applications/types'
 
-const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
+// EMAIL-REL-5 — event links in email use the canonical email origin (lib/email/appUrl), never a literal / a second env var
+const eventEmailUrl = (slug: string): string => { try { return emailUrl(`/events/${slug}`) } catch { return `https://registerdesk.in/events/${slug}` } }
 
 // Per-field length caps — a public form must never write a near-1 MB document.
 const SHORT = 200, LONG = 5000, URL_MAX = 500
@@ -107,7 +109,7 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
       await notificationEngine.send(NotificationType.APPLICATION_RECEIVED, {
         to: email, applicantName: name,
         eventName, applicationType: 'speaker',
-        eventUrl: `${BASE_URL}/events/${slug}`,
+        eventUrl: eventEmailUrl(slug),
       }, emailProviderName)
     }
   } catch { /* email must not break submission */ }

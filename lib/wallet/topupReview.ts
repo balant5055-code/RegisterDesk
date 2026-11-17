@@ -30,6 +30,7 @@
 // provider. The only gateway call is the Razorpay payment lookup the retry cron already makes.
 
 import { FieldValue, FieldPath } from 'firebase-admin/firestore'
+import { scheduleOrganizerNotice, walletTopupNoticeId } from '@/lib/notifications/organizerNotice'
 import { adminDb } from '@/lib/firebase/admin'
 import { creditTopupUnderReview, REVIEW_CREDITABLE_TOPUP_STATUSES, TopupCreditError } from '@/lib/firebase/firestore/wallet'
 import { stageAdminAudit } from '@/lib/admin/audit'
@@ -245,6 +246,8 @@ export async function creditHeldTopup(input: { adminUid: string; recordId: strin
         })
       },
     })
+    // EMAIL-REL-3 — the recharge notice was staged in the reviewed credit's transaction; deliver it now
+    scheduleOrganizerNotice(walletTopupNoticeId(orderId))
     return { recordId, orderId, paymentId, outcome: 'credited', amountPaise, newBalancePaise: r.newBalance, otherOpenRecords: otherOpen }
   } catch (e) {
     if (e instanceof TopupCreditError) {

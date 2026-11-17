@@ -86,6 +86,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
   }
 
+  // EMAIL-REL-5 — parity with the SES webhook: only a PERMANENT (hard) bounce suppresses. Resend reports the bounce
+  // class in data.bounce.type; a transient / undetermined bounce (mailbox full, greylisting) is recorded on the log and
+  // NOT suppressed — it used to suppress the address platform-wide forever. A payload WITHOUT a bounce class keeps the
+  // previous conservative behaviour (suppress).
+  const bounceClass = (event.data as { bounce?: { type?: unknown } } | undefined)?.bounce?.type
+  if (type === 'email.bounced' && typeof bounceClass === 'string' && bounceClass.toLowerCase() !== 'permanent') {
+    for (const [logId] of matched) await updateEmailLog(logId, 'failed', { error: `transient bounce (${bounceClass.slice(0, 40)})` }).catch(() => { /* best-effort */ })
+    console.warn('[resend-webhook] transient bounce — not suppressed', { bounceClass: bounceClass.slice(0, 40) })
+    return NextResponse.json({ ok: true, type, matched: matched.size, suppressed: false })
+  }
+
   if (type === 'email.bounced' || type === 'email.complained') {
     const reason = type === 'email.bounced' ? 'bounce' : 'complaint'
     // RD-RESEND-WEBHOOK — parity with the SES webhook: a hard bounce or a complaint suppresses the

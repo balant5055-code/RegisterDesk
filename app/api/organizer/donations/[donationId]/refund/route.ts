@@ -9,7 +9,7 @@
 import crypto from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
-import { verifyCaller }              from '@/lib/team/access'
+import { verifyCaller, requireWorkspaceOwner } from '@/lib/team/access'
 import { resolveSuperAdminUid }      from '@/lib/admin/auth'
 import { razorpay }                  from '@/lib/razorpay/client'
 import { checkRateLimit }            from '@/lib/rateLimit'
@@ -97,6 +97,9 @@ export async function GET(
 ): Promise<NextResponse<DonationRefundStateResponse | { error: string }>> {
   const caller = await verifyCaller(req)
   if (!caller) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  // RD-STAFF-SEC-02 H1 — a gate staff credential is never an organizer: refused here, server-side.
+  const ownerAccess = await requireWorkspaceOwner(caller)
+  if (!ownerAccess.ok) return NextResponse.json({ error: ownerAccess.reason }, { status: ownerAccess.status })
   const uid = caller.uid
 
   const { donationId } = await context.params

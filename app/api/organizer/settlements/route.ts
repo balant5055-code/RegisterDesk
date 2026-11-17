@@ -29,6 +29,7 @@ import type { OrganizerPayoutProfileDoc } from '@/lib/payout/types'
 import { stageAdminAudit } from '@/lib/admin/audit'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { settlementRequestAlert } from '@/lib/notifications/actionAlerts'
+import { stageOrganizerNotice, scheduleOrganizerNotice, settlementNotice, settlementNoticeId } from '@/lib/notifications/organizerNotice'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
 import { readPayoutExposure, withdrawableAfterExposure, exposureMessage } from '@/lib/settlements/payoutExposure'
 import { isIstWeekend } from '@/lib/settlements/payoutCalendar'
@@ -257,6 +258,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       correlation: { settlementId: newRef.id, organizerUid: uid },
     })
     stageOutboxMessage(tx, payoutAlert)
+    // EMAIL-REL-3 — the organizer's own acknowledgement, in the same commit as the request (one per request id)
+    stageOrganizerNotice(tx, settlementNotice(newRef.id, uid, 'requested', amountPaise))
     return { ok: true }
   })
 
@@ -274,6 +277,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // H.4.3: organizer Notification Center inbox (best-effort).
   void notifySettlement({ workspaceUid: uid, settlementId: newRef.id, kind: 'requested', amountPaise })
   scheduleOutboxDelivery(payoutAlert.id)
+  scheduleOrganizerNotice(settlementNoticeId(newRef.id, 'requested'))
 
   const response: CreateSettlementResponse = {
     id:          newRef.id,

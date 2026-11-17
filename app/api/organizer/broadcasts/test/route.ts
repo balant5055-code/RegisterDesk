@@ -15,6 +15,7 @@
 // The response reports PROVIDER ACCEPTANCE, not delivery: the provider took the message.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { sanitizeBroadcastHtml } from '@/lib/broadcasts/sanitize'
 import { adminDb, adminAuth }        from '@/lib/firebase/admin'
 import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
@@ -64,6 +65,17 @@ export async function POST(req: NextRequest): Promise<NextResponse<TestResponse>
   }
   if (typeof html !== 'string' || !html.trim()) {
     return NextResponse.json({ success: false, error: 'html is required' }, { status: 400 })
+  }
+  // EMAIL-REL-5 — the SAME content rule as creating the broadcast (app/api/organizer/broadcasts): organizer HTML that
+  // the sanitizer would strip (scripts, styles, images, foreign branding markup, non-http links) is refused here too —
+  // a test send used to render it raw through the platform provider.
+  if (sanitizeBroadcastHtml(html.trim()).stripped) {
+    return NextResponse.json({
+      success: false,
+      error: 'Email content contains disallowed HTML elements or attributes. ' +
+             'Permitted tags: p, b, strong, i, em, u, s, a (http/https links only), ul, ol, li, h2, h3, blockquote, br, hr, div, span. ' +
+             'Event handlers, scripts, iframes, comments and other link types are not allowed.',
+    }, { status: 400 })
   }
   const unknown = unknownBroadcastVariables(subject, html)
   if (unknown.length > 0) return NextResponse.json({ success: false, error: unknownVariablesMessage(unknown) }, { status: 400 })

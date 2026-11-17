@@ -23,6 +23,9 @@
 import { randomBytes, createHmac, timingSafeEqual } from 'crypto'
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
+// Attendee Auth Batch F (F2) — the attendee's own secret, re-checked at use; no fallback. Missing/weak ⇒
+// no grant is minted (throws before any write) and no grant token is accepted (unsign → null).
+import { attendeeSessionSecret, isStrongServerSecret } from '@/lib/security/serverKeys'
 import { ATTENDEE_SESSION_SECRET } from '@/lib/env'
 
 /** Long enough to crop and upload a photo without rushing; short enough that a grant left
@@ -37,7 +40,7 @@ const HEX_64 = /^[0-9a-f]{64}$/
 const grantsCol = () => adminDb.collection('certificatePhotoGrants')
 
 function sign(grantId: string): string {
-  const sig = createHmac('sha256', ATTENDEE_SESSION_SECRET).update(`certphoto:${grantId}`).digest('hex')
+  const sig = createHmac('sha256', attendeeSessionSecret()).update(`certphoto:${grantId}`).digest('hex')
   return `${grantId}.${sig}`
 }
 
@@ -48,6 +51,7 @@ function unsign(token: string): string | null {
   const grantId = token.slice(0, dot)
   const sig     = token.slice(dot + 1)
   if (!HEX_64.test(grantId) || !HEX_64.test(sig)) return null
+  if (!isStrongServerSecret(ATTENDEE_SESSION_SECRET)) return null   // F2 — fail closed, never a fallback key
   const expected = createHmac('sha256', ATTENDEE_SESSION_SECRET).update(`certphoto:${grantId}`).digest()
   const actual   = Buffer.from(sig, 'hex')
   if (expected.length !== actual.length) return null
@@ -83,6 +87,7 @@ export interface CertificatePhotoGrant {
  * shares one email and one mobile.
  */
 export async function createCertificatePhotoGrant(input: CertificatePhotoGrant): Promise<string> {
+  attendeeSessionSecret()   // F2 — throws BEFORE the write when the attendee secret is missing/weak
   const grantId = randomBytes(32).toString('hex')
   await grantsCol().doc(grantId).set({
     ...input,

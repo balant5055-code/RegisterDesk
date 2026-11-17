@@ -16,18 +16,27 @@ import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { getEventBySlug }            from '@/lib/firebase/firestore/events'
 import { isEventOpenForCheckin }     from '@/lib/checkin/readiness'
 import { isEventSlugInScope }        from '@/lib/team/eventScope'
-import { appendCheckinHistorySafe }  from '@/lib/checkin/history'
 import { adminDb }                   from '@/lib/firebase/admin'
 import {
-  createRegistration, writeAuditEntry,
-  CapacityExceededError, DuplicateRegistrationError,
+  createRegistration,
+  CapacityExceededError, DuplicateRegistrationError, IdempotencyHitError, ComplimentaryAuditRequiredError,
 } from '@/lib/firebase/firestore/registrations'
 import { EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import { autoAssignIfEnabled, consumeIdentifier } from '@/lib/identifiers/engine'
+import { decideWalkinPayment } from '@/lib/checkin/walkinPayment'
+import type { WorkspaceContext } from '@/lib/team/workspace'
+import { confirmationOutboxId, scheduleAttendeeDelivery } from '@/lib/notifications/attendeeOutbox'
 
-const PAYMENT_MODES = ['free', 'cash', 'upi', 'complimentary'] as const
-type PaymentMode = typeof PAYMENT_MODES[number]
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/**
+ * RD-CHECKIN-AUDIT M3 — may this caller admit someone on a PAID pass without payment? Only a holder of
+ * `registrations` (owner / admin / manager). The gate roles — checkin_staff (checkin) and checkin_lead
+ * (checkin + walkin) — never hold it. Derived from the server's own team record, never from the request.
+ */
+function canGrantComplimentary(authz: WorkspaceContext): boolean {
+  return authz.isOwner || authz.permissions.includes('registrations')
+}
 
 interface LivePass { id: string; name: string; price: number; unlimited: boolean; quantity: number | null; status?: string }
 
@@ -117,7 +126,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       }
     })
 
-  return NextResponse.json({ eventName: loaded.eventName, passes }, { headers: { 'Cache-Control': 'no-store' } })
+  // M3 — tells the panel whether to OFFER Complimentary on a paid pass. The POST re-decides it regardless.
+  return NextResponse.json(
+    { eventName: loaded.eventName, passes, canComplimentary: canGrantComplimentary(authz) },
+    { headers: { 'Cache-Control': 'no-store' } },
+  )
 }
 
 // ─── POST — register + check in at the gate ───────────────────────────────────
@@ -129,7 +142,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const uid       = authz.workspaceUid    // authorization / ownership scope
   const callerUid = authz.callerUid       // attribution: the registering operator
 
-  let body: { slug?: unknown; passId?: unknown; name?: unknown; email?: unknown; phone?: unknown; paymentMode?: unknown; referenceNumber?: unknown }
+  let body: {
+    slug?: unknown; passId?: unknown; name?: unknown; email?: unknown; phone?: unknown; paymentMode?: unknown
+    referenceNumber?: unknown; reason?: unknown; idempotencyKey?: unknown
+  }
   try { body = await req.json() } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 }) }
 
   const slug  = typeof body.slug === 'string' ? body.slug.trim() : ''
@@ -137,13 +153,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const name  = typeof body.name === 'string' ? body.name.trim() : ''
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
   const phone = typeof body.phone === 'string' ? body.phone.trim() : ''
-  const paymentMode = body.paymentMode as PaymentMode
-  const referenceNumber = typeof body.referenceNumber === 'string' ? body.referenceNumber.trim() : ''
+  const referenceNumber = typeof body.referenceNumber === 'string' ? body.referenceNumber.trim().slice(0, 64) : ''
+  // Gap A — client-generated per submission; a malformed key is ignored (the submission is then simply not
+  // retry-safe, exactly as before), never trusted as a path segment.
+  const idempotencyKey = typeof body.idempotencyKey === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(body.idempotencyKey)
+    ? body.idempotencyKey : ''
 
   if (!slug || !passId)            return NextResponse.json({ error: 'slug and passId are required' }, { status: 400 })
   if (!name)                        return NextResponse.json({ error: 'Attendee name is required' }, { status: 400 })
   if (!EMAIL_RE.test(email))        return NextResponse.json({ error: 'A valid email address is required' }, { status: 400 })
-  if (!PAYMENT_MODES.includes(paymentMode)) return NextResponse.json({ error: 'Invalid payment mode' }, { status: 400 })
 
   // ── Load + authorize event ─────────────────────────────────────────────────
   // Event assignment first, before the event is loaded at all — the same rule the
@@ -171,12 +189,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: 'A phone number is required for this event.' }, { status: 400 })
   }
 
-  // ── Derive payment fields from the mode (no Razorpay) ──────────────────────
+  // ── Payment, decided against THIS pass's price and THIS caller's authority (M3) ─────────────────────
+  // No Razorpay. A free pass takes Free; a paid pass takes Cash / UPI at its price, or — for a holder of
+  // `registrations` only, with a reason — Complimentary. Everything else is refused before anything is
+  // written, whatever the request says.
   const pricePaise = Math.round((pass.price || 0) * 100)
-  const collected  = paymentMode === 'cash' || paymentMode === 'upi'   // collected at the gate
-  const amountPaise           = collected ? pricePaise : 0
-  const paymentStatusOverride = collected ? 'paid' as const : 'not_required' as const
-  const paymentMethod = paymentMode === 'free' ? undefined : paymentMode
+  const payment = decideWalkinPayment({
+    pricePaise, mode: body.paymentMode, canComp: canGrantComplimentary(authz), reason: body.reason,
+  })
+  if (!payment.ok) {
+    return NextResponse.json({ error: payment.message, reason: payment.error }, { status: payment.status })
+  }
+  const { amountPaise, paymentMethod } = payment
+  const paymentStatusOverride = payment.paymentStatus
 
   // ── Create (atomic: capacity + duplicate + ticket + check-in counter) ──────
   try {
@@ -197,28 +222,44 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       amountPaise,
       paymentStatusOverride,
       checkInOnCreate: { byUid: callerUid, workspaceUid: uid },
+      // Gap A — one commit: registration + admission + audit + history (+ the complimentary grant).
+      auditOnCreate: {
+        action: 'walkin_created', actor: callerUid, actorType: 'organizer', workspaceUid: uid,
+        details: {
+          paymentMode:     paymentMethod ?? 'free',
+          passId,
+          passPricePaise:  pricePaise,
+          amountPaise,
+          referenceNumber: referenceNumber || null,
+          complimentary:   payment.complimentary,
+          reason:          payment.reason,
+        },
+      },
+      ...(payment.complimentary && payment.reason
+        ? { complimentary: { reason: payment.reason, grantedBy: callerUid } }
+        : {}),
+      checkInHistoryOnCreate: {
+        eventSlug:    slug,
+        organizerUid: uid,
+        operatorUid:  callerUid,
+        workspaceUid: uid,
+        method:       'walkin',
+        ...(payment.complimentary ? { reason: `Complimentary: ${payment.reason}` } : {}),
+      },
+      // Gap A — a retried submission (a lost response, a double tap) returns the registration the first
+      // attempt created instead of creating a second one. Namespaced so it can never match a key minted by
+      // public registration on the same event.
+      ...(idempotencyKey ? { idempotencyKey: `walkin_${idempotencyKey}` } : {}),
+      // EMAIL-REL-2 — a walk-in is a confirmed registration with a validated address: its confirmation (ticket) is staged
+      // on the durable outbox in the registration transaction; delivery re-checks the Phase 1 eligibility rule.
+      stageConfirmationEmail: true,
     })
+    scheduleAttendeeDelivery(confirmationOutboxId(result.registrationId))
 
-    // Audit: attribute to the operator (callerUid) + record the workspace.
-    void writeAuditEntry(result.registrationId, 'walkin_created', callerUid, 'organizer', uid)
-      .catch(err => console.error('[walkin] audit failed:', err))
-
-    // RD-CHECKIN-2.0 — a walk-in IS an admission, so it appends the same
-    // CHECK_IN history entry a scanned ticket does. `createRegistration` performed
-    // the check-in inside its own transaction via `checkInOnCreate`, which is why
-    // this is recorded here rather than in the shared check-in helper: there is
-    // exactly one admission and exactly one history entry for it.
-    // Awaited, like every other history append: the entry is the evidence, and the
-    // response must not describe an admission whose record has not been written.
-    await appendCheckinHistorySafe({
-      registrationId: result.registrationId,
-      action:         'CHECK_IN',
-      eventSlug:      slug,
-      organizerUid:   uid,
-      operatorUid:    callerUid,
-      workspaceUid:   uid,
-      method:         'walkin',
-    })
+    // RD-CHECKIN-AUDIT Gap A — the audit entry (operator, workspace, payment mode, amount, gate reference
+    // and, for a complimentary admission, the reason) and the CHECK_IN history entry are written INSIDE the
+    // registration transaction above (`auditOnCreate` / `checkInHistoryOnCreate`). Reaching this line means
+    // all of them committed together; a failure of any one of them failed the registration.
 
     // Identity engine: walk-ins flow through the SAME allocateIdentifier path —
     // no duplicate assignment logic. No-op unless the event opted into auto
@@ -246,6 +287,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ...(identifier ? { identifier } : {}),
     }, { status: 201 })
   } catch (err) {
+    if (err instanceof IdempotencyHitError) {
+      // Gap A — the same submission already committed. Answer with THAT registration, after confirming it is
+      // a walk-in of this workspace at this event (the key namespace already makes anything else unreachable).
+      const prior = (await adminDb.collection('registrations').doc(err.registrationId).get()).data() as
+        { organizerUid?: string; eventSlug?: string; registrationSource?: string } | undefined
+      if (!prior || prior.organizerUid !== uid || prior.eventSlug !== slug || prior.registrationSource !== 'walkin') {
+        return NextResponse.json({ error: 'This submission key was already used.', reason: 'IDEMPOTENCY_KEY_CONFLICT' }, { status: 409 })
+      }
+      return NextResponse.json({
+        success: true, registrationId: err.registrationId, ticketCode: err.ticketCode, idempotentReplay: true,
+      }, { status: 200 })
+    }
+    if (err instanceof ComplimentaryAuditRequiredError) {
+      return NextResponse.json({ error: 'A reason is required for a complimentary admission.', reason: 'REASON_REQUIRED' }, { status: 400 })
+    }
     if (err instanceof DuplicateRegistrationError) {
       const msg = err.reason === 'DUPLICATE_EMAIL'
         ? 'A registration with this email already exists for this event.'

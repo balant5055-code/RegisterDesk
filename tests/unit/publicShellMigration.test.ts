@@ -433,12 +433,11 @@ describe('/events: the event index, and the query-string compatibility redirect'
   const mw = code(read('middleware.ts'))
   const src = code(read('app/events/page.tsx'))
 
-  it('redirects a query to the landing page, carrying it with it', () => {
-    // `/events?type=sports` is what the event breadcrumb links to, and `type` is a
-    // documented alias in lib/discovery/urlState.ts. A redirect that dropped the query
-    // landed every breadcrumb on the unfiltered homepage.
-    expect(mw).toContain("pathname === '/events' && request.nextUrl.search")
-    expect(mw).toContain('new URL(`/${request.nextUrl.search}`, request.url), 307')
+  it('keeps a query string on /events instead of redirecting it (RD-SEO-8B · SEO-14)', () => {
+    // Owner decision 2026-11-16 — supersedes the 307 to /?…: `/events?type=sports` (the event breadcrumb) and
+    // UTM-tagged links now stay on the event index with their URL intact.
+    expect(mw).not.toContain("pathname === '/events'")
+    expect(mw).not.toContain('request.nextUrl.search')
   })
 
   it('answers 307 and not 308', () => {

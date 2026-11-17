@@ -28,6 +28,7 @@ export const TEAM_AUDIT_ACTIONS = [
   'staff.updated',
   'staff.events_changed',
   'staff.password_reset',
+  'staff.password_changed',   // RD-STAFF-SEC-02 M1 — the operator changed their OWN password
   'staff.suspended',
   'staff.reactivated',
   'staff.removed',

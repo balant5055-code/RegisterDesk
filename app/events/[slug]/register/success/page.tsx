@@ -20,10 +20,15 @@ import { registrationRedirectFor, shouldRedirectAfterRegistration } from '@/lib/
 
 // RD-LAUNCH-07 — noIndex: the URL carries a registration id and the page shows one
 // attendee's ticket code and QR. It must never be indexed.
+//
+// RD-SEO-8B · SEO-27 — and it declares NO canonical (`path: null`, the donation receipt's
+// convention). It used to point its canonical and og:url at the generic /events listing, which is
+// a different document. A per-registration utility page has no canonical public equivalent, and
+// its own URL carries the registration id, so it is not named in metadata either.
 export const metadata: Metadata = buildMetadata({
   title:       'Registration confirmed | RegisterDesk',
   description: 'Your registration confirmation and ticket.',
-  path:        '/events',
+  path:        null,
   noIndex:     true,
 })
 

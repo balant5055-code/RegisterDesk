@@ -130,9 +130,13 @@ describe('the FAQ fee answer matches the commercial model', () => {
 })
 
 describe('the FAQ refund and fee answers match what the product does (RD-PREPROD)', () => {
-  it('refunds are a Super Admin action — organizers have no refund control', () => {
+  // OWNER-APPROVED (decision B, 2026-11-17) — supersedes "/Super Admin/": the approved public wording names the
+  // RegisterDesk team, and says organizers REQUEST refunds (the code: only a super administrator issues one).
+  it('refunds are issued by the RegisterDesk team — organizers request them, never issue them', () => {
     const answer = faq('refunds')
-    expect(answer).toMatch(/Super Admin/)
+    expect(answer).toMatch(/Refunds are processed by the RegisterDesk team/)
+    expect(answer).toMatch(/organizers request refunds; they do not issue them/)
+    expect(answer).toMatch(/not a guarantee/)
     expect(answer).toMatch(/refund policy/i)
     expect(answer).not.toMatch(/Organizers can issue|from the dashboard;|partial refunds/i)
   })
@@ -147,8 +151,15 @@ describe('the FAQ refund and fee answers match what the product does (RD-PREPROD
 describe('the FAQ free-events answer matches the commercial model', () => {
   const answer = faq('free-events')
 
-  it('states the CONFIGURED free capacity', () => {
-    expect(answer).toContain(String(T.freeRegistrationCapacity))
+  // RD-SEO-8E · SEO-23 — supersedes "states the CONFIGURED free capacity". The allowance is runtime
+  // configuration and /support is static, so a typed figure would go stale silently; the answer now names
+  // the allowance and defers the number to /pricing, which renders the live value (the fee answer's pattern).
+  it('states no capacity figure of its own — it defers to the live pricing page', () => {
+    expect(answer).not.toMatch(/[0-9]/)
+    expect(answer).not.toContain(String(T.freeRegistrationCapacity))
+    expect(answer).toMatch(/free registration allowance/i)
+    expect(answer).toMatch(/pricing page shows the current allowance/i)
+    expect(FAQ_ITEMS.find(i => i.id === 'free-events')?.href).toBe('/pricing')
   })
 
   it('keeps the claims that ARE supported', () => {

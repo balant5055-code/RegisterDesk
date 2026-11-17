@@ -28,6 +28,23 @@ export type AttendeeAudience =
   /** PL-A8C — a manually-approved registration's confirmation (REGISTRATION_APPROVED template), staged by approveRegistration */
   | { kind: 'attendee'; notification: 'registration_approved'; registrationId: string }
   | { kind: 'attendee'; notification: 'refund_completed'; registrationId: string; refundId: string; refundAmountPaise: number; refundSource: AttendeeRefundSource }
+  /** EMAIL-REL-1 — the rejection notice, staged by rejectRegistration (the reason is read from the registration at delivery) */
+  | { kind: 'attendee'; notification: 'registration_rejected'; registrationId: string }
+  /** EMAIL-REL-1 — the cancellation notice, staged by cancelRegistration; one per cancellation (cancel → restore → cancel = two) */
+  | { kind: 'attendee'; notification: 'registration_cancelled'; registrationId: string; cancellationId: string }
+  /** EMAIL-REL-2 — the EVENT was cancelled: one notice per registration per event cancellation (cancelledAtMs) */
+  | { kind: 'attendee'; notification: 'event_cancelled'; registrationId: string; eventSlug: string; cancelledAtMs: number }
+  /** EMAIL-REL-2 — a material event update (date / time / venue / joining details): one notice per registration per update */
+  | { kind: 'attendee'; notification: 'event_updated'; registrationId: string; eventSlug: string; noticeId: string }
+  /**
+   * Phase 5F.2 — the OPTIONAL event-cancellation WhatsApp: its own message (id `evt_cancelwa_…`), independent of the
+   * email above; delivered by lib/whatsapp/eventCancellation (every gate, STOP and funding re-checked at delivery)
+   */
+  | { kind: 'attendee'; notification: 'event_cancelled_whatsapp'; registrationId: string; eventSlug: string; cancelledAtMs: number }
+  /** EMAIL-REL-2 — paid, awaiting the organizer's approval: payment received, NOT confirmed */
+  | { kind: 'attendee'; notification: 'registration_pending_approval'; registrationId: string }
+  /** EMAIL-REL-2 — a donation's receipt (standard or 80G — decided at delivery from the generated receipt) */
+  | { kind: 'attendee'; notification: 'donation_receipt'; donationId: string; receiptId: string }
 
 /** The single pseudo-recipient an attendee message is recorded under (never the address). */
 export const ATTENDEE_RECIPIENT_KEY = 'attendee'
@@ -41,8 +58,37 @@ function safeId(prefix: string, value: string): string {
 
 export const confirmationOutboxId = (registrationId: string) => safeId('reg_confirm_', registrationId)
 export const refundEmailOutboxId = (refundId: string) => safeId('refund_email_', refundId)
+/** EMAIL-REL-1 — a registration is rejected at most once (rejected is terminal), so one id per registration. */
+export const rejectionOutboxId = (registrationId: string) => safeId('reg_reject_', registrationId)
+/** EMAIL-REL-1 — one id per CANCELLATION: the caller fixes `cancellationId` before its transaction (a retried transaction keeps it). */
+export const cancellationOutboxId = (registrationId: string, cancellationId: string) => safeId('reg_cancel_', `${registrationId}_${cancellationId}`)
+
+/** EMAIL-REL-2 — one per registration per event cancellation (a re-cancelled event is a new cancellation). */
+export const eventCancelledOutboxId = (eventSlug: string, cancelledAtMs: number, registrationId: string) => safeId('evt_cancel_', `${eventSlug}_${cancelledAtMs}_${registrationId}`)
+/** EMAIL-REL-2 — one per registration per update notice (the notice id is the hash of the update's new values). */
+export const eventUpdatedOutboxId = (noticeId: string, registrationId: string) => safeId('evt_update_', `${noticeId}_${registrationId}`)
+/** EMAIL-REL-2 — a registration is acknowledged as pending approval at most once. */
+export const pendingApprovalOutboxId = (registrationId: string) => safeId('reg_pending_', registrationId)
+/** EMAIL-REL-2 — one receipt email per generated receipt. */
+export const donationReceiptOutboxId = (receiptId: string) => safeId('don_receipt_', receiptId)
 
 export const attendeeOutboxRef = (id: string) => adminDb.collection(NOTIFICATION_OUTBOX).doc(id)
+
+/**
+ * EMAIL-REL-2 — OUTSIDE a transaction (a paged fan-out): creates the message once. A repeat of the same id is a no-op
+ * ('duplicate'), never an error, so a resumed or concurrent pass can never send a second copy. Throws on any other failure
+ * (the caller's pass stops there and resumes later — a registration is never skipped).
+ */
+export async function createAttendeeNotification(id: string, audience: AttendeeAudience): Promise<'created' | 'duplicate'> {
+  if (!ID.test(id)) throw new Error('invalid outbox id')
+  try {
+    await attendeeOutboxRef(id).create(attendeeOutboxDoc(audience))
+    return 'created'
+  } catch (e) {
+    if ((e as { code?: unknown }).code === 6 || /already exists/i.test(String((e as Error)?.message))) return 'duplicate'
+    throw e
+  }
+}
 
 /** PURE — the outbox document of an attendee message: references and delivery state only. */
 export function attendeeOutboxDoc(audience: AttendeeAudience): Record<string, unknown> {
@@ -61,6 +107,7 @@ export function stageAttendeeNotification(tx: Transaction, id: string, existing:
   if (!ID.test(id)) throw new Error('invalid outbox id')
   if (existing.exists) return false
   if (audience.notification === 'refund_completed' && !(Number.isSafeInteger(audience.refundAmountPaise) && audience.refundAmountPaise > 0)) return false
+  if (audience.notification === 'registration_cancelled' && !(typeof audience.cancellationId === 'string' && audience.cancellationId)) return false
   tx.create(attendeeOutboxRef(id), attendeeOutboxDoc(audience))
   return true
 }
@@ -76,9 +123,27 @@ export function scrubPersonalData(s: string): string {
 /** Narrow an unknown stored audience to an attendee audience (or null). */
 export function readAttendeeAudience(a: unknown): AttendeeAudience | null {
   const x = a as Record<string, unknown> | null
+  if (x && x.kind === 'attendee' && x.notification === 'donation_receipt') {
+    return typeof x.donationId === 'string' && x.donationId && typeof x.receiptId === 'string' && x.receiptId
+      ? { kind: 'attendee', notification: 'donation_receipt', donationId: x.donationId, receiptId: x.receiptId } : null
+  }
   if (!x || x.kind !== 'attendee' || typeof x.registrationId !== 'string' || !x.registrationId) return null
+  if (x.notification === 'event_cancelled' && typeof x.eventSlug === 'string' && x.eventSlug && typeof x.cancelledAtMs === 'number' && Number.isFinite(x.cancelledAtMs)) {
+    return { kind: 'attendee', notification: 'event_cancelled', registrationId: x.registrationId, eventSlug: x.eventSlug, cancelledAtMs: x.cancelledAtMs }
+  }
+  if (x.notification === 'event_cancelled_whatsapp' && typeof x.eventSlug === 'string' && x.eventSlug && typeof x.cancelledAtMs === 'number' && Number.isSafeInteger(x.cancelledAtMs) && x.cancelledAtMs > 0) {
+    return { kind: 'attendee', notification: 'event_cancelled_whatsapp', registrationId: x.registrationId, eventSlug: x.eventSlug, cancelledAtMs: x.cancelledAtMs }
+  }
+  if (x.notification === 'event_updated' && typeof x.eventSlug === 'string' && x.eventSlug && typeof x.noticeId === 'string' && x.noticeId) {
+    return { kind: 'attendee', notification: 'event_updated', registrationId: x.registrationId, eventSlug: x.eventSlug, noticeId: x.noticeId }
+  }
+  if (x.notification === 'registration_pending_approval') return { kind: 'attendee', notification: 'registration_pending_approval', registrationId: x.registrationId }
   if (x.notification === 'registration_confirmation') return { kind: 'attendee', notification: 'registration_confirmation', registrationId: x.registrationId }
   if (x.notification === 'registration_approved') return { kind: 'attendee', notification: 'registration_approved', registrationId: x.registrationId }
+  if (x.notification === 'registration_rejected') return { kind: 'attendee', notification: 'registration_rejected', registrationId: x.registrationId }
+  if (x.notification === 'registration_cancelled' && typeof x.cancellationId === 'string' && x.cancellationId) {
+    return { kind: 'attendee', notification: 'registration_cancelled', registrationId: x.registrationId, cancellationId: x.cancellationId }
+  }
   if (x.notification === 'refund_completed' && typeof x.refundId === 'string' && x.refundId
     && typeof x.refundAmountPaise === 'number' && Number.isSafeInteger(x.refundAmountPaise) && x.refundAmountPaise > 0
     && (x.refundSource === 'gateway_full' || x.refundSource === 'gateway_partial' || x.refundSource === 'manual')) {
@@ -98,4 +163,62 @@ export async function deliverAttendeeNow(id: string): Promise<string> {
 export function scheduleAttendeeDelivery(...ids: string[]): void {
   if (ids.length === 0) return
   void import('./outbox').then(m => m.scheduleOutboxDelivery(...ids)).catch(() => undefined)
+}
+
+// ═══ EMAIL-REL-1 · a MANUAL retry goes through the SAME outbox message ═══════════════════════════════════════════════
+//
+// A confirmation (or approval) of one registration is ONE logical notification: `reg_confirm_{registrationId}`. Every
+// path that sends it — the inline delivery after submit / settlement / approval, the cron drain, and now the organizer's
+// email-log retry — delivers THAT message, so its per-recipient `delivered` marker, its lease and its delivery-time
+// eligibility check (attendeeDelivery confirmationSkipReason, re-read from the registration) decide. A retry can never
+// send a second copy of an email the outbox already delivered, never runs concurrently with the cron (the lease), and
+// never confirms a registration that is no longer confirmed.
+
+export type ConfirmationRearm =
+  /** armed: the message is (now) due — deliver it */
+  | { kind: 'armed'; id: string; created: boolean }
+  /** the outbox already delivered this confirmation: nothing to resend */
+  | { kind: 'already_delivered'; id: string }
+  /** the provider gave no definite answer (or suppressed it) earlier — it may have arrived: never re-sent blindly */
+  | { kind: 'not_resendable'; id: string; reason: 'unconfirmed' | 'suppressed' }
+  /** another driver holds the lease right now */
+  | { kind: 'in_progress'; id: string }
+
+/**
+ * Transactional. Makes the registration's confirmation message due NOW, or says why it must not be (re)sent. Creates
+ * the message for a registration that predates the outbox (or never staged one); re-arms one that FAILED after every
+ * attempt, or that was SKIPPED because the registration was not eligible then (the caller has re-checked eligibility,
+ * and delivery checks it again). History is kept: `manualRetries` grows by one entry per re-arm, `lastError` stays.
+ */
+export async function rearmConfirmationForRetry(
+  registrationId: string,
+  notification: 'registration_confirmation' | 'registration_approved',
+  by: string,
+  now = Date.now(),
+): Promise<ConfirmationRearm> {
+  const id = confirmationOutboxId(registrationId)
+  const ref = attendeeOutboxRef(id)
+  by = typeof by === 'string' && by ? by : 'unknown'   // never an undefined actor in the stored history
+  return adminDb.runTransaction(async tx => {
+    const snap = await tx.get(ref)
+    if (!snap.exists) {
+      tx.create(ref, { ...attendeeOutboxDoc({ kind: 'attendee', notification, registrationId }), manualRetries: [{ at: Timestamp.fromMillis(now), by }] })
+      return { kind: 'armed' as const, id, created: true }
+    }
+    const d = snap.data() as {
+      status?: string; delivered?: Record<string, boolean>; skipped?: Record<string, string>; leaseUntil?: Timestamp
+    }
+    if (d.delivered?.[ATTENDEE_RECIPIENT_KEY] === true) return { kind: 'already_delivered' as const, id }
+    const skipped = d.skipped?.[ATTENDEE_RECIPIENT_KEY]
+    if (skipped === 'unconfirmed' || skipped === 'suppressed') return { kind: 'not_resendable' as const, id, reason: skipped }
+    if (d.status === 'sending' && d.leaseUntil && d.leaseUntil.toMillis() > now) return { kind: 'in_progress' as const, id }
+    tx.update(ref, {
+      status: 'pending', nextAttemptAt: Timestamp.fromMillis(now),
+      // a re-armed message gets a fresh attempt budget; the attempts it already used stay visible in manualRetries
+      ...(d.status === 'failed' ? { attempts: 0 } : {}),
+      ...(skipped === 'not_applicable' ? { [`skipped.${ATTENDEE_RECIPIENT_KEY}`]: FieldValue.delete(), skipReason: FieldValue.delete() } : {}),
+      manualRetries: FieldValue.arrayUnion({ at: Timestamp.fromMillis(now), by, previousStatus: d.status ?? null }),
+    })
+    return { kind: 'armed' as const, id, created: false }
+  })
 }

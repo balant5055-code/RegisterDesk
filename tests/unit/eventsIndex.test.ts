@@ -101,7 +101,9 @@ describe('/events page and sitemap', () => {
   })
   it('the sitemap lists /events only while there are public events', () => {
     // SEO-2 — /events lists exactly the live events, so it is listed only while one exists.
-    expect(sitemap).toContain('hasEvents = dynamicEntries.some(e => e.url.startsWith(`${BASE_URL}/events/`))')
+    // RD-SEO-8F.1 · SEO-29 — the event entries are their own list; it holds only eligible (live, public) events.
+    expect(sitemap).toContain('hasEvents = eventEntries.length > 0')
+    expect(sitemap).toContain('if (!eventSitemapEligible(data)) continue')
     expect(sitemap).toContain('if (hasEvents  !== false) staticEntries.push({ url: `${BASE_URL}/events`')
   })
 })

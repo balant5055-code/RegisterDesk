@@ -31,8 +31,13 @@ import {
   registrationMatchesQuery,
   exportCellValue,
 } from '@/lib/registrations/exportColumns'
+import type { RegistrationExportContext } from '@/lib/registrations/exportColumns'
+import { resolveOperatorNames }       from '@/lib/checkin/operators'
 
 export const dynamic     = 'force-dynamic'
+
+/** resolveOperatorNames resolves at most this many distinct uids per call. */
+const OPERATOR_CHUNK = 40
 export const maxDuration = 300
 
 const BATCH_SIZE = 1_000
@@ -75,7 +80,22 @@ export async function GET(
   }
 
   const columns = buildRegistrationExportColumns(fieldLabels)
-  const ctx     = { eventId, eventSlug: slug, fieldLabels }
+
+  // RD-CHECKIN-AUDIT L4 — "Checked-in By" shows the operator's NAME. Names are resolved per page, only for
+  // uids not seen yet, in batched reads (lib/checkin/operators) — a 50,000-row export by six operators costs
+  // a handful of reads, not one per row. The cache lives for this one request.
+  const operatorNames: Record<string, string | null> = {}
+  const ctx: RegistrationExportContext = { eventId, eventSlug: slug, fieldLabels, operatorNames }
+  const resolvePageOperators = async (docs: FirebaseFirestore.QueryDocumentSnapshot[]): Promise<void> => {
+    const fresh = [...new Set(docs
+      .map(doc => (doc.data() as { checkedInBy?: unknown }).checkedInBy)
+      .filter((u): u is string => typeof u === 'string' && !!u && !(u in operatorNames)))]
+    for (let i = 0; i < fresh.length; i += OPERATOR_CHUNK) {
+      const chunk = fresh.slice(i, i + OPERATOR_CHUNK)
+      const names = await resolveOperatorNames(chunk).catch(() => ({} as Record<string, string | null>))
+      for (const u of chunk) operatorNames[u] = names[u] ?? null
+    }
+  }
 
   // ── Query: the SAME filters the list route applies ─────────────────────────
   const p = req.nextUrl.searchParams
@@ -128,6 +148,7 @@ export async function GET(
     for (;;) {
       const snap = await (cursor ? baseQuery.startAfter(cursor).limit(BATCH_SIZE) : baseQuery.limit(BATCH_SIZE)).get()
       if (snap.empty) break
+      await resolvePageOperators(snap.docs)
       for (const doc of snap.docs) {
         const row = rowFor(doc)
         if (row) rows.push(row)
@@ -182,6 +203,7 @@ export async function GET(
         for (;;) {
           const snap = await (cursor ? baseQuery.startAfter(cursor).limit(BATCH_SIZE) : baseQuery.limit(BATCH_SIZE)).get()
           if (snap.empty) break
+          await resolvePageOperators(snap.docs)
           let chunk = ''
           for (const doc of snap.docs) {
             const row = rowFor(doc)

@@ -58,6 +58,13 @@ export interface EditMapperContext {
 
 const DEFAULT_MAPPER_CONTEXT: EditMapperContext = { feeModelEditable: false, actorUid: '', nowIso: '' }
 
+/** RD-SEO-8F.2 · SEO-32 — the current URL of eventDetails.media[key] ('' when absent), to tell a real replacement from a re-save. */
+function mediaValue(details: Record<string, unknown>, key: 'coverBanner' | 'logo'): string {
+  const media = details.media as Record<string, unknown> | undefined
+  const v = (media?.[key] as { value?: unknown } | undefined)?.value
+  return typeof v === 'string' ? v.trim() : ''
+}
+
 export function buildEventEditUpdate(
   payload:    EventEditPayload,
   draftData:  Record<string, unknown>,
@@ -95,10 +102,19 @@ export function buildEventEditUpdate(
   if (payload.bannerUrl !== undefined) {
     set('bannerUrl', 'eventDetails.media.coverBanner.value', payload.bannerUrl.trim())
     updates['eventDetails.media.coverBanner.source'] = 'url'
+    // RD-SEO-8F.2 · SEO-32 — a stored size belongs to the uploaded bytes it was measured on. A different URL is different bytes.
+    if (payload.bannerUrl.trim() !== mediaValue(details, 'coverBanner')) {
+      updates['eventDetails.media.coverBanner.width']  = null
+      updates['eventDetails.media.coverBanner.height'] = null
+    }
   }
   if (payload.logoUrl !== undefined) {
     set('logoUrl', 'eventDetails.media.logo.value', payload.logoUrl.trim())
     updates['eventDetails.media.logo.source'] = 'url'
+    if (payload.logoUrl.trim() !== mediaValue(details, 'logo')) {
+      updates['eventDetails.media.logo.width']  = null
+      updates['eventDetails.media.logo.height'] = null
+    }
   }
 
   // Schedule — impactful
@@ -198,7 +214,7 @@ export function buildEventEditUpdate(
   // Deliberately NOT gated on draft status here: the route decides WHO may send them, and the
   // unpublished wizard never uses this path at all. Quantities are absent by design — they are
   // priced and paid for through the licensing quote, never through a content edit.
-  for (const flag of ['whatsappEnabled', 'certEnabled', 'smsEnabled'] as const) {
+  for (const flag of ['whatsappEnabled', 'certEnabled', 'smsEnabled', 'whatsappCancellationEnabled'] as const) {
     if (payload[flag] !== undefined) set(flag, `pricing.${flag}`, payload[flag] === true)
   }
 

@@ -25,6 +25,7 @@ import { CANVAS_STYLE, CANVAS, PAGE, PANEL } from './registerTheme'
 import { CheckoutTopBar, CheckoutBreadcrumb, CheckoutFooter } from './RegistrationUI'
 import { controlCls, FieldError } from './formControls'
 import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
+import { imageDimensionAttrs, type ImageDimensions } from '@/lib/media/imageDimensions'
 
 const LABEL = 'text-fs-2xs font-semibold uppercase tracking-[0.2em] text-hero-eyebrow'
 
@@ -32,6 +33,8 @@ export interface InviteGateProps {
   eventSlug:  string
   eventName:  string
   bannerUrl:  string
+  /** RD-SEO-8F.2 · SEO-32 — the poster's stored size, when known. */
+  bannerDims?: ImageDimensions | null
   startDate:  string | null
   startTime:  string | null
   venueName:  string
@@ -46,7 +49,7 @@ export interface InviteGateProps {
 }
 
 export function InviteGate({
-  eventSlug, eventName, bannerUrl, startDate, startTime, venueName, venueCity, venueType,
+  eventSlug, eventName, bannerUrl, bannerDims, startDate, startTime, venueName, venueCity, venueType,
   passName, value, error, checking, onChange, onSubmit,
 }: InviteGateProps) {
   const date  = formatDate(startDate ?? '')
@@ -90,6 +93,7 @@ export function InviteGate({
                     <img
                       src={bannerUrl}
                       alt={`${eventName} — event poster`}
+                      {...imageDimensionAttrs(bannerDims)}
                       className="mx-auto block aspect-square w-full rounded-lg object-cover md:aspect-auto md:h-auto md:max-h-64 md:object-contain"
                     />
                   ) : (

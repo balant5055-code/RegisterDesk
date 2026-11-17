@@ -56,7 +56,8 @@ const DEFAULTS: FAQEntry[] = [
   {
     id:       'refund',
     question: 'What is the refund policy for paid passes?',
-    answer:   'Paid passes are refundable up to 7 days before the event. Please check the refund policy page for full details or contact the organiser.',
+    // OWNER-APPROVED refund process (decision B) — never terms the organiser did not publish.
+    answer:   'This event’s refund terms are set by its organiser. To ask for a refund, contact the organiser, who can request one from RegisterDesk; approved refunds are paid to the original payment method.',
     order:    4,
   },
 ]

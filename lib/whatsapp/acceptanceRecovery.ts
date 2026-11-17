@@ -47,6 +47,13 @@ export async function reconcileWhatsAppAcceptance(event: WhatsAppStatusEvent): P
   const ref = parseCallbackData(event.callbackData)
   if (!ref) return 'no_ref'
 
+  // Phase 5A.1 — a FREE organizer message: settle its own log row and stop. Handled BEFORE the
+  // usage / registration / certificate paths below, so nothing billable is ever read or written.
+  if (ref.kind === 'organizer') {
+    const { reconcileOrganizerWhatsApp } = await import('@/lib/notifications/organizerWhatsAppReconcile')
+    return reconcileOrganizerWhatsApp(ref.logId, event)
+  }
+
   if (ref.kind === 'broadcast') {
     const outcome = await recordBroadcastAcceptance({ jobId: ref.jobId, recipientId: ref.recipientId, wamid: event.wamid, source: 'webhook' })
     if (outcome === 'missing') return outcome
@@ -82,6 +89,13 @@ export async function reconcileWhatsAppAcceptance(event: WhatsAppStatusEvent): P
 
   // Already recorded (the usual case: the sender persisted it) — nothing to do.
   if ((await adminDb.collection('communicationUsage').doc(messageUsageId(event.wamid)).get()).exists) return 'already'
+
+  // Phase 5F.2 — an event-cancellation WhatsApp: settled against ITS hold (unit key derived server-side from the
+  // registration's own event + the cancellation), with every billing fact re-read — never taken from the payload.
+  if (ref.kind === 'event_cancel') {
+    const { recoverEventCancellationAcceptance } = await import('./eventCancellation')
+    return recoverEventCancellationAcceptance(ref, event.wamid)
+  }
 
   const registrationId = ref.registrationId
   const regSnap = await adminDb.collection('registrations').doc(registrationId).get()

@@ -191,7 +191,7 @@ export function CustomHero({ props, kicker, admission }: {
               the poster leads, so the first screen opens on the artwork. */}
           <figure className="relative order-first min-w-0 pb-2.5 pl-3 pr-2.5 pt-3 md:order-none md:col-span-5">
             {bannerUrl ? (
-              <CustomPoster src={bannerUrl} title={title} />
+              <CustomPoster src={bannerUrl} title={title} dims={props.bannerDims} />
             ) : (
               // No artwork: a typographic plate rather than an empty frame.
               <div className="rounded-surface border border-hero-accent-rule/25 bg-gradient-to-b from-surface-3/80 to-surface-3/30 p-2 shadow-[0_30px_60px_-42px_rgb(11_21_51_/_0.55)] sm:p-2.5">

@@ -15,7 +15,7 @@
   order listed.
 - **`vercel.json`** is `{}` — it declares **no** crons. Never add one there for a route that a
   workflow already calls: every route must have exactly one scheduler.
-- **36** cron routes exist under `app/api/cron/`; **all 36** are scheduled, each exactly once.
+- **37** cron routes exist under `app/api/cron/`; **all 37** are scheduled, each exactly once.
 
 ## Schedules (UTC)
 
@@ -25,11 +25,20 @@ treat every cadence as "at most this often".
 | Workflow | Group | Schedule | Routes, in order |
 |---|---|---|---|
 | `cron-runners.yml` | A — queue runners | `*/5 * * * *` | `broadcasts`, `email-broadcasts`, `whatsapp-broadcasts`, `print-generation`, `print-packaging`, `certificate-jobs`, `certificate-email-jobs`, `registration-import`, `registration-bulk`, `report-exports`, `identifier-assign`, `timing-tags`, `media-jobs`, `ai-jobs`, `whatsapp-inbound`, `job-reaper` |
-| `cron-recovery.yml` | B — financial recovery, retries, dispatch | `*/10 * * * *` | `registration-reconciliation`, `donation-reconciliation`, `wallet-reconciliation`, `badge-orders-reconcile`, `service-orders-reconcile`, `badge-rounds-reconcile`, `media-credit-reconciliation`, `media-credit-sessions`, `webhooks`, `reminders`, `review-deadlines`, `capacity-alerts`, `ops-alerts` |
+| `cron-recovery.yml` | B — financial recovery, retries, dispatch | `*/10 * * * *` | `registration-reconciliation`, `donation-reconciliation`, `wallet-reconciliation`, `badge-orders-reconcile`, `service-orders-reconcile`, `badge-rounds-reconcile`, `media-credit-reconciliation`, `media-credit-sessions`, `webhooks`, `reminders`, `review-deadlines`, `onboarding-reminders`, `capacity-alerts`, `ops-alerts` |
 | `cron-cleanup.yml` | C — hourly: settlement release + cleanup | `0 * * * *` | `release-funds`, `certificate-claims`, `whatsapp-templates` |
 | `cron-maintenance.yml` | D — daily maintenance | `0 2 * * *` | `global-reconciliation`, `session-reconciliation`, `storage-cleanup`, `print-runs-reconcile` |
 
 `0 2 * * *` is 02:00 UTC = **07:30 IST**.
+
+## Organizer onboarding reminders (EMAIL-REL-4)
+
+- **`onboarding-reminders` — every 10 minutes** (Group B, after `review-deadlines`, before `ops-alerts`). Two
+  ONE-TIME emails per organizer account: "verify your email" 24 h after signup (still unverified per Firebase Auth),
+  and "publish your first event" 30 days after email verification (no event submitted / published). Off by default:
+  `featureFlags.organizerOnboardingReminders`, Super Admin only. No backfill — only accounts that fall due after the
+  first enabled run; a reminder more than 3 days (verify) / 14 days (publish) late is skipped. `?dryRun=1` counts
+  without writing. Read-only existing-organizer assessment: `GET /api/admin/onboarding-reminders` (Super Admin).
 
 ## Event review deadlines (RD-REVIEW-02)
 

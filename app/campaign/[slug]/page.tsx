@@ -13,6 +13,9 @@ import { getCampaignBySlug, getCampaignCounter } from '@/lib/firebase/firestore/
 import { isValidImageUrl, safeImageUrl } from '@/lib/utils/imageUrl'
 import { isContentTakenDown } from '@/lib/admin/moderation'
 import { campaignLinkedEventAllows } from '@/lib/campaigns/linkedEventGate'
+import { campaignAcceptsDonations, campaignRobots } from '@/lib/campaigns/campaignIndexability'
+import { serializeJsonLd, socialImages } from '@/lib/marketing/seo'
+import { clipText } from '@/lib/events/eventJsonLd'
 import ReportButton from '@/components/report/ReportButton'
 import { ROUTES } from '@/config/navigation'
 import {
@@ -23,6 +26,7 @@ import {
 } from '@/lib/campaigns/campaignDetailsConfig'
 import { CampaignDetailClient, type ClientDonationSettings } from './CampaignDetailClient'
 import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
+import { PUBLIC_BASE_URL } from '@/lib/seo/canonicalBase'
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -37,9 +41,11 @@ type PageProps = { params: Promise<{ slug: string }> }
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params
   // Runtime-editable platform identity (this route is already dynamic/ISR).
-  const { platformName, baseUrl } = await getBrandingConfig()
+  const { platformName } = await getBrandingConfig()
+  const baseUrl = PUBLIC_BASE_URL   // RD-SEO-8F.1 · SEO-12 — the one public base URL (lib/seo/canonicalBase)
   const campaign = await getCampaignBySlug(slug)
-  if (!campaign) return { title: `Campaign Not Found – ${platformName}` }
+  // RD-SEO-8B · SEO-15 — a missing campaign is never indexable (the layout 404s it as well).
+  if (!campaign) return { title: `Campaign Not Found – ${platformName}`, robots: { index: false, follow: false } }
 
   // RD-SEO-02 · the page body 404s a cancelled or taken-down campaign, but this function ran
   // BEFORE that and still described it in full — title, tagline and cover image, on a URL the
@@ -60,13 +66,14 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 
   const cd    = campaign.campaignDetails
   const title = cd.basics.title || 'Fundraising Campaign'
-  const desc  = cd.basics.tagline || cd.basics.story.slice(0, 160)
+  // RD-SEO-8C · SEO-31 — the story fallback is cut at a word boundary, never mid-word.
+  const desc  = cd.basics.tagline || clipText(cd.basics.story ?? '', 160)
   // Only reference an approved image in social metadata (never a Google thumbnail).
-  const image = safeImageUrl(cd.media.coverImageUrl)
-  // RD-SEO-02 · ONE url for the canonical, Open Graph and the JSON-LD below, built from the
-  // runtime baseUrl this function already resolved. Deliberately not `canonical()` from
-  // lib/marketing/seo: that helper reads the STATIC code-default base URL, and mixing it with
-  // the runtime value already used for `openGraph.url` would put two base URLs in one file.
+  // RD-SEO-8C — and never for a PRIVATE campaign: its link stays shareable, but a preview card is
+  // copied wherever the link is pasted, so it carries the site image rather than the cover.
+  const image = campaign.visibility === 'private' ? null : safeImageUrl(cd.media.coverImageUrl)
+  // RD-SEO-02 · ONE url for the canonical, Open Graph and the JSON-LD below. RD-SEO-8F.1 · SEO-12 — every base URL is
+  // now the same PUBLIC_BASE_URL (lib/seo/canonicalBase), so this file and canonical() can no longer disagree.
   const url = `${baseUrl}/campaign/${slug}`
 
   return {
@@ -75,20 +82,29 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
     metadataBase: new URL(baseUrl),
     alternates:  { canonical: url },
     // Matches the event route: a PRIVATE campaign stays reachable by its link, but must not
-    // be indexed. The sitemap already withholds it; this closes the shared-link path in.
-    robots: campaign.visibility === 'private' ? { index: false, follow: false } : undefined,
+    // be indexed (noindex, nofollow). The sitemap already withholds it; this closes the
+    // shared-link path in.
+    // RD-SEO-8B · SEO-15 — and a public campaign is indexable only while it is ACTIVE: paused,
+    // ended and unrecognised states answer noindex, follow — the same rule the sitemap's query
+    // uses (lib/campaigns/campaignIndexability), so the two cannot disagree. Viewing is unchanged.
+    robots: campaignRobots(campaign),
+    // RD-SEO-8C · SEO-16/31 — every card has an image: the campaign's approved cover, else the site
+    // image (socialImages). The cover is no longer declared 1200×630 — an organizer's upload has no
+    // stored dimensions, and false ones mislead the crawlers that trust them (as on event pages).
     openGraph: {
       title,
       description: desc,
       url,
       type:        'website',
-      ...(image ? { images: [{ url: image, width: 1200, height: 630, alt: title }] } : {}),
+      siteName:    platformName,
+      locale:      'en_IN',
+      images:      socialImages(image).og.map(i => ({ ...i, alt: title })),
     },
     twitter: {
       card:  'summary_large_image',
       title,
       description: desc,
-      ...(image ? { images: [image] } : {}),
+      images: socialImages(image).twitter,
     },
   }
 }
@@ -176,13 +192,11 @@ function buildCampaignJsonLd(input: {
 
 export default async function CampaignPage({ params }: PageProps) {
   const { slug } = await params
-  // RD-SEO-02 · `baseUrl` joins this read for the JSON-LD canonical URL below. getBrandingConfig
-  // is the cached config resolver generateMetadata already calls for this request, so this adds
-  // no Firestore round trip of its own.
-  const [campaign, counter, { baseUrl }] = await Promise.all([
+  // RD-SEO-8F.1 · SEO-12 — the JSON-LD canonical URL uses the one public base URL (no config read for it).
+  const baseUrl = PUBLIC_BASE_URL
+  const [campaign, counter] = await Promise.all([
     getCampaignBySlug(slug),
     getCampaignCounter(slug),
-    getBrandingConfig(),
   ])
 
   if (!campaign || campaign.status === 'cancelled') notFound()
@@ -227,12 +241,17 @@ export default async function CampaignPage({ params }: PageProps) {
 
   // RD-SEO-02 · withheld for a PRIVATE campaign, which metadata marks noindex: structured data
   // for a page that must not be indexed would be the one thing still advertising it.
-  const jsonLd = campaign.visibility === 'private'
+  // RD-SEO-8C · and for any campaign that is not ACCEPTING donations right now — paused, ended,
+  // unknown status, or donation settings that leave no amount to give. A DonateAction says "donate
+  // here"; it now appears only when create-order would accept the donation
+  // (lib/campaigns/campaignIndexability `campaignAcceptsDonations`). The donate UI is unchanged.
+  const jsonLd = !campaignAcceptsDonations(campaign)
     ? null
     : buildCampaignJsonLd({
         url:              `${baseUrl}/campaign/${slug}`,
         title:            cd.basics.title || 'Fundraising Campaign',
-        description:      cd.basics.tagline || cd.basics.story.slice(0, 160),
+        // RD-SEO-8C · SEO-31 — cut at a word boundary (with an ellipsis), never mid-word.
+        description:      cd.basics.tagline || clipText(cd.basics.story ?? '', 160),
         image:            safeImageUrl(cd.media.coverImageUrl),
         organizerName:    cd.organizer.name,
         organizerWebsite: cd.organizer.website,
@@ -247,9 +266,9 @@ export default async function CampaignPage({ params }: PageProps) {
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{
-            // Escape '<' to prevent '</script>' injection inside JSON string values —
-            // the same guard app/events/[slug]/page.tsx applies to its Event markup.
-            __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c'),
+            // RD-SEO-8C — the shared serializeJsonLd (lib/marketing/seo): escapes < > & and the
+            // two line separators, so no organizer-written title or story can close this element.
+            __html: serializeJsonLd(jsonLd),
           }}
         />
       )}

@@ -170,6 +170,7 @@ export function SportsTemplate(props: EventDetailProps) {
         shortDesc={props.shortDesc}
         discipline={td?.disciplineLabel ?? props.eventSubtype}
         bannerUrl={bannerUrl}
+        bannerDims={props.bannerDims}
         slug={slug}
         startDate={startDate}
         startTime={startTime}

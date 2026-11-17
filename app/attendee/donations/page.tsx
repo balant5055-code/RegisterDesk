@@ -1,12 +1,17 @@
 'use client'
 
 import {
-  AttendeePageHeader, ListSkeleton, ErrorState, EmptyState, StatusBadge, fmtDate, fmtINR, useAttendeeList,
+  AttendeePageHeader, ListSkeleton, ErrorState, EmptyState, LoadMoreButton, useAttendeeList,
 } from '@/components/attendee/ui'
+import { DonationTable, DonationCards } from '@/components/attendee/DonationList'
 import type { AttendeeDonation } from '@/lib/attendee/data'
 
+// M1-6: a "View receipt" link (the receipt page's existing signed capability, server-minted for
+// this attendee's own donations), and stacked cards below `lg`. Loading, error, empty and
+// Load more are unchanged.
+
 export default function AttendeeDonationsPage() {
-  const { items, loading, error, reload } = useAttendeeList<AttendeeDonation>('/api/attendee/donations')
+  const { items, loading, error, reload, loadMore, hasMore, loadingMore, loadMoreError } = useAttendeeList<AttendeeDonation>('/api/attendee/donations')
 
   return (
     <div>
@@ -14,32 +19,13 @@ export default function AttendeeDonationsPage() {
 
       {loading ? <ListSkeleton />
         : error ? <ErrorState message={error} onRetry={reload} />
-        : !items || items.length === 0 ? <EmptyState title="No donations yet" hint="Donations you make to campaigns will appear here." />
+        : !items || (items.length === 0 && !hasMore) ? <EmptyState title="No donations yet" hint="Donations you make to campaigns will appear here." />
         : (
-          <div className="overflow-x-auto rounded-2xl border border-border">
-            <table className="w-full min-w-[640px] text-[13.5px]">
-              <thead>
-                <tr className="border-b border-border bg-muted/40 text-left text-[12px] font-semibold text-muted-foreground">
-                  <th className="px-4 py-2.5">Campaign</th>
-                  <th className="px-4 py-2.5 text-right">Amount</th>
-                  <th className="px-4 py-2.5">Status</th>
-                  <th className="px-4 py-2.5">Date</th>
-                  <th className="px-4 py-2.5">Receipt No.</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {items.map(d => (
-                  <tr key={d.donationId} className="hover:bg-muted/20">
-                    <td className="px-4 py-3 font-medium text-foreground">{d.campaignName || '—'}</td>
-                    <td className="px-4 py-3 text-right font-semibold text-foreground">{fmtINR(d.amount)}</td>
-                    <td className="px-4 py-3"><StatusBadge status={d.status} /></td>
-                    <td className="px-4 py-3 text-muted-foreground">{fmtDate(d.donatedAt)}</td>
-                    <td className="px-4 py-3 font-mono text-[12px] text-muted-foreground">{d.receiptNumber || '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <>
+          <DonationTable items={items} />
+          <DonationCards items={items} />
+          <LoadMoreButton hasMore={hasMore} loading={loadingMore} error={loadMoreError} onClick={loadMore} />
+          </>
         )}
     </div>
   )

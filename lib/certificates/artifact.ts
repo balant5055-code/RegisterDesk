@@ -31,7 +31,7 @@
 // written here — it is not what was issued, and one attendee's photo must never become the
 // artifact another download serves.
 
-import { storage, buildObjectKey } from '@/features/platform-storage'
+import { storage, buildObjectKey, StorageError } from '@/features/platform-storage'
 import { ARTIFACT_SIGNED_URL_TTL_S, CERTIFICATE_TARGET_MAX_BYTES } from './constants'
 
 /** The canonical object key for a certificate's PDF. Pure; no I/O. */
@@ -112,6 +112,37 @@ export function signCertificateArtifact(fileKey: string, certificateId: string):
     // so no quote or CRLF can reach this header.
     responseContentDisposition: `attachment; filename="certificate-${certificateId}.pdf"`,
   })
+}
+
+/**
+ * M2-12 — how long the download route waits for object storage to answer "does this certificate's file exist?" before
+ * treating storage as unavailable. A hanging provider must not hold an attendee's request open indefinitely.
+ */
+export const ARTIFACT_EXISTS_TIMEOUT_MS = 5_000
+
+/**
+ * M2-12 — does the canonical artifact actually exist in storage? Signing a URL is pure local crypto and never touches
+ * storage, so a record whose object was deleted (or never written) used to be "downloaded" as a 302 straight onto the
+ * provider's own XML error page. Asking first lets the route answer honestly.
+ *
+ *   true  — the object exists
+ *   false — the provider says it does not (NOT_FOUND)
+ *   throws StorageError — the provider could not answer (credentials, bucket, network, timeout). That is NOT "absent":
+ *          the caller must report storage as unavailable, never the file as missing.
+ *
+ * Only call this after every download gate has passed (same rule as signCertificateArtifact): it reveals nothing to the
+ * caller by itself, but it costs a storage round-trip.
+ */
+export async function certificateArtifactExists(fileKey: string, timeoutMs = ARTIFACT_EXISTS_TIMEOUT_MS): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new StorageError('PROVIDER_ERROR', 'Storage did not answer in time', 'TIMEOUT')), timeoutMs)
+  })
+  try {
+    return await Promise.race([storage.exists(fileKey), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** Best-effort removal of a canonical artifact. Never throws. */

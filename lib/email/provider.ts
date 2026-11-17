@@ -18,12 +18,22 @@ export interface OtpEmailParams {
   to:   string
   name: string    // used for personalised salutation
   code: string    // 6-digit plain-text code — sent only to the verified recipient
+  /** Copy audience; omitted ⇒ the original organizer verification wording (see templates/otp.ts). Attendee Auth
+   *  Batch B adds the account-creation code and two code-free notices (`code` is '' for those). */
+  variant?:          'organizer_verification' | 'attendee_signin' | 'attendee_signup' | 'attendee_account_exists' | 'attendee_use_email_code'
+                   | 'attendee_password_reset'   // Batch C — a reset LINK (actionUrl), no code
+  /** The code's real lifetime in seconds; omitted ⇒ the original "10 minutes" text. */
+  expiresInSeconds?: number
+  /** Batch C — the http(s) link a code-free variant's button opens (the password-reset link). Never logged. */
+  actionUrl?:        string
 }
 
 export interface WelcomeEmailParams {
   to:      string
   name:    string
   orgName: string
+  /** EMAIL-REL-5 — the canonical app origin for the email's links. */
+  appUrl?: string
 }
 
 // ─── Parameter types ──────────────────────────────────────────────────────────
@@ -255,6 +265,8 @@ export interface SettlementApprovedEmailParams {
   organizerName: string
   amountPaise:   number
   requestedAt:   string   // ISO 8601
+  /** EMAIL-REL-3 — the settlement request id (shown when present). */
+  reference?:    string
 }
 
 export interface SettlementRejectedEmailParams {

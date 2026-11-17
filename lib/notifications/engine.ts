@@ -28,6 +28,11 @@ import { EMAIL_DISPATCHERS, type EmailDispatcher } from './dispatchers'
 import { resolveProvider } from './providerResolver'
 import { EMAIL_PROVIDER_NAMES, type EmailProviderName } from '@/lib/email/providerName'
 import { resolvePlatformEmailProvider, platformEmailProviderSnapshot } from '@/lib/email/platformProvider'
+import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
+import { resolvePlatformReplyTo, warnInvalidReplyTo } from '@/lib/email/replyTo'
+
+/** EMAIL-REL-5 — the reply-to last handed to each provider instance (providers are long-lived singletons). */
+const replyToGiven = new WeakMap<object, string | null>()
 import { getNotificationHooks, type NotificationContext, type NotificationHooks } from './hooks'
 import { getCommunicationConfig } from '@/lib/communications/resolveCommunicationConfig'
 
@@ -99,6 +104,8 @@ class NotificationEngine {
     // Communication policy (Business Configuration): the email channel can be
     // disabled platform-wide. Default is enabled, so behaviour is unchanged unless
     // an admin turns it off. Other channels are unaffected here.
+    // EMAIL-REL-5 — the PLATFORM reply-to (Business Configuration; validated here on every send, never from a request).
+    let replyTo: string | null = null
     if (channel === NotificationChannel.EMAIL) {
       const comm = await getCommunicationConfig()
       if (!comm.email.enabled) {
@@ -106,6 +113,10 @@ class NotificationEngine {
         await runHook('afterSend', h => h.afterSend?.(ctx, result))
         return result
       }
+      const brand = await getBrandingConfig().catch(() => null)
+      const r = resolvePlatformReplyTo(comm.email.replyTo, brand?.defaultReplyTo)
+      warnInvalidReplyTo(r)
+      replyTo = r.address
     }
 
     // RD-EMAIL-PROVIDER-04 — nothing named ⇒ the platform provider. Never a silent fallback: if it
@@ -116,6 +127,14 @@ class NotificationEngine {
       const result: EmailResult = { success: false, error: 'provider_unavailable' }
       await runHook('afterSend', h => h.afterSend?.(ctx, result))
       return result
+    }
+
+    // EMAIL-REL-5 — the provider carries it on this send (Reply-To only: the From identity is never changed). Told only
+    // when the value CHANGES for that provider instance (a cleared setting propagates; nothing configured ⇒ no call).
+    if (channel === NotificationChannel.EMAIL && typeof provider === 'object' && provider !== null
+      && (replyToGiven.has(provider) ? replyToGiven.get(provider) : null) !== replyTo) {
+      ;(provider as { setDefaultReplyTo?: (a: string | null) => void }).setDefaultReplyTo?.(replyTo)
+      replyToGiven.set(provider, replyTo)
     }
 
     const dispatch = EMAIL_DISPATCHERS[type] as EmailDispatcher<T>

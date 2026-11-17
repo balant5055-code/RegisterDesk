@@ -49,7 +49,8 @@ vi.mock('@/lib/firebase/admin', () => ({
           docs:  rows.map(r => ({ id: r.id as string, data: () => r })),
         }),
         // Cursor resolution reads the single anchor document by id.
-        doc: () => ({
+        doc: (id?: string) => ({
+          id,
           get: async () => ({
             exists: !!cursorDoc,
             id: (cursorDoc?.id as string) ?? 'c',
@@ -59,6 +60,8 @@ vi.mock('@/lib/firebase/admin', () => ({
       }
       return q
     },
+    // Batch 7.2 (H-1) — the list reads candidate rows' registrations (one batched getAll): each a confirmed one
+    getAll: async (...refs: Array<{ id?: string }>) => refs.map(r => ({ id: r.id, exists: true, data: () => ({ status: 'confirmed', paymentStatus: 'not_required', eventSlug: 'evt-fixture', organizerUid: 'org-fixture', attendee: { name: 'A', phone: '+919080452223' } }) })),
   },
 }))
 

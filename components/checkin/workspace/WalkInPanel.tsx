@@ -21,23 +21,26 @@
 // No payment architecture is invented here. The modes below are the ones the
 // existing walk-in route already accepts; nothing touches a gateway.
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, Loader2, UserPlus } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
+import {
+  allowedWalkinModes, resolveWalkinMode, COMP_REASON_MIN, COMP_REASON_MAX, type WalkinPaymentMode,
+} from '@/lib/checkin/walkinPayment'
 
 interface WalkInPass {
   id: string; name: string; price: number
   unlimited: boolean; quantity: number | null; sold: number; available: number | null
 }
 
-type PaymentMode = 'free' | 'cash' | 'upi' | 'complimentary'
+type PaymentMode = WalkinPaymentMode
 
-const PAYMENT_MODES: { key: PaymentMode; label: string }[] = [
-  { key: 'free',          label: 'Free' },
-  { key: 'cash',          label: 'Cash' },
-  { key: 'upi',           label: 'UPI' },
-  { key: 'complimentary', label: 'Complimentary' },
-]
+const MODE_LABEL: Record<PaymentMode, string> = {
+  free:          'Free',
+  cash:          'Cash',
+  upi:           'UPI',
+  complimentary: 'Complimentary',
+}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -57,12 +60,29 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
   const [email,  setEmail]  = useState('')
   const [phone,  setPhone]  = useState('')
   const [passId, setPassId] = useState('')
-  const [mode,   setMode]   = useState<PaymentMode>('free')
+  const [mode,   setMode]   = useState<PaymentMode>('cash')
   const [refNo,  setRefNo]  = useState('')
+  const [reason, setReason] = useState('')
+  /** RD-CHECKIN-AUDIT M3 — from the server: may this operator admit on a paid pass without payment? */
+  const [canComp, setCanComp] = useState(false)
+
+  // RD-CHECKIN-AUDIT M3 — the modes offered follow the SELECTED pass (lib/checkin/walkinPayment, the same
+  // rule the server enforces): Free on a free pass; Cash / UPI on a paid one, plus Complimentary only for an
+  // operator allowed to grant it. A choice the pass does not allow falls back to the pass's default, so a
+  // paid pass can never be submitted as Free by leaving a stale selection in place.
+  const pricePaise    = Math.round((passes.find(p => p.id === passId)?.price ?? 0) * 100)
+  const modes         = allowedWalkinModes(pricePaise, canComp)
+  const effectiveMode = resolveWalkinMode(mode, pricePaise, canComp)
 
   const [submitting, setSubmitting] = useState(false)
   const [error,      setError]      = useState<string | null>(null)
   const [done,       setDone]       = useState<{ name: string; ticketCode: string } | null>(null)
+  /**
+   * RD-CHECKIN-AUDIT Gap A — one idempotency key per SUBMISSION. Re-sending the identical form after a lost
+   * response or a network error reuses it, so the server returns the registration the first attempt created
+   * rather than creating a second; any edit to the form is a new submission and gets a new key.
+   */
+  const submissionKey = useRef<{ fingerprint: string; key: string } | null>(null)
 
   const loadPasses = useCallback(async () => {
     if (!token) return
@@ -76,8 +96,9 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         // A permission refusal is stated plainly rather than shown as an empty form.
         throw new Error(body?.error ?? 'Could not load the pass list.')
       }
-      const data = await res.json() as { passes: WalkInPass[] }
+      const data = await res.json() as { passes: WalkInPass[]; canComplimentary?: boolean }
       setPasses(data.passes)
+      setCanComp(data.canComplimentary === true)
       setPassId(prev => prev || data.passes[0]?.id || '')
     } catch (e) {
       setLoadErr(e instanceof Error ? e.message : 'Could not load the pass list.')
@@ -96,17 +117,28 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
     if (!name.trim())            { setError('Enter the attendee’s name.'); return }
     if (!EMAIL_RE.test(email.trim())) { setError('Enter a valid email address.'); return }
     if (!passId)                 { setError('Choose a category.'); return }
+    // Re-resolved from state here (not the render-time value) so the request always matches the pass.
+    const payMode = resolveWalkinMode(mode, Math.round((passes.find(p => p.id === passId)?.price ?? 0) * 100), canComp)
+    if (payMode === 'complimentary' && reason.trim().length < COMP_REASON_MIN) {
+      setError('Give a reason for the complimentary admission.'); return
+    }
     if (!token)                  { setError('Your session has expired. Sign in again.'); return }
 
     setSubmitting(true); setError(null)
+    const payload = {
+      slug, passId, name: name.trim(), email: email.trim(), phone: phone.trim(),
+      paymentMode: payMode, referenceNumber: refNo.trim(),
+      ...(payMode === 'complimentary' ? { reason: reason.trim() } : {}),
+    }
+    const fingerprint = JSON.stringify(payload)
+    if (submissionKey.current?.fingerprint !== fingerprint) {
+      submissionKey.current = { fingerprint, key: crypto.randomUUID().replace(/-/g, '') }
+    }
     try {
       const res = await fetch('/api/checkin/walkin', {
         method:  'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body:    JSON.stringify({
-          slug, passId, name: name.trim(), email: email.trim(), phone: phone.trim(),
-          paymentMode: mode, referenceNumber: refNo.trim(),
-        }),
+        body:    JSON.stringify({ ...payload, idempotencyKey: submissionKey.current.key }),
       })
       const data = await res.json().catch(() => null) as
         { registrationId?: string; ticketCode?: string; error?: string } | null
@@ -115,6 +147,7 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         setError(data?.error ?? 'Registration failed. Please try again.')
         return
       }
+      submissionKey.current = null   // this submission is finished; the next one is new
       setDone({ name: name.trim(), ticketCode: data.ticketCode ?? '' })
       onRegistered()
     } catch {
@@ -122,11 +155,11 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
     } finally {
       setSubmitting(false)
     }
-  }, [name, email, phone, passId, mode, refNo, slug, token, onRegistered])
+  }, [name, email, phone, passId, passes, mode, canComp, refNo, reason, slug, token, onRegistered])
 
   const reset = useCallback(() => {
     setDone(null); setError(null)
-    setName(''); setEmail(''); setPhone(''); setRefNo(''); setMode('free')
+    setName(''); setEmail(''); setPhone(''); setRefNo(''); setReason(''); setMode('cash')
     void loadPasses()   // remaining capacity has changed
   }, [loadPasses])
 
@@ -218,6 +251,7 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
             {passes.map(p => (
               <option key={p.id} value={p.id} disabled={p.available === 0}>
                 {p.name}
+                {p.price > 0 ? ` · ₹${p.price}` : ' · Free'}
                 {p.available !== null && ` — ${p.available} left`}
                 {p.available === 0 && ' (sold out)'}
               </option>
@@ -229,26 +263,36 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
       <fieldset className="flex flex-col gap-2">
         <legend className="mb-1 text-fs-sm font-medium">Payment</legend>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {PAYMENT_MODES.map(m => (
+          {modes.map(m => (
             <button
-              key={m.key}
+              key={m}
               type="button"
-              onClick={() => setMode(m.key)}
-              aria-pressed={mode === m.key}
+              onClick={() => edit(setMode)(m)}
+              aria-pressed={effectiveMode === m}
               className={cn(
                 'rounded-xl border px-3 py-2.5 text-fs-sm font-semibold transition-colors',
-                mode === m.key
+                effectiveMode === m
                   ? 'border-primary bg-primary/10 text-primary'
                   : 'border-border bg-card text-muted-foreground hover:text-foreground',
               )}
             >
-              {m.label}
+              {MODE_LABEL[m]}
             </button>
           ))}
         </div>
       </fieldset>
 
-      {(mode === 'cash' || mode === 'upi') && (
+      {effectiveMode === 'complimentary' && (
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="wi-reason" className="text-fs-sm font-medium">Reason for complimentary admission</label>
+          <input
+            id="wi-reason" value={reason} maxLength={COMP_REASON_MAX}
+            onChange={e => edit(setReason)(e.target.value)} autoComplete="off" className={field}
+          />
+        </div>
+      )}
+
+      {(effectiveMode === 'cash' || effectiveMode === 'upi') && (
         <div className="flex flex-col gap-1.5">
           <label htmlFor="wi-ref" className="text-fs-sm font-medium">
             Reference <span className="text-muted-foreground">(optional)</span>

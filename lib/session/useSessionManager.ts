@@ -14,7 +14,21 @@ const DEFAULT_WARN_BEFORE_MS  =  5 * 60 * 1000   // warn 5 minutes before timeou
 export interface SessionTimeoutOptions {
   idleTimeoutMs?: number
   warnBeforeMs?:  number
+  /**
+   * RD-STAFF-SEC-02 M3 — where a timed-out (or remotely logged-out) tab is sent. Default '/login' (the organizer
+   * dashboard, unchanged); the gate surfaces pass '/staff/login'.
+   */
+  loginPath?:     string
+  /**
+   * RD-STAFF-SEC-02 M3 — OPT-IN (the gate). Activity in ANY tab of this browser keeps EVERY tab's session alive,
+   * so a gate's background tab cannot time out — and, via the LOGOUT broadcast, sign out — a scanner tab that is
+   * in active use. Off by default: the dashboard keeps its existing per-tab behaviour.
+   */
+  shareActivityAcrossTabs?: boolean
 }
+
+/** How often (at most) a tab tells the others it is active — keeps a busy scanner from flooding the channel. */
+const ACTIVITY_BROADCAST_THROTTLE_MS = 30_000
 
 const ACTIVITY_EVENTS = [
   'mousedown', 'mousemove', 'keydown', 'touchstart', 'scroll', 'click',
@@ -41,6 +55,9 @@ export function useSessionManager(enabled: boolean, opts?: SessionTimeoutOptions
   // deps; when the resolved config changes, the timers below restart with it.
   const idleTimeoutMs = opts?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
   const warnBeforeMs  = opts?.warnBeforeMs  ?? DEFAULT_WARN_BEFORE_MS
+  const loginPath     = opts?.loginPath ?? '/login'
+  const shareActivity = opts?.shareActivityAcrossTabs === true
+  const lastBroadcastRef = useRef(0)
   const warnAtMs      = Math.max(0, idleTimeoutMs - warnBeforeMs)
 
   const idleTimerRef     = useRef<ReturnType<typeof setTimeout>  | undefined>(undefined)
@@ -64,8 +81,11 @@ export function useSessionManager(enabled: boolean, opts?: SessionTimeoutOptions
     // Hard navigation: layout's onAuthStateChanged will also fire, but
     // window.location.replace here ensures immediate redirect even if the
     // layout's subscriber fires with a delay.
-    window.location.replace('/login')
-  }, [])
+    //
+    // Sign-out only — the offline check-in queue (lib/checkin/offlineDb) is NOT touched here: queued scans
+    // survive a timeout and replay at their operator's next session (RD-STAFF-SEC-02 M3).
+    window.location.replace(loginPath)
+  }, [loginPath])
 
   // Start timers without touching React state — safe to call from effect body.
   const startTimers = useCallback(() => {
@@ -113,12 +133,24 @@ export function useSessionManager(enabled: boolean, opts?: SessionTimeoutOptions
         localStorage.removeItem('rd_event_draft_id')
         signOut(auth).catch(() => null)
         // Hard navigation in this tab so Back cannot re-expose the dashboard
-        window.location.replace('/login')
+        window.location.replace(loginPath)
+      } else if (shareActivity && e.data?.type === 'ACTIVITY') {
+        // Another tab was used — this one is part of the same live session. Not re-broadcast: no ping-pong.
+        reset()
       }
     }
 
     // Activity listeners call reset() (includes hiding the warning + restarting timers).
-    const handleActivity = () => reset()
+    const handleActivity = () => {
+      reset()
+      if (shareActivity) {
+        const now = Date.now()
+        if (now - lastBroadcastRef.current >= ACTIVITY_BROADCAST_THROTTLE_MS) {
+          lastBroadcastRef.current = now
+          channel.postMessage({ type: 'ACTIVITY' })
+        }
+      }
+    }
     ACTIVITY_EVENTS.forEach(evt =>
       window.addEventListener(evt, handleActivity, { passive: true }),
     )
@@ -134,7 +166,7 @@ export function useSessionManager(enabled: boolean, opts?: SessionTimeoutOptions
       channel.close()
       channelRef.current = undefined
     }
-  }, [enabled, reset, startTimers, clearAll])
+  }, [enabled, reset, startTimers, clearAll, loginPath, shareActivity])
 
   return { showWarning, countdown, onStaySignedIn, onLogout }
 }

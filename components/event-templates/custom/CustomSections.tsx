@@ -29,6 +29,7 @@ import { FaInstagram, FaLinkedinIn, FaTwitter, FaFacebookF, FaYoutube } from 're
 import type { IconType } from 'react-icons'
 import { LuxeBlock, LUXE_CARD, LUXE_LABEL } from './luxe'
 import { CustomGallery } from './CustomGallery'
+import { VideoFacade } from '@/components/event-templates/shared/media/VideoFacade'
 
 const BODY = 'text-fs-base text-hero-ink-soft leading-relaxed'
 
@@ -77,14 +78,15 @@ export function FilmBlock({ url, title }: { url: string; title: string }) {
   // in a 16:9 frame it sat between two grey bars — so it gets a portrait frame with a caption
   // beside it instead.
   const vertical = /youtube\.com\/shorts\//i.test(url ?? '')
+  // RD-SEO-8D · SEO-25 — click-to-load, in the same box (portrait for a Short). It was lazy, but still
+  // loaded the full player as soon as it neared the viewport. `autoplay` is added to `allow` so the one
+  // press that mounts the player also starts it.
   const iframe = (
-    <iframe
+    <VideoFacade
       src={src}
       title={`${title} — video`}
       className={cn('block w-full rounded-control bg-black', vertical ? 'aspect-[9/16]' : 'aspect-video')}
-      loading="lazy"
-      allow="accelerometer; encrypted-media; gyroscope; picture-in-picture"
-      allowFullScreen
+      allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"
     />
   )
   return (

@@ -186,7 +186,11 @@ describe('fully populated Custom Event — every public field is VISIBLE on the 
   it('Media: event logo, cover poster, promo video, EVERY gallery image (9, not the first 6)', () => {
     expect(html).toContain('src="https://cdn.example.invalid/aurora-logo.png"')
     expect(html).toContain('src="https://cdn.example.invalid/aurora-cover.jpg"')
-    expect(html).toContain('youtube')
+    // RD-SEO-8D · SEO-25 — the promo video is a click-to-load facade: it is ON the page as a playable
+    // video (a "Play …" button in the video's box), and the video host is contacted only when pressed —
+    // so 'youtube' deliberately no longer appears in the server HTML.
+    expect(html).toMatch(/<button type="button" aria-label="Play [^"]* — video"/)
+    expect(html).not.toContain('youtube')
     for (const g of GALLERY) expect(html, g.value).toContain(`src="${g.value}"`)
   })
   it('Venue: name, both address lines, city/state/pincode AND country, instructions, directions, maps', () => {

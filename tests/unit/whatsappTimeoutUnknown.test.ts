@@ -170,7 +170,7 @@ const lastLog  = () => emailLogs.at(-1)
 
 beforeEach(() => {
   walletBalance = 10_000; sendOutcome = 'ok'; ledgerExists = false; ledgerWrites = 0
-  registration = { attendee: { name: 'Balaganapathy NT', phone: '+919080452223', email: 'a@b.c' }, ticketCode: 'TK-1' }
+  registration = { status: 'confirmed', eventSlug: 'evt-fixture', organizerUid: 'org-fixture', attendee: { name: 'Balaganapathy NT', phone: '+919080452223', email: 'a@b.c' }, ticketCode: 'TK-1' }
   eventDoc = { pricing: { whatsappEnabled: true } }
   registrationUpdates.length = 0; emailLogs.length = 0; deductions.length = 0; acceptedWamids.clear()
   holds.clear(); released.length = 0
@@ -325,7 +325,8 @@ describe('source invariants', () => {
 
   it('the classifier keys off the absent httpStatus, not the error text', () => {
     const src = strip(read('lib/registrations/sendWhatsAppConfirmation.ts'))
-    expect(src).toMatch(/const deliveryUnknown = result\.httpStatus === undefined/)
+    // Phase 5A — the shared structural rule (no status, or a Meta 5xx), never the error text
+    expect(src).toMatch(/const deliveryUnknown = isWhatsAppDeliveryUncertain\(result\)/)
     // A wording match would silently misclassify the moment Meta rephrases an error.
     expect(src).not.toMatch(/timed out/)
   })

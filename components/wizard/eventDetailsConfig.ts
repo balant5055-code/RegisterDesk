@@ -23,6 +23,13 @@ export interface MediaAsset {
    * (lib/events/galleryLimits).
    */
   origin?:           'upload' | 'url'
+  /**
+   * RD-SEO-8F.2 · SEO-32 — the image's intrinsic pixel size, recorded when THIS app produced the bytes (the crop / compression
+   * canvas), so a renderer can reserve its box before it loads. Optional: older entries and pasted URLs have none and
+   * render as before. Always read through lib/media/imageDimensions (positive integers, both or neither).
+   */
+  width?:            number
+  height?:           number
 }
 
 // ─── Interfaces ───────────────────────────────────────────────────────────────

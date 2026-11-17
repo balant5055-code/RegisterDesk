@@ -19,7 +19,8 @@ import { stageDailyStatsIncrement }     from '@/lib/dashboard/dailyStatsAdmin'
 import { authorizeWorkspace }           from '@/lib/team/workspace'
 import { isEventSlugInScope }           from '@/lib/team/eventScope'
 import { isEventOpenForCheckin }        from '@/lib/checkin/readiness'
-import { appendCheckinHistorySafe, toCheckinMethod } from '@/lib/checkin/history'
+import { appendCheckinHistorySafe, toCheckinMethod, normalizeDeviceScannedAt } from '@/lib/checkin/history'
+import { verifyHandoverForScan }        from '@/lib/checkin/handover'
 import { checkRateLimit }               from '@/lib/rateLimit'
 import { enqueueWebhook }                from '@/lib/integrations/webhooks'
 import { crmRecordCheckIn }              from '@/lib/crm/service'
@@ -90,10 +91,21 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   let expectedEventSlug: string | undefined
   let identifierValue: string | undefined
   let skipIdentifier = false
+  let rawScannedAt: unknown
+  let rawHandoverId: unknown
+  let rawOriginalOperatorUid: unknown
   try {
     const body = await req.json() as {
       ticketCode?: unknown; source?: unknown; eventSlug?: unknown; identifierValue?: unknown; skipIdentifier?: unknown
+      scannedAt?: unknown; handoverId?: unknown; originalOperatorUid?: unknown
     }
+    // RD-CHECKIN-AUDIT Gap B — a removed operator's queued scan, replayed under an approved handover. Both are
+    // CLAIMS until verifyHandoverForScan matches them against the stored approval below.
+    rawHandoverId          = body.handoverId
+    rawOriginalOperatorUid = body.originalOperatorUid
+    // RD-CHECKIN-AUDIT M2 — an offline replay's device scan time. Evidence for the history record ONLY:
+    // it decides nothing here, and `checkedInAt` stays the server's own commit time.
+    rawScannedAt = body.scannedAt
     if (typeof body.ticketCode !== 'string' || !body.ticketCode.trim()) {
       return NextResponse.json({ success: false, error: 'MISSING_TICKET_CODE' }, { status: 400 })
     }
@@ -158,20 +170,48 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
     return NextResponse.json({ success: false, error: 'EVENT_NOT_ASSIGNED' }, { status: 403 })
   }
 
+  // ── Offline handover (RD-CHECKIN-AUDIT Gap B) ─────────────────────────────
+  // A replay that names a handover is admitted ONLY as that approval allows: same workspace, the
+  // registration's own event, the approved original operator, a ticket the approval lists, the approver as
+  // the caller (still holding `registrations`), not expired. Then the admission is attributed to the ORIGINAL
+  // operator and the caller is recorded as the one who synchronised it. Refusals are 422 so the gate lists
+  // them as conflicts rather than retrying them as a credential problem.
+  let handover: { id: string; originalOperatorUid: string | null; approvedBy: string; reason: string } | null = null
+  if (rawHandoverId !== undefined && rawHandoverId !== null) {
+    if (toCheckinMethod(source) !== 'offline') {
+      return NextResponse.json({ success: false, error: 'HANDOVER_INVALID' }, { status: 422 })
+    }
+    const check = await verifyHandoverForScan({
+      handoverId: rawHandoverId, ctx: authz, eventSlug: reg.eventSlug,
+      originalOperatorUid: rawOriginalOperatorUid, ticketCode, nowMs: Date.now(),
+    })
+    if (!check.ok) return NextResponse.json({ success: false, error: check.error }, { status: 422 })
+    handover = {
+      id: rawHandoverId as string, originalOperatorUid: check.record.originalOperatorUid,
+      approvedBy: check.record.approvedBy, reason: check.record.reason,
+    }
+  }
+  /**
+   * Who admitted this person at the gate: the caller — or, under a handover, the removed original operator.
+   * NULL only under a legacy (unattributed) handover: an older build never recorded the operator, and the
+   * admission says so (`checkedInOperatorUnknown`) instead of naming anyone — least of all the approver.
+   */
+  const admittedBy: string | null = handover ? handover.originalOperatorUid : callerUid
+
   // ── Registration status and payment eligibility ──────────────────────────
   // RD-ORGANIZER-01 P0-1: use the ONE canonical eligibility rule shared with the
   // bulk / canonical checkInRegistration path (lib/registrations/checkinEligibility).
   // This closes the prior gap where a `rejected` registration was admitted at the QR
   // gate while the bulk path blocked it. Cancelled/pending/refunded keep their exact
   // error codes; rejected now returns REGISTRATION_REJECTED.
+  const errorByReason: Record<CheckInBlockReason, string> = {
+    CANCELLED: 'REGISTRATION_CANCELLED',
+    PENDING:   'REGISTRATION_PENDING',
+    REJECTED:  'REGISTRATION_REJECTED',
+    REFUNDED:  'REGISTRATION_REFUNDED',
+  }
   const blockReason = checkInBlockReason(reg)
   if (blockReason) {
-    const errorByReason: Record<CheckInBlockReason, string> = {
-      CANCELLED: 'REGISTRATION_CANCELLED',
-      PENDING:   'REGISTRATION_PENDING',
-      REJECTED:  'REGISTRATION_REJECTED',
-      REFUNDED:  'REGISTRATION_REFUNDED',
-    }
     return NextResponse.json({ success: false, error: errorByReason[blockReason] }, { status: 422 })
   }
 
@@ -304,19 +344,31 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   // Found by the concurrency test rather than by reading, because the losing
   // branches are invisible until two callers actually collide. The transaction now
   // reports whether it admitted anyone, and everything after it follows that.
-  const admitted = await adminDb.runTransaction<boolean>(async txn => {
+  //
+  // RD-CHECKIN-AUDIT M1 — ELIGIBILITY IS RE-DECIDED ON THE FRESH DOCUMENT, inside the transaction.
+  // The check above ran on the read that FOUND the ticket; a refund or cancellation committing between that
+  // read and this transaction used to be admitted anyway, because only `checkedIn` was re-checked here.
+  // The same canonical rule now runs on the transaction's own read (the pattern session check-in already
+  // used — lib/sessions/service.sessionCheckIn), so the admission and the eligibility are one decision.
+  type Verdict = { kind: 'admitted' } | { kind: 'already' } | { kind: 'blocked'; reason: CheckInBlockReason }
+  const verdict = await adminDb.runTransaction<Verdict>(async txn => {
     // Re-read inside transaction to prevent double check-in under concurrent load
     const freshSnap = await txn.get(regRef)
     const fresh     = freshSnap.data() as RegistrationDocument
-    if (fresh.checkedIn) return false  // already done — idempotent
+    if (fresh.checkedIn) return { kind: 'already' }  // already done — idempotent
+    const freshBlock = checkInBlockReason(fresh)
+    if (freshBlock) return { kind: 'blocked', reason: freshBlock }
 
     txn.update(regRef, {
       checkedIn:             true,
       checkedInAt:           now,
-      checkedInBy:           callerUid,   // the operator who scanned (attribution)
+      // the operator who scanned (attribution) — never the handover approver; never invented
+      ...(admittedBy ? { checkedInBy: admittedBy } : { checkedInOperatorUnknown: true }),
       checkedInWorkspaceUid: uid,         // the workspace the action belongs to
       updatedAt:             now,
       ...(source ? { checkedInSource: source } : {}),
+      // Gap B — beside, never instead of, the original operator.
+      ...(handover ? { checkedInSyncedBy: callerUid, checkedInHandoverId: handover.id } : {}),
     })
 
     // Increment attendance counters (event-level + per-pass) atomically — GA-5 S3:
@@ -326,8 +378,15 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
     // "checked in today" can never disagree with the counter it is drawn from.
     // `uid` is the workspace, which is what the dashboard aggregates by.
     stageDailyStatsIncrement(txn, uid, reg.eventSlug, Date.now(), { action: 'checkin' })
-    return true
+    return { kind: 'admitted' }
   })
+
+  // ── Became ineligible mid-scan (M1) ───────────────────────────────────────
+  // Refunded / cancelled / rejected / pending by the time the transaction read it. Nothing was written —
+  // the same answer, with the same code, the pre-check gives.
+  if (verdict.kind === 'blocked') {
+    return NextResponse.json({ success: false, error: errorByReason[verdict.reason] }, { status: 422 })
+  }
 
   // ── Lost the race ─────────────────────────────────────────────────────────
   // Somebody else admitted this attendee between the pre-check above and the
@@ -335,7 +394,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   // one — with the ORIGINAL timestamp, re-read from the document the winner wrote.
   // No history entry is appended here: there was one admission, so there is one
   // record of it.
-  if (!admitted) {
+  if (verdict.kind === 'already') {
     const after = await regRef.get()
     const ts = (after.data() as RegistrationDocument | undefined)?.checkedInAt as
       { toDate?: () => Date } | undefined
@@ -366,17 +425,27 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
     action:         'CHECK_IN',
     eventSlug:      reg.eventSlug,
     organizerUid:   uid,
-    operatorUid:    callerUid,     // the human at the gate
+    operatorUid:    admittedBy,    // the human at the gate (the original operator under a handover; null = unknown)
+    ...(admittedBy ? {} : { operatorUnknown: true }),
     workspaceUid:   uid,           // the workspace the action belongs to
     method:         toCheckinMethod(source),
+    // Gap B — an offline replay records who DELIVERED it, separately from who scanned it.
+    ...(toCheckinMethod(source) === 'offline' ? { syncedByUid: callerUid } : {}),
+    ...(handover ? {
+      handoverId:         handover.id,
+      handoverApprovedBy: handover.approvedBy,
+      reason:             `Offline handover: ${handover.reason}`,
+    } : {}),
     identifierValue: assignedIdentifier
       ?? (reg as { identifier?: { value?: string } }).identifier?.value
       ?? null,
+    // M2 — only an offline replay carries a device scan time; normalised (or dropped) — evidence only.
+    deviceScannedAt: toCheckinMethod(source) === 'offline' ? normalizeDeviceScannedAt(rawScannedAt, Date.now()) : null,
   })
 
   void enqueueWebhook(uid, 'registration.checked_in', {
     registrationId: regDoc.id, ticketCode: reg.ticketCode, eventSlug: reg.eventSlug,
-    attendeeName: reg.attendee.name, checkedInBy: callerUid, checkedInAt,
+    attendeeName: reg.attendee.name, checkedInBy: admittedBy ?? null, checkedInAt,
   }).catch(() => {})
 
   // CRM check-in activity (fire-and-forget, idempotent per registration).

@@ -37,7 +37,11 @@ describe('emailShell is byte-identical when the new option is omitted', () => {
   it('renders the footer exactly as before — the guard for ~35 transactional senders', () => {
     // A literal pin, not a paraphrase: whitespace and attribute order included. If this
     // fails, every registration/certificate/refund/ticket email has changed shape.
-    expect(emailShell('S', '<p>B</p>')).toContain(`${POWERED_MARKUP}${OWNERSHIP_MARKUP}`)
+    // EMAIL-REL-5 — ordinary product email no longer carries the operating-entity line: the default footer is the
+    // RegisterDesk mark alone; a legally required notice opts in and gets the previous markup byte for byte.
+    expect(emailShell('S', '<p>B</p>')).toContain(POWERED_MARKUP)
+    expect(emailShell('S', '<p>B</p>')).not.toContain(OWNERSHIP_MARKUP)
+    expect(emailShell('S', '<p>B</p>', undefined, undefined, { showOwnershipLine: true })).toContain(`${POWERED_MARKUP}${OWNERSHIP_MARKUP}`)
   })
 
   it('omitting opts and passing an empty opts object are the same output', () => {
@@ -84,8 +88,9 @@ describe('broadcast email footer', () => {
 describe('transactional email still carries both lines', () => {
   const html = emailShell('Registration confirmed', '<p>Ticket</p>')
 
-  it('keeps the ownership line', () => {
-    expect(html).toContain(OWNERSHIP_SHORT)
+  it('EMAIL-REL-5 — no longer carries the ownership line (RegisterDesk branding only); a legal notice can opt in', () => {
+    expect(html).not.toContain(OWNERSHIP_SHORT)
+    expect(emailShell('Invoice', '<p>x</p>', undefined, undefined, { showOwnershipLine: true })).toContain(OWNERSHIP_SHORT)
   })
 
   it('keeps "Powered by RegisterDesk"', () => {

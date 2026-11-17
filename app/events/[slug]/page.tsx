@@ -3,12 +3,13 @@ import { notFound } from 'next/navigation'
 import { findPublicEvent }          from '@/lib/events/publicEventAccess'
 import ReportButton                  from '@/components/report/ReportButton'
 import type { EventDetailsDraft } from '@/components/wizard/eventDetailsConfig'
-import { loadEventPageData, buildEventPageProps, eventImageUrls } from '@/lib/events/eventPageProps'
-import { buildEventJsonLd, eventMetaDescription, eventPageTitle } from '@/lib/events/eventJsonLd'
-import { breadcrumbJsonLd } from '@/lib/marketing/seo'
+import { loadEventPageData, buildEventPageProps } from '@/lib/events/eventPageProps'
+import { buildEventJsonLd, eventMetaDescription, eventPageTitle, eventSocialImage } from '@/lib/events/eventJsonLd'
+import { breadcrumbJsonLd, serializeJsonLd } from '@/lib/marketing/seo'
 import { eventIndexState, eventRobots } from '@/lib/events/eventIndexability'
 import { TemplateRouter } from '@/components/event-templates/TemplateRouter'
 import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
+import { PUBLIC_BASE_URL } from '@/lib/seo/canonicalBase'
 import { EventResultsBanner } from '@/features/race-operations/components/public/EventResultsBanner'
 
 export const revalidate = 60
@@ -19,8 +20,10 @@ type PageProps = { params: Promise<{ slug: string }> }
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params
-  // Runtime-editable platform identity (this route is already dynamic/ISR).
-  const { platformName, baseUrl } = await getBrandingConfig()
+  // Runtime-editable platform NAME (this route is already dynamic/ISR). RD-SEO-8F.1 · SEO-12 — the base URL is the one
+  // deploy-time public base (lib/seo/canonicalBase), never a runtime override, so this canonical matches every other page.
+  const { platformName } = await getBrandingConfig()
+  const baseUrl = PUBLIC_BASE_URL
   // layout.tsx has already 404'd anything the public may not see, so by the time this runs
   // the event exists and is viewable. The guard stays as a type narrowing and a fallback
   // title — it does NOT own the status. Throwing notFound() here would be misleading:
@@ -40,9 +43,9 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   const desc     = eventMetaDescription(ed)
   // RD-CUSTOM-PUBLIC-01 — the organizer's "Social Share Image" (SEO tab) was saved but never
   // used: link previews always took the cover banner. It now wins when it is a web URL.
-  const share    = ed.seo?.shareImageUrl?.trim() || ''
-  const { bannerUrl, logoUrl } = eventImageUrls(ed)
-  const image    = (/^https?:\/\//i.test(share) ? share : '') || bannerUrl || logoUrl || ''
+  // RD-SEO-8C · SEO-16 — the order lives in eventSocialImage (shared with the results and gallery
+  // pages), and the banner and logo fallbacks now pass the same web-URL check as the share image.
+  const image    = eventSocialImage(ed) ?? ''
   const keywords = (ed.seo?.keywords ?? []).join(', ')
   const url      = `${baseUrl}/events/${slug}`
 
@@ -101,9 +104,18 @@ export default async function EventPage({ params }: PageProps) {
   // ── JSON-LD ────────────────────────────────────────────────────────────────
   // RD-SEO-C — built from what the template was just handed (lifecycle, registration window,
   // the public seat record), so the markup describes the page and costs no extra read. The
-  // base URL is the same runtime one generateMetadata uses for the canonical.
-  const { baseUrl, supportEmail } = await getBrandingConfig()
-  const jsonLd = buildEventJsonLd(ed, {
+  // base URL is the same one generateMetadata uses for the canonical (RD-SEO-8F.1 · SEO-12: PUBLIC_BASE_URL).
+  const { supportEmail } = await getBrandingConfig()
+  const baseUrl = PUBLIC_BASE_URL
+  // RD-SEO-8C · SEO-31 — an INVITE-ONLY event publishes no structured data at all. Its page is
+  // `noindex, nofollow` (RD-SEO-01) but still printed a full Event graph — name, dates, venue,
+  // organizer and passes — the one machine-readable description of an event that must not be
+  // indexed. Access is unchanged: invitees reach the page by link exactly as before.
+  // Read from `visibility` itself. (eventIndexState now ALSO answers 'private' for a finished or
+  // cancelled invite-only event — RD-SEO-8D — but this rule depends on visibility alone, not on the
+  // order of that one.)
+  const isPrivate = event.visibility === 'private'
+  const jsonLd = isPrivate ? null : buildEventJsonLd(ed, {
     slug, baseUrl, passes,
     lifecycleStatus:     props.lifecycleStatus,
     platformSupportEmail: supportEmail,
@@ -113,10 +125,14 @@ export default async function EventPage({ params }: PageProps) {
     indexState:          eventIndexState(event),
     eventType:           event.eventType,
   })
-  // Home → this event. The visible breadcrumb's "Events" and type crumbs are redirects to `/`,
-  // not pages of their own, so they are not listed as items.
-  const breadcrumbs = breadcrumbJsonLd([
+  // RD-SEO-8C · SEO-31 — Home → Events → this event, the hierarchy the visible breadcrumb shows.
+  // "Events" used to be left out because /events was a redirect to `/`; it is the public event
+  // index now (RD-SEO-EVENTS) and is never redirected (RD-SEO-8B). The type crumb
+  // (`/events?type=…`) is NOT a separate page — the index ignores the query and canonicalises to
+  // /events — so it is not listed. Same runtime base URL as the event's canonical.
+  const breadcrumbs = isPrivate ? null : breadcrumbJsonLd([
     { name: 'Home', path: '/' },
+    { name: 'Events', path: '/events' },
     { name: ed.info?.name?.trim() || 'Event', path: `/events/${slug}` },
   ], baseUrl)
 
@@ -125,18 +141,21 @@ export default async function EventPage({ params }: PageProps) {
       {/* RD-RESULTS-PUBLIC-FIX-01 · shown only when this event has published results. */}
       <EventResultsBanner eventSlug={slug} />
 
-      {/* The Event graph stays the FIRST script (tests/unit/eventPageMetadata reads it). */}
-      <script
-        type="application/ld+json"
-        dangerouslySetInnerHTML={{
-          // Escape '<' to prevent '</script>' injection inside JSON string values.
-          __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c'),
-        }}
-      />
-      <script
-        type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbs).replace(/</g, '\\u003c') }}
-      />
+      {/* The Event graph stays the FIRST script (tests/unit/eventPageMetadata reads it).
+          RD-SEO-8C — serialized by the shared serializeJsonLd (lib/marketing/seo), which escapes
+          < > & and the two line separators, not only '<' as the inline version did. */}
+      {jsonLd && (
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
+        />
+      )}
+      {breadcrumbs && (
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: serializeJsonLd(breadcrumbs) }}
+        />
+      )}
       <TemplateRouter {...props} />
       <div className="mx-auto max-w-3xl px-4 py-8 text-center">
         <ReportButton targetType="event" targetId={slug} label="Report this event" />

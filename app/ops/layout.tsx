@@ -14,6 +14,8 @@
 
 import type { Metadata } from 'next'
 import { ToastProvider } from '@/components/ui/Toast'
+import { GateSessionGuard } from '@/components/auth/GateSessionGuard'
+import { AuthProvider } from '@/components/auth/AuthProvider'
 
 export const metadata: Metadata = {
   title: 'Check-in',
@@ -23,9 +25,14 @@ export const metadata: Metadata = {
 }
 
 export default function OpsLayout({ children }: { children: React.ReactNode }) {
+  // RD-SEO-07 — the session is provided per surface, not at the app root. GateSessionGuard reads it.
   return (
+    <AuthProvider>
     <ToastProvider>
       <div className="min-h-dvh bg-background text-foreground">{children}</div>
+      {/* RD-STAFF-SEC-02 M3 — 8-hour idle sign-out for a shared gate device. */}
+      <GateSessionGuard />
     </ToastProvider>
+    </AuthProvider>
   )
 }

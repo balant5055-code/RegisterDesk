@@ -60,7 +60,9 @@ describe('RD-NOTIFY-01 · organizer notices for Super Admin decisions', () => {
     const s = read('app/api/admin/payout-profiles/[uid]/route.ts')
     stagedBefore(s, 'if (changesNotice) stageOutboxMessage(batch, changesNotice)', 'await batch.commit()', 'if (changesNotice) scheduleOutboxDelivery(changesNotice.id)')
     expect(s).toContain('if (inbox) tx.set(inbox.ref, inbox.data)')
-    expect(s).toContain('try { after(sendDecisionEmail) } catch { void sendDecisionEmail() }')
+    // EMAIL-REL-3 — the verify/reject email is now a durable notice staged in that same transaction (stronger than after())
+    expect(s).toContain('stageOrganizerNotice(tx, n)')
+    expect(s).toContain('if (decisionNoticeId) scheduleOrganizerNotice(decisionNoticeId)')
     expect(s).not.toContain('  })()\n')                                       // no dangling void IIFE left
   })
 })

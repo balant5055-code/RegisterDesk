@@ -135,8 +135,10 @@ describe('wiring', () => {
     expect(INDEX_SELECT_FIELDS).toContain('eventDetails.schedule')
     expect(s).toContain(".where('lifecycleStatus', 'in', [...SITEMAP_LIFECYCLE])")
     expect(s).not.toContain("'completed'")
-    expect(s).toContain('if (!isIndexableLiveEvent(data)) continue')
-    expect(s).toContain('hasEvents = dynamicEntries.some(e => e.url.startsWith(`${BASE_URL}/events/`))')
+    // RD-SEO-8F.1 · SEO-29 — the live rule is applied through eventSitemapEligible; /events follows the event list.
+    expect(s).toContain('if (!eventSitemapEligible(data)) continue')
+    expect(src('lib/seo/sitemapAssembly.ts')).toContain('return isIndexableLiveEvent(')
+    expect(s).toContain('hasEvents = eventEntries.length > 0')
   })
   it('speaker and sponsor application pages of a non-live event are noindex', () => {
     for (const f of ['app/events/[slug]/speak/page.tsx', 'app/events/[slug]/sponsor/page.tsx'])

@@ -32,6 +32,7 @@ import { settleCapturedRegistration, parkRefundedAtGateway, type SettlementOutco
 // PL-A2 · P1-01 — what the gateway's own record of the payment proves (pure).
 import { judgeVerifiedCapture, CAPTURE_LOOKUP_TIMEOUT_MS, type CaptureVerdict } from '@/lib/payments/verifiedCapture'
 import type { NormalizedPayment } from '@/lib/payments/providers/types'
+import type { SettlementSession } from '@/lib/payments/settlementIdentity'
 
 // ─── Request / response shapes ────────────────────────────────────────────────
 
@@ -114,14 +115,14 @@ export async function POST(
     )
   }
 
-  // ── 1. Optional auth (uid used for registration if intent has no uid) ──────
-  let uid: string | undefined
+  // ── 1. Optional auth — R-F · A: the VERIFIED session is evidence only; it never overrides the intent's owner ──
+  let session: SettlementSession | undefined
   const authHeader = req.headers.get('authorization') ?? ''
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
   if (bearerToken) {
     try {
       const decoded = await adminAuth.verifyIdToken(bearerToken)
-      uid = decoded.uid
+      session = { uid: decoded.uid, email: typeof decoded.email === 'string' ? decoded.email : null, emailVerified: decoded.email_verified === true }
     } catch { /* fall through */ }
   }
 
@@ -300,8 +301,9 @@ export async function POST(
     paymentId: razorpay_payment_id,
     intent,
     source:    'verify',
-    // An attendee who signed in after creating the order still gets it linked to them.
-    ...(uid ? { uidOverride: uid } : {}),
+    // R-F · A — the intent's recorded owner is kept; a GUEST checkout is linked to this session only when its
+    // verified email is the buyer's (lib/payments/settlementIdentity.ts). Never 'whoever is signed in'.
+    ...(session ? { session } : {}),
     // PL-A2 · P1-02 — the same proof the webhook supplies (RD-FIN-04A): only reached once the
     // gateway confirmed THIS payment captured on THIS order for the exact amount (4c above).
     ...(recoverTerminal ? { recovery: { verifiedCapturedPaymentId: razorpay_payment_id } } : {}),

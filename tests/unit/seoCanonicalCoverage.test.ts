@@ -66,25 +66,24 @@ describe('RD-SEO-02 · the canonical helper', () => {
 // ═══ 2 · THE TWO EVENT APPLICATION PAGES ═════════════════════════════════════
 
 describe.each([
-  ['speak',   SPEAK,   'Apply to Speak',     '/events/${slug}/speak'],
-  ['sponsor', SPONSOR, 'Become a Sponsor',   '/events/${slug}/sponsor'],
-])('RD-SEO-02 · /events/[slug]/%s', (_name, file, title, path) => {
-  it('declares a canonical through the shared helper, for its own path', () => {
+  ['speak',   SPEAK,   'speaker', '/events/${slug}/speak'],
+  ['sponsor', SPONSOR, 'sponsor', '/events/${slug}/sponsor'],
+])('RD-SEO-02 · /events/[slug]/%s', (_name, file, kind, path) => {
+  // RD-SEO-8B · SEO-13 (owner-approved, 2026-11-16) — supersedes "canonical only, no description or Open Graph":
+  // the page now gets its whole metadata from buildMetadata (whose canonical still goes through canonical()), with
+  // the title and description from applicationPageCopy. Rendered values are pinned in phase8bSeoRemediation.test.ts.
+  it('declares its canonical through the shared helper, for its own path', () => {
     const src = code(read(file))
     expect(src).toContain("from '@/lib/marketing/seo'")
-    expect(src).toMatch(/alternates:\s*\{\s*canonical:\s*canonical\(/)
+    expect(src).toMatch(/\.\.\.buildMetadata\(\{ title: copy\.title, description: copy\.description, path: `/)
     // The right path, not the parent event's — a canonical pointing at /events/[slug]
     // would tell Google this page is a duplicate of the event and drop it entirely.
     expect(src).toContain(path)
   })
 
-  it('keeps its existing title and adds no description or Open Graph block', () => {
+  it('takes its title and description from the state-aware copy helper', () => {
     const src = code(read(file))
-    expect(src).toContain(title)
-    // Still deliberately absent: this route published neither, and gaining them behind an
-    // SEO fix would change what it says about itself.
-    expect(src).not.toMatch(/description:/)
-    expect(src).not.toMatch(/openGraph:/)
+    expect(src).toContain(`applicationPageCopy('${kind}', name, ed)`)
   })
 
   // RD-SEO-03 — this case REPLACES an earlier assertion that the file carried no `robots:`
@@ -132,7 +131,10 @@ describe('RD-SEO-02 · /campaign/[slug] metadata', () => {
   it('does NOT reach for the static canonical() helper in this dynamic route', () => {
     // The file already resolves a RUNTIME baseUrl; canonical() reads the static code
     // default. Both in one file would put two base URLs behind one page's URLs.
-    expect(src).not.toContain("from '@/lib/marketing/seo'")
+    // RD-SEO-8C — the page now imports serializeJsonLd and socialImages from lib/marketing/seo
+    // (neither reads a base URL), so the guard is on canonical() itself, not on the module.
+    expect(src).not.toMatch(/\bcanonical\(/)
+    expect(src).not.toMatch(/import \{[^}]*\bcanonical\b[^}]*\} from '@\/lib\/marketing\/seo'/)
   })
 
   it('mirrors the page body gates, so a cancelled or taken-down campaign is not previewed', () => {
@@ -145,7 +147,9 @@ describe('RD-SEO-02 · /campaign/[slug] metadata', () => {
   })
 
   it('marks a PRIVATE campaign noindex, matching the event route', () => {
-    expect(src).toMatch(/campaign\.visibility === 'private'\s*\?\s*\{\s*index:\s*false,\s*follow:\s*false\s*\}/)
+    // RD-SEO-8B · SEO-15 — the rule moved into lib/campaigns/campaignIndexability (private first, then active+public).
+    expect(src).toContain('robots: campaignRobots(campaign),')
+    expect(code(read('lib/campaigns/campaignIndexability.ts'))).toMatch(/if \(c\?\.visibility === 'private'\) return \{ index: false, follow: false \}/)
     // The same rule the event detail page applies, so the two public record types agree. SEO-1: the event page
     // now reads it through lib/events/eventIndexability (private → noindex, nofollow).
     expect(code(read(EVENT))).toContain('robots: eventRobots(eventIndexState(event)),')
@@ -199,14 +203,19 @@ describe('RD-SEO-02 · /campaign/[slug] structured data', () => {
   it('escapes the serialized JSON exactly as the event page does', () => {
     // Without this a '</script>' inside a campaign title or story closes the tag early and
     // the rest of the JSON renders as markup.
-    expect(src).toContain("JSON.stringify(jsonLd).replace(/</g, '\\\\u003c')")
-    expect(code(read(EVENT))).toContain("JSON.stringify(jsonLd).replace(/</g, '\\\\u003c')")
+    // RD-SEO-8C — both now use the shared serializeJsonLd (escapes < > & U+2028 U+2029), which
+    // replaced the inline `.replace(/</g, '\\u003c')` on both pages.
+    expect(src).toContain('__html: serializeJsonLd(jsonLd)')
+    expect(code(read(EVENT))).toContain('__html: serializeJsonLd(jsonLd)')
   })
 
   it('withholds structured data from a private campaign', () => {
     // Metadata marks it noindex; markup describing it would be the one thing left
     // advertising a page that must not be indexed.
-    expect(src).toMatch(/campaign\.visibility === 'private'\s*\n?\s*\?\s*null/)
+    // RD-SEO-8C — now part of a stricter rule: no DonateAction unless the campaign accepts
+    // donations (public AND active, with an amount to give) — campaignAcceptsDonations.
+    expect(src).toMatch(/const jsonLd = !campaignAcceptsDonations\(campaign\)\s*\n?\s*\?\s*null/)
+    expect(code(read('lib/campaigns/campaignIndexability.ts'))).toContain('if (!isIndexableCampaign(c)) return false')
     expect(src).toContain('{jsonLd && (')
   })
 })

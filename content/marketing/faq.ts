@@ -27,9 +27,10 @@ export const FAQ_CATEGORIES: FaqCategory[] = [
 export const FAQ_ITEMS: FaqItem[] = [
   // ── Events & registration ──
   { category: 'events', order: 1, question: 'What types of events can I manage?',
-    // RD-SEO-P1 — matches the event types organizers can create in production (sports, conference,
-    // fundraising, custom); other formats are custom events, not types of their own.
-    answer: 'Sports events and marathons, conferences and fundraisers each have their own event type. Workshops, exhibitions, award ceremonies, corporate, and school or college events run as custom events, with a fully customisable page.' },
+    // RD-SEO-8E · SEO-09 — event TYPES are a Super Admin release switch (lib/events/eventTypeAvailability:
+    // sports, custom and fundraising on by default; conference and the rest off). This answer is true in
+    // every state of that switch: it promises the format, and the custom event every format can use.
+    answer: 'Conferences and seminars, corporate events, workshops and training, expos and exhibitions, Rotary and community events, college fests, award ceremonies, marathons and sports events, and fundraisers. Sports events and fundraisers have their own event type with race and donation tools; any other format runs as a custom event, with a fully customisable page, an agenda, speakers and sponsors.' },
   { category: 'events', order: 2, id: 'multiple-events', question: 'Can I manage multiple events?',
     answer: 'Yes. Run and switch between many events from one workspace, each with its own registrations, participants, and finances.' },
   { category: 'events', order: 3, id: 'customize-forms', question: 'Can I customize registration forms?',
@@ -49,7 +50,8 @@ export const FAQ_ITEMS: FaqItem[] = [
   { category: 'payments', order: 1, id: 'collect-payments', question: 'Can I collect payments online?',
     answer: 'Yes. Payments are processed securely through Razorpay, and card details are never stored on RegisterDesk.' },
   { category: 'payments', order: 2, id: 'refunds', question: 'Can I issue refunds?',
-    answer: 'Refunds are handled by the RegisterDesk Super Admin team according to the RegisterDesk refund policy. Organizers do not issue refunds from their dashboard.' },
+    // OWNER-APPROVED (decision B) refund wording.
+    answer: 'No — organizers request refunds; they do not issue them. Each organizer publishes the refund terms for their event. Refunds are processed by the RegisterDesk team: the organizer requests a refund for a registration from their dashboard, RegisterDesk reviews it, and approved refunds are paid to the original payment method. Every request is reviewed under the RegisterDesk refund policy, and a request is not a guarantee of a refund.' },
   { category: 'payments', order: 3, id: 'settlements', question: 'How are settlements handled?',
     answer: 'After an event collects revenue, funds are held briefly and then released to your available balance. You can request a settlement and receive payouts to your bank account or UPI.' },
   { category: 'payments', order: 4, id: 'transaction-fees', question: 'What fees apply to paid tickets?',
@@ -64,11 +66,15 @@ export const FAQ_ITEMS: FaqItem[] = [
     answer: 'Your data is scoped to your workspace and to each event, protected by role-based access and a recorded audit history.',
     href: '/security' },
   { category: 'trust', order: 3, id: 'offline-checkin', question: 'Does check-in work offline?',
-    answer: 'Yes. QR check-in keeps working without a network connection and syncs automatically when you reconnect.' },
+    answer: 'Yes. QR check-in keeps working without a network connection and syncs automatically when you reconnect.',
+    href: '/qr-code-event-check-in' },
 
   // ── Pricing & access (id 'plans' kept stable for anchors) ──
   { category: 'plans', order: 1, id: 'free-events', question: 'Does RegisterDesk support free events?',
-    answer: 'Yes. Every event is free to run up to 100 registrations — no subscriptions and no monthly cost — and you can offer free, no-charge registrations. Above 100 you pay once for the extra capacity you need.',
+    // RD-SEO-8E · SEO-23 — the free allowance is runtime configuration (capacity terms, Super Admin editable),
+    // and /support is a STATIC page that cannot read it. A typed "100" would silently go stale the moment the
+    // allowance changed, so the figure lives only on /pricing, which renders the live value.
+    answer: 'Yes. Every event includes a free registration allowance — no subscriptions and no monthly cost — and you can offer free, no-charge registrations. Above the allowance you pay once for the extra capacity you need. The pricing page shows the current allowance and rate.',
     href: '/pricing' },
   { category: 'plans', order: 2, id: 'api', question: 'Is there an API?',
     answer: 'Yes. API keys and signed webhooks are included for every organizer, for reading registrations, donations, and events.' },

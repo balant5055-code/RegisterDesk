@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { motion } from 'framer-motion'
+import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { Calendar, MapPin, ArrowRight, Award, Trophy } from 'lucide-react'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
@@ -67,11 +67,6 @@ export function AwardsHero({
 
   const priceLabel = isFreeEvent || minPrice === 0 ? 'Free Attendance' : `From ${fmtINR(minPrice)}`
 
-  const fi = (delay = 0) => ({
-    initial:    { opacity: 0, y: 20 },
-    animate:    { opacity: 1, y: 0 },
-    transition: { duration: 0.65, delay, ease: [0.22, 1, 0.36, 1] as const },
-  })
 
   return (
     <section className="relative isolate overflow-hidden bg-zinc-950">
@@ -99,31 +94,30 @@ export function AwardsHero({
       <div className="relative mx-auto max-w-7xl px-4 pb-20 pt-16 sm:px-6 sm:pt-20 lg:px-8">
 
         {/* Category badge */}
-        <motion.div {...fi(0)} className="mb-5">
+        <HeroIn delay={0} className="mb-5">
           <span className="inline-flex items-center gap-2 rounded-full border border-yellow-400/30 bg-yellow-400/8 px-4 py-1.5">
             <Award className="size-3.5 text-yellow-400" aria-hidden />
             <span className="text-[11px] font-bold uppercase tracking-[0.24em] text-yellow-400">
               {eventSubtype ?? 'Awards & Recognition'}
             </span>
           </span>
-        </motion.div>
+        </HeroIn>
 
         {/* Title */}
-        <motion.h1
-          {...fi(0.07)}
+        <HeroIn as="h1" variant="rise" delay={0.07}
           className="mb-4 max-w-4xl text-[2.5rem] font-black leading-[1.04] tracking-[-0.03em] text-white sm:text-[3.75rem] lg:text-[4.5rem]"
         >
           {title}
-        </motion.h1>
+        </HeroIn>
 
         {tagline && (
-          <motion.p {...fi(0.12)} className="mb-8 max-w-2xl text-[1.0625rem] leading-relaxed text-zinc-400">
+          <HeroIn as="p" delay={0.12} className="mb-8 max-w-2xl text-[1.0625rem] leading-relaxed text-zinc-400">
             {tagline}
-          </motion.p>
+          </HeroIn>
         )}
 
         {/* Date + Venue */}
-        <motion.div {...fi(0.15)} className="mb-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+        <HeroIn delay={0.15} className="mb-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
           {dateLabel && (
             <div className="flex items-center gap-2.5 text-sm text-zinc-400">
               <Calendar className="size-4 shrink-0 text-yellow-400/70" aria-hidden />
@@ -136,10 +130,10 @@ export function AwardsHero({
               <span className="font-semibold text-zinc-300">{locText}</span>
             </div>
           )}
-        </motion.div>
+        </HeroIn>
 
         {/* Stats row */}
-        <motion.div {...fi(0.18)} className="mb-8 flex flex-wrap items-center gap-3">
+        <HeroIn delay={0.18} className="mb-8 flex flex-wrap items-center gap-3">
           {categoryCount > 0 && (
             <div className="flex items-center gap-3 rounded-xl border border-yellow-400/15 bg-yellow-400/5 px-4 py-2.5">
               <Award className="size-4 text-yellow-400" aria-hidden />
@@ -158,13 +152,13 @@ export function AwardsHero({
               </div>
             </div>
           )}
-        </motion.div>
+        </HeroIn>
 
         {/* Divider */}
-        <motion.div {...fi(0.20)} className="mb-7 h-px max-w-md bg-gradient-to-r from-yellow-400/20 via-yellow-400/10 to-transparent" />
+        <HeroIn delay={0.20} className="mb-7 h-px max-w-md bg-gradient-to-r from-yellow-400/20 via-yellow-400/10 to-transparent" />
 
         {/* CTA */}
-        <motion.div {...fi(0.22)} className="flex flex-wrap items-center gap-4">
+        <HeroIn delay={0.22} className="flex flex-wrap items-center gap-4">
           {registrationOpen && active.length > 0 ? (
             <>
               <Link
@@ -217,7 +211,7 @@ export function AwardsHero({
               </Link>
             </div>
           )}
-        </motion.div>
+        </HeroIn>
 
       </div>
 

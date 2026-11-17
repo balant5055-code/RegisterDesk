@@ -3,6 +3,7 @@
 import { FieldValue }   from 'firebase-admin/firestore'
 import { adminDb }      from '@/lib/firebase/admin'
 import type { OrganizerWallet } from '@/types/events'
+import { stageOrganizerNotice, walletTopupNotice } from '@/lib/notifications/organizerNotice'
 
 const walletRef = (uid: string) => adminDb.doc(`organizerWallets/${uid}`)
 
@@ -196,6 +197,9 @@ export async function atomicTopupCredit(
       metadata:      {},
       createdAt:     FieldValue.serverTimestamp(),
     })
+    // EMAIL-REL-3 — the organizer's recharge notice, in the SAME commit as the credit (create-only; the ledger row
+    // above proves this is the order's first and only credit). Delivered by the caller / the outbox cron.
+    stageOrganizerNotice(txn, walletTopupNotice(uid, orderId, amountPaise, updated, paymentId))
     return { newBalance: updated, credited: true }
   })
 }
@@ -277,6 +281,8 @@ export async function creditTopupUnderReview<T>(
       metadata:      { reviewedBy: review.adminUid, reviewRecordId: review.recordId },
       createdAt:     FieldValue.serverTimestamp(),
     })
+    // EMAIL-REL-3 — the same once-per-order recharge notice as an automated credit (see atomicTopupCredit)
+    stageOrganizerNotice(txn, walletTopupNotice(uid, orderId, amountPaise, updated, paymentId))
     hooks.stage(txn, read, updated)
     return { newBalance: updated }
   })

@@ -128,18 +128,20 @@ const ACCESS_CONTROL_OPTIONS: AccessControlOption[] = [
     ],
   },
   {
+    // Product rule (2026-11-16): every event allows guest registration, so the list is NOT a registration restriction —
+    // the copy below must never promise one. Listed contacts can verify their email to view their registrations.
     id:          'approved_contacts',
     name:        'Approved Contact List',
-    description: 'Only contacts on your approved list can access and register.',
-    badge:       'Verified contacts only',
+    description: 'Keep a list of expected attendees. Registration stays open to everyone.',
+    badge:       'Open registration',
     badgeColor:  'text-blue-600',
     badgeBg:     'bg-blue-50',
     icon:        UserCheck,
     iconBg:      'bg-blue-100',
     iconColor:   'text-blue-600',
     experience: [
-      'Only pre-approved contacts can register',
-      'Attendees are verified against your contact list',
+      'Anyone with the link can register as a guest — the list does not restrict registration',
+      'Listed contacts can verify their email to see their registrations in the attendee portal',
       'Manage your contact list in event settings',
       'You can change this anytime',
     ],
@@ -264,6 +266,8 @@ function Step3SummaryPanel({
             {/* RD-WIZARD-01 · it claimed a restriction before any method was chosen, and for "Open to All". */}
             {!selectedOption ? 'Choose how people get access.'
               : selectedOption.id === 'open' ? 'Anyone can register.'
+              // Product rule (2026-11-16): the approved-contact list never restricts registration.
+              : selectedOption.id === 'approved_contacts' ? 'Anyone can register. Your list is kept for reference.'
               : 'Access restricted by selected method.'}
           </p>
         </div>
@@ -1008,7 +1012,7 @@ function Step3ApprovedContactListPanel({
         </div>
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-bold text-foreground">Approved Contact List</p>
-          <p className="text-[13px] text-muted-foreground">Only contacts on this list can access and register.</p>
+          <p className="text-[13px] text-muted-foreground">Your list of expected attendees. It does not restrict who can register.</p>
         </div>
         {contacts.length > 0 && (
           <span className="shrink-0 rounded-full bg-blue-50 px-2.5 py-1 text-[12px] font-semibold text-blue-600">
@@ -1410,13 +1414,11 @@ function Step3ApprovedContactListPanel({
       <div className="flex items-start gap-2.5 border-t border-border/60 bg-amber-50/40 px-5 py-3">
         <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-amber-500" aria-hidden />
         <div>
-          <p className="text-[13px] font-medium text-foreground">Validation at registration</p>
+          {/* Product rule (2026-11-16): the list is never checked at registration — every event allows guests. */}
+          <p className="text-[13px] font-medium text-foreground">Registration stays open</p>
           <p className="mt-0.5 text-[12px] leading-relaxed text-muted-foreground">
-            Mobile number is the primary match. Email and Member ID are optional secondary fields.
-            If not found:{' '}
-            <span className="font-medium text-foreground/80">
-              &ldquo;Your contact information is not approved for this event.&rdquo;
-            </span>
+            Anyone can register as a guest, listed or not. Contacts listed with an email can sign in to the
+            attendee portal with a one-time email code to see their registrations.
           </p>
         </div>
       </div>

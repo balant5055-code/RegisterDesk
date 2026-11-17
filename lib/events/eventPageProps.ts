@@ -42,6 +42,7 @@ import type { EventLifecycleStatus } from '@/types/events'
 import { linkedEventAllowsCampaign } from '@/lib/campaigns/linkedEventGate'
 import { resolvePlatformPricing } from '@/lib/platform/pricing/resolver'
 import { checkoutFeeModel } from '@/lib/fees/explicitFeeModel'
+import { assetDimensions } from '@/lib/media/imageDimensions'
 
 type RegistrationCounter = Awaited<ReturnType<typeof getRegistrationCounter>>
 
@@ -148,7 +149,9 @@ export function publicAvailability(
  */
 function registrationAccessOf(event: PublishedEvent): { access: 'open' | 'invite_code' | 'approved_contacts'; approvalRequired: boolean } {
   const ac = (event.accessControl ?? null) as { type?: unknown; confirmationMode?: unknown } | null
-  const type = ac?.type === 'invite_code' || ac?.type === 'approved_contacts' ? ac.type : 'open'
+  // Product rule (2026-11-16): the approved-contact list is NOT a registration restriction — every event allows guest
+  // registration — so the page must not say it is. Only an invite code still gates registration (a code, not a login).
+  const type = ac?.type === 'invite_code' ? ac.type : 'open'
   const rules = (event.registrationForm as { registrationRules?: { approvalMode?: unknown } } | null)?.registrationRules
   const mode = ac?.confirmationMode === 'manual' || ac?.confirmationMode === 'auto' ? ac.confirmationMode : rules?.approvalMode
   return { access: type, approvalRequired: mode === 'manual' }
@@ -350,6 +353,8 @@ export function buildEventPageProps(
 
   // ── Media ──────────────────────────────────────────────────────────────────
   const { bannerUrl, logoUrl } = eventImageUrls(ed)
+  // RD-SEO-8F.2 · SEO-32 — only the CURRENT field carries a size; a legacy alias (coverImage / bannerUrl) never does.
+  const bannerDims = bannerUrl && bannerUrl === ed.media?.coverBanner?.value?.trim() ? assetDimensions(ed.media?.coverBanner) : null
   const gallery   = (ed.media?.galleryImages ?? []).filter(img => img.value?.trim())
 
   // ── Schedule ───────────────────────────────────────────────────────────────
@@ -498,6 +503,7 @@ export function buildEventPageProps(
       description,
       shortDesc,
       bannerUrl,
+      bannerDims,
       logoUrl,
       gallery,
       promoVideoUrl,

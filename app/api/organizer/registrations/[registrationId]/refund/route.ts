@@ -26,7 +26,7 @@ import { razorpay }                     from '@/lib/razorpay/client'
 import { updatePaymentIntentRefund }    from '@/lib/firebase/firestore/paymentIntents'
 import { writeAuditEntry, loadOwnedRegistration } from '@/lib/firebase/firestore/registrations'
 import { reversePlatformTransactionAndDebit } from '@/lib/firebase/firestore/platformTransactions'
-import { recordRefundLedgerReconciliation } from '@/lib/payments/registrationReconciliation'
+import { recordRefundLedgerReconciliation, recordRefundHoldClosureRetry, closeRefundHoldOrQueue } from '@/lib/payments/registrationReconciliation'
 import { ensureRegistrationRefundRecord, finalizePendingRegistrationRefund, resolveQueuedRefundReversal, holdSettlementForPendingRefund, accumulatePaymentRefund, recordRefundFailure } from '@/lib/refunds/registrationRefunds'
 import { claimRefundOperation, markOperationInitiated, failOperationAtInitiation, markGatewayAttempt } from '@/lib/refunds/refundOperationStore'
 import { OPERATION_ID_RE, REFUND_LIST_COUNT } from '@/lib/refunds/refundOperations'
@@ -533,7 +533,9 @@ export async function POST(
   }
 
   // RD-FIN-02 · the ONE evidence-checked transition (shared with the refund.processed webhook).
-  const fin = await finalizePendingRegistrationRefund(registrationId, { refundId, amountPaise: refundAmount, gatewayPaymentId: paymentId }, { orderId })
+  // R-A — with the operation id it also counts the refund on the intent and closes the operation, in the same
+  // transaction: the full refund is accounted even if its refund.processed webhook is lost.
+  const fin = await finalizePendingRegistrationRefund(registrationId, { refundId, amountPaise: refundAmount, gatewayPaymentId: paymentId }, { orderId, operationId })
   if (fin === 'already_refunded') {
     // The webhook finished it first — its side effects already ran exactly once.
     return NextResponse.json({ success: true, refundId, refundAmount })
@@ -563,6 +565,12 @@ export async function POST(
   try {
     await reversePlatformTransactionAndDebit(`ptx_${registrationId}`)
     await resolveQueuedRefundReversal(registrationId)
+    // R-D — the payment is now fully refunded, COUNTED on the intent (R-A) and reversed: close the settlement refund hold
+    // its claim placed, exactly as the refund.processed webhook does (the SAME evidence-gated closure: it re-checks the
+    // reversal, gatewayRefundFullBy, counted total = charge and every refund record, and moves no money). Before, only the
+    // webhook ever closed it, so a lost webhook left the hold open. A refused closure stays open for review; a failed one
+    // is queued for the cron. Never fails the refund — the money has already moved.
+    await closeRefundHoldOrQueue(orderId, registrationId, refundId)
   } catch (err) {
     console.error('[refund] Failed to reverse platform transaction or debit wallet:', { registrationId, err })
     // The Razorpay refund already succeeded, so the registration is validly
@@ -575,6 +583,10 @@ export async function POST(
       organizerUid: uid,
       error:        err instanceof Error ? err.message : 'ledger reversal failed',
     })
+    // R-D — the hold closure depends on that reversal: queue it too when the settlement carries a refund hold (drained
+    // after the reversal retry; it waits while the ledger is not reversed) — as the webhook does.
+    const held = await adminDb.doc(`platformTransactions/ptx_${registrationId}`).get().then(s => s.get('releaseHold') != null, () => true)
+    if (held) await recordRefundHoldClosureRetry({ registrationId, orderId, refundId, error: 'ledger reversal deferred' })
   }
 
   // ── 8. Audit (RD-PHASE4-S4 · F4) ──────────────────────────────────────────

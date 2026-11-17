@@ -23,6 +23,8 @@ import {
   classifyWhatsAppFailure,
   isRetryableWhatsAppFailure,
   isRecipientFault,
+  isWhatsAppDeliveryUncertain,
+  mayAutoResendWhatsApp,
   type WhatsAppFailureReason,
 } from '@/lib/whatsapp/failureReason'
 
@@ -39,13 +41,32 @@ describe('a failure Meta definitively refused is retryable', () => {
     ['HTTP 429 rate limit',   { httpStatus: 429 },              'RATE_LIMITED'],
     ['code 4 rate limit',     { httpStatus: 400, code: 4 },     'RATE_LIMITED'],
     ['messaging limit',       { httpStatus: 400, code: 131048 }, 'RATE_LIMITED'],
-    ['HTTP 500',              { httpStatus: 500 },              'META_SERVER_ERROR'],
-    ['HTTP 503',              { httpStatus: 503 },              'META_SERVER_ERROR'],
     ['code 1 unavailable',    { httpStatus: 400, code: 1 },     'META_SERVER_ERROR'],
   ])('%s ⇒ %s ⇒ retryable', (_l, input, expected) => {
     const reason = classifyWhatsAppFailure(input)
     expect(reason).toBe(expected)
     expect(isRetryableWhatsAppFailure(reason)).toBe(true)
+    expect(mayAutoResendWhatsApp(input)).toBe(true)
+  })
+})
+
+// ─── 1b · Phase 5A — a Meta 5xx is UNCERTAIN: never auto-resent, whatever its label ──
+
+describe('a Meta 5xx is an uncertain outcome, never auto-resent', () => {
+  it.each([
+    ['HTTP 500',                      { httpStatus: 500 },             'META_SERVER_ERROR'],
+    ['HTTP 503',                      { httpStatus: 503 },             'META_SERVER_ERROR'],
+    ['HTTP 500 + code 1',             { httpStatus: 500, code: 1 },    'META_SERVER_ERROR'],
+    ['HTTP 503 + a rate-limit code',  { httpStatus: 503, code: 4 },    'RATE_LIMITED'],
+  ])('%s ⇒ labelled %s, but uncertain and NOT resent', (_l, input, label) => {
+    expect(classifyWhatsAppFailure(input)).toBe(label)       // the stable label is unchanged
+    expect(isWhatsAppDeliveryUncertain(input)).toBe(true)    // Meta may have queued it
+    expect(mayAutoResendWhatsApp(input)).toBe(false)         // so it is never resent automatically
+  })
+
+  it('the broadcast job resends ONLY through the combined rule (definite AND retryable)', () => {
+    expect(WA).toContain('if (!mayAutoResendWhatsApp({ code, httpStatus, error: errorMsg })) break')
+    expect(WA).not.toContain('if (!isRetryableWhatsAppFailure(reason)) break')
   })
 })
 

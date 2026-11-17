@@ -269,6 +269,10 @@ export const AUDIT_ACTIONS = [
   'wallet_service_request.payout_failed',
   'wallet_service_request.approval_reversed',   // the exact retired units / capacity restored
   'wallet_service_request.restoration_review',  // a reversal refused: nothing restored, held for review
+  // RD-RRW — a Super Admin extended (still open) or reopened (already closed) ONE event's Event Wallet service-refund
+  // request window. Append-only rows; the deadline is the only thing an override changes.
+  'wallet_refund_window.extended',
+  'wallet_refund_window.reopened',
   // RD-PREPROD · D3 — Super Admin organizer deletion. `requested` is written BEFORE any data is
   // touched (no deletion without its audit row); `result` records the outcome of each run.
   'organizer.deletion_requested',
@@ -285,6 +289,11 @@ export const AUDIT_ACTIONS = [
   // RD-EMAIL-PROVIDER-04 — the Super Admin changed the PLATFORM email provider (SES / Resend).
   // Provider names only; never a credential. Staged in the configuration save transaction.
   'platform.email_provider_changed',
+  // Phase 5F.2 — the event-cancellation WhatsApp: a Super Admin verification of its Meta template against Meta (the
+  // outcome, never a typed-in status), and the platform switch turned on / off. Staged in the configuration save txn.
+  'platform.whatsapp_event_cancellation_verified',
+  'platform.whatsapp_event_cancellation_enabled',
+  'platform.whatsapp_event_cancellation_disabled',
   // RD-WA-TEMPLATES-01 — organizer WhatsApp templates: a Super Admin decision on a version (approve /
   // reject / request changes), a Super Admin-initiated Meta submission or status sync, an internal
   // note (text never copied here), and a change of the platform review mode (manual / automatic).
@@ -367,7 +376,7 @@ export const FINANCIAL_AUDIT_ENTITY_TYPES: readonly AdminAuditEntityType[] = [
   'license', 'license_coupon', 'badge_coupon', 'platform_settings', 'media_credit_refund', 'media_credit_grant',
   'audit_failure', 'wallet_topup', 'wallet_service_request', 'gateway_refund', 'financial_exception', 'refund_recovery', 'dispute',
 ]
-const FINANCIAL_ACTION_PREFIXES = ['registration.refunded', 'registration.refund_initiated', 'registration.refund_request_', 'registration.manual_refund_', 'registration.cancellation_liability_', 'commercial_terms.', 'pricing_override.', 'settlement.', 'finance.', 'license.', 'license_coupon.', 'badge_coupon.', 'print_badge_', 'clawback.', 'donation.', 'media_credit']
+const FINANCIAL_ACTION_PREFIXES = ['registration.refunded', 'registration.refund_initiated', 'registration.refund_request_', 'registration.manual_refund_', 'registration.cancellation_liability_', 'commercial_terms.', 'pricing_override.', 'settlement.', 'finance.', 'license.', 'license_coupon.', 'badge_coupon.', 'print_badge_', 'clawback.', 'donation.', 'media_credit', 'wallet_refund_window.']
 
 export function isFinancialAuditEntry(row: { entityType?: unknown; action?: unknown }): boolean {
   if (typeof row.entityType === 'string' && (FINANCIAL_AUDIT_ENTITY_TYPES as readonly string[]).includes(row.entityType)) return true

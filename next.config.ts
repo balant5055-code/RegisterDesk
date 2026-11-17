@@ -75,8 +75,26 @@ const cashfreeEnabled = cashfreeSandbox || cashfreeProduction
 //     origins allow the organiser's promotional video to embed (normalised to
 //     an /embed/ URL before rendering) on the event page and the wizard preview.
 //
+//   script-src https://apis.google.com  +  frame-src https://<NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN>
+//     Firebase Auth popup sign-in (organizer social login). The SDK loads Google's iframe
+//     loader from apis.google.com and frames /__/auth/iframe from the auth domain before it
+//     opens the provider popup; without both, no popup ever opens. Exact origins only.
+//
 //   frame-ancestors 'none'
 //     Clickjacking protection. X-Frame-Options: DENY covers older browsers.
+
+// Firebase Auth popup sign-in also frames a hidden helper page (`/__/auth/iframe`) from the
+// project's auth domain, so frame-src must allow that ONE exact origin. Taken from the same
+// NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN the client SDK uses, and emitted only when it is a plain
+// hostname (no scheme, path, port or wildcard), so a malformed value can never widen the policy.
+// Against the emulator the helper page is served by the Auth emulator itself; that origin is
+// added only under the same explicit opt-in as the emulator connect-src entries above.
+const firebaseAuthDomain = (process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN ?? '').trim().toLowerCase()
+const firebaseAuthFrameSrc = [
+  ...(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(firebaseAuthDomain)
+    ? [`https://${firebaseAuthDomain}`] : []),
+  ...(useEmulator ? ['http://127.0.0.1:9099'] : []),
+]
 
 function buildCSP(): string {
   const connectSrc = [
@@ -115,6 +133,10 @@ function buildCSP(): string {
     // Turbopack and React DevTools require eval() in development
     ...(isDev ? ["'unsafe-eval'"] : []),
     'checkout.razorpay.com',
+    // Firebase Auth popup sign-in (organizer social login): the SDK loads Google's iframe
+    // loader (gapi, /js/api.js) from this exact origin before it can open the provider popup.
+    // Without it signInWithPopup fails before any window opens. One exact origin, no wildcard.
+    'https://apis.google.com',
     // Sandbox-only; absent from a production CSP. See `cashfreeSandbox`.
     ...(cashfreeEnabled ? ['https://sdk.cashfree.com'] : []),
   ]
@@ -134,7 +156,8 @@ function buildCSP(): string {
     // byte-identical to before this phase. The modal is framed from the sandbox origin, and
     // payments.cashfree.com is the host its bank/UPI hop lands on.
     `frame-src 'self' blob: checkout.razorpay.com api.razorpay.com https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://maps.google.com https://www.google.com${
-      cashfreeEnabled ? ' https://sandbox.cashfree.com https://api.cashfree.com https://payments.cashfree.com https://sdk.cashfree.com' : ''}`,
+      cashfreeEnabled ? ' https://sandbox.cashfree.com https://api.cashfree.com https://payments.cashfree.com https://sdk.cashfree.com' : ''}${
+      firebaseAuthFrameSrc.length ? ` ${firebaseAuthFrameSrc.join(' ')}` : ''}`,
     "frame-ancestors 'none'",
     "object-src 'none'",
     "base-uri 'self'",
@@ -232,6 +255,9 @@ function r2RemotePattern(): NonNullable<NonNullable<NextConfig['images']>['remot
 }
 
 const nextConfig: NextConfig = {
+  // RD-SEO-8D · SEO-38 — no `X-Powered-By: Next.js` response header. It advertises the framework
+  // (and invites version fingerprinting) and does nothing for a visitor or a crawler.
+  poweredByHeader: false,
   // RD-EVENT-29 — build isolation for the emulator profile.
   //
   // THE TRAP THIS REMOVES: `next start` reads its build manifest once, at boot. Running a
@@ -284,6 +310,15 @@ const nextConfig: NextConfig = {
           { key: 'Cache-Control', value: 'no-store, must-revalidate' },
         ],
       },
+      // RD-SEO-8B · SEO-11 — the organizer dashboard and the Super Admin console are client
+      // layouts, which cannot export `metadata`, so they carried no noindex of their own and
+      // relied on robots.txt alone. The directive is sent as a RESPONSE HEADER instead, on the
+      // section root and every path beneath it. Additive: it sits beside the security and
+      // cache headers above (Next applies every matching entry), and touches no public route.
+      ...PRIVATE_APP_NOINDEX_SOURCES.map(source => ({
+        source,
+        headers: [{ key: 'X-Robots-Tag', value: 'noindex' }],
+      })),
     ]
   },
 
@@ -296,6 +331,14 @@ const nextConfig: NextConfig = {
     return SEO_PERMANENT_REDIRECTS.map(([source, destination]) => ({ source, destination, permanent: true }))
   },
 }
+
+/** RD-SEO-8B · SEO-11 — the private application routes answered with `X-Robots-Tag: noindex`. */
+export const PRIVATE_APP_NOINDEX_SOURCES: ReadonlyArray<string> = [
+  '/dashboard',
+  '/dashboard/:path*',
+  '/admin',
+  '/admin/:path*',
+]
 
 export const SEO_PERMANENT_REDIRECTS: ReadonlyArray<readonly [string, string]> = [
   ['/platform',              '/event-management-software'],

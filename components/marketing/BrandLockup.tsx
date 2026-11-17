@@ -176,7 +176,16 @@ export function BrandLockup({
         // The optimizer rejects SVG; see the note on ICON_UNOPTIMIZED. Without this the
         // element requests /_next/image and renders a broken image.
         unoptimized={ICON_UNOPTIMIZED}
-        priority={priority}
+        // RD-SEO-8D · SEO-04 — `priority` makes next/image PRELOAD the file at high fetch priority.
+        // That is right for the 52 KB photography mark, but the canonical SVG is still ~2.4 MB (an
+        // autotrace over an embedded PNG), and preloading it at high priority competed with the
+        // page's real LCP element on every route where the header is solid. An above-the-fold
+        // lockup still loads EAGERLY (never lazy). React 19's server renderer still emits its own
+        // preload hint for any non-lazy image, so the SVG is marked fetchPriority="low" — React
+        // carries that onto the hint — and the logo yields to the page's LCP resources.
+        priority={priority && tone === 'media'}
+        loading={priority && tone !== 'media' ? 'eager' : undefined}
+        fetchPriority={tone === 'media' ? undefined : 'low'}
         // `w-auto` with the true intrinsic width/height above is what preserves the ratio;
         // only the height is ever set.
         className={cn('w-auto shrink-0', s.icon, tone === 'media' && 'scale-[0.84]')}

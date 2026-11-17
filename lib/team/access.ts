@@ -22,6 +22,20 @@ import {
 import { STAFF_COLLECTION, isStaffEmail } from '@/lib/staff/types'
 // Imports only adminDb and the pure organizerTypes leaf — no cycle back to lib/team.
 import { isModerated } from '@/lib/admin/organizerStatus'
+// Phase 1B-1 classification (attendee refusal since Attendee Auth Batch A) — imports adminDb,
+// staff/types, organizer/identity, serverKeys and the pure principalClaim leaf: no cycle back to lib/team.
+import { classifyPrincipal, logPrincipalOutcome, type Principal } from '@/lib/auth/principal'
+
+/**
+ * A verified caller. `principal` (Phase 1B-1) is OPTIONAL and informational: verifyCaller never
+ * returns an 'attendee' principal (Batch A refuses it), and no other authorization decision
+ * reads it. Callers that destructure only { uid, email } are unaffected.
+ */
+export interface VerifiedCaller {
+  uid:        string
+  email:      string | null
+  principal?: Principal
+}
 
 export interface CallerAccess {
   role:        TeamRole
@@ -70,7 +84,7 @@ export interface VerifyCallerOptions {
 export async function verifyCaller(
   req: Request,
   opts: VerifyCallerOptions = {},
-): Promise<{ uid: string; email: string | null } | null> {
+): Promise<VerifiedCaller | null> {
   const token = (req.headers.get('authorization') ?? '').replace('Bearer ', '').trim()
   if (!token) return null
   try {
@@ -108,9 +122,31 @@ export async function verifyCaller(
     // `| null` contract is shared by 41 call sites across five domains, and widening
     // it to carry a reason would be a far larger change than this defect warrants.
     // The authorizer path keeps its specific 403 via skipModeration.
-    if (!opts.skipModeration && await isModerated(decoded.uid)) return null
+    // ═══ Phase 1B-1 · positive principal classification ═══════════════════════
+    // Classifies the verified identity (attendee claim → staff → organizer profile →
+    // attendee record → unknown). Since Attendee Auth Batch A the ONLY decision that reads it
+    // is the attendee refusal right below; every other caller is authorized or refused exactly
+    // as before. classifyPrincipal never throws. When it read the
+    // users/{uid} profile, the moderation check reuses that snapshot (one read, not two);
+    // otherwise isModerated reads it itself, exactly as it always has.
+    const { principal, profileSnap } = await classifyPrincipal(decoded)
 
-    return { uid: decoded.uid, email: decoded.email ?? null }
+    // ═══ Attendee Auth Batch A (E3) · an attendee principal is NEVER an organizer caller ═══
+    // ANY non-null `rd_principal` claim (lib/auth/principalClaim · N1), or an attendees/{uid}
+    // account record, classifies as 'attendee' — refused here, before moderation and before any
+    // route logic, so no organizer, team, staff-management, race-operations or analytics route
+    // can be reached with one. Returning null is each route's existing 401 (the `| null`
+    // contract above). 'unknown' is deliberately NOT refused (D4): unclassified legacy Firebase
+    // users keep exactly today's behaviour and are only logged.
+    if (principal.kind === 'attendee') {
+      logPrincipalOutcome(principal, decoded.uid, req)   // never throws
+      return null
+    }
+
+    if (!opts.skipModeration && await isModerated(decoded.uid, profileSnap)) return null
+
+    logPrincipalOutcome(principal, decoded.uid, req)   // never throws
+    return { uid: decoded.uid, email: decoded.email ?? null, principal }
   } catch {
     return null
   }

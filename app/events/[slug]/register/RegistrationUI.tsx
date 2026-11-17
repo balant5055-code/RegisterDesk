@@ -41,6 +41,7 @@ import { TYPE, BRAND_GRADIENT } from '@/components/event-templates/shared/ui/fra
 // RD-RT4.0: the route's surface tokens live in a server-safe module so the pass picker
 // (a server component) and this client layer paint on exactly the same canvas.
 import { CANVAS, PAGE, PANEL, PANEL_HEAD, PANEL_BODY, FOCUS_RING } from './registerTheme'
+import { imageDimensionAttrs, type ImageDimensions } from '@/lib/media/imageDimensions'
 
 // ─── Shared shapes ──────────────────────────────────────────────────────────────
 
@@ -48,6 +49,8 @@ export interface EventIdentity {
   eventSlug:  string
   eventName:  string
   bannerUrl:  string
+  /** RD-SEO-8F.2 · SEO-32 — the poster's stored size, when known. */
+  bannerDims?: ImageDimensions | null
   dateLabel:  string        // '' when the organiser set no date
   timeLabel:  string
   venueLabel: string | null
@@ -447,7 +450,7 @@ export function SummaryPanel({
   pricing:  SummaryPricing
   action?:  ReactNode
 }) {
-  const { eventName, bannerUrl, dateLabel, timeLabel, venueLabel, isOnline, closesLabel } = identity
+  const { eventName, bannerUrl, bannerDims, dateLabel, timeLabel, venueLabel, isOnline, closesLabel } = identity
   const { isPaid, priceLabel, strikeLabel, discountLabel, couponCode, isEarlyBird, taxNote } = pricing
 
   const facts = [
@@ -480,7 +483,7 @@ export function SummaryPanel({
         <>
           <div className="rounded-t-xl border-b border-border/60 bg-surface-3/60 p-3">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={bannerUrl} alt="" className="mx-auto block h-auto max-h-48 w-full rounded-md object-contain" />
+            <img src={bannerUrl} alt="" {...imageDimensionAttrs(bannerDims)} className="mx-auto block h-auto max-h-48 w-full rounded-md object-contain" />
           </div>
           <div className="px-5 pt-4">
             <p className="flex items-center gap-2 text-fs-2xs font-semibold uppercase tracking-[0.2em] text-hero-eyebrow">

@@ -9,7 +9,7 @@ import { ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { SECTION_SPACING } from '@/lib/marketing/layout'
 import { marketingButton } from '@/lib/marketing/theme'
-import { getCta } from '@/lib/marketing/cta'
+import { getCta, appEntryPrefetch } from '@/lib/marketing/cta'
 import { EditorialOverline } from '@/components/marketing/EditorialOverline'
 import type { PlatformCtaConfig } from '@/lib/marketing/platform/types'
 
@@ -31,6 +31,7 @@ export function PlatformCTA({ cta }: { cta: PlatformCtaConfig }) {
         <div className="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center">
           <Link
             href={primary.href}
+            prefetch={appEntryPrefetch(primary.href)}
             className={cn(marketingButton({ variant: primary.variant, size: 'lg' }), ACTION)}
             style={primary.variant === 'gradient' ? { backgroundImage: 'var(--action-gradient)' } : undefined}
           >
@@ -39,6 +40,7 @@ export function PlatformCTA({ cta }: { cta: PlatformCtaConfig }) {
           </Link>
           <Link
             href={secondary.href}
+            prefetch={appEntryPrefetch(secondary.href)}
             className={cn(marketingButton({ variant: secondary.variant, size: 'lg' }), ACTION, 'border-hero-ink/25 bg-transparent text-hero-ink shadow-none hover:border-action hover:bg-transparent hover:text-action')}
           >
             {secondary.label}

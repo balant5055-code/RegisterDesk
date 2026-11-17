@@ -47,6 +47,7 @@ import {
   resolveLiveEventRef, liveEventLookupMessage, liveEventLookupStatus,
 } from '@/lib/events/liveEventRef'
 import { buildLiveContentSync } from '@/lib/events/editing/liveContentSync'
+import { queueEventUpdateNotice } from '@/lib/notifications/attendeeEventNotices'
 import { contentEditLock, editLockMessage, EDIT_LOCKED_CODE } from '@/lib/events/editing/editEligibility'
 import { describeLiveContentChange, isEmptyChange, type LiveContentChange } from '@/lib/events/editing/liveContentHistory'
 import { editHistoryCollection, stageEditHistory } from '@/lib/events/editing/editHistory'
@@ -222,8 +223,20 @@ export async function POST(
   // Assigned inside the transaction callback; read back through a cast (TS narrows it to null here).
   const change = recorded as LiveContentChange | null
   const changedFields = change?.changedFields ?? []
+  // EMAIL-REL-2 — tell confirmed attendees about a material change of this LIVE event (date / time / venue / joining
+  // details, already filtered to the venue type). Durable notice, created once per distinct change; honours the
+  // organizer's "event updates" setting. Never fails the save.
+  let attendeeUpdate: string | null = null
+  if (change && change.impactfulFields.length > 0) {
+    const before = change.before as Record<string, unknown>, after = change.after as Record<string, unknown>
+    attendeeUpdate = await queueEventUpdateNotice({
+      eventSlug: slug, organizerUid: uid, eventName: String(after.name ?? before.name ?? ''),
+      impactfulFields: change.impactfulFields, before, after,
+    })
+  }
   return NextResponse.json({
     success: true,
+    ...(attendeeUpdate ? { attendeeUpdate } : {}),
     // The same signal PATCH /edit returns — computed from the attendee-relevant impactful fields.
     notificationRequired: (change?.impactfulFields ?? []).length > 0,
     impactfulFields: change?.impactfulFields ?? [],

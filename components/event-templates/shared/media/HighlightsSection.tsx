@@ -3,6 +3,7 @@ import { cn } from '@/lib/utils/cn'
 import type { MediaAsset } from '@/components/wizard/eventDetailsConfig'
 import { SectionWrapper } from '@/components/event-templates/shared/ui/SectionWrapper'
 import { getVideoEmbed } from '@/components/event-templates/shared/utils/format'
+import { VideoFacade } from '@/components/event-templates/shared/media/VideoFacade'
 
 export function HighlightsSection({ promoVideoUrl, gallery, perks }: {
   promoVideoUrl: string
@@ -20,11 +21,11 @@ export function HighlightsSection({ promoVideoUrl, gallery, perks }: {
         {embedUrl && (
           <div className="overflow-hidden rounded-xl bg-black">
             <div className="relative" style={{ paddingBottom: '56.25%' }}>
-              <iframe
+              {/* RD-SEO-8D · SEO-25 — click-to-load: nothing is requested from the video host until play. */}
+              <VideoFacade
                 src={embedUrl}
                 className="absolute inset-0 h-full w-full"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
                 title="Event promo video"
               />
             </div>

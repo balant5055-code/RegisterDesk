@@ -23,7 +23,11 @@ import { resolveEventWaiver, waiverRegistrationFields } from '@/lib/registration
 import { crmRecordRegistration } from '@/lib/crm/service'
 import { readSessionSnaps, applyReleaseWrites, applyRestoreWrites } from '@/lib/sessions/allocation'
 import { checkInBlockReason } from '@/lib/registrations/checkinEligibility'
-import { appendCheckinHistorySafe, toCheckinMethod, type CheckinMethod } from '@/lib/checkin/history'
+import { COMP_REASON_MIN } from '@/lib/checkin/walkinPayment'
+import {
+  appendCheckinHistorySafe, stageCheckinHistory, toCheckinMethod,
+  type CheckinMethod, type AppendCheckinHistoryInput,
+} from '@/lib/checkin/history'
 import type { RegistrationDocument, AuditEntry, AuditAction, AuditActorType } from '@/lib/registrations/types'
 import type { CouponDocument } from '@/lib/coupons/types'
 import type { TeamRecord } from '@/lib/registrations/teamRegistration'
@@ -33,7 +37,7 @@ import { releaseStateOnApproval } from '@/lib/settlements/approvalHold'
 import { isPaidForLiability, readLiabilityContext, stageCancellationLiability, type CancellationSource } from '@/lib/registrations/cancellationLiability'
 import { readForAttach, assertAttachable, stageAttach } from '@/lib/registrations/participantUploadsServer'
 import type { RegistrationDocumentRecord } from '@/lib/registrations/participantUploads'
-import { attendeeOutboxRef, confirmationOutboxId, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
+import { attendeeOutboxRef, confirmationOutboxId, rejectionOutboxId, cancellationOutboxId, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -103,6 +107,28 @@ export interface CreateRegistrationInput {
   // When set, the registration is created already checked-in at the gate. The
   // counter's checkedInCount is incremented in the same transaction.
   checkInOnCreate?:      { byUid: string; workspaceUid: string }
+  /**
+   * RD-CHECKIN-AUDIT Gap A — the registration's audit entry, written IN the registration transaction
+   * (`registrations/{id}/auditLog/{auto}`): the record and the registration commit together or not at all.
+   * REQUIRED when `paymentMethod` is 'complimentary' (see ComplimentaryAuditRequiredError).
+   */
+  auditOnCreate?: {
+    action:        AuditAction
+    actor:         string
+    actorType:     AuditActorType
+    workspaceUid?: string
+    details?:      Record<string, string | number | boolean | null>
+  }
+  /**
+   * Gap A — a complimentary admission's grant, stamped onto the registration itself in the same commit:
+   * who waived the price and why. REQUIRED (reason ≥ 3 characters) with `paymentMethod: 'complimentary'`.
+   */
+  complimentary?: { reason: string; grantedBy: string }
+  /**
+   * Gap A — the CHECK_IN history entry of a registration created already checked in (`checkInOnCreate`),
+   * staged in the same transaction rather than appended after it.
+   */
+  checkInHistoryOnCreate?: Omit<AppendCheckinHistoryInput, 'registrationId' | 'action'>
   // RD-B3 Task 5 — a TEAM entry (validated by the calling route: lib/registrations/teamRegistration).
   // Still one registration, one seat, one ticket; absent for an individual entry.
   team?:                 TeamRecord
@@ -164,6 +190,18 @@ export class UnauthorizedCancellationError extends Error {
   constructor() {
     super('Not authorized to cancel this registration')
     this.name = 'UnauthorizedCancellationError'
+  }
+}
+
+/**
+ * RD-CHECKIN-AUDIT Gap A — a complimentary registration was asked for without the record that must travel
+ * with it (a reason of at least 3 characters, the granting operator, and an audit entry). Thrown BEFORE the
+ * transaction: nothing is written. Defence in depth — the walk-in route already refuses this case.
+ */
+export class ComplimentaryAuditRequiredError extends Error {
+  constructor() {
+    super('A complimentary registration requires a reason, the granting operator and an audit record')
+    this.name = 'ComplimentaryAuditRequiredError'
   }
 }
 
@@ -261,6 +299,15 @@ export async function findIdempotentRegistration(
 export async function createRegistration(
   input: CreateRegistrationInput,
 ): Promise<CreateRegistrationResult> {
+  // RD-CHECKIN-AUDIT Gap A — a complimentary registration never exists without its record. Refused before
+  // anything is read or written; the record itself is written in the transaction below.
+  if (input.paymentMethod === 'complimentary') {
+    const reason = input.complimentary?.reason?.trim() ?? ''
+    if (reason.length < COMP_REASON_MIN || !input.complimentary?.grantedBy || !input.auditOnCreate?.actor) {
+      throw new ComplimentaryAuditRequiredError()
+    }
+  }
+
   const registrationId = crypto.randomUUID()
 
   const normEmail = input.attendee.email  // already normalised by callers
@@ -270,6 +317,8 @@ export async function createRegistration(
   const licenceRef = adminDb.collection(EVENT_LICENSES_COLLECTION).doc(input.eventSlug)
   const counterRef = adminDb.collection('registrationCounters').doc(input.eventSlug)
   const regRef     = adminDb.collection('registrations').doc(registrationId)
+  // Gap A — the in-transaction audit entry's ref (an auto id under this registration).
+  const auditRef   = input.auditOnCreate ? regRef.collection('auditLog').doc() : null
   // F-01 follow-up — the event-deletion gate (lib/events/eventDeletionGate.ts), read in the transaction below.
   const deletionGate = deletionGateRef(input.eventSlug)
 
@@ -468,6 +517,14 @@ export async function createRegistration(
           } : {}),
           ...(input.paymentMethod   ? { paymentMethod:   input.paymentMethod }   : {}),
           ...(input.referenceNumber ? { referenceNumber: input.referenceNumber } : {}),
+          // Gap A — who waived the price and why, on the registration itself (same commit as everything else).
+          ...(input.complimentary ? {
+            complimentary: {
+              reason:    input.complimentary.reason.trim(),
+              grantedBy: input.complimentary.grantedBy,
+              grantedAt: FieldValue.serverTimestamp(),
+            },
+          } : {}),
           emailStatus:  'pending',
           registeredAt: FieldValue.serverTimestamp(),
           updatedAt:    FieldValue.serverTimestamp(),
@@ -489,6 +546,22 @@ export async function createRegistration(
         if (!isPending && confirmOutboxSnap) {
           stageAttendeeNotification(txn, confirmationOutboxId(registrationId), confirmOutboxSnap,
             { kind: 'attendee', notification: 'registration_confirmation', registrationId })
+        }
+        // RD-CHECKIN-AUDIT Gap A — the audit entry and the admission's history entry, in THIS commit. If either
+        // write fails the whole registration fails with it: there is no registration without its record.
+        if (auditRef && input.auditOnCreate) {
+          const a = input.auditOnCreate
+          txn.create(auditRef, {
+            action:    a.action,
+            actor:     a.actor,
+            actorType: a.actorType,
+            ...(a.workspaceUid ? { workspaceUid: a.workspaceUid } : {}),
+            ...(a.details && Object.keys(a.details).length > 0 ? { details: a.details } : {}),
+            timestamp: FieldValue.serverTimestamp(),
+          })
+        }
+        if (input.checkInOnCreate && input.checkInHistoryOnCreate) {
+          stageCheckinHistory(txn, { ...input.checkInHistoryOnCreate, registrationId, action: 'CHECK_IN' })
         }
         // Only count confirmed registrations into totalCount/revenue. Pending
         // registrations are counted when the organizer approves them (see
@@ -629,16 +702,27 @@ export interface CancelRegistrationContext {
   source?:   Extract<CancellationSource, 'organizer' | 'organizer_bulk' | 'organizer_legacy'>
   actorUid?: string | null
   reason?:   string | null
+  /**
+   * EMAIL-REL-1 — stage the attendee's cancellation notice on the durable outbox IN this transaction (the notice exists
+   * iff the cancellation committed). Opt-in, so only the entry points that sent it before do (the single-registration
+   * organizer cancel); bulk / legacy cancellation behaviour is unchanged.
+   */
+  notifyAttendee?: boolean
 }
 
 export async function cancelRegistration(
   registrationId: string,
   organizerUid:   string,
   ctx:            CancelRegistrationContext = {},
-): Promise<void> {
+): Promise<{ notificationOutboxId: string | null }> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
+  // EMAIL-REL-1 — one notice per CANCELLATION: fixed before the transaction, so a retried attempt stages the same id
+  // and a later cancel (after a restore) gets its own.
+  const noticeRef = ctx.notifyAttendee ? attendeeOutboxRef(cancellationOutboxId(registrationId, String(Date.now()))) : null
+  let staged: string | null = null
 
   await adminDb.runTransaction(async txn => {
+    staged = null
     // Phase 1: read registration (needed to derive counter + claim doc paths)
     const regSnap = await txn.get(regRef)
     if (!regSnap.exists) throw new RegistrationNotFoundError()
@@ -684,13 +768,20 @@ export async function cancelRegistration(
 
     // RD-B11 R1 — a reserved seat is released exactly once: the flag is cleared in THIS write.
     const releaseReservation = reg.status === 'pending' && reg.capacityReserved === true
+    // EMAIL-REL-1 — the notice's outbox document, read in the read phase (read-then-create: never fails this transaction)
+    const noticeSnap = noticeRef ? await txn.get(noticeRef) : null
 
     // Writes
+    if (noticeRef && noticeSnap && stageAttendeeNotification(txn, noticeRef.id, noticeSnap, {
+      kind: 'attendee', notification: 'registration_cancelled', registrationId, cancellationId: noticeRef.id,
+    })) staged = noticeRef.id
     txn.update(regRef, {
       status:    'cancelled',
       updatedAt: FieldValue.serverTimestamp(),
       // F-07 — the cancellation's reason and actor, durably (the email no longer carries the only copy)
-      cancellation: { reason, source: actor.source, actorUid: actor.actorUid, at: FieldValue.serverTimestamp() },
+      // EMAIL-REL-2 — `noticeId` names THIS cancellation's attendee notice: a notice of an earlier cancellation (cancel → restore
+      // → cancel) is then recognised as superseded at delivery and never sent in place of the current one.
+      cancellation: { reason, source: actor.source, actorUid: actor.actorUid, at: FieldValue.serverTimestamp(), ...(noticeRef ? { noticeId: noticeRef.id } : {}) },
       ...(owesLiability ? { cancellationLiabilityId: registrationId } : {}),
       ...(releaseReservation ? { capacityReserved: false } : {}),
       ...(held.length > 0
@@ -752,6 +843,7 @@ export async function cancelRegistration(
       txn.delete(phoneClaimRef)
     }
   })
+  return { notificationOutboxId: staged }
 }
 
 // ─── Restoration ─────────────────────────────────────────────────────────────
@@ -997,6 +1089,13 @@ export async function uncheckInRegistration(
       checkedInAt:     FieldValue.delete(),
       checkedInBy:     FieldValue.delete(),
       checkedInSource: FieldValue.delete(),
+      // RD-CHECKIN-AUDIT L3 — written by every check-in (scan / walk-in) beside the three fields above, and
+      // left behind by undo: a not-checked-in registration still named the workspace that had admitted it.
+      checkedInWorkspaceUid: FieldValue.delete(),
+      // Gap B — the handover attribution of an offline admission goes with the admission it described.
+      checkedInSyncedBy:     FieldValue.delete(),
+      checkedInHandoverId:   FieldValue.delete(),
+      checkedInOperatorUnknown: FieldValue.delete(),
       updatedAt:       FieldValue.serverTimestamp(),
     })
     writeCheckinDelta(txn, reg.eventSlug, registrationId, reg.passId, -1)   // same shard as the check-in
@@ -1059,6 +1158,12 @@ export async function writeAuditEntry(
   actor:          string,                         // actorUid — the actual operator (callerUid)
   actorType:      AuditActorType = 'organizer',
   workspaceUid?:  string,                          // workspace the action belongs to
+  /**
+   * RD-CHECKIN-AUDIT M3 — optional facts about the action (e.g. a walk-in's payment mode, amount, gate
+   * reference and complimentary reason). Scalars only, so an entry can never carry a nested blob or a
+   * credential-shaped object by accident.
+   */
+  details?:       Record<string, string | number | boolean | null>,
 ): Promise<void> {
   await adminDb
     .collection('registrations')
@@ -1069,6 +1174,7 @@ export async function writeAuditEntry(
       actor,
       actorType,
       ...(workspaceUid ? { workspaceUid } : {}),
+      ...(details && Object.keys(details).length > 0 ? { details } : {}),
       timestamp: FieldValue.serverTimestamp(),
     })
 }
@@ -1276,10 +1382,19 @@ export async function approveRegistration(
 export async function rejectRegistration(
   registrationId: string,
   organizerUid:   string,
-): Promise<void> {
+  /**
+   * EMAIL-REL-1 — `reason` is stored on the registration (`rejection.reason`; it used to live only in the email), and
+   * `notifyAttendee` stages the attendee's rejection notice on the durable outbox IN this transaction.
+   */
+  opts: { reason?: string | null; notifyAttendee?: boolean } = {},
+): Promise<{ notificationOutboxId: string | null }> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
+  const noticeRef = opts.notifyAttendee ? attendeeOutboxRef(rejectionOutboxId(registrationId)) : null
+  const reason = typeof opts.reason === 'string' && opts.reason.trim() ? opts.reason.trim().slice(0, 500) : null
+  let staged: string | null = null
 
   await adminDb.runTransaction(async txn => {
+    staged = null
     const regSnap = await txn.get(regRef)
     if (!regSnap.exists) throw new RegistrationNotFoundError()
 
@@ -1297,10 +1412,16 @@ export async function rejectRegistration(
     const sessSnaps = await readSessionSnaps(txn, held)
     // RD-B11 R1 — release a reserved seat exactly once (the flag is cleared in this same write).
     const releaseReservation = reg.capacityReserved === true
+    // EMAIL-REL-1 — the notice's outbox document, read in the read phase (read-then-create)
+    const noticeSnap = noticeRef ? await txn.get(noticeRef) : null
 
+    if (noticeRef && noticeSnap && stageAttendeeNotification(txn, noticeRef.id, noticeSnap, {
+      kind: 'attendee', notification: 'registration_rejected', registrationId,
+    })) staged = noticeRef.id
     txn.update(regRef, {
       status:    'rejected',
       updatedAt: FieldValue.serverTimestamp(),
+      rejection: { reason, at: FieldValue.serverTimestamp() },
       ...(releaseReservation ? { capacityReserved: false } : {}),
       ...(held.length > 0
         ? { selectedSessions: [], releasedSessions: held, sessionsReleasedAt: FieldValue.serverTimestamp() }
@@ -1322,6 +1443,7 @@ export async function rejectRegistration(
       { merge: true },
     )
   })
+  return { notificationOutboxId: staged }
 }
 
 // ─── Reads ────────────────────────────────────────────────────────────────────

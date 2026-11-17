@@ -4,10 +4,10 @@
 // called `setSubmitted(true)`, showing a success panel for a message that was never
 // stored or sent. Every enquiry since the page shipped was silently discarded.
 //
-// The endpoint does exactly two things per accepted enquiry — one Firestore write and
-// one email — and reuses the existing infrastructure for both: `checkRateLimit` (the
-// same limiter the registration routes use) and `sendCustomEmail` on the shared SES
-// provider. No new email helper, no second transport.
+// The endpoint does exactly one thing per accepted enquiry: ONE Firestore batch holding the enquiry record and its
+// support alert. Phase 5D — the alert used to be a direct `sendCustomEmail` whose failure was logged and lost; it is
+// now a durable notification-outbox message (lib/notifications/supportEnquiry.ts — references only, the enquiry read
+// at delivery, the same recipient and email as before), retried by the outbox, never a direct email.
 //
 // Deliberately unauthenticated: it is a public contact form. Abuse is bounded by the
 // rate limiter and a honeypot rather than by a login wall.
@@ -15,15 +15,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                    from '@/lib/firebase/admin'
 import { FieldValue }                 from 'firebase-admin/firestore'
-import { getEmailProvider }           from '@/lib/email'
-import { resolvePlatformEmailProvider } from '@/lib/email/platformProvider'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
-import {
-  validateEnquiry, normaliseEnquiry, buildEnquiryEmailHtml,
-} from '@/lib/marketing/enquiry'
-
-/** Where internal notifications land. Overridable per environment. */
-const SUPPORT_EMAIL = process.env.SUPPORT_EMAIL?.trim() || 'support@registerdesk.in'
+import { validateEnquiry, normaliseEnquiry } from '@/lib/marketing/enquiry'
+import { stageOutboxMessage, scheduleOutboxDelivery } from '@/lib/notifications/outbox'
+import { supportEnquiryNotice, supportEnquiryNoticeId } from '@/lib/notifications/supportEnquiry'
 
 export interface ContactResponse {
   success: boolean
@@ -79,18 +74,22 @@ export async function POST(req: NextRequest): Promise<NextResponse<ContactRespon
 
   const enquiry = normaliseEnquiry(body)
 
-  // ── 5. Store — ONE write ───────────────────────────────────────────────────
-  // The record is written first. If the notification later fails the enquiry is still
-  // captured and recoverable from Firestore, which is the outcome that matters; the
-  // reverse ordering could email a message that was never persisted.
-  let enquiryId: string
+  // ── 5. Store — ONE atomic batch: the enquiry AND its support alert ─────────
+  // Phase 5D — the id is generated first, then the enquiry record (the same document `.add()` wrote: created, never
+  // overwritten) and its reference-only outbox message (the existing stageOutboxMessage, id `contact_enquiry_<id>`)
+  // commit together or not at all: never an alert without its enquiry, never an enquiry without its alert. If the
+  // batch fails, nothing was stored and the visitor is told so — exactly as a failed write was answered before.
+  const ref = adminDb.collection('enquiries').doc()
+  const enquiryId = ref.id
   try {
-    const ref = await adminDb.collection('enquiries').add({
+    const batch = adminDb.batch()
+    batch.create(ref, {
       ...enquiry,
       status:    'new',
       createdAt: FieldValue.serverTimestamp(),
     })
-    enquiryId = ref.id
+    stageOutboxMessage(batch, supportEnquiryNotice(enquiryId))
+    await batch.commit()
   } catch (err) {
     // Never surface the underlying error to the browser.
     console.error('[contact] enquiry write failed:', err instanceof Error ? err.message : err)
@@ -100,27 +99,11 @@ export async function POST(req: NextRequest): Promise<NextResponse<ContactRespon
     )
   }
 
-  // ── 6. Notify — ONE email ──────────────────────────────────────────────────
-  // Best-effort by design: the enquiry is already safe in Firestore, so a mail failure
-  // must not tell the visitor their message was lost. It is logged for follow-up.
-  try {
-    // RD-EMAIL-PROVIDER-04 — the platform provider the Super Admin selected (default SES).
-    const provider = getEmailProvider(await resolvePlatformEmailProvider())
-    if (provider) {
-      const receivedAt = new Date().toLocaleString('en-IN', {
-        dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata',
-      })
-      await provider.sendCustomEmail({
-        to:      SUPPORT_EMAIL,
-        subject: `New Contact Enquiry — ${enquiry.fullName}`,
-        html:    buildEnquiryEmailHtml(enquiry, receivedAt),
-      })
-    } else {
-      console.warn('[contact] email provider not configured; enquiry stored only:', enquiryId)
-    }
-  } catch (err) {
-    console.error('[contact] notification failed for', enquiryId, err instanceof Error ? err.message : err)
-  }
+  // ── 6. Notify — through the outbox, never directly ─────────────────────────
+  // Delivered right after the response (the outbox's own scheduler); the ops-alerts cron drain is the backstop, with
+  // the outbox's retry, backoff and 'failed' status. A delivery problem can never touch the stored enquiry, and there
+  // is no direct-email fallback.
+  try { scheduleOutboxDelivery(supportEnquiryNoticeId(enquiryId)) } catch { /* the cron drain delivers it */ }
 
   return NextResponse.json({ success: true })
 }

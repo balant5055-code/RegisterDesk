@@ -14,12 +14,14 @@
 // group, `/admin` is disallowed in robots.ts, and the sitemap never lists it.
 
 import type { Metadata } from 'next'
+import { AuthProvider } from '@/components/auth/AuthProvider'
 
 export const metadata: Metadata = {
   title:  'Event preview — RegisterDesk Admin',
   robots: { index: false, follow: false, nocache: true, googleBot: { index: false, follow: false } },
 }
 
+// RD-SEO-07 — the organizer session is provided per surface, not at the app root.
 export default function AdminPreviewLayout({ children }: { children: React.ReactNode }) {
-  return <>{children}</>
+  return <AuthProvider>{children}</AuthProvider>
 }

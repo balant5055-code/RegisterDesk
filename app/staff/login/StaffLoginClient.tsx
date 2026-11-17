@@ -151,12 +151,15 @@ export default function StaffLoginClient({ event }: { event?: StaffLoginEvent } 
     setBusy(true)
     setError(null)
     try {
-      const { user } = await authenticateUser(staffEmailForUsername(username.trim().toLowerCase()), password, true)
+      const email = staffEmailForUsername(username.trim().toLowerCase())
+      const { user } = await authenticateUser(email, password, true)
       const token = await user.getIdToken(true)
       const auth  = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
 
+      // RD-STAFF-SEC-02 M1 — the server verifies the CURRENT password itself (the temporary one just used to
+      // sign in), so it travels with the new one. Neither is stored or logged anywhere.
       const res = await fetch('/api/staff/password', {
-        method: 'POST', headers: auth, body: JSON.stringify({ password: newPw }),
+        method: 'POST', headers: auth, body: JSON.stringify({ currentPassword: password, password: newPw }),
       })
       if (!res.ok) {
         const body = await res.json().catch(() => null) as { error?: string } | null
@@ -164,10 +167,14 @@ export default function StaffLoginClient({ event }: { event?: StaffLoginEvent } 
         return
       }
 
+      // The change revoked EVERY session of this account, this one included — sign in with the new password.
+      const fresh = await authenticateUser(email, newPw, true)
+      const freshToken = await fresh.user.getIdToken(true)
       const meRes = await fetch('/api/staff/me', {
-        headers: { Authorization: `Bearer ${token}` }, cache: 'no-store',
+        headers: { Authorization: `Bearer ${freshToken}` }, cache: 'no-store',
       })
       if (!meRes.ok) { setError('Password changed. Please sign in again.'); setStage('credentials'); return }
+      setPassword(''); setNewPw(''); setConfirm('')
       land(await meRes.json() as StaffMeResponse)
     } catch {
       setError('Could not change the password. Please try again.')

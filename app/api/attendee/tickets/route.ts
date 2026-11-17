@@ -1,19 +1,12 @@
 // GET /api/attendee/tickets — downloadable tickets for the signed-in attendee.
-// Ownership derived from the session email; ticket PDF URLs are signed per
-// registration. No ticket belonging to another attendee can be returned.
+// Ownership is derived from the session email; no client email/id is trusted.
+// P-1: keyset pagination with signed cursors (lib/attendee/listCursor). Query: ?limit=&cursor=
+// Response: { items, nextCursor } (unchanged shape). A bad cursor ⇒ 400 { error: 'invalid_cursor' }.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { requireAttendee }           from '@/lib/attendee/auth'
-import { listAttendeeTickets }       from '@/lib/attendee/data'
+import { listAttendeeTickets } from '@/lib/attendee/data'
+import { handleAttendeeList } from '@/lib/attendee/listRoute'
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const session = await requireAttendee()
-  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-
-  const { searchParams } = req.nextUrl
-  const result = await listAttendeeTickets(session.normalizedEmail, {
-    limit:  parseInt(searchParams.get('limit') ?? '', 10) || undefined,
-    cursor: searchParams.get('cursor') ?? undefined,
-  })
-  return NextResponse.json(result)
+  return handleAttendeeList(req, listAttendeeTickets, 'tickets')
 }

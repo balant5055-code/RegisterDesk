@@ -25,6 +25,7 @@
 //     the webhook payload.
 
 import { NextRequest, NextResponse }  from 'next/server'
+import { scheduleOrganizerNotice, walletTopupNoticeId } from '@/lib/notifications/organizerNotice'
 import { FieldValue }                 from 'firebase-admin/firestore'
 import { adminDb }                    from '@/lib/firebase/admin'
 import {
@@ -46,7 +47,6 @@ import {
   accumulatePaymentRefund,
   flagRefundForReview,
   recordRefundFailure,
-  closeRefundHoldAfterFullRefund,
 } from '@/lib/refunds/registrationRefunds'
 import { registrationBlocksRefundSideEffects, parseRazorpayRefundEvent, type ParsedRefundEvent } from '@/lib/refunds/refundPolicy'
 import { finalizePendingRegistrationRefund, resolveQueuedRefundReversal, holdSettlementForGatewayRefundCreated } from '@/lib/refunds/registrationRefunds'
@@ -68,7 +68,7 @@ import { reconcileCancellationLiabilityRefunds } from '@/lib/settlements/cancell
 // F-05 — the licence-family capture recovery now lives in the shared module (also used by the service-order sweep).
 import { recoverLicensePaymentCapturedGuarded } from '@/lib/licensing/captureAfterRefund'   // OP-A3 · PAY-9 — guarded wrapper (the recovery itself is unchanged)
 import { releaseRegistrationSessions } from '@/lib/sessions/allocation'
-import { recordRefundLedgerReconciliation, recordRefundHoldClosureRetry, escalateRefundReversalForMissingRegistration } from '@/lib/payments/registrationReconciliation'
+import { recordRefundLedgerReconciliation, recordRefundHoldClosureRetry, escalateRefundReversalForMissingRegistration, closeRefundHoldOrQueue } from '@/lib/payments/registrationReconciliation'
 import { enqueueOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { refundAttentionAlert, type RefundAttention } from '@/lib/notifications/actionAlerts'
 import { syncRefundRequestsForGatewayRefund } from '@/lib/refunds/refundRequests'
@@ -237,27 +237,10 @@ async function attributeRefund(ev: ParsedRefundEvent): Promise<RefundAttribution
   }
 }
 
-/**
- * M1 — close the settlement refund hold of a payment that is now FULLY refunded and reversed. The closure
- * (one transaction, audit row included) re-checks all evidence and moves no money. A closure the evidence
- * REFUSES (an open contradiction) is alerted and left for the Super Admin review. A closure that FAILED,
- * or cannot run yet (ledger reversal not landed), is queued durably for the reconciliation cron
- * (refundHoldClosureReconciliation) — the hold stays in place meanwhile. Returns false only when that
- * queue record could not be written either: the caller then answers non-2xx so Razorpay redelivers, and
- * the redelivery retries the closure (and nothing else — its side effects are already claimed).
- */
-async function closeRefundHoldOrQueue(orderId: string, registrationId: string, refundId: string): Promise<boolean> {
-  try {
-    const closed = await closeRefundHoldAfterFullRefund({ orderId, registrationId })
-    if (closed.closed || closed.why === 'no_hold') return true
-    if (closed.why === 'not_reversed') return recordRefundHoldClosureRetry({ registrationId, orderId, refundId, error: 'not_reversed' })
-    captureFinancialError(new Error(`refund hold not closed after full refund: ${closed.why}`), { scope: 'razorpay.refund_processed.hold_not_closed', why: closed.why, registrationId, orderId })
-    return true
-  } catch (err) {
-    captureFinancialError(err, { scope: 'razorpay.refund_processed.hold_close_failed', registrationId, orderId })
-    return recordRefundHoldClosureRetry({ registrationId, orderId, refundId, error: err instanceof Error ? err.message : 'hold closure failed' })
-  }
-}
+// M1 — closeRefundHoldOrQueue (close the settlement refund hold of a fully refunded, reversed payment, or queue the
+// closure durably) now lives in lib/payments/registrationReconciliation.ts, unchanged, so the Super Admin full-refund
+// route can use the SAME closure (R-D). A false return still means "could not even queue it": answer non-2xx so Razorpay
+// redelivers, and the redelivery retries the closure (and nothing else — its side effects are already claimed).
 
 async function handleRegistrationRefund(ev: ParsedRefundEvent): Promise<void> {
   const { refundId: razorpayRefundId, amountPaise: refundAmount, paymentId: gatewayPaymentId } = ev
@@ -855,6 +838,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           : NextResponse.json({ error: 'Temporary processing failure — please retry.' }, { status: 500 })
       }
       console.log('[webhook/razorpay] Wallet credited via recovery:', { orderId, paymentId, uid: topup.uid, amountPaise: topup.amountPaise, credited: result.credited })
+      // EMAIL-REL-3 — the recharge notice was staged in the credit transaction; deliver it now (the cron retries)
+      if (result.credited) scheduleOrganizerNotice(walletTopupNoticeId(orderId))
     } catch (err) {
       const refused = err instanceof TopupCreditError
       if (refused) captureFinancialError(err, { scope: 'razorpay.topup_credit_refused', orderId, paymentId, code: err.code })

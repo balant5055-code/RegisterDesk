@@ -14,7 +14,7 @@
 // and the adminAuditLogs row in that same transaction. `verifiedVersion` binds settlements to the
 // exact destination reviewed (lib/payout/binding.ts). No payout identifier is logged or returned.
 
-import { NextRequest, NextResponse, after } from 'next/server'
+import { NextRequest, NextResponse }      from 'next/server'
 import { FieldValue }                     from 'firebase-admin/firestore'
 import { adminDb }                        from '@/lib/firebase/admin'
 import { stageAdminAudit }                from '@/lib/admin/audit'
@@ -22,8 +22,8 @@ import { requireSuperAdmin, parseFinancialReason, reasonErrorResponse } from '@/
 import { profileUpdatedAtMillis }         from '@/lib/payout/binding'
 import { buildAdminReviewHistoryRecord, snapshotFromDoc } from '@/lib/payout/historyRecord'
 import { stageHistoryRecord }             from '@/lib/payout/history'
-import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
+import { stageOrganizerNotice, scheduleOrganizerNotice, payoutDecisionNotice } from '@/lib/notifications/organizerNotice'
 import { payoutProfileChangesNotice } from '@/lib/notifications/actionAlerts'
 import { prepareNotification } from '@/lib/notifications/inbox/write'
 import type { OrganizerPayoutProfileDoc } from '@/lib/payout/types'
@@ -175,8 +175,12 @@ export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextRe
 
   // ── Write: ONE transaction — stale check, profile change, history entry, audit row ─────────
 
+  // EMAIL-REL-3 — the decision email: a durable organizer notice staged in this transaction, only when the decision
+  // CHANGES something (a repeated verify of the same version, or a repeated reject with the same note, sends nothing).
+  let decisionNoticeId: string | null = null
   try {
     await adminDb.runTransaction(async tx => {
+      decisionNoticeId = null
       const fresh = await tx.get(docRef)
       if (!fresh.exists) throw new Error('NOT_FOUND')
       const p = fresh.data() as OrganizerPayoutProfileDoc
@@ -241,6 +245,14 @@ export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextRe
         link: '/dashboard/finance/payout-profile',
       })
       if (inbox) tx.set(inbox.ref, inbox.data)
+      const changes = action === 'verify'
+        ? !wasVerified || (p.verifiedVersion ?? null) !== version
+        : wasVerified || (p.rejectionNote ?? null) !== (rejectionNote ?? null)
+      if (changes) {
+        const n = payoutDecisionNotice(uid, action === 'verify' ? 'verify' : 'reject', version)
+        stageOrganizerNotice(tx, n)
+        decisionNoticeId = n.id
+      }
     })
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'UNKNOWN'
@@ -255,43 +267,11 @@ export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextRe
     return NextResponse.json({ error: 'The review could not be saved. Nothing was changed.' }, { status: 500 })
   }
 
-  // ── Email notification (after the response) ───────────────────────────────
-  // RD-NOTIFY-01 — scheduled with after() instead of a dangling `void` promise, which the platform
-  // could cut off once the response was sent. Best-effort, templated as before; the in-app item
-  // above is the durable record of the decision.
-
-  const sendDecisionEmail = async () => {
-    try {
-      if (!notificationEngine.isAvailable(NotificationChannel.EMAIL)) return
-
-      // Fetch organizer contact info from users/{uid}
-      const userSnap = await adminDb.doc(`users/${uid}`).get()
-      if (!userSnap.exists) return
-      const userData = userSnap.data() as { name?: string; email?: string }
-      const organizerName  = userData.name  ?? uid
-      const organizerEmail = userData.email ?? ''
-      if (!organizerEmail) return
-
-      if (action === 'verify') {
-        await notificationEngine.send(NotificationType.PAYOUT_PROFILE_VERIFIED, {
-          to:               organizerEmail,
-          organizerName,
-          accountHolderName: profile.accountHolderName,
-          payoutMethod:      profile.payoutMethod,
-        })
-      } else {
-        await notificationEngine.send(NotificationType.PAYOUT_PROFILE_REJECTED, {
-          to:               organizerEmail,
-          organizerName,
-          accountHolderName: profile.accountHolderName,
-          rejectionNote:    rejectionNote || undefined,
-        })
-      }
-    } catch (err) {
-      console.error('[email] payout_profile notification failed:', err)
-    }
-  }
-  try { after(sendDecisionEmail) } catch { void sendDecisionEmail() }
+  // ── Email notification ─────────────────────────────────────────────────────
+  // EMAIL-REL-3 — staged above with the decision (durable: retried by the outbox cron; rendered with the existing
+  // PAYOUT_PROFILE_* templates from the profile as it is at delivery — a verification is not announced once the
+  // organizer has changed the details again). The recipient is resolved canonically at delivery.
+  if (decisionNoticeId) scheduleOrganizerNotice(decisionNoticeId)
 
   return NextResponse.json({
     uid,

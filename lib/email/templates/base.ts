@@ -40,9 +40,17 @@ export interface EmailShellOptions {
    * Deliberately NOT `hideRegisterDeskBranding`: that flag removes the platform
    * mark too, and the mark is meant to remain.
    *
-   * Default (omitted) reproduces the previous output byte for byte.
+   * EMAIL-REL-5 — now a no-op kept for its callers: the line is OFF by default (see showOwnershipLine).
    */
   hideOwnershipLine?: boolean
+  /**
+   * EMAIL-REL-5 — the operating-entity line ("Owned & operated by …") is NOT part of ordinary product email any
+   * more (organizer and attendee mail carries RegisterDesk branding only). A notice whose content legally requires
+   * the operating entity's identity (an invoice / tax document / statutory notice sent as an email) opts in with
+   * `showOwnershipLine: true`. No email sends one today: invoices, receipts and certificates are PDFs that never
+   * carried the line (lib/receipts/pdf.ts prints the organizer's own GSTIN).
+   */
+  showOwnershipLine?: boolean
 }
 
 /**
@@ -89,9 +97,11 @@ export function emailShell(subject: string, bodyHtml: string, unsubscribeUrl?: s
   // RD-BCAST-FMT-01 split the two into separately-gated spans so a broadcast can drop the
   // entity line and keep the mark. The concatenation below is unchanged when
   // hideOwnershipLine is absent, which is what keeps ~35 transactional senders byte-identical.
-  const ownershipLine = opts?.hideOwnershipLine
-    ? ''
-    : `\n            <span style="font-size:10.5px;color:#b0b6c0;display:block;margin-top:3px;">\n              ${OWNERSHIP_SHORT}\n            </span>`
+  //
+  // EMAIL-REL-5 — opt-IN: ordinary product email (organizer and attendee) no longer carries the parent-company line.
+  const ownershipLine = opts?.showOwnershipLine === true && opts?.hideOwnershipLine !== true
+    ? `\n            <span style="font-size:10.5px;color:#b0b6c0;display:block;margin-top:3px;">\n              ${OWNERSHIP_SHORT}\n            </span>`
+    : ''
   const poweredBy   = branding?.hideRegisterDeskBranding
     ? ''
     : `\n            <span style="font-size:11.5px;color:#9ca3af;">\n              Powered by <a href="https://registerdesk.in" style="color:#9ca3af;text-decoration:none;">RegisterDesk</a>\n            </span>${ownershipLine}`

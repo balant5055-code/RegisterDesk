@@ -11,6 +11,10 @@ import { Calendar, MapPin, Clock, Check } from 'lucide-react'
 import QRCode                from 'qrcode'
 // PL-A7 · P2-13 — the ticket's status and validity come from the entry gate's own rule
 import { ticketValidity }      from '@/lib/registrations/ticketValidity'
+// M2-10 — "may this registration be presented as a USABLE ticket?" (M0 + confirmed + a real ticket code; M0 unchanged)
+import { publicTicketAccess, PUBLIC_TICKET_MESSAGE } from '@/lib/tickets/publicTicketAccess'
+import { attendeeTicketLabel } from '@/lib/attendee/ticketNote'
+import { isValidDocId }      from '@/lib/attendee/listCursor'
 import { adminDb }           from '@/lib/firebase/admin'
 import { getEventBySlug }    from '@/lib/firebase/firestore/events'
 import { buildQrValue, signTicketToken } from '@/lib/tickets/generate'
@@ -48,15 +52,29 @@ type PageProps = {
   searchParams: Promise<{ success?: string }>
 }
 
+// RD-SEO-8A · SEO-19 — a ticket URL is a bearer link (see the header): it is shared, pasted into
+// chats and unfurled into link previews. Its metadata therefore names NO person — no attendee
+// name, email, phone or ticket code — in the title, description or any social tag (this page
+// sets none of its own, so previews use the root layout's generic site card). Every branch,
+// found or not, answers `noindex, nofollow`.
+const TICKET_ROBOTS = { index: false, follow: false } as const
+const TICKET_DESCRIPTION = 'An event ticket issued through RegisterDesk. Present the QR code or ticket ID at the entry gate.'
+const TICKET_NOT_FOUND: Metadata = { title: 'Ticket Not Found – RegisterDesk', robots: TICKET_ROBOTS }
+
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { registrationId } = await params
-  const snap = await adminDb.collection('registrations').doc(registrationId).get()
-  if (!snap.exists) return { title: 'Ticket Not Found – RegisterDesk' }
+  // M2-10 — a malformed id made Firestore throw (500); it is simply not found
+  if (!isValidDocId(registrationId)) return TICKET_NOT_FOUND
+  // A failed read gets the same not-found metadata (still noindex); the page body makes its own read.
+  const snap = await adminDb.collection('registrations').doc(registrationId).get().catch(() => null)
+  if (!snap?.exists) return TICKET_NOT_FOUND
   const reg = snap.data() as RegistrationDocument
+  // M2-10 — stored documents can lack fields the type promises: never throw, never print "undefined"
+  const eventName = typeof reg.eventName === 'string' && reg.eventName ? reg.eventName : 'Event'
   return {
-    title:       `Ticket – ${reg.eventName} – RegisterDesk`,
-    description: `${reg.attendee.name}'s ticket for ${reg.eventName}`,
-    robots:      { index: false, follow: false },  // don't index individual tickets
+    title:       `Ticket – ${eventName} – RegisterDesk`,
+    description: TICKET_DESCRIPTION,
+    robots:      TICKET_ROBOTS,  // don't index individual tickets
   }
 }
 
@@ -69,19 +87,29 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   const justRegistered = (await searchParams).success === '1'
 
   // ── Load registration ─────────────────────────────────────────────────────
+  // M2-10 — a malformed id made Firestore throw (500); it is the same generic not-found as a missing one
+  if (!isValidDocId(registrationId)) notFound()
   const regSnap = await adminDb.collection('registrations').doc(registrationId).get()
   if (!regSnap.exists) notFound()
 
   const reg = regSnap.data() as RegistrationDocument
+  // M2-10 — a stored document can lack the attendee block the type promises; never throw on it (nothing is invented)
+  if (!reg.attendee || typeof reg.attendee !== 'object') reg.attendee = { name: '' } as RegistrationDocument['attendee']
+
+  // M2-10 — the ONE verdict for this page and the PDF route: is this a USABLE entry ticket? Only then is a QR built,
+  // the ticket offered for download, and the attendee told to present it. M0 decides voiding; this adds nothing to M0.
+  const access = publicTicketAccess(reg)
 
   // ── Signed download token (null when TICKET_SECRET is not configured) ─────
   const pdfToken = signTicketToken(registrationId)
 
   // ── QR value (fall back for legacy registrations without ticket.qrValue) ──
-  const qrValue = reg.ticket?.qrValue ?? buildQrValue(reg.eventSlug, registrationId, reg.ticketCode)
+  // M2-10 — computed ONLY for a usable ticket (a ticketless one produced a payload ending in "undefined"); for a usable
+  // ticket it is derived exactly as before, so check-in is unaffected.
+  const qrValue = access.usable ? (reg.ticket?.qrValue ?? buildQrValue(reg.eventSlug, registrationId, reg.ticketCode)) : null
 
   // ── Generate QR SVG server-side ───────────────────────────────────────────
-  const qrSvg = await QRCode.toString(qrValue, {
+  const qrSvg = qrValue === null ? null : await QRCode.toString(qrValue, {
     type:   'svg',
     margin: 1,
     width:  220,
@@ -89,7 +117,8 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   })
 
   // ── Load event details ────────────────────────────────────────────────────
-  const event = await getEventBySlug(reg.eventSlug)
+  // M2-10 — a registration without a usable event slug renders without schedule / venue instead of throwing
+  const event = isValidDocId(reg.eventSlug) ? await getEventBySlug(reg.eventSlug) : null
   const ed    = event?.eventDetails as EventDetailsDraft | undefined
 
   const bannerUrl  = ed?.media?.coverBanner?.value?.trim() ?? ''
@@ -144,7 +173,14 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   // and refunds still in progress keep a valid ticket, as the gate does.
   const validity     = ticketValidity(reg)
   const isCancelled  = validity.voided
+  // M2-10 — anything that is not a usable ticket (voided, pending, rejected, waitlisted, unknown status, no code) is
+  // presented as NOT valid for entry: no QR, no download / calendar / share, no "present this at the gate".
+  const notUsable    = !access.usable
+  const blockMessage = access.block && access.block !== 'voided' ? PUBLIC_TICKET_MESSAGE[access.block] : null
   const statusLabel  = validity.label
+  // M2-10 — shown as M0's label, but never a raw stored status ("pending_payment" → "Payment pending"; unknown →
+  // "Status unavailable"); every label M0 is known to produce passes through unchanged
+  const statusText   = attendeeTicketLabel(statusLabel)
   const timeLabel = startTime ? `${startTime}${endTime ? `–${endTime}` : ''}` : ''
 
   // ── Certificate eligibility ───────────────────────────────────────────────
@@ -193,7 +229,14 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
               <p className="mt-0.5 text-[12px] text-red-600">{validity.note ?? 'This ticket is no longer valid for entry.'}</p>
             </div>
           )}
-          {!isCancelled && validity.note && (
+          {/* M2-10 — every other non-usable registration says so plainly (no amounts, no payment detail) */}
+          {blockMessage && (
+            <div role="status" className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3" data-testid="ticket-not-usable-banner" data-block={access.block}>
+              <p className="text-[13px] font-semibold text-amber-900">{blockMessage.title}</p>
+              <p className="mt-0.5 text-[12px] text-amber-800">{blockMessage.body}</p>
+            </div>
+          )}
+          {!notUsable && validity.note && (
             <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3" data-testid="ticket-refund-note">
               <p className="text-[12.5px] text-amber-800">{validity.note}</p>
             </div>
@@ -203,7 +246,7 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
 
             {/* ══ Main column — the ticket itself ══════════════════════════ */}
             <div className="lg:col-span-7 xl:col-span-8">
-              <div className={`overflow-hidden rounded-2xl border border-border bg-white shadow-md print:break-inside-avoid print:shadow-none ${isCancelled ? 'opacity-70' : ''}`}>
+              <div className={`overflow-hidden rounded-2xl border border-border bg-white shadow-md print:break-inside-avoid print:shadow-none ${notUsable ? 'opacity-70' : ''}`}>
 
                 {/* Banner */}
                 {bannerUrl ? (
@@ -254,26 +297,31 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
 
                   {/* QR — inline SVG, server-generated. QR payload semantics untouched. PL-A7 · P2-13: withheld for a
                       refunded / cancelled ticket — the gate refuses it, so the page must not present it as scannable. */}
-                  {isCancelled ? (
+                  {/* M2-10 — likewise for EVERY non-usable registration (pending, rejected, waitlisted, unknown, no code):
+                      no QR is built at all, so none can be presented. */}
+                  {notUsable || qrSvg === null || access.ticketCode === null ? (
                     <div data-testid="ticket-qr-void" className="flex size-[248px] flex-col items-center justify-center rounded-xl border-2 border-dashed border-red-300 bg-red-50/50 p-4 text-center">
                       <p className="text-[14px] font-bold uppercase tracking-wide text-red-700">Not valid for entry</p>
-                      <p className="mt-1 text-[12px] text-red-600">{validity.label}</p>
+                      <p className="mt-1 text-[12px] text-red-600">{access.block === 'unavailable' ? 'Ticket code unavailable' : statusText}</p>
                     </div>
                   ) : (
                   <div
                     className="overflow-hidden rounded-xl border border-border bg-white p-3.5 shadow-sm"
                     dangerouslySetInnerHTML={{ __html: qrSvg }}
                     role="img"
-                    aria-label={`QR code for ticket ${reg.ticketCode}`}
+                    aria-label={`QR code for ticket ${access.ticketCode}`}
                   />
                   )}
 
-                  <div className="text-center">
-                    <p className="font-mono text-[26px] font-bold tracking-[0.15em] text-foreground sm:text-[30px]">
-                      {reg.ticketCode}
-                    </p>
-                    <p className="mt-1 text-[11.5px] uppercase tracking-wider text-muted-foreground">Ticket code</p>
-                  </div>
+                  {/* M2-10 — a missing code is not printed as an empty heading or "undefined" */}
+                  {access.ticketCode !== null && (
+                    <div className="text-center">
+                      <p className="font-mono text-[26px] font-bold tracking-[0.15em] text-foreground sm:text-[30px]">
+                        {access.ticketCode}
+                      </p>
+                      <p className="mt-1 text-[11.5px] uppercase tracking-wider text-muted-foreground">Ticket code</p>
+                    </div>
+                  )}
                 </div>
 
                 {/* Perforated divider — the notch colour matches the page canvas */}
@@ -284,13 +332,13 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
 
                 {/* Ticket details (semantic definition list) */}
                 <dl className="grid grid-cols-1 gap-x-8 gap-y-5 px-5 py-6 sm:grid-cols-2 sm:px-6">
-                  <Detail label="Attendee"        value={reg.attendee.name} />
-                  <Detail label="Pass"            value={reg.passName} />
-                  <Detail label="Status"          value={statusLabel} />
+                  <Detail label="Attendee"        value={typeof reg.attendee.name === 'string' && reg.attendee.name ? reg.attendee.name : '—'} />
+                  <Detail label="Pass"            value={typeof reg.passName === 'string' && reg.passName ? reg.passName : '—'} />
+                  <Detail label="Status"          value={statusText} />
                   {organizerName && <Detail label="Organizer" value={organizerName} />}
                   {fullAddress   && <Detail label="Address" value={fullAddress} full />}
                   <Detail label="Registration ID" value={registrationId} mono full />
-                  <Detail label="Ticket ID"       value={reg.ticketCode} mono />
+                  {access.ticketCode !== null && <Detail label="Ticket ID" value={access.ticketCode} mono />}
                   {registeredAt && (
                     <Detail label="Registered" value={new Date(registeredAt).toLocaleDateString('en-IN', {
                       day: 'numeric', month: 'short', year: 'numeric',
@@ -302,7 +350,8 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                   <p className="text-[11px] text-muted-foreground">
                     Powered by <span className="font-semibold text-foreground">RegisterDesk</span>
                     {/* PL-A9B · P3-2 — a refunded / cancelled ticket must not tell anyone to present it */}
-                    {' · '}{isCancelled ? 'This ticket is not valid for entry' : 'Present this QR code or ticket code at the entry gate'}
+                    {/* M2-10 — and neither must any other non-usable registration */}
+                    {' · '}{notUsable ? 'This ticket is not valid for entry' : 'Present this QR code or ticket code at the entry gate'}
                   </p>
                 </div>
               </div>
@@ -323,7 +372,9 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                   contactIsEmail={contactIsEmail}
                   shareUrl={shareUrl}
                   calendar={calendar}
-                  cancelled={isCancelled}
+                  // M2-10 — `cancelled` hides Download Ticket, Add to Calendar, Directions, Share and the receipt: applied to
+                  // every non-usable registration, not only voided ones, so no unusable ticket is offered for download.
+                  cancelled={notUsable}
                 />
 
                 {/* Certificate section */}

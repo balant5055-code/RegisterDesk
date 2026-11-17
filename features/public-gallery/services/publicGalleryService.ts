@@ -48,6 +48,11 @@ export interface PublicEventContext {
   eventId:      string
   eventSlug:    string
   eventName:    string
+  /**
+   * RD-SEO-8A · SEO-02 — the event is invite-only (`visibility: 'private'`). It does not gate
+   * access (invitees reach a private gallery by link); it decides the robots directive.
+   */
+  isPrivate:    boolean
 }
 
 /**
@@ -92,7 +97,7 @@ export async function resolvePublicEvent(eventSlug: string): Promise<PublicEvent
   const details = raw.eventDetails as { info?: { name?: unknown } } | undefined
   const eventName = typeof details?.info?.name === 'string' ? details.info.name : 'This event'
 
-  return { organizerUid, eventId, eventSlug, eventName }
+  return { organizerUid, eventId, eventSlug, eventName, isPrivate: raw.visibility === 'private' }
 }
 
 /**

@@ -36,3 +36,18 @@ export type CtaKey = keyof typeof CTAS
 export function getCta(key: CtaKey): Cta {
   return CTAS[key]
 }
+
+/**
+ * RD-SEO-07 — the `prefetch` value for a public-page link. A link INTO the signed-in app (sign-in, the
+ * dashboard, admin, the gate) returns false: those routes are static, so Next would prefetch their whole
+ * client bundle as soon as the link scrolled into view — and that bundle is the organizer session
+ * (AuthProvider → Firebase Auth + Firestore), which the public page would then download and START.
+ * The link itself is unchanged; the route loads when it is clicked. Every other link keeps the default.
+ */
+// The attendee sign-in and reset pages are included for the same reason: their bundle is the separate
+// 'rd-attendee' Firebase Auth app, which a public page must not download either.
+const APP_ENTRY = new RegExp('^/(login|dashboard|admin|staff|ops|forgot-password|verify-email|welcome|attendee/login|attendee/reset)(?:[/?#]|$)')
+
+export function appEntryPrefetch(href: string): false | undefined {
+  return APP_ENTRY.test(href) ? false : undefined
+}

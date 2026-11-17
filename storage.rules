@@ -15,6 +15,16 @@ service firebase.storage {
           || firestore.get(/databases/(default)/documents/platformSettings/uploads).data.enabled == true;
     }
 
+    // Attendee Auth Batch A (E2) — an ATTENDEE principal (ANY non-null `rd_principal` custom claim; the same
+    // rule as firestore.rules isAttendeePrincipal() and lib/auth/principalClaim) is never an organizer, so it
+    // may not write, delete or read the three organizer-owned {uid} paths below. Claims are server-set only;
+    // a token without the claim is evaluated exactly as before. Public reads (event / organizer assets) are
+    // unchanged — they never depended on who the reader is.
+    function isOrganizerCapable() {
+      return request.auth != null
+          && request.auth.token.get('rd_principal', null) == null;
+    }
+
     // Event assets are stored under a path that encodes the owning user's UID.
     // Reads are public (event banners / logos need to load for anyone visiting
     // the event page).  Writes and deletes are restricted to the UID that owns
@@ -22,11 +32,11 @@ service firebase.storage {
     match /event-assets/{uid}/{eventId}/{assetType}/{filename} {
       allow read:   if true;
       allow write:  if uploadsAllowed()
-                    && request.auth != null
+                    && isOrganizerCapable()
                     && request.auth.uid == uid
                     && request.resource.size <= 10 * 1024 * 1024
                     && request.resource.contentType.matches('image/(jpeg|png|webp|gif)');
-      allow delete: if request.auth != null && request.auth.uid == uid;
+      allow delete: if isOrganizerCapable() && request.auth.uid == uid;
     }
 
     // Organizer branding assets: logo, certificate signature, email header.
@@ -36,11 +46,11 @@ service firebase.storage {
     match /organizer-assets/{uid}/{filename} {
       allow read:   if true;
       allow write:  if uploadsAllowed()
-                    && request.auth != null
+                    && isOrganizerCapable()
                     && request.auth.uid == uid
                     && request.resource.size <= 10 * 1024 * 1024
                     && request.resource.contentType.matches('image/(jpeg|png|webp|gif)');
-      allow delete: if request.auth != null && request.auth.uid == uid;
+      allow delete: if isOrganizerCapable() && request.auth.uid == uid;
     }
 
     // Certificate template files (PDF / PNG / JPG) AND builder assets (logo /
@@ -51,9 +61,9 @@ service firebase.storage {
     // assets). The server fetches files via their download token, which works
     // regardless of these read rules. Per-type size limits: PDF 25 MB, image 10 MB.
     match /certificates/templates/{uid}/{eventId}/{allPaths=**} {
-      allow read:   if request.auth != null && request.auth.uid == uid;
+      allow read:   if isOrganizerCapable() && request.auth.uid == uid;
       allow write:  if uploadsAllowed()
-                    && request.auth != null
+                    && isOrganizerCapable()
                     && request.auth.uid == uid
                     && (
                       (request.resource.contentType == 'application/pdf'
@@ -61,7 +71,7 @@ service firebase.storage {
                       || (request.resource.contentType.matches('image/(jpeg|png)')
                         && request.resource.size <= 10 * 1024 * 1024)
                     );
-      allow delete: if request.auth != null && request.auth.uid == uid;
+      allow delete: if isOrganizerCapable() && request.auth.uid == uid;
     }
 
     // Deny everything else.  This is belt-and-suspenders: Firebase Storage

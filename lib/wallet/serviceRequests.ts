@@ -64,7 +64,8 @@ import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
 import {
   SERVICE_REQUESTS_COLLECTION, REQUESTABLE_SERVICES, isLedgerService,
   requestEligibility, valuationFor, destinationProblem, decisionTransition, targetStatus,
-  isClosedLifecycle, eventClosedAtMs, refundDeadlineMs, withinRefundWindow, refundWindowSnapshot, refundedAmountProblem,
+  isClosedLifecycle, withinRefundWindow, refundWindowSnapshot, refundedAmountProblem,
+  type RefundWindowInputs, type RefundWindowSource,
   // Financial remediation Phase 6
   unitsRetiredStatus, REFUND_UNITS_RETIRED_STATUSES, isPayoutMethod, RAZORPAY_REFUND_ID, reversalProblem, type PayoutMethod,
   type RefundWindowSnapshot, type CapacityRefundRecord,
@@ -74,6 +75,8 @@ import {
   type ServiceRequestView, type ServiceRequestHistoryEntry, type EventRequestsView, type EventServiceView,
   type ServiceState, type PurchaseLot, type ValuationPart, type Eligibility,
 } from './serviceRequestRules'
+// RD-RRW — the ONE reader of an event's refund window (closure, locked hours, policy, Super Admin override)
+import { refundWindowFactsOf, isAutoCancelled, type RefundWindowFacts } from '@/lib/events/refundRequestWindow'
 
 type Rec = Record<string, unknown>
 const col = () => adminDb.collection(SERVICE_REQUESTS_COLLECTION)
@@ -225,7 +228,7 @@ async function readAggregates(uid: string, draftId: string): Promise<Aggregates>
 
 interface EventRecords {
   uid: string
-  draft: DraftFacts & { closedAtMs: number | null; closedAutomatically: boolean }
+  draft: DraftFacts & { closedAtMs: number | null; closedAutomatically: boolean; window: RefundWindowInputs; windowFacts: RefundWindowFacts | null }
   /** The live event's slug, only once events/{slug} confirms this organizer AND this draft. */
   slug: string | null
   eventDoc: Rec | null
@@ -240,12 +243,6 @@ interface EventRecords {
   agg: Aggregates
 }
 
-/** UCR-1 — cancelled AUTOMATICALLY because both review deadlines passed (lib/events/lifecycle expire_review). */
-const autoCancelled = (d: Rec) => (d.reviewClosure as { source?: unknown } | null | undefined)?.source === 'deadline_expired'
-const closedAtOf = (d: Rec) => eventClosedAtMs({
-  completedAt: tsMs(d.completedAt), cancelledAt: tsMs(d.cancelledAt), archivedAt: tsMs(d.archivedAt), restoredAt: tsMs(d.restoredAt),
-  cancelledAutomatically: autoCancelled(d),
-})
 
 async function readRecords(rd: Reader, uid: string, draftId: string, agg: Aggregates): Promise<EventRecords | null> {
   if (!ID.test(draftId)) return null
@@ -267,9 +264,12 @@ async function readRecords(rd: Reader, uid: string, draftId: string, agg: Aggreg
   // they come from the SERVER-written live document (publish + lifecycle transitions mirror them
   // there), never from the draft a client may have written. A draft with no live event of its own
   // was never published and can never read as closed, whatever it claims.
+  // RD-RRW — the window (recorded first closure, locked hours, policy, Super Admin override) is read from the SAME
+  // live document, through the one shared reader; a draft-only event has none.
+  const windowFacts = slug && ev ? refundWindowFactsOf(ev) : null
   const draft = slug && ev
-    ? { ...facts, lifecycle: effectiveLifecycleStatus(ev), closedAtMs: closedAtOf(ev), closedAutomatically: effectiveLifecycleStatus(ev) === 'cancelled' && autoCancelled(ev) }
-    : { ...facts, lifecycle: isClosedLifecycle(facts.lifecycle) ? 'draft' as const : facts.lifecycle, closedAtMs: null, closedAutomatically: false }
+    ? { ...facts, lifecycle: effectiveLifecycleStatus(ev), closedAtMs: windowFacts!.closedAtMs, closedAutomatically: effectiveLifecycleStatus(ev) === 'cancelled' && isAutoCancelled(ev), window: windowFacts!.inputs, windowFacts }
+    : { ...facts, lifecycle: isClosedLifecycle(facts.lifecycle) ? 'draft' as const : facts.lifecycle, closedAtMs: null, closedAutomatically: false, window: {}, windowFacts: null }
   const lic = slug && licSnap?.exists && (licSnap.data() as Rec).organizerUid === uid ? licSnap.data() as Rec : null
   // Activation / add-on orders key the draft id; capacity orders key the slug.
   const ordersSnap = await rd.query(adminDb.collection(LICENSE_ORDERS_COLLECTION)
@@ -512,6 +512,7 @@ function eligibilityOf(rec: EventRecords, kind: ServiceRequestKind, s: ServiceSt
     openRequest: hasOpen(rec, s.service, opts.exceptId), closedAtMs: rec.draft.closedAtMs,
     windowAt: opts.windowAt, approvedPaise: approvedPaiseOf(rec, s.service, opts.exceptId),
     closedAutomatically: rec.draft.closedAutomatically,
+    window: rec.draft.window,
   })
 }
 
@@ -545,11 +546,19 @@ export async function getEventRequests(uid: string, draftId: string, nowMs: numb
       .map(x => ({ draftId: x.draftId, name: x.name }))
   }
   const closedAtMs = rec.draft.closedAtMs
+  // RD-RRW — the deadline the submission check uses (same live document, same shared rule), never re-derived here.
+  const eff = rec.draft.windowFacts?.effective ?? null
+  const deadlineMs = closed ? eff?.deadlineMs ?? null : null
   return {
     draftId, name: rec.draft.name, closed, services,
     closedAt: closed && closedAtMs !== null ? new Date(closedAtMs).toISOString() : null,
-    refundDeadline: closed && closedAtMs !== null ? new Date(refundDeadlineMs(closedAtMs)!).toISOString() : null,
-    refundWindowOpen: closed ? withinRefundWindow(nowMs, closedAtMs) : null,
+    refundDeadline: deadlineMs !== null ? new Date(deadlineMs).toISOString() : null,
+    refundWindowOpen: closed ? withinRefundWindow(nowMs, closedAtMs, rec.draft.window) : null,
+    refundWindow: {
+      hours: eff?.hours ?? null,
+      source: (eff?.source ?? null) as RefundWindowSource | null,
+      overridden: eff?.overridden === true,
+    },
     destinations,
     requests: rec.requests.map(r => toOrganizerView(toView(r.id, r))).sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '')),
   }
@@ -652,7 +661,7 @@ export async function submitServiceRequests(args: {
         approvedAmountPaise: null, externalReference: null,
         // S1 — the window evidence as accepted, from the SAME closure instant the eligibility check
         // just used inside this transaction. Refunds only (carry-forward has no window).
-        ...(kind === 'refund' ? { window: refundWindowSnapshot(rec.draft.closedAtMs, nowMs) } : {}),
+        ...(kind === 'refund' ? { window: refundWindowSnapshot(rec.draft.closedAtMs, nowMs, rec.draft.window) } : {}),
         organizerNote: args.note,
         history: [{ at, by: args.callerUid, role: 'organizer', action: 'submitted', note: args.note }],
         createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
@@ -787,17 +796,26 @@ export async function getAdminRequest(id: string) {
       // and whether THIS request was submitted inside that window (strictly before the deadline).
       event: (() => {
         const closedAtMs = rec.draft.closedAtMs
-        const deadline = refundDeadlineMs(closedAtMs)
+        // RD-RRW — the event's CURRENT effective window (shared rule, live document): locked hours, policy, override.
+        const eff = rec.draft.windowFacts?.effective ?? null
+        const deadline = eff?.deadlineMs ?? null
         // The instant the server JUDGED the submission (its nowMs, recorded on the 'submitted' history
         // entry) — not the commit timestamp, which can land a moment later and would misreport a request
         // accepted just before the deadline as "outside".
         const judged = (r.history ?? []).find(h => h.action === 'submitted')?.at
         const submittedMs = (judged ? Date.parse(judged) : NaN) || tsMs(r.createdAt)
+        // The verdict recorded WHEN the request was accepted wins (a later override or a later read of the policy
+        // never rewrites it); a request from before the snapshot existed is re-judged against the current window.
+        const recorded = r.kind === 'refund' && r.window && typeof r.window.submittedWithinWindow === 'boolean' ? r.window.submittedWithinWindow : null
         return {
           lifecycle: rec.draft.lifecycle,
           closedAt: closedAtMs === null ? null : new Date(closedAtMs).toISOString(),
           refundDeadline: deadline === null ? null : new Date(deadline).toISOString(),
-          submittedWithinWindow: r.kind !== 'refund' || submittedMs === null ? null : withinRefundWindow(submittedMs, closedAtMs),
+          windowHours: eff?.hours ?? null,
+          windowSource: eff?.source ?? null,
+          windowOverridden: eff?.overridden === true,
+          submittedWithinWindow: r.kind !== 'refund' || submittedMs === null ? null
+            : recorded ?? withinRefundWindow(submittedMs, closedAtMs, rec.draft.window),
         }
       })(),
       orders: rec.orders.filter(o => o.status === 'paid').map(o => ({

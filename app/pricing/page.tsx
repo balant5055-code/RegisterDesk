@@ -31,18 +31,27 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
-import { getCta } from '@/lib/marketing/cta'
+import { getCta, appEntryPrefetch } from '@/lib/marketing/cta'
 import { MarketingPageLayout } from '@/components/marketing/layout/MarketingPageLayout'
 import { EditorialOverline } from '@/components/marketing/EditorialOverline'
+import { PlatformLink } from '@/components/marketing/PlatformPageLinks'
 import { buildPricingPlans, buildPricingFaqs, PLATFORM_FEE_PREFIX } from '@/content/marketing/pricing'
 import { FAQItem } from '@/components/marketing/sections/FAQSection'
 import { PricingCalculator, PRICING_UNAVAILABLE_MESSAGE } from '@/components/marketing/pricing/PricingCalculator'
+import { cache } from 'react'
 import { getPublicPricing } from '@/lib/licensing/publicPricingServer'
+
+/**
+ * PRICING-COPY — the page's ONE configuration read per render, shared by generateMetadata and the page (React cache), and
+ * FRESH: a regeneration (every 60 s, or at once after a Super Admin pricing publish revalidates /pricing) must not reuse
+ * another module layer's cached configuration. One Firestore read per regeneration; visitors are still served the static page.
+ */
+const loadPublicPricing = cache(() => getPublicPricing({ fresh: true }))
 import { registrationOffer, type PublicPricingConfig } from '@/lib/licensing/publicPricing'
 import { formatPaise } from '@/lib/licensing/capacityPricing'
 import { MARKETING_CONTAINER } from '@/lib/marketing/layout'
 import type { PricingTier } from '@/lib/marketing/types'
-import { buildMetadata, organizationJsonLd, softwareAppJsonLd, breadcrumbJsonLd, faqJsonLd } from '@/lib/marketing/seo'
+import { buildMetadata, organizationJsonLd, softwareAppJsonLd, breadcrumbJsonLd, faqJsonLd, serializeJsonLd } from '@/lib/marketing/seo'
 import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
 
 /**
@@ -59,7 +68,7 @@ export const revalidate = 60
  * replaces them.
  */
 export async function generateMetadata(): Promise<Metadata> {
-  const pricing = await getPublicPricing()
+  const pricing = await loadPublicPricing()
   if (!pricing) {
     return buildMetadata({
       title:       'RegisterDesk Pricing – Pay per Event, No Plans or Subscriptions',
@@ -201,6 +210,7 @@ function PricingCard({ tier, index }: { tier: PricingTier; index: number }) {
 
         <Link
           href={cta.href}
+          prefetch={appEntryPrefetch(cta.href)}
           className={cn(
             marketingButton({ variant: tier.highlighted ? 'primary' : cta.variant, size: 'md' }),
             'mt-5 h-11 w-full justify-center gap-2 rounded-[var(--radius-control)]',
@@ -223,6 +233,10 @@ function PricingCard({ tier, index }: { tier: PricingTier; index: number }) {
 // (waitlist is disabled platform-wide; bib auto-detection, SMS and push have no provider;
 // the WhatsApp Inbox ships behind the `whatsappInbox` flag, which defaults to OFF — list it
 // here only once that flag is switched on for every organizer).
+//
+// RD-SEO-8E · SEO-09 — 'Speaker Applications' and 'Sponsorship Applications' were removed: the public forms
+// exist, but no organizer screen can switch them on (eventDetails.applications.*.enabled defaults to false
+// and nothing writes it). List them again only once an organizer can enable them.
 
 const FEATURE_GROUPS: { title: string; icon: LucideIcon; items: string[] }[] = [
   { title: 'Set up & publish', icon: Rocket, items: [
@@ -240,7 +254,7 @@ const FEATURE_GROUPS: { title: string; icon: LucideIcon; items: string[] }[] = [
   ] },
   { title: 'Attendees & partners', icon: Users, items: [
     'Attendee Management', 'Bulk Participant Import', 'Participant Data Export', 'Attendee Lead Management',
-    'Speaker Applications', 'Sponsorship Applications', 'Sponsor Display',
+    'Sponsor Display',
   ] },
   { title: 'Event day', icon: ScanLine, items: [
     'QR Code Check-in', 'BIB Number Assignment', 'Timing Chip Mapping', 'Team & Staff Management',
@@ -300,7 +314,7 @@ export default async function PricingPage() {
   // RD-PRICING-CALC · ONE snapshot of the public pricing for the whole render — facts, cards and
   // calculator all read it, so they cannot disagree. Null ⇒ the configuration could not be
   // resolved: every figure is withheld (fail closed), never replaced by a default.
-  const pricing = await getPublicPricing()
+  const pricing = await loadPublicPricing()
   const PRICING_TIERS = pricing ? buildPricingPlans(pricing.terms, pricing.ticketFee, pricing) : []
   // RD-SEO-P1 · the questions are built from the same snapshot, and the FAQPage markup below is the
   // same array the page renders — never a second wording.
@@ -431,6 +445,17 @@ export default async function PricingPage() {
                 <FeatureGroup key={group.title} group={group} index={index} />
               ))}
             </ul>
+
+            {/* RD-SEO-8B · SEO-03 — where each included capability is described in full. Hrefs
+                come from the navigation registry through PlatformLink; only the sentence is here. */}
+            <p className="mx-auto mt-10 max-w-2xl text-center text-fs-sm leading-relaxed text-hero-ink-soft">
+              Included on every event: <PlatformLink id="registration">online event registration</PlatformLink>,{' '}
+              <PlatformLink id="ticketing">ticket sales and payouts</PlatformLink>,{' '}
+              <PlatformLink id="booking">a bookable event page</PlatformLink>,{' '}
+              <PlatformLink id="checkin">QR code check-in</PlatformLink> and{' '}
+              <PlatformLink id="marathon">race registration with bibs and results</PlatformLink> — all part of the
+              same <PlatformLink id="management">event management platform</PlatformLink>.
+            </p>
           </div>
         </section>
 
@@ -465,6 +490,7 @@ export default async function PricingPage() {
             <div className="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center">
               <Link
                 href={startFree.href}
+                prefetch={appEntryPrefetch(startFree.href)}
                 className={cn(marketingButton({ variant: startFree.variant, size: 'lg' }), ACTION)}
                 style={startFree.variant === 'gradient' ? { backgroundImage: 'var(--action-gradient)' } : undefined}
               >
@@ -478,7 +504,9 @@ export default async function PricingPage() {
           </div>
         </section>
       </MarketingPageLayout>
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
+      {/* RD-SEO-8C — the FAQ answers are built from runtime pricing configuration, so this markup
+          is dynamic: serialized by the shared serializeJsonLd like every other dynamic JSON-LD. */}
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }} />
     </>
   )
 }

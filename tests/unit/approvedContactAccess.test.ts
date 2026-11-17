@@ -1,5 +1,5 @@
-// The pure "Approved Contact List" rule (lib/registrations/approvedContactAccess). The emulator
-// suite (approvedContactAccess.emu.test.ts) proves both registration endpoints apply it.
+// The pure "Approved Contact List" rule (lib/registrations/approvedContactAccess). PRODUCT RULE (2026-11-16): it is
+// no longer a registration gate; the emulator suite (approvedContactAccess.emu.test.ts) proves guests register.
 
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -46,12 +46,11 @@ describe('approved-contact access rule', () => {
     expect(JSON.stringify(r)).not.toContain('ann')
   })
 
-  it('both registration endpoints apply it, after the attendee identity is resolved', () => {
+  // PRODUCT RULE (2026-11-16): the list is NOT a registration gate — neither endpoint applies this rule any more.
+  it('NEITHER registration endpoint applies it (guest registration is always allowed)', () => {
     for (const f of ['app/api/registrations/submit/route.ts', 'app/api/registrations/create-order/route.ts']) {
       const src = readFileSync(join(process.cwd(), f), 'utf8')
-      expect(src, f).toContain('checkApprovedContactAccess({')
-      expect(src, f).toContain('verifiedEmails: await verifiedRegistrationEmails(event.accessControl, decodedToken)')
-      expect(src.indexOf('checkApprovedContactAccess({'), f).toBeGreaterThan(src.indexOf('resolveAttendeeIdentity(identityFields'))
+      expect(src, f).not.toMatch(/checkApprovedContactAccess|verifiedRegistrationEmails|approvedContactAccess'/)
     }
   })
 })

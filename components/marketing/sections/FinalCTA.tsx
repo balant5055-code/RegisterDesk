@@ -12,7 +12,7 @@ import Link from 'next/link'
 import { typography } from '@/lib/ds/typography'
 import { ArrowRight } from 'lucide-react'
 import { marketingButton } from '@/lib/marketing/theme'
-import { getCta, type CtaKey } from '@/lib/marketing/cta'
+import { getCta, appEntryPrefetch, type CtaKey } from '@/lib/marketing/cta'
 import { SectionLayout } from '@/components/marketing/layout/SectionLayout'
 import { FINAL_CTA } from '@/content/marketing/final-cta'
 
@@ -33,13 +33,14 @@ export function CTAActions({ primaryCta, secondaryCta }: { primaryCta: CtaKey; s
     <div className="flex flex-wrap items-center justify-center gap-3">
       <Link
         href={primary.href}
+        prefetch={appEntryPrefetch(primary.href)}
         className={marketingButton({ variant: primary.variant, size: 'lg' })}
         style={primary.variant === 'gradient' ? { backgroundImage: 'var(--action-gradient)' } : undefined}
       >
         {primary.label}
         <ArrowRight className="size-4" aria-hidden />
       </Link>
-      <Link href={secondary.href} className={marketingButton({ variant: secondary.variant, size: 'lg' })}>
+      <Link href={secondary.href} prefetch={appEntryPrefetch(secondary.href)} className={marketingButton({ variant: secondary.variant, size: 'lg' })}>
         {secondary.label}
       </Link>
     </div>

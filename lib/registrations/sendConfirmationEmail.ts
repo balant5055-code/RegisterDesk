@@ -259,7 +259,7 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
     templateKey:    'registration_submitted',
     recipientEmail: attendeeEmail,
     recipientName:  attendeeName,
-    subject:        `Registration confirmation for ${eventName}`,
+    subject:        `You're registered: ${eventName}`,   // EMAIL-REL-1 — the subject REGISTRATION_CONFIRMATION renders (templates/registration.ts)
     status:         emailStatus === 'sent' ? 'sent' : 'failed',
     provider:       emailProviderName,
     error:          emailFailureReason,

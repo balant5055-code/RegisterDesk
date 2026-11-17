@@ -16,7 +16,7 @@ import {
   AlreadyRejectedError,
   UnauthorizedCancellationError,
 } from '@/lib/firebase/firestore/registrations'
-import { sendRejectionEmail }          from '@/lib/registrations/sendRejectionEmail'
+import { scheduleAttendeeDelivery }    from '@/lib/notifications/attendeeOutbox'
 import { PAID_REJECTION_MESSAGE }      from '@/lib/registrations/paidRejection'
 
 export interface RejectRegistrationResponse {
@@ -49,8 +49,12 @@ export async function POST(
   } catch { /* no body — fine */ }
 
   // ── 2. Reject atomically ───────────────────────────────────────────────────
+  // EMAIL-REL-1 — the rejection notice is staged on the durable outbox IN the rejection transaction (and the reason is
+  // stored on the registration), so a committed rejection always has its notice; it is delivered after the response and
+  // retried by the ops-alerts cron until delivered — never lost with a recycled instance.
+  let noticeId: string | null = null
   try {
-    await rejectRegistration(registrationId, uid)
+    noticeId = (await rejectRegistration(registrationId, uid, { reason: reason ?? null, notifyAttendee: true })).notificationOutboxId
   } catch (err) {
     if (err instanceof RegistrationNotFoundError) {
       return NextResponse.json({ success: false, error: 'Registration not found' }, { status: 404 })
@@ -77,10 +81,8 @@ export async function POST(
     console.error('[reject] Failed to write audit entry:', err),
   )
 
-  // ── 4. Rejection email (fire-and-forget) ──────────────────────────────────
-  sendRejectionEmail(registrationId, reason).catch(err =>
-    console.error('[reject] Failed to send rejection email:', err),
-  )
+  // ── 4. Rejection email — durable (staged above); delivered after the response, cron fallback ──
+  if (noticeId) scheduleAttendeeDelivery(noticeId)
 
   return NextResponse.json({ success: true })
 }

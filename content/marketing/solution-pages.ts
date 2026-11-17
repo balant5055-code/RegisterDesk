@@ -59,11 +59,11 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
     slug: 'sports', breadcrumbLabel: 'Sports Events',
     seo: {
       title:       'Sports Event Management & Registration Software | RegisterDesk',
-      description: 'Manage sports events and tournaments online — athlete registration by category, entry fees, athlete numbers, offline QR check-in, race results and certificates.',
+      description: 'Manage sports events and tournaments online — athlete and team registration by category, entry fees, athlete numbers, waivers, offline QR check-in and certificates.',
     },
     hero: {
       eyebrow: 'Sports events', headline: 'Sports event management, from entries to results',
-      subheadline: 'Take athlete registrations by category, collect entry fees, assign athlete numbers, check participants in even offline, and publish race results and certificates — for tournaments, races and multi-sport events.',
+      subheadline: 'Take athlete and team entries by category, collect entry fees, assign athlete numbers, record participation waivers and check participants in even offline — for tournaments, meets, races and multi-sport events.',
       primaryCta: 'startFree', secondaryCta: 'bookDemo', screenshotId: 'identifier-center',
     },
     overview: {
@@ -71,7 +71,8 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
       paragraphs: [
         'Sports events come in many shapes — a cricket or football tournament, a badminton open, a swimming meet, a cycling race or a triathlon. Each needs the same groundwork: entries by category, entry fees, participant details, a way to identify every athlete, and a smooth check-in on the day. RegisterDesk gives every sports event that groundwork in one workspace.',
         'Create the event as a sports event and choose its discipline — running, cycling, swimming, triathlon, or a tournament such as cricket, football, hockey, tennis, badminton, basketball or volleyball. Each category, age group or division is a pass with its own price and capacity, and the registration form collects what you need, from date of birth to club or T-shirt size.',
-        'Assign athlete or bib numbers from the identifier engine, check participants in by QR code even without a network, and export every entry whenever you need it. For races, map timing chips to bibs, publish official results, and let finishers download a finisher badge and a certificate.',
+        'Tournaments can take entries from individuals, from teams or both — a team registers together under one team name, with its captain and the size limits you set. Assign athlete or bib numbers from the identifier engine, check participants in by QR code even without a network, and export every entry whenever you need it.',
+        'Running, cycling and triathlon races add timed results: timing chips mapped to bibs, official results by race and finisher badges. That race workflow is described on the marathon registration page.',
       ],
     },
     showcase: {
@@ -126,8 +127,9 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
       // (RD-WAIVER-01: optional, organizer wording, must be accepted, recorded server-side).
       { question: 'Can athletes accept a participation waiver when they register?',
         answer: 'Yes. Switch on the participation waiver for a sports event and write your own wording. Each athlete must tick to accept it before registering, and the acceptance is recorded with the wording they accepted.' },
-      { question: 'Can I publish results for a race?',
-        answer: 'Yes. Publish official results by race so every finisher can look up their time, and finishers can download a finisher badge built from the official result.', href: '/results' },
+      // RD-SEO-8E · SEO-21 — race results are /marathon-registration's question; this page asks the tournament one.
+      { question: 'Can teams register for a tournament?',
+        answer: 'Yes. Set registration to individual, team or both. A team registers together under one team name, with a captain if you require one and between the minimum and maximum team size you set, and each member’s details are collected.' },
     ],
     related: {
       eyebrow: 'Keep exploring', title: 'Related pages',
@@ -143,57 +145,68 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
     cta: STD_CTA('Run your next sports event on RegisterDesk.', 'Start free and set up your event in minutes.'),
   },
 
+  // RD-SEO-8E · SEO-09 (2026-11-17) — re-verified against the code; four claims removed:
+  //   • speaker / sponsor APPLICATIONS — the public forms and review tabs exist, but no organizer screen can
+  //     switch them on (eventDetails.applications.*.enabled defaults false and nothing writes it);
+  //   • delegates PICKING sessions — the public registration form sends no session selection; only the API
+  //     accepts one, so per-session capacity is never exercised by an attendee;
+  //   • SESSION check-in — /api/checkin/session has no caller in any screen;
+  //   • the agenda's TRACK FILTER — only the dedicated conference template has it, and that event type is a
+  //     Super Admin release switch (off by default, lib/events/eventTypeAvailability). Conferences run as
+  //     custom events today, whose page lists each session's track, hall and speakers.
+  // What stays is shipped for every event type: the agenda built in the event editor (eventDetails.schedule
+  // .agenda — date, times, type, track, location, speakers, breaks; rendered by the public page), speakers and
+  // sponsors on the page, passes and coupons, badges, QR entry check-in and verifiable certificates.
   conferences: {
     slug: 'conferences', breadcrumbLabel: 'Conferences',
     seo: {
       title:       'Conference Registration Software | RegisterDesk',
-      description: 'Conference registration software: delegate passes, multi-track agendas, per-session capacity, session check-in, speaker and sponsor applications and delegate badges.',
+      description: 'Conference registration software: delegate passes and coupons, a multi-track agenda with speakers, sponsors on the page, delegate badges, QR check-in and certificates.',
     },
     hero: {
       eyebrow: 'Conferences', headline: 'Conference registration and delegate management',
-      subheadline: 'Build agendas, manage sessions and capacity, hand out delegate identifiers, and track attendance — all connected to registration and payments.',
+      subheadline: 'Sell delegate passes, publish your agenda and speakers, print delegate badges, check delegates in by QR code and issue attendance certificates — all connected to registration and payments.',
       primaryCta: 'startFree', secondaryCta: 'bookDemo', screenshotId: 'sessions',
     },
     overview: {
       eyebrow: 'Conference registration', title: 'Delegate registration and the agenda, together',
       paragraphs: [
-        'A conference sells several kinds of pass — delegate, student, early bird, VIP — and every delegate needs a badge, a place in the right sessions and often a certificate of attendance. RegisterDesk keeps registration and the programme in one workspace, so you are never reconciling a spreadsheet of delegates against a separate agenda.',
-        'Publish a conference page with your agenda and speakers, sell passes with discount coupons for early birds or groups, and collect the delegate details you need with a custom registration form. Speakers and sponsors apply through their own pages, and your sponsors are displayed on the event page.',
-        'On the day, print delegate badges, check delegates in by QR code and record session attendance. Afterwards, issue attendance certificates in bulk; every certificate carries a link that anyone can use to verify it.',
+        'A conference sells several kinds of pass — delegate, student, early bird, VIP — and every delegate needs a badge, the programme for the day and often a certificate of attendance. RegisterDesk keeps registration and the programme in one workspace, so you are never reconciling a spreadsheet of delegates against a separate agenda.',
+        'Publish a conference page with your agenda, speakers and sponsors, sell passes with discount coupons for early birds or groups, and collect the delegate details you need with a custom registration form — company, designation, dietary needs or anything else. The agenda lists your programme by day — each session with its time, track, room and speakers, and breaks marked as breaks.',
+        'On the day, print delegate badges, check delegates in at the entrance by QR code — even if the venue’s network drops — and register walk-ins at the desk. Afterwards, issue attendance certificates in bulk; every certificate carries a link that anyone can use to verify it.',
       ],
     },
     showcase: {
       eyebrow: 'Built for delegates', title: 'Sessions, speakers, and delegates in one place',
       subtitle: 'Plan the agenda and run the day from one workspace.', screenshotId: 'sessions',
       highlights: [
-        { iconKey: 'sessions',   title: 'Multi-track agendas', description: 'Build tracks, halls, and schedules.' },
-        { iconKey: 'reports',    title: 'Per-session capacity', description: 'Cap and track enrolment per session.' },
-        { iconKey: 'identifier', title: 'Delegate identifiers', description: 'Assign delegate IDs and badges.' },
+        { iconKey: 'sessions',   title: 'Multi-track agendas', description: 'Sessions by day, with tracks, rooms and speakers.' },
+        { iconKey: 'identifier', title: 'Delegate badges',     description: 'Delegate IDs and print-ready badges.' },
+        { iconKey: 'checkin',    title: 'QR entry check-in',   description: 'Admit delegates fast, even offline.' },
       ],
     },
     capabilities: {
       eyebrow: 'Capabilities', title: 'Everything a conference needs',
       subtitle: 'Run the agenda and the audience together.',
       items: [
-        { iconKey: 'registration', title: 'Registration & passes', description: 'Sell passes and collect delegate details.' },
-        { iconKey: 'sessions',     title: 'Sessions & agenda',     description: 'Multi-track scheduling with capacity.' },
-        { iconKey: 'identifier',   title: 'Delegate identifiers',  description: 'Assign delegate IDs and badges.' },
-        { iconKey: 'checkin',      title: 'Session check-in',      description: 'Scan delegate tickets at each session door.' },
-        { iconKey: 'crm',          title: 'Speaker & sponsor applications', description: 'Applications through their own pages, reviewed from your dashboard.' },
+        { iconKey: 'registration', title: 'Registration & passes', description: 'Delegate, student and VIP passes, with coupons.' },
+        { iconKey: 'sessions',     title: 'Sessions & agenda',     description: 'A multi-track, multi-day programme on the event page.' },
+        { iconKey: 'crm',          title: 'Speakers & sponsors',   description: 'Speaker profiles and sponsor logos on the event page.' },
+        { iconKey: 'identifier',   title: 'Delegate identifiers',  description: 'Assign delegate IDs and print badges in bulk.' },
+        { iconKey: 'checkin',      title: 'Entry check-in',        description: 'Scan delegate tickets at the entrance, online or offline.' },
         { iconKey: 'certificates', title: 'Certificates',          description: 'Issue attendance certificates in bulk.' },
       ],
     },
-    // RD-SEO-B1 — verified in lib/sessions/service.ts (session capacity + overlap check on
-    // selection, tracks, halls) and app/api/checkin/session (per-session check-in by ticket).
+    // RD-SEO-8E — verified in components/wizard/eventDetailsConfig (AgendaSession) and the custom template's
+    // programme block (components/event-templates/custom/CustomSections — by day, with type, track, location, speakers).
     workflow: {
       eyebrow: 'How it runs', title: 'From programme to certificate',
       steps: [
-        { title: 'Build the programme',      description: 'Add tracks, halls, sessions and speakers, with a capacity for any session that needs one.' },
-        { title: 'Open delegate registration', description: 'Sell passes; delegates pick the sessions they want, and a full session stops taking selections.' },
-        { title: 'Review applications',      description: 'Speakers and sponsors apply through their own pages, and you review them from your dashboard.' },
-        { title: 'Badge and admit',          description: 'Print delegate badges in bulk and check delegates in at the entrance by QR code.' },
-        { title: 'Track each session',       description: 'Scan tickets at the session door; every session keeps its own attendance count.' },
-        { title: 'Certify',                  description: 'Issue attendance certificates in bulk, each with a verification link.' },
+        { title: 'Build the programme',        description: 'Add sessions and breaks by day, each with its time, track, room and speakers.' },
+        { title: 'Publish the conference page', description: 'Your agenda, speakers, venue and sponsors on one page delegates can share.' },
+        { title: 'Open delegate registration', description: 'Sell delegate, student and VIP passes, with coupons for early birds and groups.' },
+        { title: 'Badge and admit',            description: 'Print delegate badges in bulk and check delegates in at the entrance by QR code.' },
+        { title: 'Certify',                    description: 'Issue attendance certificates in bulk, each with a verification link.' },
       ],
     },
     useCases: {
@@ -201,22 +214,21 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
       items: [
         { title: 'Tech & business',  description: 'Multi-track conferences with speakers and sponsors.' },
         { title: 'Academic',         description: 'Paper sessions, tracks, and delegate management.' },
-        { title: 'Summits & forums', description: 'Curated events with controlled capacity.' },
+        { title: 'Summits & forums', description: 'Curated events with invite codes and controlled capacity.' },
+        { title: 'Seminars & CMEs',  description: 'Single-day professional programmes with attendance certificates.' },
       ],
     },
     faqs: [
       { question: 'Can I offer different pass types for one conference?',
         answer: 'Yes. Create as many passes as you need — delegate, student, VIP or day passes — each with its own price, capacity and sales window, and use discount coupons for early-bird or group pricing.' },
-      { question: 'Can speakers and sponsors apply online?',
-        answer: 'Yes. Every event has a speaker application page and a sponsorship application page, and you review the applications from your dashboard.' },
+      { question: 'Can I show speakers and sponsors on the conference page?',
+        answer: 'Yes. Add speaker profiles and sponsor logos in the event editor, and they appear on the public event page alongside the agenda.' },
       { question: 'Can I print delegate badges?',
         answer: 'Yes. Design badges and ID cards in the badge designer and generate them in bulk as print-ready PDFs.' },
-      { question: 'How does per-session capacity work?',
-        answer: 'Give any session a capacity. Delegates choose their sessions when they register; the platform checks capacity for every session they pick, refuses a selection once a session is full, and stops a delegate choosing two sessions that overlap.' },
-      { question: 'Can I check delegates into individual sessions?',
-        answer: 'Yes. Scan a delegate’s ticket at the session door to record session check-in. Each session keeps its own check-in count, separate from entry to the venue.' },
-      { question: 'Can I organise the agenda into tracks and halls?',
-        answer: 'Yes. Group sessions into tracks and assign them to halls; the public agenda lists sessions by day and time, with a filter for each track.' },
+      { question: 'Can I organise the agenda into tracks and rooms?',
+        answer: 'Yes. Give each session its time, track, room and speakers in the event editor; the public page lists the programme in order with each session’s track, room and speakers, and marks breaks.' },
+      { question: 'Can I run a multi-day conference?',
+        answer: 'Yes. Agenda sessions carry their own date, so a multi-day programme is shown day by day on the event page, and day passes can sit alongside full-conference passes.' },
       { question: 'Can delegates verify their attendance certificate?',
         answer: 'Yes. Each certificate has a verification link, so an employer or institution can confirm it was issued by your event.' },
     ],
@@ -225,7 +237,8 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
       links: [
         { label: 'Event ticketing platform', href: '/event-ticketing-platform', description: 'Sell delegate passes online with coupons and QR tickets.' },
         { label: 'Event registration platform', href: '/event-registration-platform', description: 'Custom delegate forms, capacity limits and confirmations.' },
-        { label: 'Corporate events', href: '/solutions/corporate', description: 'Invite-only access and guest lists for company events.' },
+        { label: 'QR code event check-in', href: '/qr-code-event-check-in', description: 'Scan delegates in at the entrance, even offline.' },
+        { label: 'Corporate events', href: '/solutions/corporate', description: 'Private, invite-code events for company audiences.' },
       ],
     },
     cta: STD_CTA('Run your next conference on RegisterDesk.', 'Start free and build your agenda today.'),
@@ -270,12 +283,24 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
         { iconKey: 'crm',          title: 'Participant CRM',          description: 'Keep a record of every participant.' },
       ],
     },
+    // RD-SEO-8E · SEO-21 — the audit found this page thin; it now walks through how a student team runs a fest.
+    workflow: {
+      eyebrow: 'How it runs', title: 'From announcement to certificates',
+      steps: [
+        { title: 'Set up each event',     description: 'Create the fest, each competition or each workshop, with a page students can share.' },
+        { title: 'Add passes',            description: 'Free or paid passes per event or per day, each with its own capacity.' },
+        { title: 'Collect student details', description: 'Department, year, roll number and anything else your college needs.' },
+        { title: 'Run the gate',          description: 'Volunteers check participants in by QR code using their own staff accounts.' },
+        { title: 'Certify',               description: 'Issue participation certificates in bulk, each with a verification link.' },
+      ],
+    },
     useCases: {
       eyebrow: 'Use cases', title: 'For every campus event',
       items: [
-        { title: 'College fests',        description: 'Cultural and technical fests with passes and check-in.' },
-        { title: 'Workshops & seminars', description: 'Sign-ups, attendance, and completion certificates.' },
-        { title: 'Sports days',          description: 'Inter-house and inter-college events with identifiers.' },
+        { title: 'College fests',          description: 'Cultural and technical fests with passes and check-in.' },
+        { title: 'Hackathons & competitions', description: 'Team entries with a team name, a captain and size limits.' },
+        { title: 'Workshops & seminars',   description: 'Sign-ups, attendance, and completion certificates.' },
+        { title: 'Sports days',            description: 'Inter-house and inter-college events with identifiers.' },
       ],
     },
     faqs: [
@@ -286,6 +311,8 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
         answer: 'In their RegisterDesk account and on the event’s certificate page. Every certificate carries a verification link that a college or employer can use to confirm it.' },
       { question: 'Can I collect department and year details?',
         answer: 'Yes. Add custom fields to the registration form and export the responses to CSV.' },
+      { question: 'Can students enter a competition as a team?',
+        answer: 'Yes. Set the event’s registration to team or both, and a team registers together under one team name, with a captain if you require one and the team size limits you set.' },
       { question: 'Can I run several fest events at once?',
         answer: 'Yes. Manage many events from one workspace, each with its own registrations, passes and participants.' },
     ],
@@ -304,7 +331,7 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
     slug: 'corporate', breadcrumbLabel: 'Corporate Events',
     seo: {
       title:       'Corporate Event Registration & Management | RegisterDesk',
-      description: 'Corporate event registration with invite-only access, approved guest lists, role-based team access, delegate badges, QR check-in and attendance reports.',
+      description: 'Corporate event registration with private, invite-code access, approval before confirmation, role-based team access, delegate badges, QR check-in and attendance reports.',
     },
     hero: {
       eyebrow: 'Corporate Events', headline: 'Corporate event registration with controlled access',
@@ -314,7 +341,7 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
     overview: {
       eyebrow: 'Corporate events', title: 'Private events with a guest list you control',
       paragraphs: [
-        'Town halls, offsites, product launches and partner events usually have a known audience. RegisterDesk lets you keep a corporate event private — reachable only by its link, protected by an invite code, or restricted to an approved list of email addresses — so only the people you invite can register.',
+        'Town halls, offsites, product launches and partner events usually have a known audience. RegisterDesk lets you keep a corporate event private — left out of public listings and search engines, reachable only by its link — and protect registration with an invite code you share with the people you invite. You can also require your approval before any registration is confirmed.',
         'Your team works in one workspace with role-based access: admins, managers, check-in staff and finance each see what their role needs. Collect the details your company requires on the registration form, and send confirmations and reminders by email, and on WhatsApp where you enable it.',
         'At the venue, print badges, admit guests with QR check-in and see who has arrived. Afterwards, export attendance and registration reports for your stakeholders. Every action your team takes is recorded in an audit history, so you can always see who changed what.',
       ],
@@ -332,11 +359,22 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
       eyebrow: 'Capabilities', title: 'Everything a corporate event needs',
       subtitle: 'Controlled, reportable, and connected.',
       items: [
-        { iconKey: 'lock',       title: 'Private / invite-only', description: 'Limit registration to invited guests.' },
+        { iconKey: 'lock',       title: 'Private / invite code', description: 'Unlisted events with an invite code to register.' },
         { iconKey: 'security',   title: 'Role-based team access', description: 'Admin, manager, check-in, and finance roles.' },
         { iconKey: 'identifier', title: 'Identifiers & badges',  description: 'Assign delegate IDs and badges.' },
         { iconKey: 'checkin',    title: 'On-site check-in',      description: 'Fast QR check-in at the venue.' },
         { iconKey: 'reports',    title: 'Reports & exports',     description: 'Attendance and registration reporting.' },
+      ],
+    },
+    // RD-SEO-8E · SEO-21 — the audit found this page thin; it now walks through a private company event.
+    workflow: {
+      eyebrow: 'How it runs', title: 'From invitation to attendance report',
+      steps: [
+        { title: 'Keep it private',      description: 'Publish an unlisted event page, reachable only by its link.' },
+        { title: 'Control registration', description: 'Share an invite code, and switch on approval if you want to review each registration.' },
+        { title: 'Collect what you need', description: 'Employee ID, department, location or dietary needs on the registration form.' },
+        { title: 'Badge and admit',      description: 'Print badges and check guests in by QR code at the venue.' },
+        { title: 'Report back',          description: 'Export attendance and registration reports for your stakeholders.' },
       ],
     },
     useCases: {
@@ -344,18 +382,21 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
       items: [
         { title: 'Town halls & offsites',   description: 'Internal events with controlled access and check-in.' },
         { title: 'Product launches',        description: 'Invite-only launches with badges and reporting.' },
-        { title: 'Partner & customer events', description: 'Curated guest lists with on-site check-in.' },
+        { title: 'Partner & customer events', description: 'Invite-code registration with on-site check-in.' },
+        { title: 'Training & L&D sessions', description: 'Seat-limited internal workshops with completion certificates.' },
       ],
     },
     faqs: [
       { question: 'Can I make a corporate event invite-only?',
-        answer: 'Yes. Make the event private, then require an invite code or restrict registration to approved email addresses.' },
+        answer: 'Yes. Make the event private so it is reachable only by its link, and require an invite code to register. To review every registration before it is confirmed, switch on approval.' },
       { question: 'Will a private event appear in public event listings?',
         answer: 'No. Private events are left out of the RegisterDesk event listings and are kept out of search engines; guests reach them through the link you share.' },
       { question: 'Can team members have different permissions?',
         answer: 'Yes. Invite admins, managers, check-in staff and finance roles, each with scoped permissions.' },
       { question: 'Can I export attendance reports?',
         answer: 'Yes. Export attendance and registration reports to share with stakeholders.' },
+      { question: 'Can I collect employee IDs or department details?',
+        answer: 'Yes. Add the fields your company needs — employee ID, department, office location, dietary needs — to the registration form, and export the responses with the attendee list.' },
     ],
     related: {
       eyebrow: 'Keep exploring', title: 'Related pages',
@@ -438,8 +479,10 @@ export const SOLUTION_PAGES: Record<string, SolutionPageConfig> = {
         answer: 'Choose a fundraising event when you want registrations and donations on one page. Choose a sports event when the race needs bib numbers, timing chips and published results — donation campaigns link only to fundraising events.', href: '/solutions/sports' },
       { question: 'Can donors receive 80G receipts?',
         answer: 'Yes, where your organization has configured its 80G details.' },
+      // OWNER-APPROVED (decision B) — donation refunds are issued only by a RegisterDesk super administrator
+      // (app/api/organizer/donations/[donationId]/refund answers 403 to anyone else) through the payment gateway.
       { question: 'How are donation refunds handled?',
-        answer: 'Refunds are handled by the RegisterDesk team under the RegisterDesk refund policy. Organizers do not issue refunds from their dashboard.', href: '/refund-policy' },
+        answer: 'Donation refunds are issued only by the RegisterDesk team, under the RegisterDesk refund policy; organizers do not issue them. Approved refunds are paid to the original payment method, and a request is not a guarantee of a refund.', href: '/refund-policy' },
       { question: 'Where will supporters find my campaign?',
         answer: 'Every public campaign has its own shareable page and is listed on the Causes page.', href: '/causes' },
     ],

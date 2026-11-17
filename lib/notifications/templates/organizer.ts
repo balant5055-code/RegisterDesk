@@ -35,7 +35,8 @@ export function renderWalletRechargedEmail(p: WalletRechargedEmailParams): Custo
     `<p>Hi ${escHtml(p.organizerName || 'there')},</p>` +
     `<p>Your RegisterDesk wallet has been recharged successfully.</p>` +
     `<p><strong>Amount added:</strong> ${rupees(p.amountPaise)}<br/>` +
-    `<strong>New balance:</strong> ${rupees(p.newBalancePaise)}</p>` +
+    `<strong>New balance:</strong> ${rupees(p.newBalancePaise)}` +
+    (p.reference ? `<br/><strong>Reference:</strong> ${escHtml(p.reference)}` : '') + `</p>` +
     `<p>Your communication balance pays for WhatsApp and SMS messages. Event licenses and services are bought per event.</p>`
   return { to: p.to, subject, html: emailShell(subject, body) }
 }
@@ -134,7 +135,8 @@ const kv = (label: string, value: string) =>
   `<tr><td style="padding:4px 16px 4px 0;color:#6b7280;">${escHtml(label)}</td><td style="padding:4px 0;"><strong>${escHtml(value)}</strong></td></tr>`
 
 export function renderServicePurchasedEmail(p: ServicePurchasedEmailParams): CustomEmailParams {
-  const subject = `Purchase confirmed for “${p.eventName}”`
+  // EMAIL-REL-3 — an activation order IS the licence purchase (Wallet-02 replaced the separate LICENSE_PURCHASED email)
+  const subject = p.licenceActivation ? `Event licence activated for “${p.eventName}”` : `Purchase confirmed for “${p.eventName}”`
   const balances = p.balances.length
     ? `<p style="margin-top:18px;"><strong>Your balances for this event</strong></p>` +
       `<table style="border-collapse:collapse;font-size:14px;width:100%;">` +
@@ -145,6 +147,7 @@ export function renderServicePurchasedEmail(p: ServicePurchasedEmailParams): Cus
   const body =
     `<p>Hi ${escHtml(p.organizerName || 'there')},</p>` +
     `<p>Your payment was verified and the purchase has been added to <strong>${escHtml(p.eventName)}</strong>.</p>` +
+    (p.licenceActivation ? `<p>Your event licence is now active for this event.</p>` : '') +
     linesTable(p.lines) +
     `<table style="border-collapse:collapse;font-size:14px;margin-top:12px;">` +
       (p.discountPaise ? kv('Activation discount', `− ${paise2(p.discountPaise)}`) : '') +

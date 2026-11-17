@@ -15,7 +15,7 @@ import {
   PaymentNotRefundedError,
 } from '@/lib/firebase/firestore/registrations'
 import { PAID_REJECTION_MESSAGE } from '@/lib/registrations/paidRejection'
-import { sendCancellationEmail }       from '@/lib/registrations/sendCancellationEmail'
+import { scheduleAttendeeDelivery } from '@/lib/notifications/attendeeOutbox'
 import { enqueueWebhook }              from '@/lib/integrations/webhooks'
 import { releaseIdentifier }           from '@/lib/identifiers/engine'
 // RD-BIB-TIMING-01 · the device is surrendered with the number, and goes first.
@@ -51,8 +51,10 @@ export async function POST(
   } catch { /* no body — fine */ }
 
   // ── 2. Cancel atomically ───────────────────────────────────────────────────
+  // EMAIL-REL-1 — the cancellation notice is staged on the durable outbox IN the cancellation transaction.
+  let noticeId: string | null = null
   try {
-    await cancelRegistration(registrationId, uid, { source: 'organizer', actorUid: callerUid, reason: reason ?? null })
+    noticeId = (await cancelRegistration(registrationId, uid, { source: 'organizer', actorUid: callerUid, reason: reason ?? null, notifyAttendee: true })).notificationOutboxId
   } catch (err) {
     if (err instanceof RegistrationNotFoundError) {
       return NextResponse.json({ success: false, error: 'Registration not found' }, { status: 404 })
@@ -92,10 +94,8 @@ export async function POST(
     .then(() => releaseIdentifier(registrationId, callerUid, 'cancelled', { allowWhileTagged: true }))
     .catch(err => console.error('[cancel] Failed to release identifier:', err))
 
-  // ── 4. Cancellation email (fire-and-forget) ────────────────────────────────
-  sendCancellationEmail(registrationId, reason).catch(err =>
-    console.error('[cancel] Failed to send cancellation email:', err),
-  )
+  // ── 4. Cancellation email — durable (staged above); delivered after the response, cron fallback ──
+  if (noticeId) scheduleAttendeeDelivery(noticeId)
 
   // ── 5. Organizer webhook (fire-and-forget) ─────────────────────────────────
   void enqueueWebhook(uid, 'registration.cancelled', { registrationId }).catch(() => {})

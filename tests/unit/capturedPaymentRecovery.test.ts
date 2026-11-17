@@ -147,9 +147,11 @@ describe('F+G · the sweep examines the whole window', () => {
     // Scoped to the CAPTURE sweep. `recoverUncreditedRegistrations` lives in the same file
     // and legitimately reads newest-first: it repairs already-`paid` intents, where nothing
     // ages out of a recovery window, so ordering there costs nothing.
+    const loopAt = SWEEP.indexOf('for (const [idx, intent] of candidates.entries())')   // R-B: the loop also tracks its index (deadline)
+    expect(loopAt).toBeGreaterThan(0)
     const captureSweep = SWEEP.slice(
       SWEEP.indexOf('export async function recoverCapturedPaymentIntents'),
-      SWEEP.indexOf('for (const intent of candidates)'),
+      loopAt,
     )
     // Comments stripped before asserting: the block deliberately explains what `desc` and
     // `limit(limitN)` used to do, and an assertion on MENTION would forbid documenting the
@@ -162,8 +164,12 @@ describe('F+G · the sweep examines the whole window', () => {
   })
 
   it('limitN bounds GATEWAY CALLS, not coverage', () => {
-    expect(SWEEP).toMatch(/const candidates = allCandidates\.slice\(0, limitN\)/)
-    expect(SWEEP).toMatch(/out\.deferredForNextRun = allCandidates\.length - candidates\.length/)
+    // R-B — the calls go to the candidates DUE this run (a recently-checked abandoned checkout waits its turn —
+    // deferredRecheck, reported); every candidate stays in the scan, nothing is dropped from coverage
+    expect(SWEEP).toMatch(/const due = allCandidates\.filter\(i => captureCandidateDue\(/)
+    expect(SWEEP).toMatch(/out\.deferredRecheck = allCandidates\.length - due\.length/)
+    expect(SWEEP).toMatch(/const candidates = due\.slice\(0, limitN\)/)
+    expect(SWEEP).toMatch(/out\.deferredForNextRun = due\.length - candidates\.length/)
   })
 
   it('a truncated run is reported, never silent', () => {
@@ -195,7 +201,7 @@ describe('performance', () => {
     // otherwise pagination would multiply gateway traffic by the whole window.
     const scanLoop = SWEEP.slice(SWEEP.indexOf('for (let page = 0'), SWEEP.indexOf('const allCandidates'))
     expect(scanLoop).not.toMatch(/razorpay\./)
-    expect(SWEEP).toMatch(/for \(const intent of candidates\)/)
+    expect(SWEEP).toMatch(/for \(const \[idx, intent\] of candidates\.entries\(\)\)/)
   })
 
   it('no listener, no polling loop', () => {

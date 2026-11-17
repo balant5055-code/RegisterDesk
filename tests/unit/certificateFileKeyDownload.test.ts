@@ -61,6 +61,9 @@ vi.mock('@/lib/certificates/artifact', () => ({
     if (signOutcome === 'throw') throw new Error('R2 is not configured')
     return SIGNED_URL
   },
+  // M2-12 — the route now asks storage whether the object exists before signing. Every scenario in THIS file is about an
+  // object that exists (missing / timed-out objects are covered in certificateFileErrorHandling.test.ts).
+  certificateArtifactExists: async () => true,
 }))
 
 // The LEGACY path. Every read is recorded, so "did not fall back to fileUrl" is a

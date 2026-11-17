@@ -25,7 +25,7 @@ import {
   REQUEST_STATUS_LABEL, REQUEST_STATUS_TONE, SERVICE_LABEL,
   type ServiceRequestKind, type ServiceRequestStatus, type ServiceRequestView, type ServiceRequestAction,
   type ServiceState, type ValuationPart,
-  refundDeductionPaise, DEDUCTION_SERVICES,
+  refundDeductionPaise, DEDUCTION_SERVICES, refundWindowLabel,
 } from '@/lib/wallet/serviceRequestRules'
 
 /** UCR-1 — the server-side Razorpay payout is its own action (not a decision). */
@@ -71,7 +71,9 @@ interface Current {
   state: ServiceState; eligibility: { eligible: boolean; reason?: string; code?: string }
   currentUnusedUnits: number; currentUpperBoundPaise: number | null; valuation: ValuationPart[]
   approvedPaiseOtherRequests: number
-  event: { lifecycle: string; closedAt: string | null; refundDeadline: string | null; submittedWithinWindow: boolean | null }
+  event: { lifecycle: string; closedAt: string | null; refundDeadline: string | null; submittedWithinWindow: boolean | null
+    /** RD-RRW — the event's current window (hours, where it came from, whether a Super Admin extended it). */
+    windowHours?: number | null; windowSource?: string | null; windowOverridden?: boolean }
   orders: { orderId: string; purpose: string | null; amountPaise: number; paidAt: string | null; couponCode: string | null; discountPaise: number; paymentId: string | null }[]
 }
 interface Detail { request: ServiceRequestView; current: Current | null }
@@ -110,8 +112,8 @@ function Evidence({ c, kind, decidable }: { c: Current; kind: 'refund' | 'carry_
       <dl className="grid grid-cols-2 gap-2 border-t border-border pt-2 text-[12px] sm:grid-cols-4">
         <div><dt className="text-muted-foreground">Event status</dt><dd className="font-medium text-foreground">{c.event.lifecycle.replace(/_/g, ' ')}</dd></div>
         <div><dt className="text-muted-foreground">Closed</dt><dd className="font-medium text-foreground">{c.event.closedAt ? when(c.event.closedAt) : 'Not recorded'}</dd></div>
-        <div><dt className="text-muted-foreground">Refund window ends</dt><dd className="font-medium text-foreground">{c.event.refundDeadline ? when(c.event.refundDeadline) : '—'}</dd></div>
-        {kind === 'refund' && <div><dt className="text-muted-foreground">Requested in window (current)</dt><dd className="font-medium text-foreground">{c.event.submittedWithinWindow === null ? '—' : c.event.submittedWithinWindow ? 'Yes' : 'No'}</dd></div>}
+        <div><dt className="text-muted-foreground">Refund window ends</dt><dd className="font-medium text-foreground">{c.event.refundDeadline ? when(c.event.refundDeadline) : '—'}{c.event.windowHours ? ` · ${refundWindowLabel(c.event.windowHours)}` : ''}{c.event.windowOverridden ? ' · extended by Super Admin' : ''}</dd></div>
+        {kind === 'refund' && <div><dt className="text-muted-foreground">Requested in window (as accepted)</dt><dd className="font-medium text-foreground">{c.event.submittedWithinWindow === null ? '—' : c.event.submittedWithinWindow ? 'Yes' : 'No'}</dd></div>}
       </dl>
       {s.problem && <p className="text-[12px] text-amber-700">{s.problem.reason}</p>}
       {/* Only meaningful while a decision is pending: after approval / refund the units have (rightly) left the event. */}

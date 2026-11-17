@@ -44,7 +44,7 @@ vi.mock('@/lib/team/workspace', () => ({
 }))
 
 vi.mock('firebase-admin/firestore', () => ({
-  FieldValue: { serverTimestamp: () => 'TS', delete: () => 'DELETE' },
+  FieldValue: { serverTimestamp: () => 'TS', delete: () => 'DELETE', arrayUnion: (...v: unknown[]) => ({ __arrayUnion: v }) },   // Batch 7.2 (L-6): the retry history
 }))
 
 // One Firestore stub serving BOTH transactions the chain runs: the route's claim on the log
@@ -200,6 +200,7 @@ beforeEach(() => {
     deliveryUnknown: true,
   }
   registration = {
+    status: 'confirmed', eventSlug: 'evt-fixture', organizerUid: 'org-fixture',
     attendee: { name: 'Balaganapathy NT', phone: '+919080452223', email: 'a@b.c' },
     ticketCode: 'TK-1', whatsappStatus: 'unknown',
   }
@@ -279,7 +280,7 @@ describe('a definite failure stays normally retryable', () => {
   })
 
   it('a registration with no whatsappStatus at all is likewise unaffected', async () => {
-    registration = { attendee: { name: 'N', phone: '+919080452223', email: 'a@b.c' }, ticketCode: 'TK-1' }
+    registration = { status: 'confirmed', eventSlug: 'evt-fixture', organizerUid: 'org-fixture', attendee: { name: 'N', phone: '+919080452223', email: 'a@b.c' }, ticketCode: 'TK-1' }
     const res = await POST(request(), { params })
     expect(res.status).toBe(200)
     expect(providerSends).toHaveLength(1)

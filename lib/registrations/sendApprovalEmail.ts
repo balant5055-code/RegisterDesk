@@ -157,7 +157,7 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
     templateKey:    'registration_approved',
     recipientEmail: reg.attendee.email,
     recipientName:  reg.attendee.name,
-    subject:        `Your registration for ${reg.eventName} has been approved`,
+    subject:        `You're registered: ${reg.eventName}`,   // EMAIL-REL-1 — REGISTRATION_APPROVED renders the confirmation template's subject
     status:         emailStatus === 'sent' ? 'sent' : 'failed',
     provider:       emailProviderName,
     error:          emailFailureReason,

@@ -63,6 +63,7 @@ import { prepareNotification } from './inbox/write'
 import type { NotificationCategory, NotificationSeverity } from './inbox/types'
 import { ATTENDEE_RECIPIENT_KEY, readAttendeeAudience, scrubPersonalData, type AttendeeAudience } from './attendeeOutbox'
 import type { AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
+import { isOrganizerNoticeTemplate, type OrganizerNoticeTemplate, type NoticeRef } from './organizerNotice'
 
 export const NOTIFICATION_OUTBOX = 'notificationOutbox'
 export const OUTBOX_MAX_ATTEMPTS = 8
@@ -76,6 +77,15 @@ export type OutboxAudience =
   | { kind: 'organizer'; organizerUid: string }
   /** PL-A8B — staged only through lib/notifications/attendeeOutbox.ts (references only), never stageOutboxMessage */
   | AttendeeAudience
+  /**
+   * Phase 5D — the SUPPORT mailbox, about one contact enquiry. REFERENCES ONLY: the message names the enquiry; its
+   * contents and the recipient are read at delivery (lib/notifications/supportEnquiry.ts), never stored here.
+   */
+  | SupportAudience
+
+export interface SupportAudience { kind: 'support'; enquiryId: string }
+/** Phase 5D — the pseudo-recipient key of a support message (one mailbox, resolved at delivery). */
+export const SUPPORT_RECIPIENT_KEY = 'support'
 
 export interface OutboxFact { label: string; value: string }
 
@@ -96,15 +106,31 @@ export interface OutboxMessageInput {
   inbox?: { category: NotificationCategory; type: string; severity?: NotificationSeverity; actionRequired?: boolean; eventId?: string | null; eventName?: string | null }
   /** Stored on the admin feed item for filtering (ids only — never sensitive values). */
   metadata?: Record<string, string | number | null>
+  /**
+   * EMAIL-REL-1 — deliver the EXISTING template instead of the generic outbox layout (organizer audience only). The
+   * template's personal fields are read from the authoritative record AT DELIVERY (never stored here):
+   *   account_welcome — the organizer welcome (ACCOUNT_WELCOME), name / organization from users/{organizerUid}.
+   * subject / heading / intro stay on the message (the in-app item, and the record of what was staged).
+   */
+  template?: OutboxTemplate
+  /** EMAIL-REL-3 — references the template's record is read by at delivery (ids / versions only). */
+  templateRef?: NoticeRef
 }
 
+/** EMAIL-REL-1 — the existing templates an organizer outbox message may be delivered with (EMAIL-REL-3: the organizer
+ *  notice templates, lib/notifications/organizerNotice; resolved at delivery by organizerNoticeDelivery). */
+export type OutboxTemplate = OrganizerNoticeTemplate
+
 const ref = (id: string) => adminDb.collection(NOTIFICATION_OUTBOX).doc(id)
+/** EMAIL-REL-1 — the message document, for a caller's read-then-stage (a repeat of a one-time message stages nothing). */
+export const outboxRef = ref
 
 function outboxDoc(m: OutboxMessageInput): Record<string, unknown> {
   return {
     audience: m.audience, subject: m.subject.slice(0, 200), heading: m.heading.slice(0, 200), intro: m.intro.slice(0, 1000),
     facts: m.facts.slice(0, 12).map(f => ({ label: f.label.slice(0, 80), value: f.value.slice(0, 300) })),
     path: m.path, ctaLabel: m.ctaLabel.slice(0, 60),
+    ...(m.template && m.audience.kind === 'organizer' ? { template: m.template, templateRef: m.templateRef ?? {} } : {}),
     status: 'pending', attempts: 0, delivered: {}, skipped: {}, lastError: null,
     nextAttemptAt: Timestamp.now(), createdAt: FieldValue.serverTimestamp(),
   }
@@ -122,13 +148,15 @@ export function stageOutboxMessage(w: Transaction | WriteBatch, m: OutboxMessage
   if (!ID.test(m.id)) throw new Error('invalid outbox id')
   // PL-A8B — an attendee message carries no content: it is staged by attendeeOutbox.stageAttendeeNotification only
   if (m.audience.kind === 'attendee') throw new Error('attendee messages are staged through attendeeOutbox')
+  // Phase 5D — a support message must name its enquiry (a reference, validated like an id).
+  if (m.audience.kind === 'support' && !ID.test(m.audience.enquiryId)) throw new Error('support message without a valid enquiry id')
   ;(w as WriteBatch).create(ref(m.id), outboxDoc(m))
   if (m.audience.kind === 'super_admins') {
     ;(w as WriteBatch).create(adminDb.collection(ADMIN_NOTIFICATIONS).doc(m.id), {
       kind: m.adminKind ?? 'service_purchase', title: m.subject.slice(0, 200), body: inAppBody(m), href: m.path,
       metadata: m.metadata ?? {}, createdAt: FieldValue.serverTimestamp(), readBy: {},
     })
-  } else if (m.inbox) {
+  } else if (m.inbox && m.audience.kind === 'organizer') {   // Phase 5D — a support message has no in-app item
     const p = prepareNotification({
       workspaceUid: m.audience.organizerUid, dedupeId: m.id, category: m.inbox.category, type: m.inbox.type,
       title: m.subject, body: inAppBody(m), severity: m.inbox.severity, actionRequired: m.inbox.actionRequired,
@@ -198,6 +226,7 @@ export function renderOutboxEmail(d: { subject: string; heading: string; intro: 
 /** Recipients, one per MAILBOX (two spellings of one Gmail inbox are one recipient). */
 async function recipientsFor(a: OutboxAudience): Promise<string[]> {
   if (a.kind === 'attendee') return []   // delivered by deliverAttendeeMessage, never through this list
+  if (a.kind === 'support') return []    // Phase 5D — delivered by deliverSupportMessage, never through this list
   if (a.kind === 'super_admins') return uniqueMailboxes(await superAdminRecipients())
   const id = await resolveOrganizerEmailIdentity(a.organizerUid)
   return id.email ? [id.email] : []
@@ -240,11 +269,13 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
     type Doc = {
       audience: OutboxAudience; subject: string; heading: string; intro: string; facts: OutboxFact[]
       path: string; ctaLabel: string; attempts?: number; delivered?: Record<string, boolean>
-      skipped?: Record<string, SkipReason>; leaseId?: string
+      skipped?: Record<string, SkipReason>; leaseId?: string; template?: OutboxTemplate; templateRef?: NoticeRef
     }
     const d = (await r.get()).data() as Doc
     // PL-A8B — an attendee message: one pseudo-recipient, personal data read at delivery (never stored here)
     if (d.audience?.kind === 'attendee') return await deliverAttendeeMessage(r, d.audience, leaseId, now)
+    // Phase 5D — a support message: the one support mailbox, the enquiry read at delivery (never stored here)
+    if (d.audience?.kind === 'support') return await deliverSupportMessage(r, d.audience, leaseId, now)
     const errors: string[] = []
     let to: string[] = []
     if (!notificationEngine.isAvailable(NotificationChannel.EMAIL)) errors.push('email channel disabled')
@@ -253,6 +284,41 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
       if (to.length === 0) errors.push('no recipient email address')
     }
     const html = renderOutboxEmail({ ...d, url: absolute(d.path) })
+    // EMAIL-REL-1/3 — a template message renders the EXISTING template from the authoritative record as it is NOW
+    // (lib/notifications/organizerNoticeDelivery); a notice whose premise no longer holds settles 'skipped'.
+    let plan: { type: NotificationType; payload: Record<string, unknown> } | null = null
+    if (d.audience.kind === 'organizer' && isOrganizerNoticeTemplate(d.template)) {
+      const { resolveOrganizerNotice } = await import('./organizerNoticeDelivery')
+      let p: Awaited<ReturnType<typeof resolveOrganizerNotice>>
+      try {
+        p = await resolveOrganizerNotice(d.template, d.audience.organizerUid, d.templateRef ?? {})
+      } catch (e) {
+        errors.push(`template: ${e instanceof Error ? e.message : 'record read failed'}`); to = []
+        p = { kind: 'generic' }
+      }
+      if (p.kind === 'skip') {
+        return await adminDb.runTransaction(async txn => {
+          const s = (await txn.get(r)).data() as Doc
+          if (s.leaseId !== leaseId) return 'busy' as const
+          txn.update(r, {
+            status: 'skipped', skipReason: p.kind === 'skip' ? p.reason : 'not_applicable', lastError: null, settledAt: FieldValue.serverTimestamp(),
+            leaseUntil: FieldValue.delete(), leaseId: FieldValue.delete(), nextAttemptAt: FieldValue.delete(),
+          })
+          return 'skipped' as const
+        })
+      }
+      if (p.kind === 'send') {
+        plan = { type: p.type, payload: p.payload }
+        // EMAIL-REL-5 — a notice may name its own recipient (the verification reminder goes to the address that is
+        // actually unverified — the Firebase Auth email the OTP is sent to), resolved at delivery like any other
+        if (p.recipients && notificationEngine.isAvailable(NotificationChannel.EMAIL)) {
+          to = uniqueMailboxes(p.recipients)
+          const i = errors.indexOf('no recipient email address')
+          if (i >= 0 && to.length > 0) errors.splice(i, 1)
+          if (to.length === 0 && i < 0) errors.push('no recipient email address')
+        }
+      }
+    }
     for (const email of to) {
       const key = mailboxKey(email)
       // 2. Per-recipient claim: still our lease, not already settled → mark in flight, extend lease.
@@ -269,7 +335,9 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
       // 3. Send OUTSIDE any transaction; record the outcome and clear the in-flight mark together.
       let outcome: Record<string, unknown>
       try {
-        const res = await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: email, subject: d.subject, html })
+        const res = plan
+          ? await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never)
+          : await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: email, subject: d.subject, html })
         if (res && res.success === false) {
           const reason: SkipReason | null = res.suppressed ? 'suppressed' : res.deliveryUnknown ? 'unconfirmed' : null
           if (reason) outcome = { [`skipped.${key}`]: reason }
@@ -380,6 +448,74 @@ async function deliverAttendeeMessage(r: FirebaseFirestore.DocumentReference, ra
   if (final) console.error('[notification-outbox] gave up (attendee)', { id: r.id, error: err })
   return settle({
     attempts, lastError: 'attendee: ' + err, status: final ? 'failed' : 'pending',
+    nextAttemptAt: final ? FieldValue.delete() : Timestamp.fromMillis(now + BACKOFF_MIN[Math.min(attempts, BACKOFF_MIN.length) - 1] * 60_000),
+    ...(final ? { failedAt: FieldValue.serverTimestamp() } : {}),
+  }, final ? 'failed' : 'retry')
+}
+
+/**
+ * Phase 5D — the SUPPORT branch of deliverOutboxMessage, called while holding the lease. Line for line the attendee
+ * branch above, under the pseudo-recipient SUPPORT_RECIPIENT_KEY: the same per-recipient claim (token re-check + in-flight
+ * mark before the provider is called), outcome record and settle — delivered → 'sent'; no definite answer / suppressed →
+ * 'unconfirmed' (never re-sent); the enquiry gone → 'skipped'; a definite failure (incl. a misconfigured recipient) →
+ * backoff, then 'failed'. Errors are scrubbed of addresses. Never changes anything outside this outbox document.
+ */
+async function deliverSupportMessage(r: FirebaseFirestore.DocumentReference, audience: SupportAudience, leaseId: string, now: number): Promise<DeliveryOutcome> {
+  type SDoc = { attempts?: number; delivered?: Record<string, boolean>; skipped?: Record<string, string>; leaseId?: string }
+  const key = SUPPORT_RECIPIENT_KEY
+  const settle = (patch: Record<string, unknown>, result: DeliveryOutcome) => adminDb.runTransaction(async txn => {
+    const s = (await txn.get(r)).data() as SDoc
+    if (s.leaseId !== leaseId) return 'busy' as const
+    txn.update(r, { ...patch, leaseUntil: FieldValue.delete(), leaseId: FieldValue.delete() })
+    return result
+  })
+  const terminal = (status: 'sent' | 'unconfirmed' | 'skipped', extra: Record<string, unknown>) =>
+    ({ status, settledAt: FieldValue.serverTimestamp(), nextAttemptAt: FieldValue.delete(), ...extra })
+  if (typeof audience.enquiryId !== 'string' || !ID.test(audience.enquiryId)) {
+    return settle(terminal('skipped', { skipReason: 'invalid_audience', lastError: 'support: the message names no enquiry' }), 'skipped')
+  }
+
+  const go = await adminDb.runTransaction(async txn => {
+    const s = (await txn.get(r)).data() as SDoc
+    if (s.leaseId !== leaseId) return 'lost' as const
+    if (s.delivered?.[key] === true || s.skipped?.[key] !== undefined) return 'settled' as const
+    txn.update(r, { ['inflight.' + key]: leaseId, leaseUntil: Timestamp.fromMillis(Math.max(now, Date.now()) + LEASE_MS) })
+    return 'send' as const
+  })
+  if (go === 'lost') return 'busy'
+  type SupportOutcome = Awaited<ReturnType<typeof import('./supportEnquiry')['deliverSupportEnquiry']>>
+  let outcome: SupportOutcome | null = null
+  if (go === 'send') {
+    try {
+      const { deliverSupportEnquiry } = await import('./supportEnquiry')
+      outcome = await deliverSupportEnquiry(audience.enquiryId)
+    } catch (e) {
+      outcome = { kind: 'failed', error: e instanceof Error ? e.message : 'send failed' }
+    }
+    const rec = outcome.kind === 'sent' ? { ['delivered.' + key]: true }
+      : outcome.kind === 'unknown' ? { ['skipped.' + key]: 'unconfirmed' }
+      : outcome.kind === 'suppressed' ? { ['skipped.' + key]: 'suppressed' }
+      : outcome.kind === 'skip' ? { ['skipped.' + key]: 'not_applicable' }
+      : {}
+    await r.update({ ...rec, ['inflight.' + key]: FieldValue.delete() })
+  }
+  const s = (await r.get()).data() as SDoc
+  if (s.delivered?.[key] === true) return settle(terminal('sent', { sentAt: FieldValue.serverTimestamp(), lastError: null }), 'sent')
+  const skipped = s.skipped?.[key]
+  if (skipped === 'not_applicable') {
+    return settle(terminal('skipped', { skipReason: outcome?.kind === 'skip' ? outcome.reason : 'not_applicable', lastError: null }), 'skipped')
+  }
+  if (skipped !== undefined) {
+    const why = skipped === 'suppressed' ? 'suppressed by the email provider (not sent)' : 'no definite answer from the email provider (not re-sent)'
+    console.warn('[notification-outbox] support message not confirmed', { id: r.id, why })
+    return settle(terminal('unconfirmed', { lastError: 'support: ' + why }), 'unconfirmed')
+  }
+  const err = scrubPersonalData(outcome && outcome.kind === 'failed' ? outcome.error : 'not sent')
+  const attempts = (s.attempts ?? 0) + 1
+  const final = attempts >= OUTBOX_MAX_ATTEMPTS
+  if (final) console.error('[notification-outbox] gave up (support)', { id: r.id, error: err })
+  return settle({
+    attempts, lastError: 'support: ' + err, status: final ? 'failed' : 'pending',
     nextAttemptAt: final ? FieldValue.delete() : Timestamp.fromMillis(now + BACKOFF_MIN[Math.min(attempts, BACKOFF_MIN.length) - 1] * 60_000),
     ...(final ? { failedAt: FieldValue.serverTimestamp() } : {}),
   }, final ? 'failed' : 'retry')

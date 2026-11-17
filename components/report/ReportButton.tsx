@@ -2,7 +2,6 @@
 
 import { useState } from 'react'
 import { Flag, X, Loader2, CheckCircle2 } from 'lucide-react'
-import { auth } from '@/lib/firebase/auth'
 import { cn }   from '@/lib/utils/cn'
 import { IconButton } from '@/components/ui'
 import type { ReportTargetType } from '@/lib/admin/reportTypes'
@@ -44,6 +43,31 @@ export default function ReportButton({ targetType, targetId, label, className }:
   )
 }
 
+/**
+ * RD-SEO-07 — the reporter's ID token, or null. This button sits on PUBLIC event and campaign pages,
+ * which no longer load Firebase at all; a static import here pulled the whole Auth + Firestore client
+ * into every one of them. It is now loaded only when a report is actually sent.
+ *
+ * Freshly loaded, Auth has not restored a persisted session yet, so it waits for that first
+ * (authStateReady) — a signed-in organizer is still credited as before. An attendee principal is never
+ * an organizer session (the root AuthProvider used to sign it out of this app before anything read it),
+ * so its token is not attached. The endpoint is public: any failure here simply reports anonymously.
+ */
+async function optionalOrganizerToken(): Promise<string | null> {
+  try {
+    const [{ auth }, { isAttendeePrincipalUser }] = await Promise.all([
+      import('@/lib/firebase/auth'),
+      import('@/lib/auth/attendeePrincipalClient'),
+    ])
+    await auth.authStateReady()
+    const user = auth.currentUser
+    if (!user || await isAttendeePrincipalUser(user)) return null
+    return await user.getIdToken()
+  } catch {
+    return null
+  }
+}
+
 function ReportModal({ targetType, targetId, onClose }: {
   targetType: ReportTargetType
   targetId:   string
@@ -62,7 +86,7 @@ function ReportModal({ targetType, targetId, onClose }: {
     try {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
       // Attach auth when signed in (optional — endpoint is public).
-      const token = await auth.currentUser?.getIdToken().catch(() => null)
+      const token = await optionalOrganizerToken()
       if (token) headers.authorization = `Bearer ${token}`
 
       const res = await fetch('/api/report', {

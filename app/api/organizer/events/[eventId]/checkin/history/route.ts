@@ -52,6 +52,8 @@ export interface CheckinHistoryRow {
   /** The identifier held AT THE TIME of the action — historical, not current. */
   identifierValue: string | null
   reason:          string | null
+  /** RD-CHECKIN-AUDIT M2 — an offline admission's scan time as reported by the device (evidence only). */
+  deviceScannedAt: string | null
 
   registrationId:  string
   /** Joined from the registration. Null when the registration no longer exists. */
@@ -119,7 +121,9 @@ async function hydrate(
     }
   }
 
-  const names = await resolveOperatorNames(safe.map(e => e.operatorUid))
+  // RD-CHECKIN-RELEASE A — a legacy offline scan synced under an approval has NO operator (null): it renders as
+  // an unknown operator, never as anyone's name.
+  const names = await resolveOperatorNames(safe.map(e => e.operatorUid).filter((u): u is string => !!u))
 
   return safe.map(e => {
     const reg = regs.get(e.registrationId)
@@ -130,13 +134,14 @@ async function hydrate(
       method:          e.method,
       identifierValue: e.identifierValue ?? null,
       reason:          e.reason ?? null,
+      deviceScannedAt: typeof e.deviceScannedAt === 'string' ? e.deviceScannedAt : null,
       registrationId:  e.registrationId,
       // A deleted registration leaves its history behind — that is the point of an
       // append-only log. The row renders with a null attendee rather than vanishing.
       attendeeName:    reg?.attendee?.name ?? null,
       ticketCode:      reg?.ticketCode ?? null,
       passName:        reg?.passName ?? null,
-      operatorName:    names[e.operatorUid] ?? null,
+      operatorName:    e.operatorUid ? names[e.operatorUid] ?? null : null,
     }
   })
 }

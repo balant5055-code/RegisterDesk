@@ -8,6 +8,10 @@
 // a real-time CHANGE TRIGGER — when a new notification lands, we refetch the
 // authoritative feed. Team members (whose own path is empty) fall back to a
 // focus-driven refresh. No interval polling anywhere.
+//
+// Batch 6.1 (NC-1) — a failed request is NEVER shown as an empty inbox or "0 unread": the fetch returns an explicit
+// failure, the bell keeps the unread count UNKNOWN (null) and offers a retry, and mark-read / mark-all-read check the
+// server's answer and roll their optimistic change back when it failed.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore'
@@ -36,17 +40,16 @@ export interface NotificationQuery {
   limit?: number
 }
 
-const EMPTY_FEED: NotificationFeedResponse = {
-  notifications: [],
-  nextCursor: null,
-  unreadCount: 0,
-}
+/** NC-1 — the feed, or an explicit failure (never a fabricated empty feed). */
+export type NotificationFeedResult =
+  | { ok: true; feed: NotificationFeedResponse }
+  | { ok: false }
 
 export async function fetchNotifications(
   params: NotificationQuery = {},
-): Promise<NotificationFeedResponse> {
+): Promise<NotificationFeedResult> {
   const headers = await authHeaders()
-  if (!headers) return EMPTY_FEED
+  if (!headers) return { ok: false }
 
   const sp = new URLSearchParams()
 
@@ -58,48 +61,55 @@ export async function fetchNotifications(
   if (params.limit) sp.set('limit', String(params.limit))
 
   try {
-    const res = await fetch(
-      `/api/organizer/notifications?${sp.toString()}`,
-      {
-        headers,
-      },
-    )
-
-    if (!res.ok) return EMPTY_FEED
-
-    return (await res.json()) as NotificationFeedResponse
+    const res = await fetch(`/api/organizer/notifications?${sp.toString()}`, { headers })
+    if (!res.ok) return { ok: false }
+    return { ok: true, feed: (await res.json()) as NotificationFeedResponse }
   } catch (error) {
-    // Ignore aborted requests (navigation / Strict Mode / unmount)
-    if (
-      error instanceof DOMException &&
-      error.name === 'AbortError'
-    ) {
-      return EMPTY_FEED
-    }
-
-    console.error('Failed to fetch notifications', error)
-    return EMPTY_FEED
+    // aborted (navigation / Strict Mode / unmount) or network — either way not a feed
+    if (!(error instanceof DOMException && error.name === 'AbortError')) console.error('Failed to fetch notifications', error)
+    return { ok: false }
   }
 }
 
-export async function markNotificationRead(id: string): Promise<void> {
+/** NC-1 — true only when the server confirmed it. */
+export async function markNotificationRead(id: string): Promise<boolean> {
   const headers = await authHeaders()
-  if (!headers) return
-
-  await fetch(`/api/organizer/notifications/${id}/read`, {
-    method: 'POST',
-    headers,
-  })
+  if (!headers) return false
+  try {
+    const res = await fetch(`/api/organizer/notifications/${encodeURIComponent(id)}/read`, { method: 'POST', headers })
+    return res.ok
+  } catch {
+    return false
+  }
 }
 
-export async function markAllNotificationsRead(): Promise<void> {
-  const headers = await authHeaders()
-  if (!headers) return
+/** NC-1 — true only when the server confirmed it. */
+/** Phase 7.5 (L-5) — the most continuation calls one "Mark all read" makes (each examines ≤ 4,000 unread items). */
+export const MARK_ALL_MAX_CALLS = 10
 
-  await fetch('/api/organizer/notifications/read-all', {
-    method: 'POST',
-    headers,
-  })
+/**
+ * Marks every unread notification the caller may see as read. The server works in bounded passes and answers
+ * `complete: false` with a `next` position when more remain; this follows it (at most MARK_ALL_MAX_CALLS passes).
+ * true only when the server confirmed the WHOLE set was processed.
+ */
+export async function markAllNotificationsRead(): Promise<boolean> {
+  const headers = await authHeaders()
+  if (!headers) return false
+  try {
+    let after: string | null = null
+    for (let call = 0; call < MARK_ALL_MAX_CALLS; call++) {
+      const url = after ? `/api/organizer/notifications/read-all?after=${encodeURIComponent(after)}` : '/api/organizer/notifications/read-all'
+      const res = await fetch(url, { method: 'POST', headers })
+      if (!res.ok) return false
+      const body = await res.json().catch(() => null) as { complete?: unknown; next?: unknown } | null
+      if (body?.complete !== false) return true             // older servers omit `complete`: one pass did it all
+      if (typeof body.next !== 'string' || !body.next) return false
+      after = body.next
+    }
+    return false                                           // still more after the bounded number of passes
+  } catch {
+    return false
+  }
 }
 
 // ─── Bell hook (recent + unread badge, live for the owner) ────────────────────
@@ -108,34 +118,41 @@ const BELL_LIMIT = 20
 
 export interface UseNotifications {
   recent: NotificationView[]
-  unreadCount: number
+  /** null = not known (the last load failed) — never shown as 0. */
+  unreadCount: number | null
   loading: boolean
-  markRead: (id: string) => Promise<void>
-  markAllRead: () => Promise<void>
+  /** NC-1 — the last load failed (the bell shows "couldn't load" + retry). */
+  error: boolean
+  markRead: (id: string) => Promise<boolean>
+  markAllRead: () => Promise<boolean>
   refresh: () => void
 }
 
 export function useNotifications(): UseNotifications {
   const [recent, setRecent] = useState<NotificationView[]>([])
-  const [unreadCount, setUnreadCount] = useState(0)
+  const [unreadCount, setUnreadCount] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(false)
 
   const mounted = useRef(true)
+  // NC-10 — only the NEWEST request may update state (a slow older response never overwrites a newer one)
+  const seq = useRef(0)
 
   const refresh = useCallback(async () => {
+    const mine = ++seq.current
     try {
-      const feed = await fetchNotifications({
-        limit: BELL_LIMIT,
-      })
-
-      if (!mounted.current) return
-
-      setRecent(feed.notifications)
-      setUnreadCount(feed.unreadCount)
-    } finally {
-      if (mounted.current) {
-        setLoading(false)
+      const r = await fetchNotifications({ limit: BELL_LIMIT })
+      if (!mounted.current || mine !== seq.current) return
+      if (r.ok) {
+        setRecent(r.feed.notifications)
+        setUnreadCount(r.feed.unreadCount)
+        setError(false)
+      } else {
+        setUnreadCount(null)
+        setError(true)
       }
+    } finally {
+      if (mounted.current && mine === seq.current) setLoading(false)
     }
   }, [])
 
@@ -191,42 +208,39 @@ export function useNotifications(): UseNotifications {
 
   const markRead = useCallback(
     async (id: string) => {
-      setRecent(prev =>
-        prev.map(n =>
-          n.id === id
-            ? { ...n, read: true }
-            : n,
-        ),
-      )
+      const before = recent.find(n => n.id === id)
+      const wasUnread = !!before && !before.read
+      setRecent(prev => prev.map(n => (n.id === id ? { ...n, read: true } : n)))
+      if (wasUnread) setUnreadCount(c => (c === null ? c : Math.max(0, c - 1)))
 
-      setUnreadCount(c => Math.max(0, c - 1))
-
-      await markNotificationRead(id)
-
+      const ok = await markNotificationRead(id)
+      if (!ok && mounted.current) {
+        // roll back exactly what this call changed
+        setRecent(prev => prev.map(n => (n.id === id ? { ...n, read: before?.read ?? false } : n)))
+        if (wasUnread) setUnreadCount(c => (c === null ? c : c + 1))
+      }
       void refresh()
+      return ok
     },
-    [refresh],
+    [recent, refresh],
   )
 
   const markAllRead = useCallback(async () => {
-    setRecent(prev =>
-      prev.map(n => ({
-        ...n,
-        read: true,
-      })),
-    )
+    const prevRecent = recent, prevCount = unreadCount
+    setRecent(prev => prev.map(n => ({ ...n, read: true })))
+    setUnreadCount(c => (c === null ? c : 0))
 
-    setUnreadCount(0)
-
-    await markAllNotificationsRead()
-
+    const ok = await markAllNotificationsRead()
+    if (!ok && mounted.current) { setRecent(prevRecent); setUnreadCount(prevCount) }
     void refresh()
-  }, [refresh])
+    return ok
+  }, [recent, unreadCount, refresh])
 
   return {
     recent,
     unreadCount,
     loading,
+    error,
     markRead,
     markAllRead,
     refresh: () => {

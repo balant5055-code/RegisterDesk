@@ -65,7 +65,7 @@ export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextRe
 
   if (!result.ok) return NextResponse.json({ error: 'Campaign not found' }, { status: 404 })
 
-  notifyOrganizerModeration(result.organizerUid, 'campaign', action, result.title, reason)
+  await notifyOrganizerModeration(result.organizerUid, 'campaign', action, result.title, reason)
 
   return NextResponse.json({
     slug,

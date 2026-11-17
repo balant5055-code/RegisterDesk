@@ -3,8 +3,8 @@ import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { canExposePublicEvent } from '@/lib/events/publicVisibility'
 import { HomeShell }     from '@/components/discovery/home/HomeShell'
 import SpeakerApplyClient from './SpeakerApplyClient'
-import { canonical }      from '@/lib/marketing/seo'
-import { isApplicationOpen } from '@/lib/events/applicationAvailability'
+import { buildMetadata }  from '@/lib/marketing/seo'
+import { applicationPageCopy, isApplicationOpen } from '@/lib/events/applicationAvailability'
 import type { Metadata }  from 'next'
 import { isIndexableLiveEvent } from '@/lib/events/eventIndexability'
 
@@ -23,8 +23,8 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   // marketing page already resolves its URL through (lib/marketing/seo.ts), so there is one
   // definition of the site's base URL rather than a second copy declared here.
   //
-  // Title is unchanged, and nothing else is added: no description, no Open Graph, no robots
-  // directive. This route had none of those before and gaining them is not a canonical fix.
+  // RD-SEO-02 itself added only that canonical — no description, Open Graph or robots. The robots
+  // directive came with RD-SEO-03 / E2, and the description and social metadata with RD-SEO-8B below.
   // RD-SEO-03 · a PRIVATE parent event makes this page non-indexable too.
   //
   // The rule is not invented here. `lib/events/publicVisibility.ts` names the "speaker/sponsor
@@ -38,9 +38,16 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   //
   // Same expression as the parent route, deliberately, so the two cannot drift. `event?.` and
   // not `event.`: this function tolerates a missing event and returns a fallback title.
+  //
+  // RD-SEO-8B · SEO-13 (owner-approved) — the page now describes itself fully through the shared
+  // buildMetadata helper: a branded title, a description, its own canonical, and Open Graph +
+  // Twitter blocks whose URL is THIS page — it used to inherit the root's (the homepage URL and
+  // the site-wide description). The wording follows what the visitor sees: "Apply to Speak" only
+  // while the form is open, a "not open" / "closed" notice otherwise (applicationPageCopy). The
+  // robots directive below is unchanged and still overrides buildMetadata's default.
+  const copy = applicationPageCopy('speaker', name, ed)
   return {
-    title:      `Apply to Speak – ${name}`,
-    alternates: { canonical: canonical(`/events/${slug}/speak`) },
+    ...buildMetadata({ title: copy.title, description: copy.description, path: `/events/${slug}/speak` }),
     // RD-SEO-E2 — while the form is not open the page is only a "Not Open" / "Closed" notice carrying
     // the event's name: `noindex, follow` then, indexable again as soon as applications open.
     // The private-parent rule above it still wins (noindex, nofollow).

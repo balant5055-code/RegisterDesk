@@ -52,11 +52,9 @@ import type {
   SettlementRequestDoc,
   SettlementStatus,
 } from '@/lib/settlements/types'
-import {
-  sendSettlementApprovedEmail,
-  sendSettlementRejectedEmail,
-  sendSettlementPaidEmail,
-} from '@/lib/settlements/sendSettlementEmail'
+// EMAIL-REL-3 — the approved / rejected / paid emails are durable organizer notices staged in each transition's own
+// transaction (lib/notifications/organizerNotice), rendered with the existing SETTLEMENT_* templates at delivery.
+import { stageOrganizerNotice, scheduleOrganizerNotice, settlementNotice, settlementNoticeId } from '@/lib/notifications/organizerNotice'
 import { NotificationType } from '@/lib/notifications'
 import { sendOrganizerWhatsApp } from '@/lib/notifications/organizerWhatsApp'
 import { notifySettlement } from '@/lib/notifications/inbox/notify'
@@ -80,13 +78,6 @@ import { runAfterResponse } from '@/lib/server/afterResponse'
 import { readPayoutExposure } from '@/lib/settlements/payoutExposure'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-function tsToISO(ts: unknown): string {
-  if (ts && typeof (ts as { toDate?: () => Date }).toDate === 'function') {
-    return (ts as { toDate: () => Date }).toDate().toISOString()
-  }
-  return new Date().toISOString()
-}
 
 async function fetchOrganizerProfile(
   uid: string,
@@ -216,6 +207,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           },
           correlation:   { settlementId: id, organizerUid: s.organizerUid },
         })
+        stageOrganizerNotice(tx, settlementNotice(id, s.organizerUid, 'approved', s.amountPaise))   // EMAIL-REL-3
         return s
       })
     } catch (e) {
@@ -233,18 +225,14 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
       return NextResponse.json({ error: 'The approval could not be saved. Nothing was changed.' }, { status: 500 })
     }
 
+    // EMAIL-REL-3 — the email was staged with the approval; deliver it now (the outbox cron retries).
+    scheduleOrganizerNotice(settlementNoticeId(id, 'approved'))
     // Scheduled with after() (lib/server/afterResponse): a detached promise can be frozen with the
-    // response on Vercel and the email/WhatsApp then never sent.
+    // response on Vercel and the WhatsApp then never sent.
     await runAfterResponse(`settlement-approved-notify ${id}`, async () => {
       try {
         const profile = await fetchOrganizerProfile(d.organizerUid)
         if (profile) {
-          await sendSettlementApprovedEmail({
-            to:            profile.email,
-            organizerName: profile.name,
-            amountPaise:   d.amountPaise,
-            requestedAt:   tsToISO(d.requestedAt),
-          })
           // Settlement Ready — organizer WhatsApp (FREE, Phase G3.5).
           await sendOrganizerWhatsApp({
             type:         NotificationType.SETTLEMENT_APPROVED,
@@ -331,6 +319,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           correlation:   { settlementId: id, organizerUid: d.organizerUid },
         })
 
+        stageOrganizerNotice(tx, settlementNotice(id, d.organizerUid, 'rejected', d.amountPaise))   // EMAIL-REL-3
         return { organizerUid: d.organizerUid, amountPaise: d.amountPaise, adminNote: adminNote || d.adminNote }
       })
     } catch (e) {
@@ -350,21 +339,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
       return NextResponse.json({ error: 'The rejection could not be saved. Nothing was changed.' }, { status: 500 })
     }
 
-    void (async () => {
-      try {
-        const profile = await fetchOrganizerProfile(captured.organizerUid)
-        if (profile) {
-          await sendSettlementRejectedEmail({
-            to:            profile.email,
-            organizerName: profile.name,
-            amountPaise:   captured.amountPaise,
-            adminNote:     captured.adminNote || undefined,
-          })
-        }
-      } catch (err) {
-        console.error('[settlement] Failed to send rejected email:', { id, err })
-      }
-    })()
+    // EMAIL-REL-3 — the email was staged with the rejection (durable; the outbox cron retries); deliver it now.
+    scheduleOrganizerNotice(settlementNoticeId(id, 'rejected'))
 
     // H.4.3: organizer Notification Center inbox (best-effort).
     void notifySettlement({ workspaceUid: captured.organizerUid, settlementId: id, kind: 'rejected', amountPaise: captured.amountPaise, reason: captured.adminNote || undefined })
@@ -488,6 +464,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           },
           correlation: { settlementId: id, organizerUid: settlement.organizerUid, utrNumber },
         })
+        // EMAIL-REL-3 — a transfer recorded during review is a payout made: the organizer gets the paid email too
+        stageOrganizerNotice(tx, settlementNotice(id, settlement.organizerUid, 'paid', amount))
         return { organizerUid: settlement.organizerUid, amountPaise: amount, shortfallPaise: shortfall, clawbackId: claw?.clawbackId ?? null, reviewed: plan.reviewed }
       })
     } catch (e) {
@@ -515,6 +493,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
         scope: 'settlement.record_transfer_review_opened', settlementId: id, settlementIds: out.reviewed.join(','),
       })
     }
+    scheduleOrganizerNotice(settlementNoticeId(id, 'paid'))   // EMAIL-REL-3 — staged with the transfer record
     void notifySettlement({ workspaceUid: out.organizerUid, settlementId: id, kind: 'paid', amountPaise: out.amountPaise })
     void enqueueWebhook(out.organizerUid, 'settlement.paid', { settlementId: id, amountPaise: out.amountPaise, utrNumber }).catch(() => {})
     return NextResponse.json({ id, status: 'paid' } satisfies AdminSettlementPatchResponse)
@@ -654,6 +633,9 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           },
           correlation: { settlementId: id, organizerUid: d.organizerUid, utrNumber: utr },
         })
+        // EMAIL-REL-3 — the alternative-transfer path records a payout made: same paid email (once: a replay returns
+        // `duplicate` above, before any write)
+        stageOrganizerNotice(tx, settlementNotice(id, d.organizerUid, 'paid', d.amountPaise))
         return { duplicate: false, organizerUid: d.organizerUid, amountPaise: d.amountPaise, shortfallPaise: plan.shortfallPaise, clawbackId: plan.clawbackId, reviewed: plan.reviewed }
       })
     } catch (e) {
@@ -681,6 +663,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
           scope: 'settlement.transfer_exception_review_opened', settlementId: id, settlementIds: out.reviewed.join(','),
         })
       }
+      scheduleOrganizerNotice(settlementNoticeId(id, 'paid'))   // EMAIL-REL-3 — staged with the recorded transfer
       void notifySettlement({ workspaceUid: out.organizerUid, settlementId: id, kind: 'paid', amountPaise: out.amountPaise })
       void enqueueWebhook(out.organizerUid, 'settlement.paid', { settlementId: id, amountPaise: out.amountPaise, utrNumber: utr }).catch(() => {})
     }
@@ -851,27 +834,13 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
         },
         correlation:   { settlementId: id, organizerUid: settlement.organizerUid, utrNumber },
       })
+      stageOrganizerNotice(tx, settlementNotice(id, settlement.organizerUid, 'paid', settlement.amountPaise))   // EMAIL-REL-3
 
       return 'paid' as SettlementStatus
     })
 
-    void (async () => {
-      try {
-        const profile = await fetchOrganizerProfile(capturedOrganizerUid)
-        if (profile) {
-          await sendSettlementPaidEmail({
-            to:             profile.email,
-            organizerName:  profile.name,
-            amountPaise:    capturedAmountPaise,
-            utrNumber,
-            bankReference:  bankReference || undefined,
-            paidAt:         new Date().toISOString(),
-          })
-        }
-      } catch (err) {
-        console.error('[settlement] Failed to send paid email:', { id, err })
-      }
-    })()
+    // EMAIL-REL-3 — the email was staged with the payment record (durable; UTR / paidAt read from it at delivery).
+    scheduleOrganizerNotice(settlementNoticeId(id, 'paid'))
 
     // H.4.3: organizer Notification Center inbox (best-effort).
     void notifySettlement({ workspaceUid: capturedOrganizerUid, settlementId: id, kind: 'paid', amountPaise: capturedAmountPaise })

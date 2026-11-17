@@ -16,6 +16,8 @@ import { writeEmailLog }       from '@/lib/email-logs/write'
 import { resolvePlatformEmailProvider } from '@/lib/email/platformProvider'
 import { generateCode, generateSalt, hashCode } from '@/lib/otp'
 import { getSecurityConfig } from '@/lib/config/resolveSecurityConfig'
+import { isAttendeeIdentity } from '@/lib/auth/principal'
+import { ATTENDEE_PRINCIPAL_ERROR } from '@/lib/auth/principalClaim'
 import type { DecodedIdToken } from 'firebase-admin/auth'
 
 const HOUR_MS = 60 * 60 * 1_000
@@ -40,6 +42,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   const uid = decoded.uid
+
+  // ── Attendee Auth Batch A (E4) · never drive ORGANIZER email verification for an attendee ──
+  // An attendee principal (any `rd_principal` claim, or an attendees/{uid} record — fail-closed
+  // read) is refused BEFORE any read of the limit document and before any write (otpRequests,
+  // otpRateLimits, emailLogs), so it can never start the flow that activates an organizer profile.
+  if (await isAttendeeIdentity(uid, decoded)) {
+    return NextResponse.json({ error: ATTENDEE_PRINCIPAL_ERROR }, { status: 403 })
+  }
 
   // ── Already verified? ───────────────────────────────────────────────────────
   if (decoded.email_verified) {

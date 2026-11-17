@@ -6,7 +6,8 @@ import { Heart, Clock, ArrowRight } from 'lucide-react'
 // that already had one home — so /causes drifted whenever that shell changed and had no
 // <main> landmark at all. Only the mounts were removed; the hero and the grid are untouched.
 import { MarketingPageLayout } from '@/components/marketing/layout/MarketingPageLayout'
-import { buildMetadata } from '@/lib/marketing/seo'
+import { buildMetadata, serializeJsonLd } from '@/lib/marketing/seo'
+import { PUBLIC_BASE_URL } from '@/lib/seo/canonicalBase'
 import { SECTION_SPACING } from '@/lib/marketing/layout'
 import { Container }     from '@/components/ui/Container'
 import { listCampaigns } from '@/lib/firebase/firestore/campaigns'
@@ -88,8 +89,30 @@ export default async function CausesPage() {
   const totalRaisedPaise = campaigns.reduce((s, c) => s + c.totalRaisedPaise, 0)
   const totalDonors      = campaigns.reduce((s, c) => s + c.donorCount, 0)
 
+  // RD-SEO-8C · SEO-39 — an ItemList of the causes this page lists, in the order it lists them.
+  //   • WHICH: exactly `campaigns` — listCampaigns, the page's own query: active, public, not taken
+  //     down, and (for an event-linked campaign) a public event. Nothing else is read or added, so
+  //     a paused, ended, private or unavailable campaign can never appear here.
+  //   • ORDER: CausesClient's default sort ("newest", publishedAt descending), applied here the same
+  //     way, so position N is the Nth card a visitor sees.
+  //   • URL: each campaign's own canonical — the public base URL its page uses (RD-SEO-8F.1 · SEO-12).
+  //   • Name only: no description, image or money is restated; the campaign page owns those.
+  //   • NONE when the list is empty or could not be read — never an empty or partial list.
+  const baseUrl = PUBLIC_BASE_URL
+  const listed = [...campaigns].sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''))
+  const itemList = !indexBuilding && listed.length > 0 ? {
+    '@context': 'https://schema.org',
+    '@type':    'ItemList',
+    name:       'Fundraising causes on RegisterDesk',
+    numberOfItems: listed.length,
+    itemListElement: listed.map((c, i) => ({
+      '@type': 'ListItem', position: i + 1, url: `${baseUrl}/campaign/${c.slug}`, name: c.title,
+    })),
+  } : null
+
   return (
     <MarketingPageLayout>
+      {itemList && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(itemList) }} />}
       {/* ── Hero ─────────────────────────────────────────────────────────────────
              Editorial, like every other public page since the 2026-09-23 luxury pass: a
              bronze-ruled small-caps label, the display face set light, one sentence, and the

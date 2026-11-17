@@ -39,6 +39,19 @@ export interface RegistrationExportContext {
   eventSlug: string
   /** fieldId → question label, from the event's registrationForm. */
   fieldLabels: Record<string, string>
+  /**
+   * RD-CHECKIN-AUDIT L4 — operator uid → display name (lib/checkin/operators.resolveOperatorNames), filled
+   * by the export route page by page. When present, "Checked-in By" shows the NAME — or "Unknown operator"
+   * for a uid that resolves to nothing — never the raw uid. Absent (older callers): the stored value, as before.
+   */
+  operatorNames?: Record<string, string | null>
+}
+
+/** PURE — the "Checked-in By" cell. */
+export function checkedInByLabel(uid: unknown, names: Record<string, string | null> | undefined): string | null {
+  if (typeof uid !== 'string' || !uid) return null
+  if (!names) return uid
+  return names[uid] ?? 'Unknown operator'
 }
 
 /** Column key prefix for custom form answers — namespaced so a form field can never
@@ -239,7 +252,7 @@ export function buildRegistrationExportRow(
 
     checkedIn:       raw.checkedIn ? 'Yes' : 'No',
     checkedInAt:     toISO(raw.checkedInAt),
-    checkedInBy:     str(raw.checkedInBy),
+    checkedInBy:     checkedInByLabel(raw.checkedInBy, ctx.operatorNames),
     checkedInSource: str(raw.checkedInSource),
 
     emailStatus:           str(raw.emailStatus),

@@ -71,9 +71,11 @@ describe('policy unchanged', () => {
     expect(code('lib/licensing/serviceAllowances.ts')).toContain("whatsapp:     { enabled: true, unitPricePaise: 20,  gstRatePercent: 18,")
     expect(code('lib/communications/capacity.ts')).toContain('export const LEGACY_BALANCE_FUNDS_NEW_WHATSAPP = false')
   })
-  it('approval copies only the three service switches, in the approval transaction', () => {
+  // Phase 5F.2 (documented correction) — the event-cancellation WhatsApp switch is a fourth service FLAG and follows the
+  // reviewed draft at approval like the other three; still flags only (no price, pass, quantity or balance).
+  it('approval copies only the service switches, in the approval transaction', () => {
     const src = code('lib/events/lifecycle.ts')
-    expect(src).toContain("export const APPROVAL_SYNCED_SERVICE_FLAGS = ['whatsappEnabled', 'certEnabled', 'smsEnabled'] as const")
+    expect(src).toContain("export const APPROVAL_SYNCED_SERVICE_FLAGS = ['whatsappEnabled', 'certEnabled', 'smsEnabled', 'whatsappCancellationEnabled'] as const")
     expect(src).toContain("if (typeof v === 'boolean') eventUpdate[`pricing.${flag}`] = v")
   })
 })

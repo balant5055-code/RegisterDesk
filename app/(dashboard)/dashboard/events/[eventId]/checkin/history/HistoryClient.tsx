@@ -42,6 +42,7 @@ const METHOD_LABEL: Record<string, string> = {
   walkin:     'Walk-in',
   operations: 'Operations',
   bulk:       'Bulk',
+  offline:    'Offline (synced)',
   unknown:    'Unrecorded',
 }
 
@@ -206,6 +207,8 @@ function Timeline({
               <span className="w-24 shrink-0 tabular-nums text-foreground">{clock(r.occurredAt)}</span>
               <span className="min-w-0 flex-1 truncate text-muted-foreground">
                 {r.operatorName ?? 'Unknown operator'} · {METHOD_LABEL[r.method] ?? r.method}
+                {/* M2 — the time shown is when the server recorded it; the device's own scan time is evidence. */}
+                {r.deviceScannedAt && <> · scanned offline at {clock(r.deviceScannedAt)} (device time)</>}
                 {r.identifierValue && <> · {identifierLabel} {r.identifierValue}</>}
                 {r.reason && <> · {r.reason}</>}
               </span>

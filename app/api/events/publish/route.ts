@@ -52,6 +52,9 @@ import { settleCapturedActivation } from '@/lib/licensing/activationSelfHeal'
 import { resolveLegacyTier } from '@/lib/licensing/legacyEntitlement'
 import { publishedPaymentReversals } from '@/lib/licensing/paymentReversalRules'
 import { legacyTierOrderNeedsReview, flagLegacyTierReview, LEGACY_TIER_REVIEW_MESSAGE } from '@/lib/licensing/legacyTierReview'
+import { businessConfig } from '@/lib/config/businessConfigService'
+import { REFUND_WINDOW_HOURS, isValidRefundWindowHours } from '@/lib/wallet/serviceRequestRules'
+import { REFUND_REQUEST_WINDOW_FIELD, REFUND_WINDOW_CLOSURE_FIELD, REFUND_WINDOW_OVERRIDE_FIELD, policyHoursOf } from '@/lib/events/refundRequestWindow'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
@@ -538,6 +541,15 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
     updatedAt:        FieldValue.serverTimestamp(),
   } : null
 
+  // RD-RRW — the Event Wallet service-refund request window a NEW event starts with: the window its organizer chose
+  // before publishing (written to the draft only by PUT /api/organizer/events/[id]/refund-window — the field is not
+  // on the client draft allow-list), else the platform default (Business Configuration › wallet.
+  // serviceRefundWindowHours). Read before the transaction; validated again by the rule on every read.
+  const draftWindowHours = policyHoursOf(draft)
+  const platformWindowHours = draftWindowHours === null
+    ? await businessConfig.getSection('wallet').then(w => (isValidRefundWindowHours(w.serviceRefundWindowHours) ? w.serviceRefundWindowHours : REFUND_WINDOW_HOURS), () => REFUND_WINDOW_HOURS)
+    : null
+
   const slugRef    = adminDb.collection('events').doc(slug)
   const licenseRef = adminDb.collection(EVENT_LICENSES_COLLECTION).doc(slug)
   const campaignRef = linkedCampaignDoc
@@ -759,6 +771,22 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
         // provider survive the lifecycle. Absent stays absent (⇒ SES), so legacy events
         // are untouched and nothing is backfilled.
         ...(existingEmailProvider ? { emailProvider: existingEmailProvider } : {}),
+        // RD-RRW — the refund request window. The first-closure record and a Super Admin override are PRESERVED
+        // across this full overwrite (an overwrite must never reopen a spent window or drop an extension). The policy:
+        // the organizer's own (draft), else the one the live event already had, else — only for an event that never
+        // had a live document — the platform default. An existing event without one keeps none (legacy 24 h).
+        ...(() => {
+          const prev = existingSnap.exists ? existingSnap.data() as Record<string, unknown> : null
+          const keep = (f: string) => (prev && prev[f] !== undefined && prev[f] !== null ? { [f]: prev[f] } : {})
+          const policy = draftWindowHours !== null
+            ? (draft[REFUND_REQUEST_WINDOW_FIELD] as Record<string, unknown>)
+            : prev && policyHoursOf(prev) !== null
+              ? prev[REFUND_REQUEST_WINDOW_FIELD]
+              : !prev && platformWindowHours !== null
+                ? { mode: 'hours', hours: platformWindowHours, setAt: FieldValue.serverTimestamp(), setBy: 'platform_default' }
+                : null
+          return { ...(policy ? { [REFUND_REQUEST_WINDOW_FIELD]: policy } : {}), ...keep(REFUND_WINDOW_CLOSURE_FIELD), ...keep(REFUND_WINDOW_OVERRIDE_FIELD) }
+        })(),
         // RD-EVENT-15 — PRESERVED across republish, for the same reason.
         ...(keepWaitlistEnabled ? { waitlistEnabled: true } : {}),
         ...(keepWaitlistLimit !== undefined ? { waitlistLimit: keepWaitlistLimit } : {}),

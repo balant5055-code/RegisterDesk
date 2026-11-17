@@ -6,13 +6,16 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                    from '@/lib/firebase/admin'
-import { verifyCaller }               from '@/lib/team/access'
+import { verifyCaller, requireWorkspaceOwner } from '@/lib/team/access'
 import { getDonationCounter }         from '@/lib/firebase/firestore/donations'
 import type { PublishedCampaign }     from '@/lib/firebase/firestore/campaigns'
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const caller = await verifyCaller(req)
   if (!caller) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  // RD-STAFF-SEC-02 H1 — a gate staff credential is never an organizer: refused here, server-side.
+  const ownerAccess = await requireWorkspaceOwner(caller)
+  if (!ownerAccess.ok) return NextResponse.json({ error: ownerAccess.reason }, { status: ownerAccess.status })
   const uid = caller.uid
 
   const snap = await adminDb

@@ -13,7 +13,7 @@ import Link from 'next/link'
 import { ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
-import { getCta } from '@/lib/marketing/cta'
+import { getCta, appEntryPrefetch } from '@/lib/marketing/cta'
 import { MARKETING_CONTAINER } from '@/lib/marketing/layout'
 import { EditorialOverline } from '@/components/marketing/EditorialOverline'
 import { MarketingBreadcrumb } from '@/components/marketing/MarketingBreadcrumb'
@@ -25,7 +25,7 @@ import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
 /** Squared, a touch taller than the default lg — the editorial action size. */
 const ACTION = 'h-12 rounded-[var(--radius-control)] px-6'
 
-export function PlatformHero({ hero }: { hero: PlatformHeroConfig }) {
+export function PlatformHero({ hero, breadcrumbLabel }: { hero: PlatformHeroConfig; breadcrumbLabel?: string }) {
   const primary   = getCta(hero.primaryCta)
   const secondary = getCta(hero.secondaryCta)
   const shot      = hero.screenshotId && hasScreenshot(hero.screenshotId)
@@ -36,7 +36,7 @@ export function PlatformHero({ hero }: { hero: PlatformHeroConfig }) {
     <section aria-labelledby="platform-hero-heading" className="border-b border-border/60 bg-surface-3/40">
       <div className={cn(MARKETING_CONTAINER.page, 'py-10 sm:py-14 lg:py-16')}>
         <div className="mx-auto max-w-3xl text-center">
-          <MarketingBreadcrumb className="mb-7 justify-center" />
+          <MarketingBreadcrumb className="mb-7 justify-center" currentLabel={breadcrumbLabel} />
           {hero.eyebrow && <EditorialOverline>{hero.eyebrow}</EditorialOverline>}
           <h1
             id="platform-hero-heading"
@@ -50,6 +50,7 @@ export function PlatformHero({ hero }: { hero: PlatformHeroConfig }) {
           <div className="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center">
             <Link
               href={primary.href}
+              prefetch={appEntryPrefetch(primary.href)}
               className={cn(marketingButton({ variant: primary.variant, size: 'lg' }), ACTION)}
               style={primary.variant === 'gradient' ? { backgroundImage: 'var(--action-gradient)' } : undefined}
             >
@@ -58,6 +59,7 @@ export function PlatformHero({ hero }: { hero: PlatformHeroConfig }) {
             </Link>
             <Link
               href={secondary.href}
+              prefetch={appEntryPrefetch(secondary.href)}
               className={cn(marketingButton({ variant: secondary.variant, size: 'lg' }), ACTION, 'border-hero-ink/25 bg-transparent text-hero-ink shadow-none hover:border-action hover:bg-transparent hover:text-action')}
             >
               {secondary.label}

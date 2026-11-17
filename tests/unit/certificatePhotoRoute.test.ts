@@ -40,7 +40,8 @@ function asRead(d: Doc | undefined): Doc | undefined {
 // photo route with uploads ON; the switch itself is covered by batch5UploadControl.
 vi.mock('@/lib/uploads/uploadControlServer', () => ({ uploadsRefusal: async () => null }))
 vi.mock('@/lib/env', () => ({
-  ATTENDEE_SESSION_SECRET: 'test-attendee-session-secret',
+  // Attendee Auth Batch F (F2) — the attendee secret's 32-character minimum now also guards grant signing.
+  ATTENDEE_SESSION_SECRET: 'test-attendee-session-secret-0123456789-abc',
   TICKET_SECRET:           'test-ticket-secret',
 }))
 vi.mock('firebase-admin/firestore', () => ({

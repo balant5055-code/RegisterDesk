@@ -159,7 +159,8 @@ export function buildPricingFaqs(pricing: PublicPricingConfig | null): PricingFa
       answer: services.length
         ? `You can add ${serviceList}, plus GST. Optional services are bought per event on the `
           + 'License & Services step, only when you choose them.'
-        : 'Optional services such as WhatsApp messages, certificates and event photos are bought per event on the '
+        // PRICING-RECON — the configuration could not be read, so no service is named as on sale.
+        : 'Any optional services currently offered are bought per event on the '
           + 'License & Services step, only when you choose them.',
     },
     {

@@ -15,6 +15,12 @@ import {
 } from 'lucide-react'
 import { VerifiedBadge } from '@/components/auth/VerifiedBadge'
 import { cn }                          from '@/lib/utils/cn'
+import { InfoTip }                     from '@/components/wallet/InfoTip'
+
+/** INTEGRATION (EMAIL-REL-5 decision) — what the Registration Confirmations switch governs, shown beside its label. */
+const REGISTRATION_CONFIRMATIONS_INFO =
+  'Controls automatic confirmation emails for free registrations, including complimentary walk-ins. ' +
+  'Paid registration confirmations and tickets are always sent.'
 import { ImageCropperModal }           from '@/components/ui/ImageCropperModal'
 import type { CropConfig }             from '@/components/ui/ImageCropperModal'
 import { useToast }                    from '@/components/ui/Toast'
@@ -111,24 +117,35 @@ function SelectInput({
 }
 
 function Toggle({
-  label, description, checked, onChange,
+  label, description, checked: checkedProp, onChange, info, locked,
 }: {
   label: string; description?: string; checked: boolean; onChange: (v: boolean) => void
+  /** An explanation behind a small info icon beside the label (hover, keyboard focus or tap — components/wallet/InfoTip). */
+  info?: { label: string; text: string }
+  /** Phase 5F.1 — shown ON and cannot be changed (a mandatory notification). The server is the authority regardless. */
+  locked?: boolean
 }) {
+  const checked = locked ? true : checkedProp
   return (
     <div className="flex items-center justify-between gap-6 py-0.5">
       <div>
-        <p className="text-[14px] font-medium text-foreground">{label}</p>
+        <p className="flex items-center gap-1 text-[14px] font-medium text-foreground">
+          {label}
+          {info && <InfoTip label={info.label} align="start">{info.text}</InfoTip>}
+        </p>
         {description && <p className="mt-0.5 text-[13px] text-muted-foreground">{description}</p>}
       </div>
       <button
         type="button"
         role="switch"
         aria-checked={checked}
-        onClick={() => onChange(!checked)}
+        aria-disabled={locked || undefined}
+        disabled={locked}
+        onClick={locked ? undefined : () => onChange(!checked)}
         className={cn(
           'relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-primary/30',
           checked ? 'bg-primary' : 'bg-muted',
+          locked && 'cursor-not-allowed opacity-60',
         )}
       >
         <span
@@ -1139,6 +1156,7 @@ export default function SettingsPage() {
             <Toggle
               label="Registration Confirmations"
               description="Send a confirmation email when an attendee registers."
+              info={{ label: 'About registration confirmations', text: REGISTRATION_CONFIRMATIONS_INFO }}
               checked={commReg}
               onChange={setCommReg}
             />
@@ -1154,15 +1172,16 @@ export default function SettingsPage() {
           <div className="py-3">
             <Toggle
               label="Event Cancellation Notices"
-              description="Alert attendees if you cancel an event."
+              description="Always sent to registered attendees."
               checked={commCan}
               onChange={setCommCan}
+              locked
             />
           </div>
           <div className="pt-3">
             <Toggle
-              label="Certificate Delivery"
-              description="Email certificates to eligible attendees after the event."
+              label="Certificate emails"
+              description="When off, certificate emails are not sent for any of your events. Certificates are still issued, and attendees can still download them from the event's certificate page. WhatsApp certificate messages are not affected."
               checked={commCert}
               onChange={setCommCert}
             />

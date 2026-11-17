@@ -6,7 +6,9 @@ import { join } from 'node:path'
 vi.mock('@/lib/firebase/admin', () => ({ adminDb: { collection: () => ({ doc: () => ({}) }) }, adminAuth: {} }))
 import { readAttendeeAudience, confirmationOutboxId, attendeeOutboxDoc } from '@/lib/notifications/attendeeOutbox'
 
-const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8')
+// Line endings normalised: the pins below match `\n`, and a Windows checkout (core.autocrlf=true) has CRLF.
+// Only the line terminator is normalised — every pattern below is matched exactly as written.
+const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8').replace(/\r\n/g, '\n')
 const REG = src('lib/firebase/firestore/registrations.ts')
 const fnOf = (s: string, start: string, end: string) => s.slice(s.indexOf(start), s.indexOf(end, s.indexOf(start)))
 
@@ -44,8 +46,11 @@ describe('approveRegistration — staged with the confirmation', () => {
     expect(fn.indexOf("throw new NotPendingError()")).toBeLessThan(fn.indexOf('txn.update(regRef'))
     expect(fn).toMatch(/approvalWhatsAppState: 'queued',[\s\S]{0,700}stageAttendeeNotification\(txn, confirmRef\.id, confirmOutboxSnap,\n\s+\{ kind: 'attendee', notification: 'registration_approved', registrationId \}\)/)
   })
-  it('rejection never stages one', () => {
-    expect(fnOf(REG, 'export async function rejectRegistration(', '\n}\n')).not.toMatch(/stageAttendeeNotification|attendeeOutbox/)
+  it('rejection never stages a CONFIRMATION — only its own rejection notice, when asked (EMAIL-REL-1)', () => {
+    const fn = fnOf(REG, 'export async function rejectRegistration(', '\n}\n')
+    expect(fn).not.toMatch(/confirmationOutboxId|registration_approved|registration_confirmation/)
+    expect(fn).toContain('const noticeRef = opts.notifyAttendee ? attendeeOutboxRef(rejectionOutboxId(registrationId)) : null')
+    expect(fn).toMatch(/stageAttendeeNotification\(txn, noticeRef\.id, noticeSnap, \{\n\s+kind: 'attendee', notification: 'registration_rejected', registrationId,\n\s+\}\)/)
   })
 })
 
@@ -64,9 +69,16 @@ describe('routes deliver the staged message; no inline / fire-and-forget confirm
     expect(bulk).toContain('scheduleAttendeeDelivery(...eligible.map(e => confirmationOutboxId(e.id)))')
     expect(bulk).not.toMatch(/sendBulkApprovalEmails|notificationEngine\.send/)
   })
-  it('walk-in and import do not opt in (they never sent a confirmation)', () => {
-    expect(src('app/api/checkin/walkin/route.ts')).not.toContain('stageConfirmationEmail')
-    expect(src('lib/registrations/importJob.ts')).not.toContain('stageConfirmationEmail')
+  it('EMAIL-REL-2 — walk-in now opts in (staged in the registration transaction, delivered through the outbox)', () => {
+    const walkin = src('app/api/checkin/walkin/route.ts')
+    expect(walkin).toContain('stageConfirmationEmail: true,')
+    expect(walkin).toContain('scheduleAttendeeDelivery(confirmationOutboxId(result.registrationId))')
+    expect(walkin).not.toMatch(/sendConfirmationEmail\(|REGISTRATION_CONFIRMATION/)
+  })
+  it('RD-IMPORT-EMAIL-01 (approved) — an import still sends NO confirmation: it never opts in', () => {
+    const imp = src('lib/registrations/importJob.ts')
+    expect(imp).not.toContain('stageConfirmationEmail')
+    expect(imp).not.toMatch(/scheduleAttendeeDelivery|sendConfirmationEmail\(|REGISTRATION_CONFIRMATION/)
   })
   it('the approval delivery renders the approval template and leaves WhatsApp to the approval queue', () => {
     const d = src('lib/notifications/attendeeDelivery.ts')

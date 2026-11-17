@@ -102,9 +102,12 @@ vi.mock('@/lib/firebase/admin', () => ({
       const q = {
         where: () => q, orderBy: () => q, limit: () => q,
         get: async () => ({ docs: rows.map(r => ({ id: r.id as string, data: () => r })) }),
+        doc: (id: string) => ({ id }),
       }
       return q
     },
+    // Batch 7.2 (H-1) — the list reads candidate rows' registrations (one batched getAll): each a confirmed one
+    getAll: async (...refs: Array<{ id: string }>) => refs.map(r => ({ id: r.id, exists: true, data: () => ({ status: 'confirmed', paymentStatus: 'not_required', eventSlug: 'evt-fixture', organizerUid: 'org-fixture', attendee: { name: 'A', phone: '+919080452223' } }) })),
   },
 }))
 
@@ -241,12 +244,15 @@ describe('the Failure Reason column no longer hides a skip reason', () => {
 describe('the retry route enforces the same rule independently of the UI', () => {
   const src = read('app/api/organizer/whatsapp-logs/[logId]/retry/route.ts')
 
-  it('7/13 · accepts only failed OR a wallet skip, inside the claim transaction', () => {
-    expect(src).toContain("if (l.status !== 'failed' && !isWalletSkippedWhatsAppLog(l)) {")
+  // Phase 5B.1 — a third claimable history: a row SUPPRESSED by STOP, once the number has sent START
+  // (the claim re-reads the STOP record — see whatsappTransactionalStop tests). Still nothing else.
+  it('7/13 · accepts only failed, a wallet skip, or a STOP suppression, inside the claim transaction', () => {
+    expect(src).toContain("if (l.status !== 'failed' && !isWalletSkippedWhatsAppLog(l) && !stopSuppressed) {")
     // The guard must sit inside runTransaction — that is what makes it the concurrency control.
     const txn = src.slice(src.indexOf('runTransaction'), src.indexOf('if (!claim.ok)'))
     expect(txn).toContain('isWalletSkippedWhatsAppLog(l)')
-    expect(txn).toContain("tx.update(logRef, { status: 'queued'")
+    expect(txn).toContain('isStopSuppressedWhatsAppLog(l)')
+    expect(txn).toMatch(/tx\.update\(logRef, \{\s*status: 'queued'/)
   })
 
   it('12/13 · still verifies ownership, channel and template before anything else', () => {

@@ -142,8 +142,10 @@ describe('source contracts', () => {
     expect(fn).toContain('if (paidBlock) throw new PaymentNotRefundedError(paidBlock)')
   })
   it('every cancel entry point passes its source and reason; the legacy route now writes the audit entry', () => {
-    expect(read('app/api/organizer/registrations/[registrationId]/cancel/route.ts')).toContain("cancelRegistration(registrationId, uid, { source: 'organizer', actorUid: callerUid, reason: reason ?? null })")
-    expect(read('app/api/organizer/events/[eventId]/registrations/bulk/route.ts')).toContain("cancelRegistration(id, uid, { source: 'organizer_bulk', actorUid: callerUid, reason: cancelReason })")
+    // EMAIL-REL-1 — the single cancel also asks for the attendee's notice to be staged in the same transaction
+    expect(read('app/api/organizer/registrations/[registrationId]/cancel/route.ts')).toContain("cancelRegistration(registrationId, uid, { source: 'organizer', actorUid: callerUid, reason: reason ?? null, notifyAttendee: true })")
+    // EMAIL-REL-2 — the bulk cancel also asks for the attendee's notice (staged in the same cancellation transaction)
+    expect(read('app/api/organizer/events/[eventId]/registrations/bulk/route.ts')).toContain("cancelRegistration(id, uid, { source: 'organizer_bulk', actorUid: callerUid, reason: cancelReason, notifyAttendee: true })")
     const legacy = read('app/api/organizer/registrations/cancel/route.ts')
     expect(legacy).toContain("source: 'organizer_legacy'")
     expect(legacy).toContain("writeAuditEntry(registrationId, 'cancelled', authz.callerUid, 'organizer', uid)")
@@ -151,7 +153,8 @@ describe('source contracts', () => {
   it('the event lifecycle stays free of money and registration code; protection runs from the cancel route and the cron', () => {
     expect(read('lib/events/lifecycle.ts')).not.toMatch(/eventCancellationProtection|cancellationLiability/)
     expect(read('app/api/organizer/events/[eventId]/cancel/route.ts')).toContain('await protectCancelledEvent(slug, { budgetMs: 8_000 })')
-    expect(read('app/api/cron/registration-reconciliation/route.ts')).toContain("await import('@/lib/registrations/eventCancellationProtection')")
+    // R-B — loaded inside its own isolated step (a module-load failure is contained by the step's failure boundary)
+    expect(read('app/api/cron/registration-reconciliation/route.ts')).toContain("import('@/lib/registrations/eventCancellationProtection').then(m => m.drainEventCancellationProtections({ budgetMs }))")
   })
   it('the liability route is Super Admin only', () => {
     const src = read('app/api/admin/finance/cancellation-liabilities/route.ts')

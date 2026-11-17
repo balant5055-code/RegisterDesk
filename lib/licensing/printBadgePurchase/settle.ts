@@ -234,6 +234,13 @@ export type BadgeSettleOutcome =
  * as suspicious (RD-PRINT-BILL-P4.2). Throws on an infrastructure failure — including a failed suspicious
  * record — so the webhook answers non-2xx and Razorpay redelivers.
  */
+/** EMAIL-REL-3 — schedules the shared purchase notification for a paid badge order (lazy: no import cycle). Never throws. */
+export function notifyBadgePurchase(orderId: string): void {
+  void import('@/lib/notifications/servicePurchase')
+    .then(m => m.scheduleServicePurchaseNotification(orderId))
+    .catch(err => console.error('[badge-purchase] notification not scheduled', { orderId, err }))
+}
+
 export async function settleBadgePayment(input: {
   orderId: string; razorpayOrderId: string; paymentId: string
   amountPaise: number | undefined; currency: string | undefined; via: Exclude<SettleVia, 'free'>
@@ -277,6 +284,9 @@ export async function settleBadgePayment(input: {
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const a = await activateBadgeOrder({ orderId: input.orderId, payment: { kind: 'razorpay', razorpayOrderId: input.razorpayOrderId, paymentId: input.paymentId }, via: input.via })
+    // EMAIL-REL-3 — the purchase confirmation (once per order: the notifier's own notice id + claim; confirm, webhook and
+    // sweep all converge here, so an 'already' re-run also re-creates a notice a crash lost — never a second one)
+    if (a.kind === 'ok' || a.kind === 'already') notifyBadgePurchase(input.orderId)
     if (a.kind === 'ok') return { kind: 'activated' }
     if (a.kind === 'already') return { kind: 'already' }
     if (a.kind === 'duplicate') return dup(a.creditedPaymentId)

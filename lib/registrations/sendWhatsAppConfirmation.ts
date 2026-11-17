@@ -37,6 +37,8 @@ import { draftIdForEventSlug } from '@/lib/licensing/serviceAllowanceLedger'
 import { reserveWhatsAppFunding, releaseWhatsAppFunding, confirmationHoldLedgerId } from '@/lib/whatsapp/funding'
 import { acceptConfirmation } from './whatsappConfirmationAcceptance'
 import { callbackDataFor, unknownLogId } from '@/lib/whatsapp/acceptance'
+import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
+import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 
 export interface WhatsAppConfirmationArgs {
   registrationId: string
@@ -82,6 +84,7 @@ function logComm(
   phone:  string,
   status: 'sent' | 'failed' | 'skipped',
   extra?: { costPaise?: number; messageId?: string; error?: string; providerResponse?: string; deliveryUnknown?: boolean },
+  logId?: string,
 ): void {
   // writeEmailLog (LS2.1) strips undefined keys — safe to pass optional diagnostics.
   void writeEmailLog({
@@ -103,8 +106,22 @@ function logComm(
     providerResponse:  extra?.providerResponse,
     error:             extra?.error,
     registrationId: args.registrationId,
-  })
+  }, logId ? { id: logId } : undefined)
 }
+
+/**
+ * Phase 5B — the attendee's number replied STOP: the confirmation is SUPPRESSED. Meta is not called,
+ * nothing is reserved or charged; the registration records 'skipped_opted_out' (its one-attempt guard,
+ * so no later re-invocation sends it) and ONE log row — status 'skipped', the STOP reason — under a
+ * deterministic id, so a repeated invocation rewrites the same row instead of adding another.
+ */
+function recordOptedOut(args: WhatsAppConfirmationArgs, email: string, phone: string, unitKey: string): void {
+  recordStatus(args.registrationId, 'skipped_opted_out', { reason: WHATSAPP_OPTED_OUT_REASON })
+  logComm(args, email, phone, 'skipped', { error: WHATSAPP_OPTED_OUT_REASON }, optedOutLogId(unitKey))
+}
+
+/** Phase 5B — deterministic id of the suppression log row of one message (unit key). */
+export const optedOutLogId = (unitKey: string) => `waoptout_${unitKey}`.slice(0, 400)
 
 /**
  * RD-CLOSE / RD-B6 Task 8 — Meta's verdict is UNKNOWN (no HTTP answer, or "accepted" without a wamid):
@@ -207,11 +224,19 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
       return
     }
     const normalizedPhone = phoneCheck.normalizedPhone as string
+    const unitKey = `wa_reg_${args.registrationId}`
+
+    // 2a. Phase 5B — STOP, read fresh at the send boundary BEFORE any funding is reserved: an opted-out
+    // number gets no transactional WhatsApp, no hold and no charge. (A read failure throws → the catch
+    // below records 'failed' and nothing is sent.)
+    if (await isWhatsAppNumberOptedOut(normalizedPhone)) {
+      recordOptedOut(args, email, normalizedPhone, unitKey)
+      return
+    }
 
     // 2b/3. RD-COMMS-P2-A — FUND the message before it is sent, atomically, from exactly one source:
     // the event's WhatsApp capacity, else the LEGACY balance while it covers the whole legacy price
     // (lib/whatsapp/funding.ts). Otherwise it is skipped — never sent free, never below zero.
-    const unitKey = `wa_reg_${args.registrationId}`
     const fundingKey = { organizerUid: args.organizerUid, draftId: allowanceDraftId, unitKey, holdLedgerId: confirmationHoldLedgerId(args.registrationId, unitKey) }
     const funding = await reserveWhatsAppFunding({
       ...fundingKey, legacyPricePaise: comm.whatsapp.pricePaise, source: 'registration_confirmation',
@@ -243,6 +268,15 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
       return
     }
 
+    // 4b. Phase 5B — STOP re-read IMMEDIATELY before the Meta call (a STOP may have landed while the
+    // hold was being taken). Opted out ⇒ the hold this attempt just took is handed back and nothing is
+    // sent. (A read failure throws → the catch hands the hold back via releaseOnError.)
+    if (await isWhatsAppNumberOptedOut(normalizedPhone)) {
+      await giveBack()
+      recordOptedOut(args, email, normalizedPhone, unitKey)
+      return
+    }
+
     // 5. Send via the Meta provider.
     console.info(
       `[wa-trace][REGISTRATION_CONFIRMATION] STEP 6 POST /messages → Meta` +
@@ -265,7 +299,7 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
     // wamid when Meta returned one.
     console.info(
       `[wa-obs][REGISTRATION_CONFIRMATION] registrationId=${args.registrationId}` +
-      ` · result=${result.success ? 'sent' : (result.httpStatus === undefined ? 'unknown' : 'failed')}` +
+      ` · result=${result.success ? 'sent' : (isWhatsAppDeliveryUncertain(result) ? 'unknown' : 'failed')}` +
       ` · durationMs=${durationMs} · httpStatus=${result.httpStatus ?? 'none'}` +
       ` · wamid=${result.success ? (result.messageId ?? '-') : '-'}`,
     )
@@ -288,9 +322,12 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
       // genuinely indeterminate. Recording it as 'failed' is what let the retry path resend and
       // double-message the attendee. Structural test, not string matching, so it cannot drift
       // with Meta error copy.
-      const deliveryUnknown = result.httpStatus === undefined
+      // Phase 5A — a Meta 5xx is indeterminate too: Meta's server failed while handling the request,
+      // possibly after queueing the message. Only a 4xx is a definite refusal (shared rule:
+      // lib/whatsapp/failureReason isWhatsAppDeliveryUncertain).
+      const deliveryUnknown = isWhatsAppDeliveryUncertain(result)
       const reason = deliveryUnknown
-        ? `Delivery status unknown — no response from Meta (${result.error ?? 'transport failure'})`
+        ? describeUncertainWhatsAppOutcome(result)
         : (result.error ?? 'WhatsApp send failed')
 
       // RD-COMMS-P2-A — DEFINITELY refused ⇒ the hold is given back. UNKNOWN ⇒ it is KEPT: Meta may

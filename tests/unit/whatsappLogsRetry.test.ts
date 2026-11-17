@@ -34,7 +34,7 @@ vi.mock('@/lib/team/workspace', () => ({
 }))
 
 vi.mock('firebase-admin/firestore', () => ({
-  FieldValue: { serverTimestamp: () => 'TS', delete: () => 'DELETE' },
+  FieldValue: { serverTimestamp: () => 'TS', delete: () => 'DELETE', arrayUnion: (...v: unknown[]) => ({ __arrayUnion: v }) },   // Batch 7.2 (L-6): the retry history
 }))
 
 // The claim is modelled faithfully: tx.update MUTATES the shared doc, so a second concurrent
@@ -44,17 +44,27 @@ vi.mock('@/lib/firebase/admin', () => ({
   adminDb: {
     collection: (name: string) => ({
       doc: () => ({
-        get: async () => ({ exists: !!logDoc, id: 'log-1', data: () => logDoc }),
+        // Batch 7.2 (H-1) — the claim reads the REGISTRATION: a confirmed one (the retry is still eligible)
+        get: async () => name === 'registrations'
+          ? { exists: true, id: 'reg-1', data: () => ({ status: 'confirmed', paymentStatus: 'not_required', eventSlug: 'evt-1', organizerUid: 'org-1', attendee: { phone: '+919080452223' } }) }
+          : { exists: !!logDoc, id: 'log-1', data: () => logDoc },
         update: async (patch: Doc) => { writes.push(name); logUpdates.push(patch); Object.assign(logDoc ?? {}, patch) },
       }),
     }),
-    runTransaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
-      get: async (ref: { get: () => Promise<unknown> }) => ref.get(),
-      update: (_ref: unknown, patch: Doc) => { logUpdates.push(patch); Object.assign(logDoc ?? {}, patch) },
-      set: () => {}, delete: () => {},
-    }),
+    // Batch 7.2 — transactions are SERIALIZED, as Firestore's are (a contended transaction is retried and re-reads): the
+    // claim now reads the log row AND the registration, so an unserialized mock would let two claims both read 'failed'.
+    runTransaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+      const run = txChain.then(() => fn({
+        get: async (ref: { get: () => Promise<unknown> }) => ref.get(),
+        update: (_ref: unknown, patch: Doc) => { logUpdates.push(patch); Object.assign(logDoc ?? {}, patch) },
+        set: () => {}, delete: () => {},
+      }))
+      txChain = run.catch(() => undefined)
+      return run
+    },
   },
 }))
+let txChain: Promise<unknown> = Promise.resolve()
 
 vi.mock('@/lib/email-logs/whatsappRetry', () => ({
   RETRYABLE_WHATSAPP_TEMPLATE_KEY: 'registration_confirmation',

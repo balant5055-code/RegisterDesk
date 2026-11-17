@@ -11,6 +11,7 @@
 import type { OutboxMessageInput } from './outbox'
 import type { ReviewReminderKey } from '@/lib/events/reviewDeadline'
 import type { ReviewClosureSource } from '@/types/events'
+import { REFUND_WINDOW_HOURS, refundDeadlineMs, refundWindowLabel } from '@/lib/events/refundRequestWindow'
 
 const idPart = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 80)
 
@@ -30,20 +31,27 @@ export function istAt(ms: number): string {
 // never refunds anything by itself; these are requests the event owner may make, each reviewed by
 // RegisterDesk. No promise that every service can be moved or refunded.
 
-/** Hours after closure in which a REFUND request may be submitted (carry-forward has no window). */
-export const CLOSURE_REFUND_WINDOW_HOURS = 24
+/**
+ * The DEFAULT window (an event with no window of its own). RD-RRW: an event may carry another window, so the
+ * generic copy below names the event's own window; the closure notice states the event's exact deadline. This is
+ * the rules' constant re-exported, never a second copy of the number.
+ */
+export const CLOSURE_REFUND_WINDOW_HOURS = REFUND_WINDOW_HOURS
 /** Where the owner makes those requests. */
 export const EVENT_WALLET_PATH = '/dashboard/wallet'
 
+/** RD-RRW — the generic statement of the window (the event's own window; the default when it has none). */
+const WINDOW_PHRASE = `within the event's refund request window (${refundWindowLabel(CLOSURE_REFUND_WINDOW_HOURS)} after closure unless the event sets a different window; the Event Wallet shows the exact deadline)`
+
 /** One short line (cards, the Action Required notice). */
 export const CLOSURE_SERVICES_SHORT =
-  `Nothing is refunded automatically. After closure, the event owner can request a refund of eligible unused prepaid services within ${CLOSURE_REFUND_WINDOW_HOURS} hours, from the Event Wallet.`
+  `Nothing is refunded automatically. After closure, the event owner can request a refund of eligible unused prepaid services ${WINDOW_PHRASE}, from the Event Wallet.`
 
 /** The full statement (the confirmation dialog, the closure notice). */
 export const CLOSURE_SERVICES_DETAIL =
   'Closing never refunds anything automatically, and your purchase records are kept. ' +
   'If this event has unused prepaid services, the event owner can make a request from the Event Wallet, which RegisterDesk reviews: ' +
-  `a refund of unused units bought for this event (registration capacity, WhatsApp messages, certificates, photos and ID badges) must be requested within ${CLOSURE_REFUND_WINDOW_HOURS} hours of closure; ` +
+  `a refund of unused units bought for this event (registration capacity, WhatsApp messages, certificates, photos and ID badges) must be requested ${WINDOW_PHRASE}; ` +
   'unused WhatsApp, certificate, photo and ID-badge units can instead be moved to another of your open events (registration capacity cannot be moved). ' +
   'Units already used, still held for messages in progress, or moved in from another event are not eligible.'
 
@@ -97,8 +105,15 @@ export function actionRequiredNotice(b: Base & { closesAtMs: number }): OutboxMe
 }
 
 /** The event was closed — by its owner, or because the second deadline passed. */
-export function reviewClosedNotice(b: Base & { source: ReviewClosureSource; closedAtMs: number }): OutboxMessageInput {
+export function reviewClosedNotice(b: Base & {
+  source: ReviewClosureSource; closedAtMs: number
+  /** RD-RRW — THIS event's deadline from the shared rule (lib/events/refundRequestWindow). Omitted ⇒ the default window. */
+  refundDeadlineMs?: number | null
+}): OutboxMessageInput {
   const expired = b.source === 'deadline_expired'
+  // UCR-1 — an automatic closure starts no refund window (the organizer's later archive does), so no deadline is
+  // promised for it. Otherwise the deadline is the one the caller computed with the shared rule.
+  const deadline = expired ? null : (b.refundDeadlineMs ?? refundDeadlineMs(b.closedAtMs))
   return message(b, `closed-${b.source}`, {
     subject: expired ? `${name(b)} was closed` : `You closed ${name(b)}`,
     heading: 'Event closed',
@@ -108,7 +123,9 @@ export function reviewClosedNotice(b: Base & { source: ReviewClosureSource; clos
     facts: [
       { label: 'Event', value: name(b) }, { label: 'Closed', value: istAt(b.closedAtMs) },
       { label: 'Closed by', value: expired ? 'Automatic (deadline passed)' : 'You' },
-      { label: 'Refund requests until', value: istAt(b.closedAtMs + CLOSURE_REFUND_WINDOW_HOURS * 3_600_000) },
+      deadline !== null
+        ? { label: 'Refund requests until', value: istAt(deadline) }
+        : { label: 'Refund requests', value: 'Open once you archive the event (see the Event Wallet)' },
     ],
     path: EVENT_WALLET_PATH, ctaLabel: 'Open Event Wallet',
     severity: 'info', actionRequired: false,

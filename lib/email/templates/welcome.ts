@@ -12,6 +12,8 @@ export interface WelcomeEmailParams {
   to:      string
   name:    string    // full name
   orgName: string
+  /** EMAIL-REL-5 — the canonical app origin (lib/email/appUrl), passed in by the sender; a template stays pure. */
+  appUrl?: string
 }
 
 function esc(s: string): string {
@@ -65,9 +67,12 @@ function actionRow(icon: string, title: string, desc: string, href: string, cta:
 }
 
 export function welcomeTemplate(p: WelcomeEmailParams): { subject: string; html: string } {
-  const firstName = esc(p.name.split(' ')[0] ?? p.name)
-  const appUrl    = 'https://registerdesk.in'
-  const subject   = `Welcome to RegisterDesk, ${p.name.split(' ')[0]}!`
+  // EMAIL-REL-3 — an organizer with no stored name gets "there", never "Welcome, !"
+  const first     = (p.name ?? '').trim().split(/\s+/)[0] || 'there'
+  const firstName = esc(first)
+  // EMAIL-REL-5 — the configured app origin (it used to be a hardcoded literal); the public site only as a fallback
+  const appUrl    = (typeof p.appUrl === 'string' && /^https?:\/\//.test(p.appUrl) ? p.appUrl : 'https://registerdesk.in').replace(/\/+$/, '')
+  const subject   = `Welcome to RegisterDesk, ${first}!`
   const preheader = 'Your account is verified and ready. Start creating events today.'
 
   const html = `<!DOCTYPE html>

@@ -18,39 +18,57 @@ import {
 import {
   getLeaderboard, searchRace, resultsArePublicFor,
 } from '@/features/race-operations/services/publicResults'
-
-const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
+import { serializeJsonLd, socialImages } from '@/lib/marketing/seo'
+import { resultsEventContext, resultsWebPageJsonLd } from '@/lib/events/resultsStructuredData'
+// RD-SEO-8E · SEO-12 — the shared env-derived base URL (lib/env), not a page-local copy of it.
+import { BASE_URL } from '@/lib/env'
+import { isLeaderboardFirstPage } from '@/lib/seo/leaderboardCanonical'   // RD-SEO-8F.1 · SEO-30
 
 export const revalidate = 300
+
+// RD-SEO-8A · SEO-06 (owner decision, 2026-11-16) — a leaderboard lists runners by NAME with
+// bib and time. It stays fully public (no login, no opt-in) and shareable, but is kept out of
+// search indexes, like the single-runner page below it: `noindex, follow`, so crawlers still
+// reach the event results page it links to. The robots directive never depends on `?after=` / `?before=` / `?q=`, so
+// every page and search state of the board answers the same one. It is not in app/sitemap.ts either. The event-level
+// /results/{event} page stays indexable.
+const LEADERBOARD_ROBOTS = { index: false, follow: true } as const
 
 type Params = {
   params:       Promise<{ eventSlug: string; passSlug: string }>
   searchParams: Promise<{ q?: string; after?: string; before?: string }>
 }
 
-export async function generateMetadata({ params }: Params): Promise<Metadata> {
+export async function generateMetadata({ params, searchParams }: Params): Promise<Metadata> {
   const { eventSlug, passSlug } = await params
   // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
   if (!(await resultsArePublicFor(eventSlug))) notFound()
   const board = await getLeaderboard(eventSlug, passSlug).catch(() => null)
-  if (!board) return { title: 'Results not found — RegisterDesk' }
+  if (!board) return { title: 'Results not found | RegisterDesk', robots: LEADERBOARD_ROBOTS }
 
   const { race } = board
-  const title = `${race.passName} Results — ${race.eventName}`
+  // RD-SEO-8C · SEO-16 — branded title and a real social image (the event's public share image /
+  // banner / logo, else the site image). The board stays noindex, follow; a shared link still
+  // previews properly. The description states the field size only — no runner is named in it.
+  const title = `${race.passName} Results — ${race.eventName} | RegisterDesk`
   const description =
     `Official ${race.passName} results for ${race.eventName}: `
     + `${race.finisherCount.toLocaleString('en-IN')} finishers. `
     + 'Search by bib number or participant name.'
   const url = `${BASE_URL}/results/${eventSlug}/${passSlug}`
+  const images = socialImages((await resultsEventContext(eventSlug)).image)
 
   return {
     title, description,
     metadataBase: new URL(BASE_URL),
-    // Canonical is the un-paginated, un-searched URL, so paged and searched variants do
-    // not compete with it in the index.
-    alternates: { canonical: url },
-    openGraph: { type: 'website', url, siteName: 'RegisterDesk', title, description },
-    twitter:   { card: 'summary_large_image', title, description },
+    // RD-SEO-8F.1 · SEO-30 — a self-canonical on the board itself (page one, no search; a malformed or missing cursor is
+    // page one). A cursor page or a search view declares NO canonical: every variant is noindex, and pointing a noindex
+    // page's canonical at a DIFFERENT URL (page one) is the contradictory signal the SEO-28 rule removed elsewhere. The
+    // cursor itself is opaque and never echoed into metadata. Robots stays noindex, follow everywhere.
+    ...(isLeaderboardFirstPage(searchParams ? await searchParams : undefined) ? { alternates: { canonical: url } } : {}),
+    robots: LEADERBOARD_ROBOTS,
+    openGraph: { type: 'website', url, siteName: 'RegisterDesk', locale: 'en_IN', title, description, images: images.og },
+    twitter:   { card: 'summary_large_image', title, description, images: images.twitter },
   }
 }
 
@@ -87,29 +105,24 @@ export default async function RaceLeaderboardPage({ params, searchParams }: Para
   const firstRankShown = ranked[0]?.overallRank ?? 0
   const lastRankShown  = ranked[ranked.length - 1]?.overallRank ?? 0
 
-  // RD-RESULTS-PUBLIC-FIX-01 · JSON-LD for the race itself. The event page already emits a
-  // SportsEvent; this is the RACE within it, which is the page a search engine is most
-  // likely to surface for "<event> <distance> results". Emitted only from data we hold —
-  // nothing is invented for crawlers.
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type':    'SportsEvent',
-    name:       `${race.eventName} — ${race.passName}`,
-    url:        `${BASE_URL}${baseHref}`,
-    ...(race.eventDate ? { startDate: race.eventDate } : {}),
-    eventStatus: 'https://schema.org/EventCompleted',
-    superEvent: {
-      '@type': 'SportsEvent',
-      name: race.eventName,
-      url:  `${BASE_URL}/results/${eventSlug}`,
-    },
-  }
+  // RD-SEO-8C · SEO-05 — this page as a WebPage ABOUT the event (by the event page's stable @id and
+  // canonical URL). It used to publish a SportsEvent for the race with `EventCompleted` — not a
+  // schema.org EventStatusType — no location, and a superEvent pointing at the results page as if
+  // that were the event. See lib/events/resultsStructuredData. Runner data is not in the markup.
+  const jsonLd = resultsWebPageJsonLd({
+    url:       `${BASE_URL}${baseHref}`,
+    name:      `${race.passName} Results — ${race.eventName}`,
+    eventName: race.eventName,
+    event:     await resultsEventContext(eventSlug),
+  })
 
   return (
     <ResultsShell>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        // RD-SEO-8A · SEO-01 — event and pass names are organizer-written: escaped so no name
+        // can close this element (stored XSS). The JSON a parser reads back is unchanged.
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
       />
 
       <ResultsBreadcrumb items={[

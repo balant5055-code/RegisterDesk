@@ -17,11 +17,29 @@ export const SITE = {
   name:    BRAND.platformName,
   baseUrl: BRAND.baseUrl,
   tagline: BRAND.platformTagline,
-  // RD-SEO-G — the dimensions of the file that is actually served, public/og-image.png
-  // (1731×909, ≈1.91:1). They were declared 1200×630, which is the RECOMMENDED size, not this
+  // RD-SEO-G — the dimensions of the file that is actually served, public/og-image.jpg
+  // (1731×909, ≈1.91:1; RD-SEO-8D — the JPEG of the same artwork as the old og-image.png). They were declared 1200×630, which is the RECOMMENDED size, not this
   // image's size. If a Super Admin points ogImageUrl at a different image, set these to match.
   ogImage: { url: BRAND.ogImageUrl, width: 1731, height: 909 },
 } as const
+
+/**
+ * RD-SEO-8C · SEO-16 — Open Graph + Twitter image lists for a page that may have its own image.
+ *
+ * `own` is used only when it is an http(s) URL (the caller has already chosen a PUBLIC image —
+ * an event's share image, banner or logo, or a published gallery cover) and it is declared WITHOUT
+ * width/height: an organizer's image has no stored dimensions, and false dimensions mislead the
+ * crawlers that trust them (RD-SEO-C). Otherwise the site's social image, with its real size.
+ */
+export function socialImages(own: string | null | undefined): {
+  og: { url: string; width?: number; height?: number }[]
+  twitter: string[]
+} {
+  const url = typeof own === 'string' && /^https?:\/\//i.test(own.trim()) ? own.trim() : null
+  return url
+    ? { og: [{ url }], twitter: [url] }
+    : { og: [{ url: SITE.ogImage.url, width: SITE.ogImage.width, height: SITE.ogImage.height }], twitter: [SITE.ogImage.url] }
+}
 
 /** Absolute canonical URL for a path. */
 export function canonical(path: string): string {
@@ -106,8 +124,11 @@ export function organizationJsonLd(): Record<string, unknown> {
       '@type': 'ImageObject', url: canonical(LOGO.path), width: LOGO.width, height: LOGO.height,
     },
     slogan:        SITE.tagline,
-    description:   'RegisterDesk is an event management, online registration and ticketing platform '
-      + 'for organizers in India — conferences, workshops, expos, marathons and community events.',
+    // RD-SEO-8E · SEO-34 — the one brand descriptor, shared with the root metadata, the web manifest and the
+    // homepage organizer band.
+    description:   'RegisterDesk is an event registration, ticketing and check-in platform for organizers in '
+      + 'India — conferences, corporate events, workshops, expos, Rotary and community events, marathons and '
+      + 'sports events.',
     areaServed:    { '@type': 'Country', name: 'India' },
     contactPoint: [{
       '@type': 'ContactPoint', contactType: 'customer support',
@@ -171,4 +192,24 @@ export function breadcrumbJsonLd(items: { name: string; path: string }[], baseUr
     '@context': 'https://schema.org', '@type': 'BreadcrumbList',
     itemListElement: items.map((it, i) => ({ '@type': 'ListItem', position: i + 1, name: it.name, item: abs(it.path) })),
   }
+}
+
+// ─── Embedding JSON-LD in HTML (RD-SEO-8A · SEO-01) ───────────────────────────────
+//
+// A ld+json <script> is raw text to the HTML parser: it ends at the first `</script` it meets,
+// INSIDE a JSON string or not. Plain JSON.stringify leaves `<` alone, so a name such as
+// `</script><script>alert(1)</script>` closes the element and the rest runs as markup —
+// stored XSS from any organizer-written field. Every HTML-significant character is therefore
+// written as its JSON \u escape. Each escape sits inside a JSON string (JSON has no other
+// place for these characters), so JSON.parse — and a crawler — reads back exactly the
+// original value: the markup is unchanged, only its HTML spelling is.
+//   <  >  &        — tag open / close, entity and `<!--` handling
+//   U+2028 U+2029  — line terminators to a JavaScript parser that reads the block as code
+const JSON_LD_ESCAPES: Record<string, string> = {
+  '<': '\\u003c', '>': '\\u003e', '&': '\\u0026', '\u2028': '\\u2028', '\u2029': '\\u2029',
+}
+
+/** JSON for a `<script type="application/ld+json">` body — safe for any string the data holds. */
+export function serializeJsonLd(data: object): string {
+  return JSON.stringify(data).replace(/[<>&\u2028\u2029]/g, ch => JSON_LD_ESCAPES[ch])
 }

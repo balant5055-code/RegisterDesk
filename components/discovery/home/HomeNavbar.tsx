@@ -80,7 +80,7 @@ import { ArrowRight, ChevronDown, Menu, X } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { container } from '@/lib/ds/containers'
 import { PRIMARY_NAV } from '@/content/marketing/navigation'
-import { getCta } from '@/lib/marketing/cta'
+import { getCta, appEntryPrefetch } from '@/lib/marketing/cta'
 import { BrandLockup } from '@/components/marketing/BrandLockup'
 import type { NavMenu } from '@/lib/marketing/types'
 
@@ -327,6 +327,7 @@ function OrganizerButton({ href, className, onClick, onMedia = false }: {
   return (
     <Link
       href={href}
+      prefetch={appEntryPrefetch(href)}
       onClick={onClick}
       className={cn(
         'group/org inline-flex h-10 items-center justify-center gap-2 rounded-[var(--radius-control)] px-5',

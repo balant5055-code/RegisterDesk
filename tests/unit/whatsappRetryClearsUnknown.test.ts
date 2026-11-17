@@ -46,6 +46,7 @@ vi.mock('firebase-admin/firestore', () => ({
     // The sentinel the assertions look for: a real delete, not `false`.
     delete: () => '__DELETED__',
     increment: (n: number) => ({ __inc: n }),
+    arrayUnion: (...v: unknown[]) => ({ __arrayUnion: v }),   // Batch 7.2 (L-6): the retry history
   },
 }))
 
@@ -54,7 +55,10 @@ vi.mock('@/lib/firebase/admin', () => ({
   adminDb: {
     collection: (name: string) => ({
       doc: (id?: string) => ({
-        get: async () => ({ exists: !!logDoc, id: LOGID, data: () => logDoc }),
+        // Batch 7.2 (H-1) — the claim reads the REGISTRATION: a confirmed one (the retry is still eligible)
+        get: async () => name === 'registrations'
+          ? { exists: true, id: 'reg-1', data: () => ({ status: 'confirmed', paymentStatus: 'not_required', eventSlug: 'evt-1', organizerUid: 'org-1', attendee: { phone: '+919080452223' } }) }
+          : { exists: !!logDoc, id: LOGID, data: () => logDoc },
         update: async (patch: Doc) => {
           writes.push(name)
           if (name === 'emailLogs') { logUpdates.push(patch); Object.assign(logDoc ?? {}, patch) }
@@ -256,12 +260,15 @@ describe('the change is confined to the retry success write', () => {
     // The status webhook resolves it (acceptance recovery). The retry path is not involved.
     const src = read('lib/broadcasts/whatsappJob.ts')
     // RD-COMMS-P2-A — structural: no HTTP status from Meta ⇒ unknown (an unmapped code is still a verdict).
-    expect(src).toContain('const transport = attemptsUsed > 0 && lastHttpStatus === undefined')
+    // Phase 5A — plus a Meta 5xx, read from the LAST attempt through the shared rule.
+    expect(src).toContain('lastAttemptUncertain = isWhatsAppDeliveryUncertain({ httpStatus })')
+    expect(src).toContain('const transport = attemptsUsed > 0 && lastAttemptUncertain')
     expect(src).toContain('deliveryUnknown: true')
   })
 
   it('the send path that SETS the flag is untouched', () => {
+    // Phase 5A — the flag is set by the shared structural rule (no status, or a Meta 5xx)
     expect(read('lib/registrations/sendWhatsAppConfirmation.ts'))
-      .toContain('const deliveryUnknown = result.httpStatus === undefined')
+      .toContain('const deliveryUnknown = isWhatsAppDeliveryUncertain(result)')
   })
 })

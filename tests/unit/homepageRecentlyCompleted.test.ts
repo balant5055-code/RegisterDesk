@@ -318,6 +318,20 @@ describe('widening the lifecycle filter must not widen anything else', () => {
     expect(PUBLIC_LIFECYCLE).toEqual(['published', 'registration_closed', 'completed'])
   })
 
+  it('never lists an event an admin REJECTED, sent back for changes, or has not yet approved', async () => {
+    // lib/events/lifecycle.ts — a rejection returns the event to draft and stamps reviewStatus 'rejected';
+    // a closure leaves it 'changes_requested'; an unreviewed one waits in 'pending_review'.
+    const rejected = eventDoc({ slug: 'rejected', lifecycleStatus: 'draft', startDate: day(-3) })
+    ;(rejected.data as Record<string, unknown>).reviewStatus = 'rejected'
+    store.events = [
+      rejected,
+      eventDoc({ slug: 'changes',  lifecycleStatus: 'changes_requested', startDate: day(-3) }),
+      eventDoc({ slug: 'pending',  lifecycleStatus: 'pending_review',    startDate: day(-3) }),
+      eventDoc({ slug: 'real',     lifecycleStatus: 'completed',         startDate: day(-3) }),
+    ]
+    expect((await run({ take: 10 })).map(e => e.slug)).toEqual(['real'])
+  })
+
   it('hides an explicitly PRIVATE event', async () => {
     store.events = [eventDoc({ slug: 'private', visibility: 'private', startDate: day(-3) })]
     expect(await run()).toEqual([])

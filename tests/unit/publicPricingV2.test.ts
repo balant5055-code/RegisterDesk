@@ -124,7 +124,9 @@ describe('every figure comes from the commercial terms', () => {
     // the calculator, and the page regenerates about once a minute, so an admin change reaches it
     // without a deploy. The DISPLAY resolver (which fell back to the code defaults on a corrupt
     // config) is no longer used: an unresolvable config now shows "unavailable".
-    expect(PAGE).toContain('const pricing = await getPublicPricing()')
+    // PRICING-COPY — still ONE snapshot from getPublicPricing, now read fresh per regeneration (see publicPricingServer).
+    expect(PAGE).toContain('const loadPublicPricing = cache(() => getPublicPricing({ fresh: true }))')
+    expect(PAGE).toContain('const pricing = await loadPublicPricing()')
     expect(PAGE).toContain('buildPricingPlans(pricing.terms, pricing.ticketFee, pricing)')
     expect(PAGE).toContain('initialPricing={pricing}')
     expect(PAGE).toMatch(/export const revalidate = 60\b/)

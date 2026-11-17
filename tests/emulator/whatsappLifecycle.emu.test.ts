@@ -430,7 +430,8 @@ describeEmu('WhatsApp lifecycle + prepaid billing — real code, stubbed Meta an
     await adminDb.doc(`users/${UID}/eventDrafts/${draftId}`).set({
       status: 'pending_review', lifecycleStatus: 'pending_review',
       eventDetails: { info: { name: 'Live sync' }, seo: { urlSlug: slug } },
-      pricing: { eventType: 'paid', whatsappEnabled: true, certEnabled: true, passes: [{ ...passes[0], price: 999 }] },   // smsEnabled absent
+      // Phase 5F.2 — the draft also turns the cancellation WhatsApp switch on (a fourth service flag)
+      pricing: { eventType: 'paid', whatsappEnabled: true, certEnabled: true, whatsappCancellationEnabled: true, passes: [{ ...passes[0], price: 999 }] },   // smsEnabled absent
     })
     await adminDb.doc(`events/${slug}`).set({
       uid: UID, draftId, slug, status: 'pending_review', lifecycleStatus: 'pending_review',
@@ -441,8 +442,9 @@ describeEmu('WhatsApp lifecycle + prepaid billing — real code, stubbed Meta an
     expect(r, JSON.stringify(r)).toMatchObject({ success: true })
     const live = (await adminDb.doc(`events/${slug}`).get()).data()!
     expect(live.lifecycleStatus).toBe('published')
-    expect(live.pricing).toMatchObject({ whatsappEnabled: true, certEnabled: true, smsEnabled: true })   // sms untouched (draft had none)
+    expect(live.pricing).toMatchObject({ whatsappEnabled: true, certEnabled: true, smsEnabled: true, whatsappCancellationEnabled: true })   // sms untouched (draft had none)
     expect((live.pricing as { passes: { price: number }[] }).passes[0].price).toBe(500)                  // no price / pass copied
-    expect(lifecycle.APPROVAL_SYNCED_SERVICE_FLAGS).toEqual(['whatsappEnabled', 'certEnabled', 'smsEnabled'])
+    // Phase 5F.2 (documented correction) — four service flags, still flags only
+    expect(lifecycle.APPROVAL_SYNCED_SERVICE_FLAGS).toEqual(['whatsappEnabled', 'certEnabled', 'smsEnabled', 'whatsappCancellationEnabled'])
   }, T)
 })

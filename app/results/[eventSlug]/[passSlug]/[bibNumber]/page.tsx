@@ -21,8 +21,8 @@ import { BadgeShare } from '@/features/finisher-badges/components/BadgeShare'
 import { resolveResultPhotos } from '@/features/race-operations/services/resultPhotos'
 import { PrintResultButton } from '@/features/race-operations/components/public/PrintResultButton'
 import { cn } from '@/lib/utils/cn'
-
-const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
+// RD-SEO-8E · SEO-12 — the shared env-derived base URL (lib/env), not a page-local copy of it.
+import { BASE_URL } from '@/lib/env'
 
 export const revalidate = 300
 
@@ -33,7 +33,7 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
   // RBC (2026-11-10) — a private, non-public or deleted event has no public results: a real 404, nothing rendered.
   if (!(await resultsArePublicFor(eventSlug))) notFound()
   const found = await getRunnerResult(eventSlug, passSlug, decodeURIComponent(bibNumber)).catch(() => null)
-  if (!found) return { title: 'Result not found — RegisterDesk', robots: { index: false } }
+  if (!found) return { title: 'Result not found | RegisterDesk', robots: { index: false } }
 
   const { race, result } = found
   const who   = result.name ?? `Bib ${result.bibNumber}`

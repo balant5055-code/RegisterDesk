@@ -22,6 +22,7 @@ import {
 } from '@/lib/whatsappTemplates/types'
 import { exampleFor, usedVariables } from '@/lib/whatsappTemplates/validate'
 import { rejectionGuidance } from '@/lib/whatsappTemplates/guidance'
+import { CancellationWhatsAppPanel } from './CancellationWhatsAppPanel'
 
 type Filter = 'pending_review' | 'at_meta' | 'meta_rejected' | 'approved' | 'all'
 const FILTERS: { value: Filter; label: string }[] = [
@@ -136,6 +137,8 @@ export default function WhatsAppTemplatesAdminPage() {
           </button>
         </section>
       )}
+
+      {gov && <CancellationWhatsAppPanel />}
 
       <FilterTabs options={FILTERS} value={filter} onChange={setFilter} aria-label="Template status" scrollable />
 

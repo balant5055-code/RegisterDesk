@@ -19,6 +19,15 @@
 //                                 stays the broad sports-events page
 // Each page names the others as related pages, by that distinction, so the internal links
 // tell a crawler which page answers which question.
+//
+// RD-SEO-8E (2026-11-17) — re-verified against the code (SEO-09 / SEO-21):
+//   • REMOVED "approved email list" as an access option — since the G1 guest-registration rule
+//     (2026-11-16) an approved-contact list is stored but NOT enforced (lib/events/eventPageProps maps
+//     it to 'open'). Invite codes ARE enforced (lib/registrations/gate) and stay.
+//   • REMOVED session check-in — /api/checkin/session exists but no screen calls it; the check-in
+//     workspace scans entry only. Per-session counts are not something an organizer can produce.
+//   • No FAQ here repeats a question /support already answers (content/marketing/faq.ts) — each
+//     page's questions are about ITS intent.
 
 import type { SolutionPageConfig } from '@/content/marketing/solution-pages'
 
@@ -37,7 +46,7 @@ const LINK = {
   checkin:      { label: 'QR code event check-in',      href: '/qr-code-event-check-in',      description: 'Scan tickets at the door, even offline, and see who has arrived.' },
   marathon:     { label: 'Marathon registration',       href: '/marathon-registration',       description: 'Race entries by distance, bibs, timing chips, results and finisher badges.' },
   sports:       { label: 'Sports events',               href: '/solutions/sports',            description: 'Tournaments, races and multi-sport events across disciplines.' },
-  conferences:  { label: 'Conferences',                 href: '/solutions/conferences',       description: 'Delegate passes, sessions with capacity and session check-in.' },
+  conferences:  { label: 'Conferences',                 href: '/solutions/conferences',       description: 'Delegate passes, a multi-track agenda, badges and certificates.' },
   results:      { label: 'Published race results',      href: '/results',                     description: 'See how official results look to runners and spectators.' },
 } as const
 
@@ -65,7 +74,8 @@ export const COMMERCIAL_PAGES = {
       paragraphs: [
         'Most events are run on a patchwork: a form builder for registrations, a payment link, a spreadsheet of attendees, a separate tool for badges and another for certificates. Every hand-off between them is a place where a name is misspelt, a payment is missed or a list goes out of date.',
         'RegisterDesk is event management software that keeps those steps in one place. The event page, the registration form, the passes and payments, the attendee list, check-in, identifiers, certificates and reports all read the same records, so what your registration desk sees on the day is exactly what attendees signed up for.',
-        'It is built for organizers in India who run more than one kind of event. A conference, a marathon, a trade expo and a college fest each get the page and the tools they need, and you can run many events side by side from the same account, with your team working in it under scoped roles.',
+        'It is built for organizers in India who run more than one kind of event. A conference, a marathon, a trade expo, a Rotary club evening and a college fest each get the page and the tools they need, and you can run many events side by side from the same account, with your team working in it under scoped roles.',
+        'The money side is set up for India too: ticket payments are collected in rupees through Razorpay, payouts go to your bank account or UPI ID, and the platform fee on paid tickets is shown with its GST. Attendees hear from you by email, and on WhatsApp where you switch it on.',
       ],
     },
     showcase: {
@@ -113,16 +123,19 @@ export const COMMERCIAL_PAGES = {
     faqs: [
       { question: 'What is event management software?',
         answer: 'Software that runs the work around an event in one place — publishing the event, taking registrations and payments, managing attendees, checking them in and following up afterwards. RegisterDesk covers each of those stages, so you do not stitch several tools together.' },
-      { question: 'Can I manage several events at the same time?',
-        answer: 'Yes. Run many events from one workspace, each with its own registrations, passes, participants and finances.' },
-      { question: 'Can my team work on an event with me?',
-        answer: 'Yes. Invite admins, managers, check-in staff and finance roles, each with scoped permissions, and every action is recorded in an audit history.' },
+      // RD-SEO-8E · SEO-21 — the two questions /support already asks ("Can I manage multiple events?",
+      // "Can my team collaborate?") were replaced with the hub's own, more specific ones.
+      { question: 'Can I give a volunteer access to only one event?',
+        answer: 'Yes. Staff accounts can be limited to the events you choose; every other event in your workspace is refused to them. Team roles — admin, manager, check-in staff and finance — each have scoped permissions, and every action is recorded in an audit history.' },
+      { question: 'Where do I see how each event is doing?',
+        answer: 'Your dashboard shows each event’s registrations, revenue and readiness, and every event has its own workspace with registrations, check-in, communications, certificates and reports.' },
       // RD-SEO-REWORK — replaced a no-app answer repeated on /support, /event-booking-platform and
       // /qr-code-event-check-in with a hub-specific question (duplicate route copies content only).
       { question: 'Can I reuse an event’s setup for the next edition?',
         answer: 'Yes. Duplicate an event to start a new draft with all of its content already in place — registrations, revenue and attendee data are not copied — then update the dates and anything that changed.' },
       { question: 'How much does RegisterDesk cost?',
-        answer: 'Creating and publishing an event is free. Registration capacity above the free allowance is charged once per event; optional paid services — WhatsApp messages, certificates and event photos — are bought per event on the License & Services step; and paid ticket sales carry a platform fee. The pricing page has the current figures.', href: '/pricing' },
+        // PRICING-RECON — no static list of paid services: which are on sale is runtime configuration.
+        answer: 'Creating and publishing an event is free. Registration capacity above the free allowance is charged once per event; any optional paid services currently offered are bought per event on the License & Services step; and paid ticket sales carry a platform fee. The pricing page lists the current figures and the services on sale.', href: '/pricing' },
     ],
     related: related(LINK.registration, LINK.ticketing, LINK.booking, LINK.checkin, LINK.marathon, LINK.pricing),
     cta: CTA('Run your next event on RegisterDesk.', 'Create and publish your event free, then grow into the capacity you need.'),
@@ -150,7 +163,7 @@ export const COMMERCIAL_PAGES = {
       eyebrow: 'Registration', title: 'The registration form is where an event starts',
       paragraphs: [
         'Every event asks different questions. A workshop needs a participant’s experience level, a marathon needs a T-shirt size and an emergency contact, and a conference needs a company and a designation. RegisterDesk lets you build the registration form your event needs, field by field, instead of forcing every event into one template.',
-        'Each registration is tied to a pass — free or paid, with its own capacity — so the platform stops registrations for a pass when it is full, rather than leaving you to turn people away afterwards. Events can be open to anyone, protected by an invite code, or limited to an approved list of email addresses.',
+        'Each registration is tied to a pass — free or paid, with its own capacity — so the platform stops registrations for a pass when it is full, rather than leaving you to turn people away afterwards. An event can be open to anyone or protected by an invite code, and you can require your approval before a registration is confirmed. Attendees never need an account to register.',
         'Registration is the start, not the end. Every attendee lands in one list per event that you can search by name or ticket code, filter by pass, status, payment or check-in, and export to CSV. Import a list you already have, register walk-ins at the venue, approve or reject registrations when your event requires approval — one at a time or in bulk — and cancel or restore a registration when plans change.',
         'From the same list, assign bib numbers or delegate IDs, send updates by email or WhatsApp, and issue certificates in bulk when the event is over. Your team works alongside you with role-based access, and every action is recorded in the audit history.',
       ],
@@ -160,7 +173,7 @@ export const COMMERCIAL_PAGES = {
       subtitle: 'Search, filter, approve and export the people who signed up.', screenshotId: 'crm',
       highlights: [
         { iconKey: 'registration', title: 'Dynamic registration forms', description: 'The fields your event needs, and nothing else.' },
-        { iconKey: 'lock',         title: 'Open or invite-only',        description: 'Public, invite code or approved email list.' },
+        { iconKey: 'lock',         title: 'Open or invite code',        description: 'Open registration, or an invite code to join.' },
         { iconKey: 'crm',          title: 'Attendee management',        description: 'One searchable list to approve, update and export.' },
       ],
     },
@@ -170,7 +183,7 @@ export const COMMERCIAL_PAGES = {
       items: [
         { iconKey: 'registration',   title: 'Custom form fields',        description: 'Text, choices and the questions your event asks.' },
         { iconKey: 'invoice',        title: 'Passes & capacity limits',  description: 'Categories with their own price and capacity; registrations stop when a pass is full.' },
-        { iconKey: 'reuse',          title: 'Import, walk-ins & export', description: 'Add participants in bulk or at the door; export to CSV at any time.' },
+        { iconKey: 'reuse',          title: 'Import, walk-ins & export', description: 'Add participants in bulk or at the door. Export to CSV at any time.' },
         { iconKey: 'verify',         title: 'Approve & reject',          description: 'Review registrations when your event requires approval, singly or in bulk.' },
         { iconKey: 'broadcast',      title: 'Confirmations & messages',  description: 'Automatic email confirmations, and updates by email or WhatsApp.' },
         { iconKey: 'certificates',   title: 'Identifiers & certificates', description: 'Bib numbers or delegate IDs, and certificates issued in bulk.' },
@@ -181,7 +194,7 @@ export const COMMERCIAL_PAGES = {
       steps: [
         { title: 'Add passes',          description: 'Create free or paid passes, each with a capacity and an optional sales window.' },
         { title: 'Build the form',      description: 'Choose the fields you need for each attendee.' },
-        { title: 'Choose who can join', description: 'Open registration, an invite code, or an approved email list.' },
+        { title: 'Choose who can join', description: 'Open registration or an invite code, with approval if you want to review each one.' },
         { title: 'Publish and share',   description: 'Share the event link; registrations appear in your dashboard as they arrive.' },
         { title: 'Manage attendees',    description: 'Approve, update, message and certify attendees — and export the final list.' },
       ],
@@ -189,9 +202,10 @@ export const COMMERCIAL_PAGES = {
     useCases: {
       eyebrow: 'Use cases', title: 'Registration for every format',
       items: [
-        { title: 'Workshop registration',     description: 'Limited seats, approved participant lists and completion certificates.' },
+        { title: 'Workshop registration',     description: 'Limited seats, approval before confirmation, and completion certificates.' },
         { title: 'Conference registration',   description: 'Delegate details, pass types, delegate IDs and badges.' },
         { title: 'Expo visitor registration', description: 'Fast sign-up and QR entry for trade-show visitors.' },
+        { title: 'Rotary & community events', description: 'Member and guest registration with free or paid passes.' },
       ],
     },
     faqs: [
@@ -208,8 +222,9 @@ export const COMMERCIAL_PAGES = {
         answer: 'Yes. When your event requires approval, review each registration and approve or reject it, one at a time or in bulk.' },
       { question: 'How do I contact all my attendees at once?',
         answer: 'Send a message to your attendees by email or WhatsApp from the communication centre. WhatsApp messages use your event’s WhatsApp allowance.' },
-      { question: 'Can I export the list of registrations?',
-        answer: 'Yes. Export participants to CSV at any time, and run bulk operations on registrations from the dashboard.' },
+      // RD-SEO-8E · SEO-21 — "Can I export…" is /support's question; this page answers the attendee side.
+      { question: 'Do attendees need an account to register?',
+        answer: 'No. Anyone can register as a guest with just the details your form asks for, and confirmed registrations receive an email with their QR ticket. Attendees can later sign in with a one-time code to see all their registrations in one place, but it is never required.' },
     ],
     related: related(LINK.ticketing, LINK.booking, LINK.checkin, LINK.management, LINK.conferences, LINK.pricing),
     cta: CTA('Open registrations for your next event.', 'Build your form, publish free and manage every attendee in one list.'),
@@ -220,7 +235,8 @@ export const COMMERCIAL_PAGES = {
     slug: 'event-ticketing-platform', path: '/event-ticketing-platform',
     breadcrumbLabel: 'Event Ticketing Platform',
     seo: {
-      title:       'Event Ticketing Software – Sell Tickets Online | RegisterDesk',
+      // RD-SEO-8E · SEO-33 — named as the page is everywhere else (URL, breadcrumb, eyebrow): "platform".
+      title:       'Event Ticketing Platform – Sell Tickets Online | RegisterDesk',
       description: 'Sell event tickets online in India — paid passes, sales windows, discount coupons, Razorpay payments, QR code tickets, QR check-in and payouts to your bank or UPI.',
     },
     hero: {
@@ -277,18 +293,22 @@ export const COMMERCIAL_PAGES = {
       ],
     },
     faqs: [
-      { question: 'How do attendees pay for tickets?',
-        answer: 'Online, through Razorpay checkout. Card details are never stored on RegisterDesk.' },
+      // RD-SEO-8E · SEO-21 — "Can I collect payments online?" is /support's question; this one is the seller's.
+      { question: 'Can one event have both free and paid tickets?',
+        answer: 'Yes. Each pass is free or paid on its own, so a free community pass and a paid delegate pass can sit on the same event. Paid passes go through Razorpay checkout — card details are never stored on RegisterDesk — and free passes skip the payment step.' },
       // RD-SEO-B1 — reworded: /support asks "What fees apply to paid tickets?" (content/marketing/faq.ts).
-      // This one answers the seller: the fee comes out of the proceeds (attendee-pays is off).
+      // OWNER-APPROVED (decision A) — both fee arrangements: organizer-paid is the default; attendee-paid applies only to
+      // an event set to pass fees on (pricingEngineEnabled + the event's recorded attendee_pays, lib/fees/explicitFeeModel),
+      // and then checkout itemises the fee before payment (lib/fees/attendeeBreakdown).
       { question: 'What does RegisterDesk charge when I sell tickets?',
-        answer: 'Each paid ticket you sell carries the RegisterDesk platform fee, with GST on that fee, deducted from your ticket proceeds — your attendees pay the ticket price. Payment-gateway charges are separate and are charged by the payment provider, and free tickets carry no platform fee. The pricing page shows the current rate.', href: '/pricing' },
+        answer: 'Each paid ticket carries the RegisterDesk platform fee. By default, the platform fee, with GST on it, is deducted from your ticket proceeds, so attendees pay the ticket price. If an event is set to pass fees to attendees, the fee is added at checkout and itemised before payment. Payment-gateway charges are separate and are charged by the payment provider, and free tickets carry no platform fee. The pricing page shows the current rate.', href: '/pricing' },
       { question: 'How do I receive the money from ticket sales?',
         answer: 'After the event collects revenue, funds are held briefly and then released to your available balance. You can then request a settlement and receive a payout to your bank account or UPI.' },
       { question: 'Can I run early-bird pricing?',
         answer: 'Yes. Use a pass with a sales window that closes on the early-bird date, or a discount coupon with the terms you set.' },
+      // OWNER-APPROVED (decision B) refund wording.
       { question: 'Who handles refunds?',
-        answer: 'Refunds are handled by the RegisterDesk team under the RegisterDesk refund policy. Organizers do not issue refunds from their dashboard.', href: '/refund-policy' },
+        answer: 'Each organizer publishes the refund terms for their event. Refunds are processed by the RegisterDesk team: the organizer requests a refund for a registration from their dashboard, RegisterDesk reviews it, and approved refunds are paid to the original payment method. Organizers do not issue refunds themselves, and a request is not a guarantee of a refund.', href: '/refund-policy' },
     ],
     related: related(LINK.booking, LINK.checkin, LINK.registration, LINK.management, LINK.pricing),
     cta: CTA('Start selling tickets for your event.', 'Publish free; a platform fee applies only to paid tickets.'),
@@ -304,7 +324,8 @@ export const COMMERCIAL_PAGES = {
     slug: 'event-booking-platform', path: '/event-booking-platform',
     breadcrumbLabel: 'Event Booking Platform',
     seo: {
-      title:       'Event Booking Website & Event Pages for Organizers | RegisterDesk',
+      // RD-SEO-8E · SEO-33 — "platform", matching its URL, breadcrumb and eyebrow.
+      title:       'Event Booking Platform & Event Pages | RegisterDesk',
       description: 'Publish an event page people can find and share, and let attendees book on their phone — choose a pass, pay securely and get a QR ticket instantly. No app needed.',
     },
     hero: {
@@ -324,7 +345,7 @@ export const COMMERCIAL_PAGES = {
     },
     showcase: {
       eyebrow: 'The event page', title: 'A page designed for your kind of event',
-      subtitle: 'Templates for conferences, sports events, fundraisers and custom events — with booking built in.', screenshotId: 'public-event',
+      subtitle: 'Page templates for sports events, fundraisers and every other kind of event — with booking built in.', screenshotId: 'public-event',
       highlights: [
         { iconKey: 'domains',        title: 'Category templates',   description: 'A layout built for the event you are running.' },
         { iconKey: 'fast',           title: 'Short booking flow',   description: 'Only the fields you need, on any phone.' },
@@ -364,8 +385,9 @@ export const COMMERCIAL_PAGES = {
     faqs: [
       { question: 'Do I need my own website to host an event?',
         answer: 'No. Every event published on RegisterDesk gets its own public page with booking built in, at a link you can share.' },
-      { question: 'Do attendees need to download an app to book?',
-        answer: 'No. Booking, payment and the ticket all work in the browser, and the ticket is sent by email.' },
+      // RD-SEO-8E · SEO-21 — "Do participants need to install an app?" is /support's; this is the sharing question.
+      { question: 'Will my event link look right when shared on WhatsApp?',
+        answer: 'Yes. Every event page carries its title, description and image for link previews, so a link shared on WhatsApp or social media shows a proper card, and it opens straight into the booking page in any phone browser.' },
       { question: 'What if an attendee loses their ticket?',
         answer: 'They can download it again from the event’s ticket download page at any time.' },
       { question: 'Can people find my event without the link?',
@@ -381,14 +403,15 @@ export const COMMERCIAL_PAGES = {
   // ─── /qr-code-event-check-in (RD-SEO-B2) ────────────────────────────────────
   // Verified: camera scanning in the browser (components/checkin/QrScanner — ZXing), offline cache +
   // sync (lib/checkin/offlineDb, useOfflineCheckin, /api/checkin/cache + /scan), walk-ins
-  // (/api/checkin/walkin), session check-in (/api/checkin/session), staff accounts (lib/staff,
-  // /staff/login) behind the `checkin` permission, the arrivals strip (checkin/workspace/AttendanceHeader).
+  // (/api/checkin/walkin), staff accounts (lib/staff, /staff/login) behind the `checkin` permission, the
+  // arrivals strip (checkin/workspace/AttendanceHeader), the Find tab (name / email / phone search) and undo.
+  // NOT claimed (RD-SEO-8E): session check-in — the route exists but no screen calls it.
   checkin: {
     slug: 'qr-code-event-check-in', path: '/qr-code-event-check-in',
     breadcrumbLabel: 'QR Code Event Check-in',
     seo: {
-      title:       'QR Code Event Check-in Software & App | RegisterDesk',
-      description: 'QR code event check-in that works offline — scan tickets with a phone camera, sync when you reconnect, add walk-ins, check delegates into sessions and track arrivals.',
+      title:       'QR Code Event Check-in Software, Works Offline | RegisterDesk',
+      description: 'QR code event check-in that works offline — scan tickets with a phone camera, sync when you reconnect, find attendees by name, add walk-ins and track arrivals.',
     },
     hero: {
       eyebrow: 'QR code event check-in',
@@ -401,7 +424,7 @@ export const COMMERCIAL_PAGES = {
       paragraphs: [
         'However smooth registration was, attendees remember the queue at the door. Paper lists and spreadsheets slow it down, and a venue with weak mobile signal can stop an online-only check-in tool altogether. RegisterDesk check-in is built for the entrance: every registration carries a QR ticket, and your team admits people by scanning it.',
         'Check-in runs in the browser, so volunteers use the phone or laptop they already have. The camera scans the attendee’s QR ticket and the result shows straight away. If the connection drops, scanning carries on from a copy of the attendee list held on the device, and the check-ins sync automatically when the network returns.',
-        'Give each volunteer their own staff account with check-in access, so the gate team never needs your organizer login or sees your finances. Register walk-ins at the door, check delegates into individual sessions at a conference, and keep an eye on arrivals — the check-in screen shows how many people have arrived against how many are expected.',
+        'Give each volunteer their own staff account with check-in access, so the gate team never needs your organizer login or sees your finances. Find an attendee by name, email or phone when they arrive without their ticket, register walk-ins at the door, undo a mistaken scan, and keep an eye on arrivals — the check-in screen shows how many people have arrived against how many are expected.',
       ],
     },
     showcase: {
@@ -420,7 +443,7 @@ export const COMMERCIAL_PAGES = {
         { iconKey: 'qr',           title: 'QR ticket scanning',   description: 'Every registration carries a scannable ticket.' },
         { iconKey: 'fast',         title: 'Offline check-in',     description: 'Scanning continues offline and syncs automatically.' },
         { iconKey: 'registration', title: 'Walk-in registration', description: 'Register and admit people who arrive without a ticket.' },
-        { iconKey: 'sessions',     title: 'Session check-in',     description: 'Check delegates into individual conference sessions.' },
+        { iconKey: 'verify',       title: 'Find without a ticket', description: 'Look attendees up by name, email or phone at the door.' },
         { iconKey: 'identifier',   title: 'Badges & identifiers', description: 'Bib numbers, delegate IDs and printed badges.' },
         { iconKey: 'reports',      title: 'Arrival tracking',     description: 'See how many have arrived against how many are expected.' },
       ],
@@ -432,15 +455,15 @@ export const COMMERCIAL_PAGES = {
         { title: 'Prepare the devices',   description: 'Open check-in on each phone or laptop while online, so the attendee list is ready offline.' },
         { title: 'Scan at the door',      description: 'Scan each QR ticket; the result shows immediately, online or offline.' },
         { title: 'Handle the exceptions', description: 'Register walk-ins on the spot and find attendees who forgot their ticket.' },
-        { title: 'Watch arrivals',        description: 'Follow the arrivals count, and check delegates into sessions where you need to.' },
+        { title: 'Watch arrivals',        description: 'Follow the arrivals count against the number expected, on every device.' },
       ],
     },
     useCases: {
       eyebrow: 'Use cases', title: 'Check-in for every kind of entrance',
       items: [
         { title: 'Race kit collection & start lines', description: 'Scan runners at the kit counter and the start, even outdoors without signal.' },
-        { title: 'Conference entry & sessions',       description: 'Admit delegates at the entrance and check them into sessions.' },
-        { title: 'Expos & community events',          description: 'Fast entry for large crowds, with walk-ins at the door.' },
+        { title: 'Conference & expo entry',           description: 'Admit delegates and visitors at the entrance with badges and QR tickets.' },
+        { title: 'Rotary & community events',         description: 'Quick entry for members and guests, with walk-ins at the door.' },
       ],
     },
     faqs: [
@@ -453,7 +476,9 @@ export const COMMERCIAL_PAGES = {
       { question: 'What if someone arrives without registering?',
         answer: 'Register them as a walk-in at the door. They are added to your attendee list like any other registration.' },
       { question: 'Can I see how many people have arrived?',
-        answer: 'Yes. The check-in screen shows how many people have checked in against how many are expected, and each conference session keeps its own count.' },
+        answer: 'Yes. The check-in screen shows how many people have checked in against how many are expected.' },
+      { question: 'What if an attendee has lost their QR ticket?',
+        answer: 'Search for them by name, email or phone on the check-in screen and admit them from the result. They can also download their ticket again from the event’s ticket page.' },
     ],
     related: related(LINK.registration, LINK.ticketing, LINK.marathon, LINK.conferences, LINK.pricing),
     cta: CTA('Make your entrance the fastest part of the event.', 'Set up check-in for free with your next event.'),
@@ -536,7 +561,7 @@ export const COMMERCIAL_PAGES = {
       { question: 'How do runners collect their race kit?',
         answer: 'Send runners their kit-collection details — where and when — and scan their QR ticket at the kit counter with the same check-in used at the start, which works offline.' },
       { question: 'Can runners get a finisher badge and find their photos?',
-        answer: 'Yes. Finishers can download a finisher badge built from their official result and a certificate. Race photos are an optional paid service per event; runners can find their own photos once they are published.', href: '/results' },
+        answer: 'Yes. Finishers can download a finisher badge built from their official result and a certificate. Race photos are an optional per-event service where it is offered; runners can find their own photos once they are published.', href: '/results' },
     ],
     related: related(LINK.sports, LINK.checkin, LINK.results, LINK.ticketing, LINK.pricing),
     cta: CTA('Open entries for your next race.', 'Start free and set up your distances in minutes.'),

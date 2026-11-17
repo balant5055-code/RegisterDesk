@@ -18,6 +18,7 @@
 // Email failures must NEVER break registration, check-in, or ticket generation.
 
 import { SESv2Client } from '@aws-sdk/client-sesv2'
+import { senderAddressProblem } from './replyTo'
 import type { EmailProvider } from './provider'
 import { SESProvider }        from './ses'
 import { Resend }             from 'resend'
@@ -78,7 +79,18 @@ function buildSesProvider(): EmailProvider | null {
       : {}),
   })
 
+  reportSenderProblem('ses', SES_FROM_EMAIL)
   return new SESProvider(client, SES_FROM_EMAIL, SES_FROM_NAME || 'RegisterDesk')
+}
+
+/**
+ * EMAIL-REL-5 — the verified sender address is validated when the transport is built and a malformed one is reported
+ * loudly (the kind of problem only — never the address, never a credential). It does NOT disable the provider: a
+ * misjudged validation must never turn off every OTP and ticket email; the provider itself rejects what it cannot send.
+ */
+function reportSenderProblem(provider: 'ses' | 'resend', fromEmail: string): void {
+  const problem = senderAddressProblem(fromEmail)
+  if (problem) console.error(`[email] the ${provider} sender address is ${problem.replace(/_/g, ' ')} — check its FROM_EMAIL setting`)
 }
 
 /** Builds the Resend transport, or null when it is not fully configured. */
@@ -87,6 +99,7 @@ function buildResendProvider(): EmailProvider | null {
   // The CALLER decides what unavailability means — for an event that explicitly chose
   // Resend it is a hard failure, never a silent downgrade to SES.
   if (!RESEND_API_KEY || !RESEND_FROM_EMAIL) return null
+  reportSenderProblem('resend', RESEND_FROM_EMAIL)
   return new ResendProvider(
     new Resend(RESEND_API_KEY),
     RESEND_FROM_EMAIL,

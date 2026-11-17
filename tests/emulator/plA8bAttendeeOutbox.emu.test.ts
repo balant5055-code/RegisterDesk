@@ -199,13 +199,15 @@ describeEmu('PL-A8B · durable attendee notifications', () => {
       expect(await box(id)).toMatchObject({ status: 'unconfirmed' })
     }, T)
 
-    it('a registration awaiting APPROVAL stages nothing (it is confirmed by email when approved — unchanged)', async () => {
+    it('a registration awaiting APPROVAL stages NO confirmation (it is confirmed by email when approved — unchanged)', async () => {
       const { orderId } = await seedIntent(`${SLUG}-appr`, { approvalMode: 'manual' })
       const r = await settleOne(orderId, `pay_${P}_appr`)
       const regId = (r as { registrationId: string }).registrationId
       expect((await db.collection('registrations').doc(regId).get()).get('status')).toBe('pending')
-      expect(await boxesFor(regId)).toEqual([])
-      expect(h.sends).toEqual([])
+      // EMAIL-REL-2 — the ONLY message is the paid pending-approval acknowledgement (no ticket); never a confirmation
+      expect((await boxesFor(regId)).map(b => b.id)).toEqual([`reg_pending_${regId}`])
+      expect(await box(`reg_confirm_${regId}`)).toBeUndefined()
+      expect(h.sends.map(s => s.type)).toEqual(['REGISTRATION_PENDING_APPROVAL'])
     }, T)
 
     it('a registration refunded before its confirmation was delivered gets NO confirmation (skipped, terminal)', async () => {

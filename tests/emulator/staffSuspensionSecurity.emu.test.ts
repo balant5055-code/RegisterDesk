@@ -63,6 +63,7 @@ describeEmu('RD-STAFF-SEC-01 · staff suspension, owner-only routes and removal 
       await d.ref.delete()
     }
     for (const d of (await adminDb.collection('teamMembers').where('organizerUid', '==', ORG).get()).docs) await d.ref.delete()
+    await adminDb.doc(`staffQuotas/${ORG}`).delete().catch(() => null)          // RD-STAFF-SEC-02 L2 quota doc
     await adminDb.recursiveDelete(adminDb.doc(`users/${ORG}`)).catch(() => null)
     await adminAuth.deleteUser(ORG).catch(() => null)
     vi.restoreAllMocks()
@@ -143,7 +144,13 @@ describeEmu('RD-STAFF-SEC-01 · staff suspension, owner-only routes and removal 
 
     const retry = await svc.deleteStaffAccount({ organizerUid: ORG, staffId })
     expect(retry.ok).toBe(true)
-    expect((await adminDb.doc(`staffAccounts/${staffId}`).get()).exists).toBe(false)
+    // RD-STAFF-SEC-02 M2 — the completed removal leaves a no-access TOMBSTONE (so history keeps the operator's
+    // name) instead of deleting the profile: removed, no events, no grant row, never listed.
+    const tomb = (await adminDb.doc(`staffAccounts/${staffId}`).get()).data()
+    expect(tomb?.status).toBe('removed')
+    expect(tomb?.eventIds).toEqual([])
+    expect((await adminDb.collection('teamMembers').where('memberUid', '==', staffId).get()).empty).toBe(true)
+    expect((await svc.listStaffAccounts(ORG)).map(v => v.staffId)).not.toContain(staffId)
     await expect(adminAuth.getUser(staffId)).rejects.toMatchObject({ code: 'auth/user-not-found' })
   }, T)
 })

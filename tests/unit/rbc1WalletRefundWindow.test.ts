@@ -29,7 +29,9 @@ describe('the Wallet page explains an ended-but-open event', () => {
   it('the chip and the notice name the state and the action', () => {
     expect(page).toContain("ev.phase === 'completed' && !current.view.closed")
     expect(page).toContain("endedNotClosed ? 'Ended · not closed' : PHASE_LABEL[ev.phase]")
-    expect(page).toContain('choose Actions › Mark Complete — refund requests are then accepted for 24 hours.')
+    // RD-RRW — the notice names THIS event's window (server value; "24 hours" for an event without its own policy)
+    expect(page).toContain('choose Actions › Mark Complete — refund requests are then accepted for {windowText}.')
+    expect(page).toContain("const windowText = rw?.hours ? refundWindowLabel(rw.hours) : 'the refund request window'")
     expect(page).toContain("endedNotClosed ? 'Opens when you mark the event complete'")
   })
 })

@@ -37,13 +37,17 @@ function titleCase(segment: string): string {
   return segment.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
 }
 
-export function MarketingBreadcrumb({ className }: { className?: string }) {
+// RD-SEO-8E · SEO-33 — `currentLabel` names the LAST crumb the way the page names itself (a solution or
+// commercial page passes its breadcrumbLabel — the same name its BreadcrumbList JSON-LD uses). Without it the
+// slug was title-cased: /qr-code-event-check-in read "Qr Code Event Check In". Passed as a prop, not looked up
+// here: this is a client component, and importing the page configs would ship all their copy as JavaScript.
+export function MarketingBreadcrumb({ className, currentLabel }: { className?: string; currentLabel?: string }) {
   const pathname = usePathname() ?? '/'
   if (pathname === '/') return null
 
   const segments = pathname.split('/').filter(Boolean)
   const crumbs = segments.map((seg, i) => ({
-    label: LABELS[seg] ?? titleCase(seg),
+    label: i === segments.length - 1 && currentLabel ? currentLabel : (LABELS[seg] ?? titleCase(seg)),
     path:  '/' + segments.slice(0, i + 1).join('/'),
     last:  i === segments.length - 1,
   }))

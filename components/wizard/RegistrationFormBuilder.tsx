@@ -888,22 +888,15 @@ export function SettingsTab({
         </div>
       </SectionCard>
 
-      {/* ── 5. Login & Identity ── */}
-      <SectionCard title="Login & Identity">
-        <div className="flex flex-col gap-4">
-          <Toggle checked={rules.requireLogin} onChange={v => upd({ requireLogin: v })}
-            label="Require Login Before Registration"
-            desc="Attendees must be signed in to access the registration form" />
-          <Toggle checked={rules.allowGuestRegistration} onChange={v => upd({ allowGuestRegistration: v })}
-            label="Allow Guest Registration"
-            desc="Attendees can register without creating an account" />
-          <Toggle checked={rules.requireEmailVerification} onChange={v => upd({ requireEmailVerification: v })}
-            label="Require Email Verification"
-            desc="Email address must be verified before registration is confirmed" />
-          <Toggle checked={rules.requireMobileVerification} onChange={v => upd({ requireMobileVerification: v })}
-            label="Require Mobile Verification"
-            desc="Mobile number must be verified via OTP before confirmation" />
-        </div>
+      {/* ── 5. Attendee access ──
+          Product rule (2026-11-16): guest registration is ALWAYS allowed. The former "Require Login", "Allow Guest
+          Registration" and email / mobile verification toggles offered conditions the platform never applies, so they
+          are no longer offered. Values saved by older drafts stay in the data and are ignored. */}
+      <SectionCard title="Attendee access">
+        <p className="text-[13px] leading-relaxed text-muted-foreground" data-testid="guest-registration-note">
+          Anyone can register as a guest — attendees never need an account, a sign-in or a verification code to register or
+          to receive their ticket. They can optionally sign in later with a one-time email code to see their registrations.
+        </p>
       </SectionCard>
 
       {/* ── 6. Team Registration (shown when team mode) ── */}
@@ -1888,10 +1881,7 @@ function FormSummaryPanel({
               {/* Boolean indicators */}
               {[
                 { label: 'Waitlist',            on: rr.waitlistEnabled            },
-                { label: 'Require Login',        on: rr.requireLogin               },
-                { label: 'Guest Registration',   on: rr.allowGuestRegistration     },
-                { label: 'Email Verification',   on: rr.requireEmailVerification   },
-                { label: 'Mobile Verification',  on: rr.requireMobileVerification  },
+                { label: 'Guest Registration (always)', on: true                     },
                 { label: 'File Uploads',         on: fileUploadsAllowed && rr.allowFileUpload },
               ].map(({ label, on }) => (
                 <div key={label} className="flex items-center gap-2">

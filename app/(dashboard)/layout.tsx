@@ -23,7 +23,7 @@
 // visitors on every organizer URL.
 
 import { useEffect, useState } from 'react'
-import { useAuth } from '@/components/auth/AuthProvider'
+import { AuthProvider, useAuth } from '@/components/auth/AuthProvider'
 import { resolveAuthGuard } from '@/lib/auth/authGuard'
 import { Sidebar } from '@/components/dashboard/Sidebar'
 import { DashboardHeader } from '@/components/dashboard/DashboardHeader'
@@ -46,7 +46,13 @@ function AuthLoadingScreen() {
   )
 }
 
+// RD-SEO-07 — the organizer session is provided HERE, not at the app root, so public pages never
+// load Firebase. The shell below reads it with useAuth(), so the provider wraps the shell.
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
+  return <AuthProvider><DashboardShell>{children}</DashboardShell></AuthProvider>
+}
+
+function DashboardShell({ children }: { children: React.ReactNode }) {
   // RD-AUTH-01 Phase 1 (M-A): identity comes from the ONE shared AuthProvider
   // (undefined = resolving, null = signed out, User = signed in). Unchanged.
   const { user } = useAuth()

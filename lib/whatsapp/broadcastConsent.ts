@@ -1,9 +1,14 @@
 // RD-COMMS-WA-CONSENT — WhatsApp consent for ORGANIZER BROADCASTS. Server-only.
 //
-// Scope: this governs organizer-initiated WhatsApp broadcasts ONLY. Transactional / platform
-// WhatsApp (registration confirmation, payment, event operational and certificate notifications
-// sent by the platform paths in lib/registrations/*, lib/certificates/*) is NOT read through this
-// module and is unaffected by it.
+// Scope: the OPT-IN rule below governs organizer-initiated WhatsApp broadcasts ONLY. Transactional /
+// platform WhatsApp (registration confirmation, certificate notifications sent by lib/registrations/*,
+// lib/certificates/*) needs no opt-in.
+//
+// Phase 5B — the STOP record (`whatsappBroadcastOptOuts/{phoneKey}`, rule 2 below) is the ONE opt-out
+// state for the number, and it now also SUPPRESSES transactional attendee WhatsApp: every
+// transactional sender reads it fresh at its send boundary (isWhatsAppNumberOptedOut) — before it
+// reserves any funding, and again immediately before Meta is called. No second consent store exists;
+// the collection keeps its historical name.
 //
 // A registration is a broadcast recipient only when BOTH hold:
 //
@@ -32,6 +37,7 @@ import { createHash } from 'node:crypto'
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { validatePhoneNumber } from '@/lib/communication/phone'
+import { WHATSAPP_STOP_SKIP_REASON } from '@/lib/email-logs/types'
 
 export const WHATSAPP_OPT_OUTS    = 'whatsappBroadcastOptOuts'
 export const WHATSAPP_CONSENT_AUDIT = 'whatsappConsentAudit'
@@ -141,7 +147,7 @@ export const WHATSAPP_SKIP_REASONS: Record<WhatsAppBroadcastBlock, string> = {
   no_phone:             'Not sent — no valid WhatsApp number',
   no_consent:           'Not sent — the attendee did not opt in to WhatsApp updates',
   phone_changed:        'Not sent — the phone number changed after the attendee opted in; the new number has not opted in',
-  opted_out:            'Not sent — the recipient replied STOP to WhatsApp messages',
+  opted_out:            WHATSAPP_STOP_SKIP_REASON,   // Phase 5B.1 — one source (lib/email-logs/types); text unchanged
   registration_missing: 'Not sent — the registration no longer exists',
 }
 
@@ -211,6 +217,23 @@ export async function whatsappBroadcastSendBlock(registrationId: string, phone: 
   if (key !== (reg.data() as { whatsappBroadcastConsent: { phoneHash: string } }).whatsappBroadcastConsent.phoneHash) return 'phone_changed'
   if (stop.exists && (stop.data() as { state?: unknown }).state === 'opted_out') return 'opted_out'
   return null
+}
+
+/** Phase 5B — the stored reason for a transactional message suppressed by STOP (the broadcast wording). */
+export const WHATSAPP_OPTED_OUT_REASON = WHATSAPP_SKIP_REASONS.opted_out
+
+/**
+ * Phase 5B — the TRANSACTIONAL send boundary: has this number replied STOP (and not START since)?
+ * Read fresh from the one STOP record, at the moment of the check — never a value captured when the
+ * notification was queued. No opt-in is required for transactional messages; only STOP suppresses.
+ * A number that cannot be normalised has no STOP record (the senders validate it first).
+ * Throws on a read failure: the caller then does not send (fail closed).
+ */
+export async function isWhatsAppNumberOptedOut(phone: string): Promise<boolean> {
+  const key = whatsappPhoneKey(phone)
+  if (!key) return false
+  const snap = await adminDb.collection(WHATSAPP_OPT_OUTS).doc(key).get()
+  return snap.exists && (snap.data() as { state?: unknown }).state === 'opted_out'
 }
 
 /** Super Admin investigation: the number's broadcast opt-out state and its history. Read-only. */

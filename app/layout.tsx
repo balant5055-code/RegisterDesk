@@ -2,7 +2,6 @@ import type { Metadata, Viewport } from 'next'
 import { Geist, Fraunces } from 'next/font/google'
 import { BASE_URL } from '@/lib/env'
 import { BUSINESS_CONFIG_DEFAULTS } from '@/lib/config/businessConfig'
-import { AuthProvider } from '@/components/auth/AuthProvider'
 import { SITE } from '@/lib/marketing/seo'
 import './globals.css'
 // RD-SEO-G — `swiper/css` and `swiper/css/pagination` were imported here for every route,
@@ -21,8 +20,16 @@ const geist = Geist({
 // optical-size axis, so the same file sets a 90px headline with fine hairlines and a 44px
 // one with sturdier strokes. Loaded here (the root layout) because next/font must be
 // declared in a module Next controls; exposed as --font-fraunces → --font-display →
-// font-display. It is used by the hero headline and nowhere else — everything that is
-// not a headline stays in Geist.
+// font-display.
+//
+// RD-SEO-8D · SEO-36 — corrected: it is NOT "the hero headline and nowhere else". `font-display`
+// is the page-title face of the whole public site — every marketing and commercial H1
+// (lib/marketing/pageTitle), section heads, the auth screens, the event templates (43 files) — so
+// on most public pages it is the LCP text's font, which is why it stays preloaded. The ITALIC is
+// used by the homepage hero accent and the custom event template; the opsz axis by every size.
+// The signed-in dashboard and admin do not use it. Declared here, Next preloads it on every route
+// (they included); scoping it to public routes needs a shared public layout, which the route tree
+// does not have — see the Phase 8D report.
 const fraunces = Fraunces({
   subsets:  ['latin'],
   display:  'swap',
@@ -41,8 +48,9 @@ const fraunces = Fraunces({
 // to dynamic/client surfaces (sitemap, robots, event/campaign metadata, provider);
 // static metadata reflects the code default and changes on redeploy.
 const NAME  = BUSINESS_CONFIG_DEFAULTS.branding.platformName
-const TITLE = `${NAME} — Event Registration, Check-in & Payments`
-const DESC  = 'Create events, sell tickets, check in attendees, and manage payments — all in one platform.'
+// RD-SEO-8E · SEO-34 — the shared brand descriptor (see organizationJsonLd and public/favicon/site.webmanifest).
+const TITLE = `${NAME} – Event Registration, Ticketing & Check-in Platform`   // brand-first: the en dash, as on /
+const DESC  = 'RegisterDesk is an event registration, ticketing and check-in platform for organizers in India: create events, sell tickets, check in attendees and manage payouts in one place.'
 
 export const metadata: Metadata = {
   metadataBase: new URL(BASE_URL),
@@ -68,7 +76,11 @@ export const metadata: Metadata = {
   openGraph: {
   type: 'website',
   siteName: NAME,
-  url: BASE_URL,
+  // RD-SEO-8B · SEO-17 — NO `url` here. Open Graph is inherited by every page that does not set
+  // its own block, and a root `url: BASE_URL` made each of those pages declare the HOMEPAGE as its
+  // og:url. A page that knows its URL sets it (buildMetadata, the event, campaign, results and
+  // gallery pages); every other page now simply omits og:url. metadataBase above still resolves
+  // the relative image URL below.
   title: TITLE,
   description: DESC,
   // RD-SEO-G — the one OG image definition (lib/marketing/seo SITE.ogImage), with the
@@ -78,7 +90,7 @@ export const metadata: Metadata = {
       url: SITE.ogImage.url,
       width: SITE.ogImage.width,
       height: SITE.ogImage.height,
-      alt: `${NAME} - Event Registration Platform`,
+      alt: `${NAME} – Event Registration, Ticketing & Check-in Platform`,
     },
   ],
   locale: 'en_IN',
@@ -119,7 +131,11 @@ export default function RootLayout({
       className={`${geist.variable} ${fraunces.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col">
-        <AuthProvider>{children}</AuthProvider>
+        {/* RD-SEO-07 — no AuthProvider here. Mounted at the root it initialised Firebase Auth and
+            Firestore on EVERY page, marketing and event pages included. It now wraps only the surfaces
+            that read the organizer session (the dashboard, Super Admin, the sign-in pages, staff/ops,
+            and the registration form); see components/auth/AuthProvider.tsx for the list. */}
+        {children}
       </body>
     </html>
   )

@@ -95,6 +95,7 @@ import { razorpay } from '@/lib/razorpay/client'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
 import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter, isCapacityChangePurpose, type LicenseOrderDoc } from './schema'
 import { type ServiceOrderSettlement } from './serviceOrderSettlement'
+import { scheduleServicePurchaseNotification } from '@/lib/notifications/servicePurchase'
 // OP-A3 · PAY-9 — the two settlements, guarded against a capture after refund (their own code is unchanged)
 import { recoverLicensePaymentCapturedGuarded, settleServiceOrderCaptureGuarded } from './captureAfterRefund'
 import { readDraftCommerceStage, type DraftCommerceStage } from './draftSubmission'
@@ -507,6 +508,8 @@ export async function sweepServiceOrders(opts: {
           razorpayOrderId: rzp, paymentId: p.id, amountPaise: p.amount, currency: p.currency,
           gatewayStatus: 'captured', source: 'sweep',
         }))
+        // EMAIL-REL-3 — a capture the sweep applied gets the same purchase confirmation as every other path (once per order)
+        if (s.kind === 'applied' || s.kind === 'already_applied') scheduleServicePurchaseNotification(o.orderId)
         // the shared settlement refused because the order changed under it (a race): not concluded — revisited
         if (s.kind === 'no_action' && s.reason.endsWith('_order_changed')) unresolvedWhy = s.reason
         else handled.push(p.id)

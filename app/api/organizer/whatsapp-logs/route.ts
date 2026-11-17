@@ -23,9 +23,15 @@ import { sanitizeProviderResponse, parseProviderDiagnostics } from '@/lib/email-
 import { getWhatsAppTemplate, hasWhatsAppTemplate } from '@/lib/whatsapp/registry'
 import { describeWhatsAppFailure } from '@/lib/whatsapp/failureReason'
 import type { WhatsAppFailureReason } from '@/lib/whatsapp/failureReason'
-import { isWalletSkippedWhatsAppLog }  from '@/lib/email-logs/types'
+import { isWalletSkippedWhatsAppLog, isStopSuppressedWhatsAppLog }  from '@/lib/email-logs/types'
+import { whatsappPhoneKey, optedOutPhoneKeys } from '@/lib/whatsapp/broadcastConsent'
 import { BROADCAST_TEMPLATE_KEY as BROADCAST_KEY } from '@/lib/email-logs/types'
 import type { EmailLogStatus, WhatsAppDeliveryStatus } from '@/lib/email-logs/types'
+import { whatsappConfirmationSkipReason, type NoticeRegistration } from '@/lib/registrations/confirmationEligibility'
+import {
+  whatsAppMessageKind, cancellationLogState, cancellationRetryVisibility, readRetryOutcome, CANCELLATION_TEMPLATE_KEY,
+  type WhatsAppMessageKind, type CancellationLogState, type CancellationRetryVisibility, type RetryOutcome,
+} from '@/lib/notifications/cancellationNoticeStatus'
 
 /** The one template a failed row can be retried for. Kept in sync with the retry route. */
 const RETRYABLE_TEMPLATE_KEY = 'registration_confirmation'
@@ -80,6 +86,14 @@ export interface WhatsAppLog {
    * take an explicit confirmation before sending it, and the endpoint refuses without one.
    */
   requiresUnknownConfirmation: boolean
+  /** Phase 5F.3 — DERIVED (never stored): which kind of message this is (cancellation / confirmation / …). */
+  messageKind:       WhatsAppMessageKind
+  /** Phase 5F.3 — event-cancellation rows only: the display state; null for every other template. */
+  cancellationState: CancellationLogState | null
+  /** Phase 5F.3 — event-cancellation rows only: why retry is / is not offered (mirrors the retry route's claim). */
+  retryNote:         CancellationRetryVisibility['reason'] | null
+  /** Phase 5F.3 — the last manual retry's recorded outcome (cancellation rows), or null. */
+  retryOutcome:      RetryOutcome | null
   createdAt:         string
   updatedAt:         string
   deliveredAt:       string | null
@@ -269,6 +283,64 @@ export async function GET(req: NextRequest): Promise<NextResponse<GetResponse>> 
 
   const snap = { docs }
 
+  // Phase 5B.1 — a STOP-suppressed row is offered for (manual) retry only while its number is NO LONGER
+  // opted out. The retry claim re-checks it authoritatively; this is only the UI hint.
+  // Phase 5B.2 — "its number" is the REGISTRATION'S CURRENT number (exactly what the retry claim and
+  // the send use), never the number stored on the old log row. Two batched reads for the whole page:
+  // the suppressed confirmation rows' registrations (getAll), then the STOP record for their current
+  // numbers (optedOutPhoneKeys). A missing registration, an invalid number, or any read failure ⇒ the
+  // row is not offered (fail closed).
+  // Batch 7.2 (H-1) — the same ONE registrations read also covers every other confirmation row that could be offered
+  // (failed / wallet-skipped): the hint mirrors the retry claim, so a row is offered only while its registration is still
+  // confirmable now (never cancelled / rejected / pending / refunded / refund-pending / unpaid). Missing or unreadable ⇒
+  // not offered (fail closed). The retry endpoint re-checks it authoritatively regardless.
+  const suppressedRegs = new Map<string, string>()   // log id → registration id
+  const confirmRegIds = new Set<string>()           // every candidate confirmation row's registration
+  for (const doc of docs) {
+    const x = doc.data() as Record<string, unknown>
+    if (x.templateKey !== RETRYABLE_TEMPLATE_KEY || !strOrNull(x.registrationId)) continue
+    const st = strOrNull(x.status), er = strOrNull(x.error)
+    const suppressed = isStopSuppressedWhatsAppLog({ status: st, error: er, providerMessageId: strOrNull(x.providerMessageId) })
+    if (suppressed) suppressedRegs.set(doc.id, str(x.registrationId))
+    if (suppressed || st === 'failed' || isWalletSkippedWhatsAppLog({ status: st, error: er })) confirmRegIds.add(str(x.registrationId))
+  }
+  const suppressedKeys = new Map<string, string>()   // log id → current phone key
+  let stillOptedOut: Set<string> | null = new Set<string>()
+  let confirmIneligible: Map<string, string> | null = new Map<string, string>()   // registration id → refusal reason
+  if (confirmRegIds.size) {
+    const current = new Map<string, Record<string, unknown> | null>()   // registration id → its current data
+    try {
+      const regIds = [...confirmRegIds]
+      for (let i = 0; i < regIds.length; i += 300) {
+        const snaps = await adminDb.getAll(...regIds.slice(i, i + 300).map(id => adminDb.collection('registrations').doc(id)))
+        for (const s of snaps) current.set(s.id, s.exists ? (s.data() as Record<string, unknown>) : null)
+      }
+    } catch {
+      stillOptedOut = null; confirmIneligible = null
+    }
+    if (confirmIneligible) {
+      for (const id of confirmRegIds) {
+        const r = whatsappConfirmationSkipReason((current.get(id) ?? null) as NoticeRegistration | null)
+        if (r) confirmIneligible.set(id, r)
+      }
+      for (const [logId, regId] of suppressedRegs) {
+        const phone = (current.get(regId) as { attendee?: { phone?: unknown } } | null | undefined)?.attendee?.phone
+        const k = whatsappPhoneKey(typeof phone === 'string' ? phone : null)
+        if (k) suppressedKeys.set(logId, k)
+      }
+      try {
+        stillOptedOut = suppressedKeys.size ? await optedOutPhoneKeys([...suppressedKeys.values()]) : new Set<string>()
+      } catch {
+        stillOptedOut = null
+      }
+    }
+  }
+  const stopRetryable = (id: string) => {
+    const k = suppressedKeys.get(id)
+    return !!k && stillOptedOut !== null && !stillOptedOut.has(k)
+  }
+  const confirmationEligible = (regId: string) => confirmIneligible !== null && !confirmIneligible.has(regId)
+
   const logs: WhatsAppLog[] = snap.docs.map(doc => {
     const d = doc.data()
     const key = str(d.templateKey)
@@ -293,6 +365,15 @@ export async function GET(req: NextRequest): Promise<NextResponse<GetResponse>> 
       ? describeWhatsAppFailure({ code, httpStatus, error: strOrNull(d.error) })
       : null
     const waStatus  = (strOrNull(d.waStatus) as WhatsAppDeliveryStatus | null)
+    // Phase 5F.3 — event-cancellation rows: their own state and retry visibility (the retry route's claim, mirrored:
+    // only a capacity skip of a known registration + event; never an uncertain, accepted or in-progress one)
+    const isCancellation = key === CANCELLATION_TEMPLATE_KEY
+    const cancelFacts = {
+      templateKey: key, status: logStatus, waStatus, deliveryUnknown, error: strOrNull(d.error),
+      providerMessageId: strOrNull(d.providerMessageId), registrationId: strOrNull(d.registrationId), eventSlug: strOrNull(d.eventSlug),
+    }
+    const capacitySkip = isWalletSkippedWhatsAppLog({ status: logStatus, error: strOrNull(d.error) })
+    const cancelRetry = isCancellation ? cancellationRetryVisibility(cancelFacts, capacitySkip) : null
 
     return {
       id:                doc.id,
@@ -334,7 +415,9 @@ export async function GET(req: NextRequest): Promise<NextResponse<GetResponse>> 
       // which — the endpoint enforces it again regardless of what the client does.
       requiresUnknownConfirmation: deliveryUnknown,
       retryAvailable:    (logStatus === 'failed'
-                          || isWalletSkippedWhatsAppLog({ status: logStatus, error: strOrNull(d.error) }))
+                          || isWalletSkippedWhatsAppLog({ status: logStatus, error: strOrNull(d.error) })
+                          // Phase 5B.1 — suppressed by STOP, and the number has since sent START
+                          || stopRetryable(doc.id))
                          && key === RETRYABLE_TEMPLATE_KEY
                          // RD-INTEG — accepted by WhatsApp (wamid) then reported undeliverable by
                          // webhook: billed under charge-on-accept and not re-sendable here (the
@@ -344,7 +427,17 @@ export async function GET(req: NextRequest): Promise<NextResponse<GetResponse>> 
                          // button left the organizer with no recovery at all; the duplicate
                          // risk is carried by requiresUnknownConfirmation above and enforced
                          // again by the endpoint, which refuses an unconfirmed unknown retry.
-                         && !!str(d.registrationId),
+                         && !!str(d.registrationId)
+                         // Batch 7.2 (H-1) — and only while the registration is still confirmable
+                         && confirmationEligible(str(d.registrationId))
+                         // Phase 5F.3 — a capacity-skipped event-cancellation message (5F.2 follow-up retry path)
+                         || cancelRetry?.available === true,
+      messageKind:       whatsAppMessageKind(key),
+      cancellationState: isCancellation
+        ? cancellationLogState(cancelFacts, capacitySkip, isStopSuppressedWhatsAppLog({ status: logStatus, error: strOrNull(d.error), providerMessageId: strOrNull(d.providerMessageId) }))
+        : null,
+      retryNote:         cancelRetry?.reason ?? null,
+      retryOutcome:      isCancellation ? readRetryOutcome(d.retryOutcome) : null,
       createdAt:         tsToIso(d.createdAt),
       updatedAt:         tsToIso(d.updatedAt),
       deliveredAt:       tsToIsoOrNull(d.deliveredAt),

@@ -9,7 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
-import { verifyCaller } from '@/lib/team/access'
+import { verifyCaller, requireWorkspaceOwner } from '@/lib/team/access'
 import { checkPublishAgreement, agreementRefusal, buildAgreementRecord, AGREEMENT_ACCEPTANCES_COLLECTION } from '@/lib/legal/organizerAgreement'
 import { organizerStatusGuard } from '@/lib/admin/organizerStatus'
 import {
@@ -54,6 +54,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishSucces
   if (!caller) {
     return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
   }
+  // RD-STAFF-SEC-02 H1 — a gate staff credential is never an organizer: refused here, server-side.
+  const ownerAccess = await requireWorkspaceOwner(caller)
+  if (!ownerAccess.ok) return NextResponse.json({ success: false, error: ownerAccess.reason }, { status: ownerAccess.status })
   const uid = caller.uid
 
   // ── 1b. Block suspended/banned organizers ──────────────────────────────────

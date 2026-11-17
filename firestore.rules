@@ -2,6 +2,37 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // RD-STAFF-SEC-02 H1 — a gate STAFF credential (lib/staff) is never an organizer. It is recognised by its
+    // reserved sign-in domain OR by the staff profile every such credential owns, so changing the account's
+    // email from the client SDK does not shed it. Used to deny staff the organizer-only client paths below.
+    function isStaffCredential() {
+      return request.auth != null
+        && (request.auth.token.get('email', '').matches('.*@staff[.]registerdesk[.]invalid$')
+            || exists(/databases/$(database)/documents/staffAccounts/$(request.auth.uid)));
+    }
+
+    // Attendee Auth Batch A (E1) — an ATTENDEE principal is never an organizer. It is recognised by ANY
+    // non-null `rd_principal` custom claim — not only the value 'attendee' (N1) — the same rule the server
+    // applies (lib/auth/principalClaim · hasPrincipalClaim). Custom claims are set only by server code (Admin
+    // SDK), so a client can never add one to its own token; a token WITHOUT the claim is treated exactly as
+    // before (D4). Costs no document read. Used to deny attendees every organizer-owned client path below.
+    function isAttendeePrincipal() {
+      return request.auth != null
+        && request.auth.token.get('rd_principal', null) != null;
+    }
+
+    // ── Attendee identity (Attendee Auth V3) — server-only ─────────────────────
+    // Attendee account records, per-email session epochs and signup / reset codes are read and written
+    // ONLY by server routes through the Admin SDK (which bypasses rules). Explicit denies, so a later
+    // client-side read can never quietly become possible — no client, attendee or organizer, may query
+    // attendee identity data. Rules do not cascade, hence the subcollection wildcards.
+    match /attendees/{uid} {
+      allow read, write: if false;
+      match /{sub=**} { allow read, write: if false; }
+    }
+    match /attendeeSessionEpochs/{docId} { allow read, write: if false; }
+    match /attendeeAuthCodes/{docId}     { allow read, write: if false; }
+
     // ── Admin-SDK-only collections ─────────────────────────────────────────────
     // These are written and read exclusively through server-side API routes using
     // the Firebase Admin SDK.  Explicit deny prevents accidental client access if
@@ -354,7 +385,10 @@ service cloud.firestore {
 
     // ── Organizer profile ──────────────────────────────────────────────────────
     match /users/{userId} {
-      allow read: if request.auth != null && request.auth.uid == userId;
+      // Attendee Auth Batch A (E1) · every client path under users/{uid} — the organizer profile, its event
+      // and campaign drafts and its notification inbox — refuses an attendee principal (`!isAttendeePrincipal()`
+      // right after the auth check). Organizer and staff evaluation is otherwise unchanged.
+      allow read: if request.auth != null && !isAttendeePrincipal() && request.auth.uid == userId;
 
       // RD-PHASE4-C7 closeout — profile keys written ONLY by trusted server code (Admin SDK):
       // the admin comp/override tier (PATCH /api/admin/organizers/[uid]/plan) and every
@@ -382,7 +416,9 @@ service cloud.firestore {
       // mirrors the update guard below). The Admin SDK (verify-otp self-heal) bypasses
       // rules, so recovery is unaffected.
       allow create: if request.auth != null
+        && !isAttendeePrincipal()  // Attendee Auth Batch A (E1) — an attendee never self-creates an organizer profile
         && request.auth.uid == userId
+        && !isStaffCredential()   // RD-STAFF-SEC-02 H1 — a staff credential never becomes an organizer
         && request.resource.data.role == 'organizer'
         && request.resource.data.emailVerified == false
         && request.resource.data.verification.email.verified == false
@@ -412,6 +448,7 @@ service cloud.firestore {
       // campaignDrafts field-guard pattern below. diff() blocks only actual
       // changes, so re-sending an unchanged value is still allowed.
       allow update: if request.auth != null
+        && !isAttendeePrincipal()  // Attendee Auth Batch A (E1)
         && request.auth.uid == userId
         && !request.resource.data.diff(resource.data)
             .affectedKeys()
@@ -463,12 +500,14 @@ service cloud.firestore {
         return d.get('eventDetails', {}).get('seo', {}).get('urlSlug', null);
       }
       match /eventDrafts/{draftId} {
-        allow read: if request.auth != null && request.auth.uid == userId;
+        allow read: if request.auth != null && !isAttendeePrincipal() && request.auth.uid == userId && !isStaffCredential();
 
         // A new draft: wizard keys plus the fixed initial stamps only — it must start as an
         // unpublished, unbilled 'draft'.
         allow create: if request.auth != null
+          && !isAttendeePrincipal()  // Attendee Auth Batch A (E1)
           && request.auth.uid == userId
+          && !isStaffCredential()   // H1
           && request.resource.data.keys().hasOnly(
                draftWizardKeys().concat(['id', 'status', 'communicationBilling', 'publishedAt', 'createdAt']))
           && request.resource.data.status == 'draft'
@@ -479,7 +518,9 @@ service cloud.firestore {
         // (`publishedAt` set by the server), its identity is frozen (H5): the public slug and the
         // type / visibility / licence fields belong to the live event and cannot be rewritten here.
         allow update: if request.auth != null
+          && !isAttendeePrincipal()  // Attendee Auth Batch A (E1)
           && request.auth.uid == userId
+          && !isStaffCredential()   // H1
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(draftWizardKeys())
           && (resource.data.get('publishedAt', null) == null
               || (draftSlugOf(request.resource.data) == draftSlugOf(resource.data)
@@ -494,11 +535,13 @@ service cloud.firestore {
       // publishAgreement, the server-built acceptance record) are write-protected — only
       // POST /api/campaigns/publish (Admin SDK) sets them.
       match /campaignDrafts/{draftId} {
-        allow read: if request.auth != null && request.auth.uid == userId;
+        allow read: if request.auth != null && !isAttendeePrincipal() && request.auth.uid == userId && !isStaffCredential();
 
         // Allow creating — must start as 'draft', publish fields must be null
         allow create: if request.auth != null
+          && !isAttendeePrincipal()  // Attendee Auth Batch A (E1)
           && request.auth.uid == userId
+          && !isStaffCredential()   // H1
           && request.resource.data.status == 'draft'
           && request.resource.data.publishedCampaignId == null
           && request.resource.data.publishedSlug == null
@@ -506,7 +549,9 @@ service cloud.firestore {
 
         // Allow updating wizard fields, but block server-controlled publish fields
         allow update: if request.auth != null
+          && !isAttendeePrincipal()  // Attendee Auth Batch A (E1)
           && request.auth.uid == userId
+          && !isStaffCredential()   // H1
           && !request.resource.data.diff(resource.data)
               .affectedKeys()
               .hasAny(['status', 'publishedCampaignId', 'publishedSlug', 'publishAgreement']);
@@ -520,7 +565,7 @@ service cloud.firestore {
       // routes (authorizeAnyWorkspace), since client rules scope reads to the
       // authenticated user's own document tree.
       match /notifications/{notificationId} {
-        allow read:  if request.auth != null && request.auth.uid == userId;
+        allow read:  if request.auth != null && !isAttendeePrincipal() && request.auth.uid == userId;
         allow write: if false;
       }
     }

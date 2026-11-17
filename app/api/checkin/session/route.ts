@@ -7,6 +7,7 @@ import { authorizeWorkspace } from '@/lib/team/workspace'
 import { isEventSlugInScope } from '@/lib/team/eventScope'
 import { isEventOpenForCheckin } from '@/lib/checkin/readiness'
 import { sessionCheckIn } from '@/lib/sessions/service'
+import { ticketCodeFromQr } from '@/lib/checkin/qr'
 import { SessionError } from '@/lib/sessions/types'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 
@@ -16,15 +17,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'checkin')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
 
-  let body: { sessionId?: string; ticketCode?: string; registrationId?: string }
+  let body: { sessionId?: unknown; ticketCode?: unknown; registrationId?: unknown }
   try { body = await req.json() } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 }) }
-  const sessionId = (body.sessionId ?? '').trim()
+  const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
   if (!sessionId) return NextResponse.json({ error: 'sessionId required' }, { status: 400 })
 
   // Resolve registrationId from ticketCode if needed (mirror the scan lookup).
-  let registrationId = (body.registrationId ?? '').trim()
-  if (!registrationId && body.ticketCode) {
-    const snap = await adminDb.collection('registrations').where('ticketCode', '==', body.ticketCode.trim()).limit(1).get()
+  // RD-CHECKIN-AUDIT L2 — normalised exactly as /api/checkin/scan does (trim + upper case, and a full QR
+  // envelope unwrapped), so a code typed in lower case finds its ticket here too. Codes are stored upper-case.
+  let registrationId = typeof body.registrationId === 'string' ? body.registrationId.trim() : ''
+  const ticketCode = typeof body.ticketCode === 'string' ? ticketCodeFromQr(body.ticketCode) : ''
+  if (!registrationId && ticketCode) {
+    const snap = await adminDb.collection('registrations').where('ticketCode', '==', ticketCode).limit(1).get()
     if (snap.empty) return NextResponse.json({ error: 'Ticket not found' }, { status: 404 })
     registrationId = snap.docs[0].id
   }

@@ -37,6 +37,8 @@ export const SAFE_EDIT_KEYS: readonly string[] = [
   // flags only. Quantities are deliberately absent — those are priced through the licensing
   // quote and paid for, never changed by a content edit.
   'whatsappEnabled', 'certEnabled', 'smsEnabled',
+  // Phase 5F.2 — the event-cancellation WhatsApp switch: a flag like the three above (organizer, own event, via PATCH /edit).
+  'whatsappCancellationEnabled',
 ] as const
 
 /**

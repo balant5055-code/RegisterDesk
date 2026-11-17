@@ -333,12 +333,17 @@ describe('every public surface uses the lockup; protected surfaces are untouched
 
   it('the mark does not grow past its already-large payload', () => {
     // A ratchet, not a ceiling. The canonical SVG is an Inkscape autotrace over an embedded
-    // PNG: ~3.94 MB on disk, ~1.48 MB brotli, and it is `priority` in the navbar. That cost is
-    // accepted deliberately — the SVG is the brand source of truth — but it must not silently
-    // get worse. A re-export that tightens it will fail here too, which is the prompt to lower
-    // this number.
+    // PNG. That cost is accepted deliberately — the SVG is the brand source of truth — but it
+    // must not silently get worse. A re-export that tightens it will fail here too, which is the
+    // prompt to lower this number.
+    //
+    // RD-SEO-8D · SEO-04 — lowered from 4,000,000 after the visually lossless optimisation:
+    // 3.94 MB → 2.42 MB on disk (~1.48 MB → ~0.83 MB brotli). Both layers kept (the 254 traced
+    // paths, coordinates rounded to 0.1 of a 1254 viewBox, and the embedded PNG re-encoded
+    // pixel-identically); Inkscape editor metadata dropped. Measured against the original render:
+    // at the 38 px display size no pixel differs by more than 5/255. It is no longer `priority`.
     const bytes = statSync(resolve(process.cwd(), `public${CANONICAL_MARK}`)).size
-    expect(bytes).toBeLessThanOrEqual(4_000_000)
+    expect(bytes).toBeLessThanOrEqual(2_500_000)
     expect(bytes).toBeGreaterThan(1_000)   // a truncated or empty file must fail too
   })
 

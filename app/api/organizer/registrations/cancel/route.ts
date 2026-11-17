@@ -14,6 +14,7 @@ import {
   PaymentNotRefundedError,
 } from '@/lib/firebase/firestore/registrations'
 import { PAID_REJECTION_MESSAGE } from '@/lib/registrations/paidRejection'
+import { scheduleAttendeeDelivery } from '@/lib/notifications/attendeeOutbox'
 
 interface CancelBody {
   registrationId: string
@@ -42,10 +43,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // ── 3. Cancel atomically: status, counter decrement, claim cleanup ─────────
   try {
     // F-07 — same financial protection and the same audit entry as the per-registration route
-    await cancelRegistration(registrationId, uid, {
+    // EMAIL-REL-2 — the attendee's cancellation notice (the Phase 1 notice), staged in the cancellation transaction
+    const { notificationOutboxId } = await cancelRegistration(registrationId, uid, {
       source: 'organizer_legacy', actorUid: authz.callerUid,
       reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : null,
+      notifyAttendee: true,
     })
+    if (notificationOutboxId) scheduleAttendeeDelivery(notificationOutboxId)
     writeAuditEntry(registrationId, 'cancelled', authz.callerUid, 'organizer', uid).catch(err =>
       console.error('[organizer/registrations/cancel] Failed to write audit entry:', err),
     )

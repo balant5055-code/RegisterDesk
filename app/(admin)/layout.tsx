@@ -7,7 +7,7 @@ import { AnimatePresence, motion }        from 'framer-motion'
 import { signOut }                        from 'firebase/auth'
 import type { User as FirebaseUser }      from 'firebase/auth'
 import { auth }                           from '@/lib/firebase/auth'
-import { useAuth }                        from '@/components/auth/AuthProvider'
+import { AuthProvider, useAuth }          from '@/components/auth/AuthProvider'
 import { ROUTES, ADMIN_SIDEBAR_NAV }      from '@/config/navigation'
 import type { AdminNavItem, AdminNavGroup } from '@/config/navigation'
 import { cn }                             from '@/lib/utils/cn'
@@ -377,7 +377,13 @@ function ProfileMenu({ displayName, email, initial, onSignOut }: {
 
 // ─── Layout ───────────────────────────────────────────────────────────────────
 
+// RD-SEO-07 — the session is provided HERE, not at the app root (public pages never load Firebase).
+// The shell below reads it with useAuth(), so the provider wraps the shell.
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
+  return <AuthProvider><AdminShell>{children}</AdminShell></AuthProvider>
+}
+
+function AdminShell({ children }: { children: React.ReactNode }) {
   // RD-AUTH-01 Phase 1 (M-A): identity comes from the ONE shared AuthProvider;
   // this layout keeps its own admin-authorization state (auth-check result) and the
   // display `user` (set only after the admin check passes) — behaviour unchanged.

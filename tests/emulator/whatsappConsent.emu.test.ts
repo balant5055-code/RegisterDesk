@@ -231,12 +231,16 @@ describeEmu('RD-COMMS-WA-CONSENT · organizer WhatsApp broadcast consent (real F
     expect(rows).toEqual(['no_consent', 'opted_out'])
   }, T)
 
-  it('TRANSACTIONAL WhatsApp to an opted-out, never-opted-in number still goes out', async () => {
-    const { slug, ids } = await event([{ i: 17 }])
+  // Phase 5B — STOP now SUPPRESSES transactional WhatsApp too (it previously still went out). Opt-in is
+  // still NOT required for transactional messages: a never-opted-in number with no STOP receives it.
+  it('TRANSACTIONAL WhatsApp: STOP suppresses it; a never-opted-in number without STOP still receives it', async () => {
+    const { slug, ids } = await event([{ i: 17 }, { i: 20 }])
     await webhook([{ id: `wamid.tx.${P}`, from: waId(17), body: 'STOP' }])
     const { sendWhatsAppConfirmation } = await import('@/lib/registrations/sendWhatsAppConfirmation')
     await sendWhatsAppConfirmation({ registrationId: ids[0], organizerUid: UID, eventSlug: slug, attendeeName: 'A', eventName: 'E', ticketCode: 'T' })
-    expect(sentTo(17)).toBe(1)
+    await sendWhatsAppConfirmation({ registrationId: ids[1], organizerUid: UID, eventSlug: slug, attendeeName: 'B', eventName: 'E', ticketCode: 'T' })
+    expect(sentTo(17)).toBe(0)
+    expect(sentTo(20)).toBe(1)
   }, T)
 
   it('the WhatsApp opt-out lookup is ADMIN_UIDS-only and read-only; organizers have no route to it', async () => {

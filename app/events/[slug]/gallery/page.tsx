@@ -29,6 +29,9 @@ import {
 import { GalleryHero } from '@/features/public-gallery/components/GalleryHero'
 import { GalleryCta } from '@/features/public-gallery/components/GalleryCta'
 import { BASE_URL } from '@/lib/env'
+import { galleryRobots } from '@/lib/events/eventIndexability'
+import { socialImages } from '@/lib/marketing/seo'
+import { galleryShareImage } from '@/features/public-gallery/services/galleryShareImage'
 import {
   getPublicGalleryIndex, resolvePublicEvent,
 } from '@/features/public-gallery/services/publicGalleryService'
@@ -44,12 +47,13 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
   if (!ctx) return { title: 'Images', robots: { index: false, follow: false } }
 
   const index = await getPublicGalleryIndex(ctx)
-  const title = `Images — ${ctx.eventName}`
+  // RD-SEO-8C · SEO-16 — branded title, site name and locale, and an image on every card.
+  const title = `Images — ${ctx.eventName} | RegisterDesk`
   const description = index.totalPhotos > 0
     ? `Browse ${index.totalPhotos.toLocaleString('en-IN')} images from ${ctx.eventName}.`
     : `Images from ${ctx.eventName}.`
   const url = `${BASE_URL}/events/${slug}/gallery`
-  const cover = index.galleries.find(g => g.coverUrl)?.coverUrl
+  const images = socialImages(await galleryShareImage(slug, ctx.isPrivate, index.galleries.find(g => g.coverUrl)?.coverUrl))
 
   return {
     title,
@@ -58,17 +62,17 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
     // Indexable, unlike the participant's private gallery — these photos are published.
     // An event with no public photos is left out of the index rather than offering a crawler
     // an empty page.
-    robots: index.totalPhotos > 0
-      ? { index: true, follow: true }
-      : { index: false, follow: true },
+    // RD-SEO-8A · SEO-02 — an invite-only event's gallery is `noindex, nofollow`, like the
+    // event page itself; it stays reachable by link for invitees.
+    robots: galleryRobots(ctx.isPrivate, index.totalPhotos > 0),
     openGraph: {
-      title, description, url, type: 'website',
-      images: cover ? [{ url: cover }] : undefined,
+      title, description, url, type: 'website', siteName: 'RegisterDesk', locale: 'en_IN',
+      images: images.og,
     },
     twitter: {
-      card: cover ? 'summary_large_image' : 'summary',
+      card: 'summary_large_image',
       title, description,
-      images: cover ? [cover] : undefined,
+      images: images.twitter,
     },
   }
 }

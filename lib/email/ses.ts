@@ -106,8 +106,10 @@ function buildMime(args: {
   html:         string
   attachments?: MimeAttachment[]
   headers?:     Record<string, string>
+  /** EMAIL-REL-5 — the platform reply-to (already validated by lib/email/replyTo); CR/LF stripped again here. */
+  replyTo?:     string | null
 }): Uint8Array {
-  const { from, to, subject, html, attachments, headers } = args
+  const { from, to, subject, html, attachments, headers, replyTo } = args
   const CRLF = '\r\n'
 
   const topHeaders: string[] = [
@@ -117,6 +119,7 @@ function buildMime(args: {
     // every caller to validate. Subject/From/custom headers are already guarded.
     `To: ${to.replace(/[\r\n]/g, '')}`,
     `Subject: ${encodeHeaderWord(subject)}`,
+    ...(replyTo ? [`Reply-To: ${replyTo.replace(/[\r\n]/g, '')}`] : []),
     'MIME-Version: 1.0',
   ]
   for (const [k, v] of Object.entries(headers ?? {})) {
@@ -256,12 +259,17 @@ export class SESProvider implements EmailProvider {
   private readonly client:    SESv2Client
   private readonly fromEmail:  string
   private readonly fromName:   string
+  /** EMAIL-REL-5 — the platform reply-to, set by the notification engine from Business Configuration (null = none). */
+  private defaultReplyTo: string | null = null
 
   constructor(client: SESv2Client, fromEmail: string, fromName: string) {
     this.client    = client
     this.fromEmail = fromEmail
     this.fromName  = fromName
   }
+
+  /** EMAIL-REL-5 — the engine passes the validated platform reply-to before dispatching (never a request value). */
+  setDefaultReplyTo(address: string | null): void { this.defaultReplyTo = address }
 
   // The single transport primitive every method funnels through.
   private async send(
@@ -294,7 +302,7 @@ export class SESProvider implements EmailProvider {
     }
 
     const from = formatFrom(opts?.fromName?.trim() || this.fromName, this.fromEmail)
-    const raw  = buildMime({ from, to, subject, html, attachments: opts?.attachments, headers: opts?.headers })
+    const raw  = buildMime({ from, to, subject, html, attachments: opts?.attachments, headers: opts?.headers, replyTo: this.defaultReplyTo })
 
     try {
       // Raw content carries the From header itself; omit FromEmailAddress so SES

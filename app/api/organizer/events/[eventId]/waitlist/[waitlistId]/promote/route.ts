@@ -151,8 +151,9 @@ export async function POST(
   let notified = false
   try {
     const registerUrl = `${getEmailAppUrl()}/events/${slug}/register?passId=${encodeURIComponent(entry.passId)}`
-    await sendSpotAvailableEmail({ ...entry, status: 'invited', invitedBy: uid }, registerUrl)
-    notified = true
+    // EMAIL-REL-1 — `notified` reports what happened: true only when the email was actually sent (it used to be true
+    // whenever the sender returned, which it always did — even when the send failed or no provider was configured).
+    notified = (await sendSpotAvailableEmail({ ...entry, status: 'invited', invitedBy: uid }, registerUrl)) === 'sent'
   } catch (e) {
     console.error('[waitlist] spot-available email failed:', e)
   }

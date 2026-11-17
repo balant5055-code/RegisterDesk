@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { motion } from 'framer-motion'
+import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { Calendar, MapPin, ArrowRight, Building2, Users, Layers } from 'lucide-react'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
@@ -77,11 +77,6 @@ export function ExhibitionHero({
     (showAttendeeCount && totalAttendees > 0) && { icon: Users, val: totalAttendees.toLocaleString('en-IN'), label: 'Visitors' },
   ].filter(Boolean) as { icon: typeof Building2; val: string; label: string }[]
 
-  const fi = (delay = 0) => ({
-    initial:    { opacity: 0, y: 18 },
-    animate:    { opacity: 1, y: 0 },
-    transition: { duration: 0.5, delay, ease: [0.25, 0, 0, 1] as const },
-  })
 
   return (
     <section className="bg-white">
@@ -93,30 +88,29 @@ export function ExhibitionHero({
           <div className="order-2 lg:order-1">
 
             {/* Category badge */}
-            <motion.div {...fi(0)} className="mb-4">
+            <HeroIn delay={0} className="mb-4">
               <span className="inline-flex items-center gap-2 rounded-full border border-teal-200 bg-teal-50 px-3.5 py-1.5">
                 <Layers className="size-3 text-teal-500" aria-hidden />
                 <span className="text-[11px] font-bold uppercase tracking-[0.20em] text-teal-600">
                   {eventSubtype ?? 'Exhibition'}
                 </span>
               </span>
-            </motion.div>
+            </HeroIn>
 
-            <motion.h1
-              {...fi(0.06)}
+            <HeroIn as="h1" variant="rise" delay={0.06}
               className="mb-3 text-[2rem] font-black leading-[1.08] tracking-[-0.03em] text-gray-950 sm:text-[2.75rem] lg:text-[3.25rem]"
             >
               {title}
-            </motion.h1>
+            </HeroIn>
 
             {tagline && (
-              <motion.p {...fi(0.10)} className="mb-6 text-[1.0625rem] leading-relaxed text-gray-500">
+              <HeroIn as="p" delay={0.10} className="mb-6 text-[1.0625rem] leading-relaxed text-gray-500">
                 {tagline}
-              </motion.p>
+              </HeroIn>
             )}
 
             {/* Date + Venue */}
-            <motion.div {...fi(0.13)} className="mb-5 flex flex-col gap-3">
+            <HeroIn delay={0.13} className="mb-5 flex flex-col gap-3">
               <div className="flex items-center gap-3 text-sm text-gray-600">
                 <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-teal-50">
                   <Calendar className="size-3.5 text-teal-600" aria-hidden />
@@ -131,11 +125,11 @@ export function ExhibitionHero({
                   <span className="font-medium">{locationText}</span>
                 </div>
               )}
-            </motion.div>
+            </HeroIn>
 
             {/* Scale pills */}
             {scalePills.length > 0 && (
-              <motion.div {...fi(0.16)} className="mb-6 flex flex-wrap gap-3">
+              <HeroIn delay={0.16} className="mb-6 flex flex-wrap gap-3">
                 {scalePills.map(({ icon: Icon, val, label }) => (
                   <div
                     key={label}
@@ -148,13 +142,13 @@ export function ExhibitionHero({
                     </div>
                   </div>
                 ))}
-              </motion.div>
+              </HeroIn>
             )}
 
-            <motion.div {...fi(0.18)} className="mb-5 h-px bg-gray-100" />
+            <HeroIn delay={0.18} className="mb-5 h-px bg-gray-100" />
 
             {/* CTA */}
-            <motion.div {...fi(0.21)} className="flex flex-wrap items-center gap-4">
+            <HeroIn delay={0.21} className="flex flex-wrap items-center gap-4">
               {registrationOpen && activePasses.length > 0 ? (
                 <>
                   <Link
@@ -188,21 +182,18 @@ export function ExhibitionHero({
                   Registration opening soon
                 </span>
               )}
-            </motion.div>
+            </HeroIn>
 
           </div>
 
           {/* ── Right — Banner ── */}
-          <motion.div
-            initial={{ opacity: 0, scale: 0.97, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            transition={{ duration: 0.65, ease: [0.25, 0, 0, 1] }}
+          <HeroIn variant="rise" delay={0} rise={10}
             className="order-1 lg:order-2"
           >
             <div className="relative overflow-hidden rounded-2xl bg-gray-100 shadow-[0_16px_56px_-12px_rgba(0,0,0,0.14)] ring-1 ring-black/[0.05] sm:aspect-[16/10] lg:aspect-[4/3]">
               {bannerUrl?.trim() ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={bannerUrl} alt={title} className="h-full min-h-[200px] w-full object-cover" />
+                <img src={bannerUrl} alt={title} fetchPriority="high" className="h-full min-h-[200px] w-full object-cover" />
               ) : (
                 <div className="flex h-full min-h-[200px] w-full flex-col items-center justify-center bg-gradient-to-br from-teal-500 to-teal-700">
                   <Building2 className="size-14 text-white/20" aria-hidden />
@@ -215,7 +206,7 @@ export function ExhibitionHero({
                 {registrationOpen ? 'Registration Open' : 'Registration Closed'}
               </span>
             </div>
-          </motion.div>
+          </HeroIn>
 
         </div>
 

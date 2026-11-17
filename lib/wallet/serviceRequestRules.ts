@@ -220,6 +220,8 @@ export interface EligibilityContext {
   approvedPaise: number
   /** UCR-1 — the event was closed AUTOMATICALLY (review deadline expired), not by the organizer. */
   closedAutomatically?: boolean
+  /** RD-RRW — the event's window (locked hours / policy / Super Admin override); absent ⇒ legacy 24 h. */
+  window?: RefundWindowInputs
 }
 
 /** Pure. Can `kind` be requested for this service now — and for a refund, up to what amount? */
@@ -239,7 +241,7 @@ export function requestEligibility(kind: ServiceRequestKind, s: ServiceState, c:
     return no('CLOSURE_NOT_MANUAL', 'This event was closed automatically when its review deadline passed. Archive the event to request a refund of its unused units.')
   }
   if (c.windowAt !== undefined) {
-    const w = refundWindowProblem({ closedAtMs: c.closedAtMs, windowAt: c.windowAt })
+    const w = refundWindowProblem({ closedAtMs: c.closedAtMs, windowAt: c.windowAt, window: c.window })
     if (w) return w
   }
   const v = valuationFor(s.service)(s.lots, s.usedFront, s.removedBack, s.ownUnused)
@@ -280,46 +282,33 @@ export function allocateProportionally(totalPaise: number, weights: readonly num
   return out
 }
 
-// ── The event-service refund window: 24 HOURS from closure (2026-10-06; D6 had 30 days) ──────────
-export const REFUND_WINDOW_HOURS = 24
-export const REFUND_WINDOW_MS = REFUND_WINDOW_HOURS * 3_600_000
+// ── The event-service refund window ──────────────────────────────────────────────────────────────
+// RD-RRW — the rule (24 h legacy default, event policy, lock at first manual closure, Super Admin override) lives in
+// lib/events/refundRequestWindow (a lifecycle fact, no money). Re-exported here so the wallet keeps one import path.
+import {
+  effectiveRefundWindow, refundWindowLabel,
+  type RefundWindowInputs, type RefundWindowSource,
+} from '@/lib/events/refundRequestWindow'
+export {
+  REFUND_WINDOW_HOURS, REFUND_WINDOW_MS, REFUND_WINDOW_MIN_HOURS, REFUND_WINDOW_MAX_HOURS, REFUND_WINDOW_PRESET_HOURS,
+  REFUND_WINDOW_OVERRIDE_MAX_AHEAD_MS, isValidRefundWindowHours, refundWindowLabel, eventClosedAtMs, effectiveRefundWindow,
+  refundDeadlineMs, withinRefundWindow,
+  type RefundWindowInputs, type RefundWindowSource, type EffectiveRefundWindow,
+} from '@/lib/events/refundRequestWindow'
 
 /**
- * Pure. The instant the event CLOSED, in ms, from the stamps the only lifecycle writer
- * (lib/events/lifecycle applyLifecycleTransition) sets with the server clock: completedAt,
- * cancelledAt, archivedAt. Completed / cancelled can only move on to archived, so the FIRST closure
- * stamp is the closure; the only way back is restore (which stamps restoredAt), so stamps from before
- * the last restore belong to an earlier closure and are ignored. null when none is recorded.
- */
-export function eventClosedAtMs(stamps: { completedAt: number | null; cancelledAt: number | null; archivedAt: number | null; restoredAt: number | null; cancelledAutomatically?: boolean }): number | null {
-  const after = stamps.restoredAt ?? -Infinity
-  // UCR-1 — an AUTOMATIC cancellation (review deadline expired) is not a closure by the organizer: it never
-  // starts the refund window; the organizer's own later archive does.
-  const closes = [stamps.completedAt, stamps.cancelledAutomatically ? null : stamps.cancelledAt, stamps.archivedAt].filter((t): t is number => t !== null && t > after)
-  return closes.length ? Math.min(...closes) : null
-}
-
-/**
- * Pure. The instant the refund window CLOSES (closure + 24 h), or null when the closure is unknown.
- * Exclusive: a request submitted strictly BEFORE it is in time; at or after it is not.
- */
-export const refundDeadlineMs = (closedAtMs: number | null) => (closedAtMs === null ? null : closedAtMs + REFUND_WINDOW_MS)
-
-/** Pure. Was a refund request submitted at `atMs` inside the window? (null deadline ⇒ unknown) */
-export const withinRefundWindow = (atMs: number, closedAtMs: number | null): boolean | null => {
-  const deadline = refundDeadlineMs(closedAtMs)
-  return deadline === null ? null : atMs < deadline
-}
-
-/**
- * Pure. The 24-hour window for a REFUND request, checked at SUBMISSION (`windowAt`) only — a request
+ * Pure. The window for a REFUND request, checked at SUBMISSION (`windowAt`) only — a request
  * submitted in time is never expired by a slow review. Carry-forward moves units, not money, and has
  * no window. A closure instant that is not recorded fails closed (review), never "open".
  */
-export function refundWindowProblem(i: { closedAtMs: number | null; windowAt: number }): Extract<Eligibility, { eligible: false }> | null {
-  const deadline = refundDeadlineMs(i.closedAtMs)
-  if (deadline === null) return { eligible: false, code: 'CLOSURE_DATE_UNKNOWN', reason: 'The event’s closure date is not recorded, so the refund window cannot be checked — requires Super Admin review.' }
-  if (i.windowAt >= deadline) return { eligible: false, code: 'REFUND_WINDOW_CLOSED', reason: `Refund requests closed ${REFUND_WINDOW_HOURS} hours after the event was completed, cancelled or archived.` }
+export function refundWindowProblem(i: { closedAtMs: number | null; windowAt: number; window?: RefundWindowInputs }): Extract<Eligibility, { eligible: false }> | null {
+  const eff = effectiveRefundWindow(i.closedAtMs, i.window)
+  if (eff.deadlineMs === null) return { eligible: false, code: 'CLOSURE_DATE_UNKNOWN', reason: 'The event’s closure date is not recorded, so the refund window cannot be checked — requires Super Admin review.' }
+  if (i.windowAt >= eff.deadlineMs) {
+    return { eligible: false, code: 'REFUND_WINDOW_CLOSED', reason: eff.overridden
+      ? 'The extended refund request deadline for this event has passed.'
+      : `Refund requests closed ${refundWindowLabel(eff.hours)} after the event was completed, cancelled or archived.` }
+  }
   return null
 }
 
@@ -509,17 +498,25 @@ export interface RefundWindowSnapshot {
   deadlineAt:            string | null
   submittedAt:           string
   submittedWithinWindow: boolean | null
+  /** RD-RRW — the window in force when the request was accepted (present on requests from RD-RRW on). */
+  windowHours?:          number
+  windowSource?:         RefundWindowSource
 }
 export interface CapacityRefundRecord { before: number; refunded: number; after: number }
 
-/** Pure — the S1 snapshot for a refund accepted at `submittedMs` against closure `closedAtMs`. */
-export function refundWindowSnapshot(closedAtMs: number | null, submittedMs: number): RefundWindowSnapshot {
-  const deadline = refundDeadlineMs(closedAtMs)
+/**
+ * Pure — the S1 snapshot for a refund accepted at `submittedMs` against closure `closedAtMs`. RD-RRW: with
+ * `window`, the snapshot is taken against the event's effective deadline and also records which window was
+ * in force — evidence a later override or policy change never rewrites.
+ */
+export function refundWindowSnapshot(closedAtMs: number | null, submittedMs: number, window?: RefundWindowInputs): RefundWindowSnapshot {
+  const eff = effectiveRefundWindow(closedAtMs, window)
   return {
     closureAt: closedAtMs === null ? null : new Date(closedAtMs).toISOString(),
-    deadlineAt: deadline === null ? null : new Date(deadline).toISOString(),
+    deadlineAt: eff.deadlineMs === null ? null : new Date(eff.deadlineMs).toISOString(),
     submittedAt: new Date(submittedMs).toISOString(),
-    submittedWithinWindow: withinRefundWindow(submittedMs, closedAtMs),
+    submittedWithinWindow: eff.deadlineMs === null ? null : submittedMs < eff.deadlineMs,
+    ...(window ? { windowHours: eff.hours, windowSource: eff.source } : {}),
   }
 }
 
@@ -554,6 +551,11 @@ export interface EventRequestsView {
    * this, never a browser-clock comparison.
    */
   refundWindowOpen: boolean | null
+  /**
+   * RD-RRW — which window applies (null hours/source when the event has no live document). `overridden`: a Super
+   * Admin extended or reopened it. The Wallet shows these; it never computes a deadline itself.
+   */
+  refundWindow?: { hours: number | null; source: RefundWindowSource | null; overridden: boolean }
   services: EventServiceView[]
   destinations: { draftId: string; name: string }[]
   requests: ServiceRequestView[]

@@ -121,7 +121,12 @@ describe('selection safety', () => {
     for (const f of ['lib/admin/moderationService.ts', 'lib/events/reviewNotifications.ts', 'app/api/auth/send-otp/route.ts']) {
       expect(code(read(f)), f).not.toMatch(/provider:\s*('ses'|EMAIL_PROVIDER_NAME)/)
     }
-    expect(code(read('app/api/contact/route.ts'))).toContain('getEmailProvider(await resolvePlatformEmailProvider())')
+    // Phase 5D — the contact alert is a durable outbox message: the route sends nothing itself, and delivery goes through
+    // the notification engine, which resolves the SAME Super-Admin-selected platform provider for every email.
+    const contact = code(read('app/api/contact/route.ts'))
+    expect(contact).not.toMatch(/sendCustomEmail|getEmailProvider/)
+    expect(code(read('lib/notifications/supportEnquiry.ts'))).toContain('notificationEngine.send(NotificationType.CUSTOM_EMAIL')
+    expect(code(read('lib/notifications/engine.ts'))).toContain('await resolvePlatformEmailProvider()')
   })
 })
 

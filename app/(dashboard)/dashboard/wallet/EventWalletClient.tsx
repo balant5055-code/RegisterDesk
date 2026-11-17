@@ -25,6 +25,7 @@ import { COMMUNICATION_BALANCE_HREF } from '@/lib/wallet/communicationBalance'
 import { increaseLimitHref } from '@/lib/wallet/purchaseIntent'
 import {
   REQUEST_KIND_LABEL, REQUEST_STATUS_LABEL, REQUEST_STATUS_TONE, SERVICE_LABEL, SERVICE_UNIT, CARRYABLE_SERVICES,
+  refundWindowLabel, REFUND_WINDOW_HOURS, REFUND_DEDUCTION_PERCENT,
   type EventRequestsView, type EventServiceView, type RequestableService, type ServiceRequestView, type ValuationPart,
 } from '@/lib/wallet/serviceRequestRules'
 import type { WalletEventDetail } from '@/lib/wallet/eventWalletView'
@@ -239,7 +240,7 @@ function RefundDialog({ view, services, onClose, onDone }: {
         </ul>
         {all && <p className="text-right text-[13px]">Estimated refund: <strong>{rupees(total)}</strong></p>}
         <p className="text-[12.5px] text-muted-foreground">
-          The quantities and amounts are calculated by RegisterDesk from your paid orders{services.some(s => s.refund.eligible && s.refund.deduction) ? ', less a 2% deduction on WhatsApp, certificate and photo units' : ''}. A Super Admin
+          The quantities and amounts are calculated by RegisterDesk from your paid orders{services.some(s => s.refund.eligible && s.refund.deduction) ? `, less a ${REFUND_DEDUCTION_PERCENT}% deduction on WhatsApp, certificate and photo units` : ''}. A Super Admin
           reviews the request and approves the amount; the refund is then paid back to your original payment and shows here as Refunded with its
           reference. Approved units can no longer be used.
         </p>
@@ -323,7 +324,7 @@ function RequestRow({ r }: { r: ServiceRequestView }) {
       {r.kind === 'refund' && (r.status === 'payout_failed' || r.status === 'review_required') && <p className="text-[12px] text-muted-foreground">The payout did not complete. Your units are held — not lost — while RegisterDesk resolves it.</p>}
       {r.kind === 'refund' && r.status === 'reversed' && <p className="text-[12px] text-muted-foreground">Approval reversed — no money was paid, and the units are back on this event.</p>}
       {decided && decided.note && <p className="text-[12px] text-muted-foreground">Decision: {decided.note}</p>}
-      {r.kind === 'refund' && r.window && <p className="text-[12px] text-muted-foreground">Requested {fmtDateTime(r.window.submittedAt)} · {r.window.submittedWithinWindow ? `within the 24-hour window (closed ${fmtDateTime(r.window.deadlineAt)})` : 'outside the refund window'}</p>}
+      {r.kind === 'refund' && r.window && <p className="text-[12px] text-muted-foreground">Requested {fmtDateTime(r.window.submittedAt)} · {r.window.submittedWithinWindow ? `within the ${refundWindowLabel(r.window.windowHours ?? REFUND_WINDOW_HOURS)} refund window (deadline ${fmtDateTime(r.window.deadlineAt)})` : 'outside the refund window'}</p>}
     </li>
   )
 }
@@ -386,6 +387,9 @@ export function EventWalletClient() {
   const ev = current?.detail.event
   const endedNotClosed = !!ev && !!current && ev.phase === 'completed' && !current.view.closed
     && (ev.lifecycle === 'published' || ev.lifecycle === 'registration_closed' || ev.lifecycle === 'unpublished')
+  // RD-RRW — this event's own window, as the server computed it (never derived here).
+  const rw = current?.view.refundWindow
+  const windowText = rw?.hours ? refundWindowLabel(rw.hours) : 'the refund request window'
   return (
     <div className="space-y-5">
       {header}
@@ -404,7 +408,7 @@ export function EventWalletClient() {
           {endedNotClosed && (
             <p className="flex items-start gap-2 rounded-xl border border-border bg-muted/30 px-4 py-3 text-[13px] text-muted-foreground">
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
-              This event’s dates have passed, but it is still open. To request a refund of unused credits, open the event and choose Actions › Mark Complete — refund requests are then accepted for 24 hours.
+              This event’s dates have passed, but it is still open. To request a refund of unused credits, open the event and choose Actions › Mark Complete — refund requests are then accepted for {windowText}.
             </p>
           )}
 
@@ -417,8 +421,20 @@ export function EventWalletClient() {
             <Tile icon={CalendarDays} label="Refund window"
               value={current.view.refundDeadline ? fmtDate(current.view.refundDeadline) : current.view.closed ? 'Not recorded' : 'Not open'}
               hint={current.view.refundDeadline ? (windowClosed ? `Closed at ${fmtTime(current.view.refundDeadline)}` : `Requests close at ${fmtTime(current.view.refundDeadline)}`) : current.view.closed ? 'Super Admin review needed' : endedNotClosed ? 'Opens when you mark the event complete' : 'Opens when the event is completed, cancelled or archived'}
-              info="Refund requests are available for 24 hours after the event is completed, cancelled, or archived." />
+              info={`Refund requests for unused prepaid services are available for ${windowText} after the event is completed, cancelled or archived${rw?.overridden ? ' — RegisterDesk has extended this event’s deadline' : ''}. Times are shown in your local time zone.`} />
           </section>
+          {/* RD-RRW — the window in full: closure, the window in force, the exact deadline (local time) and its state. */}
+          {current.view.closed && (
+            <p className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-muted/20 px-4 py-2.5 text-[12.5px] text-muted-foreground" data-testid="wallet-refund-window">
+              <span>Closed <span className="font-medium text-foreground">{fmtDateTime(current.view.closedAt)}</span></span>
+              <span aria-hidden>·</span>
+              <span>Window <span className="font-medium text-foreground">{rw?.hours ? refundWindowLabel(rw.hours) : '—'}</span></span>
+              <span aria-hidden>·</span>
+              <span>Deadline <span className="font-medium text-foreground">{current.view.refundDeadline ? `${fmtDate(current.view.refundDeadline)}, ${fmtTime(current.view.refundDeadline)}` : 'not recorded'}</span></span>
+              <StatusChip tone={current.view.refundWindowOpen ? 'success' : 'neutral'}>{current.view.refundWindowOpen === true ? 'Open' : current.view.refundWindowOpen === false ? 'Closed' : 'Needs review'}</StatusChip>
+              {rw?.overridden && <StatusChip tone="info">Extended by RegisterDesk</StatusChip>}
+            </p>
+          )}
 
           <section aria-label="Services" className="grid gap-4 lg:grid-cols-2">
             {services.map(s => (

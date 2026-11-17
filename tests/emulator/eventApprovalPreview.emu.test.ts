@@ -269,7 +269,7 @@ describeEmu('event approval: preview, authorization and reviewed-content publica
     expect(review.access).toEqual({ mode: 'approved_contacts', inviteCodeConfigured: true, approvedContactCount: 1, approvedContactsWithEmail: 1 })
     expect(review.seo).toMatchObject({ metaTitle: 'SEO Title', metaDescription: 'SEO Desc', keywords: ['run', 'chennai'] })
     const rules = review.registrationRules as Json[]
-    expect(rules.find(r => r.label === 'Require sign-in')).toMatchObject({ value: 'Yes', enforcement: 'enforced' })
+    expect(rules.find(r => r.label === 'Require sign-in')).toMatchObject({ value: 'Yes', enforcement: 'platform_disabled' })   // product rule 2026-11-16
     expect(rules.find(r => r.label === 'Require mobile verification')).toMatchObject({ value: 'Yes', enforcement: 'configured_only' })
     // warnings come from the existing rules and do not block approval
     const warnings = (review.warnings as Json[]).map(w => String(w.id))

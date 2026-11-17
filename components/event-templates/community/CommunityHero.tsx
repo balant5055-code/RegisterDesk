@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import {
   ArrowRight, Check, MapPin, Calendar,
   ChevronDown, Link2, Download,
@@ -153,6 +154,7 @@ export function CommunityHero({
             src={bannerUrl}
             alt=""
             aria-hidden
+            fetchPriority="high"
             className="absolute inset-0 h-full w-full object-cover"
           />
         ) : (
@@ -185,10 +187,11 @@ export function CommunityHero({
         />
 
         {/* Status badge */}
-        <motion.span
-          initial={{ opacity: 0, y: -4 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.4 }}
+        {/* RD-SEO-8D · SEO-08 — a CSS entrance (HeroIn), visible without JavaScript. */}
+        <HeroIn
+          as="span"
+          delay={0.4}
+          rise={-4}
           className={`absolute right-3.5 top-3.5 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[0.5rem] font-bold uppercase tracking-[0.16em] backdrop-blur-sm ${
             registrationOpen
               ? 'bg-emerald-500/80 text-white'
@@ -197,15 +200,17 @@ export function CommunityHero({
         >
           <span className={`size-1.5 rounded-full ${registrationOpen ? 'animate-pulse bg-white' : 'bg-white/40'}`} aria-hidden />
           {registrationOpen ? 'Open' : 'Closed'}
-        </motion.span>
+        </HeroIn>
       </div>
 
       {/* ── Luxury card ────────────────────────────────────────────────────── */}
       <div className="px-4 pb-0 sm:px-6 lg:px-8">
-        <motion.div
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1], delay: 0.08 }}
+        {/* RD-SEO-8D · SEO-08 — the card holds the event title (the LCP candidate): a transform-only
+            CSS entrance, so it paints on the first frame, with or without JavaScript. */}
+        <HeroIn
+          variant="rise"
+          delay={0.08}
+          rise={24}
           className="relative mx-auto -mt-8 max-w-5xl overflow-hidden rounded-2xl bg-white px-5 py-5 shadow-[0_8px_36px_-6px_rgba(0,0,0,0.13),0_1px_6px_-2px_rgba(0,0,0,0.06)] ring-1 ring-black/[0.06] sm:px-6 sm:py-6"
         >
           {/* 1px gradient top edge on card */}
@@ -411,7 +416,7 @@ export function CommunityHero({
             )}
 
           </div>
-        </motion.div>
+        </HeroIn>
       </div>
 
     </section>

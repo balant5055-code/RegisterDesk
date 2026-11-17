@@ -167,7 +167,9 @@ const OWN_PROJECT = 'demo-registerdesk-captured-recovery'
 
 async function wipe() {
   if (process.env.GCLOUD_PROJECT !== OWN_PROJECT) throw new Error('wipe() runs only in ' + OWN_PROJECT)
-  for (const c of ['paymentIntents', 'registrations', 'registrationClaims', 'ticketCodeClaims', 'failedRefunds', 'events', 'registrationCounters']) {
+  // paymentReconciliationCases too: order ids repeat across runs (order_P03_N), and a previous run's `not_captured`
+  // case would be backed off by the R-B capture-sweep rotation — a re-run on the same emulator must start clean
+  for (const c of ['paymentIntents', 'registrations', 'registrationClaims', 'ticketCodeClaims', 'failedRefunds', 'events', 'registrationCounters', 'paymentReconciliationCases']) {
     const s = await adminDb.collection(c).limit(500).get()
     await Promise.all(s.docs.map(d => d.ref.delete()))
   }
@@ -599,10 +601,13 @@ describeEmu('RD-PAY-P0-3 · orphaned capture recovery (real Firestore)', () => {
       // OWN order, so the order id differs by construction. `paymentProvider` is NOT
       // stripped — it must be identical across the three, and it is what proves the
       // provider-neutral write behaves the same on every path.
-      const { id, ticketCode, razorpayOrderId, paymentOrderId, paymentId: _p, registeredAt, updatedAt,
+      // PAID_AT-1 — `paidAt` is the settlement commit time (like registeredAt), so it differs per path by construction;
+      // `paidAtSource` is NOT stripped — it must be identical on all three paths.
+      const { id, ticketCode, razorpayOrderId, paymentOrderId, paymentId: _p, registeredAt, updatedAt, paidAt,
               recoveredByWebhook, recoveredBySweep, attendee, ...rest } = d
       void id; void ticketCode; void razorpayOrderId; void paymentOrderId; void _p
-      void registeredAt; void updatedAt
+      void registeredAt; void updatedAt; void paidAt
+      expect(rest.paidAtSource).toBe('settlement')
       void recoveredByWebhook; void recoveredBySweep; void attendee
       return rest
     }

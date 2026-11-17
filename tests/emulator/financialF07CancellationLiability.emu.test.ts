@@ -188,6 +188,25 @@ describeEmu('F-07 · a paid cancellation records a liability and holds the organ
     }
     await db.recursiveDelete(db.doc(`registrationCounters/${slug}`)).catch(() => null)
     for (const p of [`events/${slug}`, `organizerRevenueWallets/${OWNER}`, `users/${OWNER}`]) await db.doc(p).delete().catch(() => null)
+    // Batch 7.1.1 — the per-test events (`${slug}-d`, `-o`, `-p`, `-q`, `-r-*`, …) and what cancelling them STAGED. Left
+    // behind, their pending cancellation emails were delivered by the next suite's emulator-wide outbox drain.
+    const lo = `${slug}-`, hi = `${slug}-`
+    const { FieldPath } = await import('firebase-admin/firestore')
+    for (const [col, f] of [['registrations', 'eventSlug'], ['paymentIntents', 'eventSlug'], ['paymentIntentClaims', 'eventSlug'], ['failedRefunds', 'eventSlug'],
+      ['registrationClaims', 'eventSlug'], ['ticketCodeClaims', 'eventSlug'], ['registrationRefunds', 'eventSlug'], ['registrationFinancialReconciliation', 'eventSlug'],
+      ['refundLedgerReconciliation', 'eventSlug'], ['organizerDailyStats', 'eventSlug'], ['registrationCancellationLiabilities', 'eventSlug'],
+      ['notificationOutbox', 'audience.eventSlug']] as const) {
+      const qs = await db.collection(col).where(f, '>=', lo).where(f, '<', hi).get().catch(() => null)
+      for (const d of qs?.docs ?? []) await d.ref.delete()
+    }
+    const own = await db.collection('notificationOutbox').where('audience.eventSlug', '==', slug).get().catch(() => null)
+    for (const d of own?.docs ?? []) await d.ref.delete()
+    for (const col of ['events', 'eventCancellationProtection', 'registrationCounters']) {
+      const qs = await db.collection(col).where(FieldPath.documentId(), '>=', lo).where(FieldPath.documentId(), '<', hi).get().catch(() => null)
+      for (const d of qs?.docs ?? []) await db.recursiveDelete(d.ref).catch(() => null)
+    }
+    await db.doc(`eventCancellationProtection/${slug}`).delete().catch(() => null)
+    await db.recursiveDelete(db.doc(`users/${OWNER}`)).catch(() => null)                 // its eventDrafts subcollection
   }, T)
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test-only: deep document reads asserted with toMatchObject

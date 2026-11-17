@@ -9,13 +9,27 @@ export function normalizeEmail(email: string): string {
 }
 
 /**
- * Returns true if the normalized email appears as a registration attendee or a
- * donor. Single-equality queries (auto single-field index) — no composite index.
+ * Attendee Auth Batch F (F4 · L-10) — the donation statuses that are a REAL, PAID donation: verified
+ * ('successful') or paid and later refunded ('refunded' — the donor still has a receipt and history).
+ * 'initiated' / 'pending' / 'failed' are attempts that never paid: typing an email into a donation
+ * widget must not make that email eligible for a sign-in code, nor appear as donation history.
+ */
+export const PAID_DONATION_STATUSES = ['successful', 'refunded'] as const
+
+export function isPaidDonationStatus(status: unknown): boolean {
+  return typeof status === 'string' && (PAID_DONATION_STATUSES as readonly string[]).includes(status)
+}
+
+/**
+ * Returns true if the normalized email appears as a registration attendee or as the donor of a
+ * PAID donation (F4). Equality-only queries (single-field indexes merge) — no composite index.
+ * Registration eligibility is unchanged.
  */
 export async function attendeeEmailExists(normalizedEmail: string): Promise<boolean> {
-  const [regSnap, donSnap] = await Promise.all([
+  const donations = adminDb.collection('donations').where('donorEmail', '==', normalizedEmail)
+  const [regSnap, ...donSnaps] = await Promise.all([
     adminDb.collection('registrations').where('attendee.email', '==', normalizedEmail).limit(1).get(),
-    adminDb.collection('donations').where('donorEmail', '==', normalizedEmail).limit(1).get(),
+    ...PAID_DONATION_STATUSES.map(s => donations.where('status', '==', s).limit(1).get()),
   ])
-  return !regSnap.empty || !donSnap.empty
+  return !regSnap.empty || donSnaps.some(s => !s.empty)
 }

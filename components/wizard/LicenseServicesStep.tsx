@@ -56,7 +56,11 @@ import { BadgeUnitsPurchasePanel } from '@/components/wizard/BadgeUnitsPurchaseP
 import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 import { CAPACITY_FIGURE_LABELS, capacityBreakdown } from '@/lib/communications/capacityFigures'
 
-export interface PaygServiceFlags { whatsappEnabled: boolean; smsEnabled: boolean; certEnabled: boolean }
+export interface PaygServiceFlags {
+  whatsappEnabled: boolean; smsEnabled: boolean; certEnabled: boolean
+  /** Phase 5F.2 — cancellation notice on WhatsApp for this event (off unless the organizer turns it on). */
+  whatsappCancellationEnabled: boolean
+}
 
 export interface LicenseServicesStepProps {
   currentStep:      number
@@ -226,6 +230,7 @@ export function LicenseServicesStep({
     whatsappEnabled: pricing?.whatsappEnabled === true,
     smsEnabled:      pricing?.smsEnabled      === true,
     certEnabled:     pricing?.certEnabled     === true,
+    whatsappCancellationEnabled: pricing?.whatsappCancellationEnabled === true,
   }))
   const [mediaOpen, setMediaOpen] = useState<boolean>(initialServiceSelection.media > 0)
 
@@ -644,6 +649,14 @@ export function LicenseServicesStep({
                 catalog={quote?.catalog.whatsapp ?? null} item={item('whatsapp')} error={error('whatsapp')} unavailable={!quote && !!networkError}
                 purchased={coverage?.purchased.whatsapp ?? 0} consumed={coverage?.consumed.whatsapp ?? 0} capacity={coverage?.communication?.whatsapp ?? null}
               />
+              {/* Phase 5F.2 — optional; one prepaid message per attendee told. The email is always sent regardless. */}
+              <div className="mt-4 flex items-start justify-between gap-4 border-t border-border pt-4">
+                <div>
+                  <p className="text-[13px] font-medium text-foreground">Cancellation notice on WhatsApp</p>
+                  <p className="mt-0.5 text-[12px] text-muted-foreground">If you cancel this event, also tell attendees on WhatsApp. Uses one prepaid message per attendee reached. The cancellation email is always sent.</p>
+                </div>
+                <Switch checked={payg.whatsappCancellationEnabled} disabled={locked} onChange={v => setFlag('whatsappCancellationEnabled', v)} label={`${payg.whatsappCancellationEnabled ? 'Disable' : 'Enable'} cancellation notice on WhatsApp`} />
+              </div>
             </ServiceCard>
             {!payg.whatsappEnabled && (coverage?.purchased.whatsapp ?? 0) > 0 && (
               <p className="mt-2 flex items-start gap-1.5 text-[12px] text-muted-foreground"><Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />WhatsApp is off. Your purchased allowance is kept: {(coverage?.remaining.whatsapp ?? 0).toLocaleString('en-IN')} messages available.</p>

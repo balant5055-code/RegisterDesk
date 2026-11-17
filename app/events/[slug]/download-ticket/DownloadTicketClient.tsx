@@ -24,6 +24,12 @@ import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
 import type { TicketLookupResponse, TicketLookupResult } from '@/app/api/events/[slug]/tickets/lookup/route'
 import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
+import { attendeeLoginHref } from '@/lib/attendee/nextPath'
+
+// M1-7: an entry point into the attendee portal for people who have signed in before. Built
+// with the portal's one safe-redirect helper (M1-1), so the login page returns them to their
+// Tickets list. The lookup above stays the primary path — no account is ever required.
+const MY_TICKETS_LOGIN_HREF = attendeeLoginHref('/attendee/tickets')
 
 const INPUT_CLS =
   'h-11 w-full rounded-[var(--radius-control)] border border-border bg-background px-3.5 text-fs-base text-foreground ' +
@@ -176,6 +182,16 @@ export function DownloadTicketClient({ slug, eventName }: { slug: string; eventN
               </p>
             )}
           </form>
+
+          <p className="mt-5 text-center text-fs-xs leading-relaxed text-hero-ink-soft" data-testid="my-account-entry">
+            Signed in before?{' '}
+            <Link
+              href={MY_TICKETS_LOGIN_HREF}
+              className="font-medium text-action underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action/40"
+            >
+              See all your tickets in My Account
+            </Link>
+          </p>
 
           {error && (
             <div

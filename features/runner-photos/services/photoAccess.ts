@@ -26,7 +26,10 @@
 // Cloudflare R2 and never returns an object key.
 
 import { storage } from '@/features/platform-storage'
-import { verifyAttendeeSession } from '@/lib/attendee/auth'
+// Attendee Auth Batch F (G5) — the GUARD form: a valid, unexpired, NOT-revoked session (F1 epoch) whose email is a
+// usable normalized address. The weaker verifyAttendeeSession skipped the email check; every photo query below is
+// scoped to this email, so it must never be empty or malformed.
+import { requireAttendee } from '@/lib/attendee/auth'
 import { findAttendeeEventIdentity } from '@/lib/attendee/data'
 import { bibKey } from '@/features/race-operations/utils/publicKeys'
 import { BIB_SCHEMA_VERSION } from '@/features/bib-detection/types'
@@ -74,7 +77,7 @@ export interface ResolvedRunner {
 export async function resolveRunner(eventSlug: string): Promise<
   { ok: true; runner: ResolvedRunner } | { ok: false; outcome: RunnerPhotoOutcome }
 > {
-  const session = await verifyAttendeeSession()
+  const session = await requireAttendee()
   if (!session) return { ok: false, outcome: { ok: false, reason: 'unverified' } }
 
   const identity = await findAttendeeEventIdentity(session.normalizedEmail, eventSlug)
@@ -182,7 +185,7 @@ export async function listRunnerPhotos(params: {
 export async function resolvePhotoDownload(
   eventSlugHint: string | null, photoId: string,
 ): Promise<{ ok: true; url: string; filename: string } | { ok: false; status: number; error: string }> {
-  const session = await verifyAttendeeSession()
+  const session = await requireAttendee()
   if (!session) return { ok: false, status: 401, error: 'Please verify your email to download your photos.' }
 
   // The link id embeds the asset and the bib, but nothing here trusts it: the organizer is

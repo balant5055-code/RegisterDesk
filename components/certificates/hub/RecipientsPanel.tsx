@@ -28,6 +28,7 @@ import type { CertApi } from './api'
 import type {
   SerializedCertificate, RevocationReason, SerializedCertificateEmailJob,
 } from '@/lib/certificates/types'
+import { certificateEmailSkipReason } from '@/lib/certificates/types'
 
 const PAGE_SIZE = 50
 const POLL_MS   = 4_000
@@ -53,7 +54,7 @@ const ACTION_LABELS: Record<RowAction, string> = {
   delete:     'Deleting…',
 }
 
-type StatusFilter = 'all' | 'unsent' | 'sent' | 'failed' | 'processing' | 'needs_review'
+type StatusFilter = 'all' | 'unsent' | 'sent' | 'failed' | 'processing' | 'needs_review' | 'skipped'
 
 /**
  * `needs_review` is not a stored status — it is `processing` whose claim has lapsed.
@@ -65,16 +66,20 @@ function isNeedsReview(c: SerializedCertificate): boolean {
   return !lease || lease < Date.now()
 }
 
-function deliveryLabel(c: SerializedCertificate): { tone: Parameters<typeof Badge>[0]['tone']; text: string } {
+// Exported (Phase 5E.1) for unit tests only — pure, no behaviour change.
+export function deliveryLabel(c: SerializedCertificate): { tone: Parameters<typeof Badge>[0]['tone']; text: string } {
   if (isNeedsReview(c))                return { tone: 'amber', text: 'Delivery unknown' }
   if (c.emailStatus === 'processing')  return { tone: 'blue',  text: 'Sending…' }
   if (c.emailStatus === 'sent')        return { tone: 'green', text: 'Sent' }
   if (c.emailStatus === 'delivered')   return { tone: 'green', text: 'Delivered' }
   if (c.emailStatus === 'failed')      return { tone: 'red',   text: 'Failed' }
+  // Phase 5E.1 — suppressed by the organizer's "Certificate emails" setting: deliberately not sent, neither a
+  // failure nor never-attempted. Its reason is shown under the badge.
+  if (c.emailStatus === 'skipped')     return { tone: 'gray',  text: 'Skipped' }
   return { tone: 'gray', text: 'Not sent' }
 }
 
-function matchesFilter(c: SerializedCertificate, f: StatusFilter): boolean {
+export function matchesFilter(c: SerializedCertificate, f: StatusFilter): boolean {
   switch (f) {
     case 'all':          return true
     case 'sent':         return c.emailStatus === 'sent' || c.emailStatus === 'delivered'
@@ -82,6 +87,9 @@ function matchesFilter(c: SerializedCertificate, f: StatusFilter): boolean {
     case 'needs_review': return isNeedsReview(c)
     case 'processing':   return c.emailStatus === 'processing' && !isNeedsReview(c)
     case 'unsent':       return c.emailStatus == null || c.emailStatus === 'pending' || c.emailStatus === 'failed'
+    // Phase 5E.1 — never part of "unsent" (or of Retry failed): a skipped email is only ever sent again by an
+    // explicit Resend on its row, which the server still checks against the current setting.
+    case 'skipped':      return c.emailStatus === 'skipped'
   }
 }
 
@@ -439,6 +447,7 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
           <option value="failed">Failed</option>
           <option value="processing">Sending</option>
           <option value="needs_review">Delivery unknown</option>
+          <option value="skipped">Skipped</option>
         </select>
         <div className="flex flex-wrap gap-2">
           <button type="button" className={btnPrimary} disabled={!!active} onClick={() => startJob('unsent')}>
@@ -538,6 +547,11 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
                     <td className="px-3 py-2 text-muted-foreground">{CERTIFICATE_TYPE_LABELS[c.certificateType]}</td>
                     <td className="px-3 py-2">
                       {revoked ? <Badge tone="red">Revoked</Badge> : <Badge tone={badge.tone}>{badge.text}</Badge>}
+                      {!revoked && certificateEmailSkipReason(c) && (
+                        <div className="mt-1 max-w-[240px] text-[11px] leading-snug text-muted-foreground">
+                          {certificateEmailSkipReason(c)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex items-center justify-end gap-1">

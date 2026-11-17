@@ -16,10 +16,10 @@ import { persistWalletTopupReconciliation, recordDuplicateTopupPayment, recordTo
 import { flagSuspiciousPayment }                   from '@/lib/payments/flagSuspicious'
 import { razorpay, RAZORPAY_KEY_SECRET as KEY_SECRET } from '@/lib/razorpay/client'
 import type { WalletTopupVerifyResponse }          from '@/types/events'
-import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
+import { NotificationType }                        from '@/lib/notifications'
 import { sendOrganizerWhatsApp }                   from '@/lib/notifications/organizerWhatsApp'
 import { runAfterResponse }                        from '@/lib/server/afterResponse'
-import { notifyWalletRecharged }                   from '@/lib/notifications/inbox/notify'
+import { scheduleOrganizerNotice, walletTopupNoticeId } from '@/lib/notifications/organizerNotice'
 
 const HEX_64 = /^[0-9a-f]{64}$/
 
@@ -200,31 +200,25 @@ export async function POST(req: NextRequest): Promise<NextResponse<VerifyRespons
       } satisfies VerifyResponse, { status: 409 })
     }
 
-    // Wallet Recharge — organizer Email + WhatsApp (FREE, Phase G3.5). Only on the
-    // real credit (not an idempotent replay). Best-effort; never blocks the response.
+    // Wallet Recharge — only on the real credit (not an idempotent replay).
+    // EMAIL-REL-3 — the email AND the in-app item were staged in the credit transaction itself (atomicTopupCredit:
+    // one notice per order, whichever path credits it); here it is only delivered right away (the outbox cron retries).
+    // The WhatsApp stays best-effort after the response, as before.
     if (credited) {
+      scheduleOrganizerNotice(walletTopupNoticeId(topupRef.id))
       // Scheduled with after() (lib/server/afterResponse) — a detached promise is frozen with the response.
-      await runAfterResponse(`wallet-recharged-notify ${topupRef.id}`, async () => {
+      await runAfterResponse(`wallet-recharged-whatsapp ${topupRef.id}`, async () => {
         try {
           const userSnap = await adminDb.collection('users').doc(uid).get()
-          const u = userSnap.data() as { email?: string; name?: string } | undefined
-          if (!u?.email) return
-          if (notificationEngine.isAvailable(NotificationChannel.EMAIL)) {
-            await notificationEngine.send(NotificationType.WALLET_RECHARGED, {
-              to: u.email, organizerName: u.name ?? '', amountPaise: topup.amountPaise, newBalancePaise: newBalance,
-            })
-          }
+          const u = userSnap.data() as { name?: string } | undefined
           await sendOrganizerWhatsApp({
             type: NotificationType.WALLET_RECHARGED, organizerUid: uid,
-            variables: { organizerName: u.name ?? '', amount: `₹${(topup.amountPaise / 100).toLocaleString('en-IN')}` },
+            variables: { organizerName: u?.name ?? '', amount: `₹${(topup.amountPaise / 100).toLocaleString('en-IN')}` },
           })
         } catch (err) {
-          console.error('[wallet] recharge notification failed:', err)
+          console.error('[wallet] recharge WhatsApp failed:', err)
         }
       })
-
-      // H.4.3: record in the organizer Notification Center inbox (best-effort).
-      void notifyWalletRecharged({ workspaceUid: uid, amountPaise: topup.amountPaise, newBalancePaise: newBalance, topupId: topupRef.id })
     }
 
     return NextResponse.json({ success: true, newBalance })

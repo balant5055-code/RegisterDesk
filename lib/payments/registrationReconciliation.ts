@@ -14,6 +14,7 @@ import { FieldValue, FieldPath, Timestamp } from 'firebase-admin/firestore'
 import type { Query, QueryDocumentSnapshot, DocumentData } from 'firebase-admin/firestore'
 import { adminDb }    from '@/lib/firebase/admin'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
+import { withTimeout, readTimeoutMs, GatewayTimeoutError } from '@/lib/cron/executionBudget'
 import {
   recordPlatformTransactionAndCredit,
   reversePlatformTransactionAndDebit,
@@ -235,25 +236,46 @@ export async function recordRefundLedgerReconciliation(
   }
 }
 
-export interface RetryResult { scanned: number; resolved: number; stillPending: number; deferred?: number; needsReview?: number }
+export interface RetryResult {
+  scanned: number; resolved: number; stillPending: number; deferred?: number; needsReview?: number
+  /** Batch 7.1 (M-5) — records taken this run but not attempted because the cron's deadline was reached (still due). */
+  deferredForNextRun?: number
+  /** Batch 7.1 — the deadline stopped this drain before its window was done. */
+  stoppedByDeadline?: boolean
+}
+
+/** Batch 7.1 (M-5) — the cron's elapsed-time deadline for a drain: no new record is STARTED at or after it. */
+export interface DrainDeadline { deadlineAtMs?: number | null }
+const pastDeadline = (opts: DrainDeadline) => opts.deadlineAtMs != null && Date.now() >= opts.deadlineAtMs
 
 /**
  * Drains pending reconciliation records by replaying the atomic, idempotent
  * ledger+credit. Safe to run repeatedly and concurrently: a record already
  * credited (ledger doc exists) is a no-op credit and is marked resolved.
  */
-export async function retryPendingRegistrationFinancials(limitN = 100): Promise<RetryResult> {
+export async function retryPendingRegistrationFinancials(limitN = 100, opts: DrainDeadline = {}): Promise<RetryResult> {
   // F-01 follow-up — GENUINELY FAIR, over the WHOLE queue: a persistent round-robin cursor (the document id of the last
   // record this drain took). Each run takes the next limitN pending records after it, in document-id order
   // (equality + id order: no composite index), wrapping to the start when it reaches the end — so every pending
   // record is attempted within ceil(pending / limitN) runs, however many there are and however often the others
   // fail; a failing record can never occupy a fixed window. One run reads limitN records + the cursor document.
   const due = await nextCreditDrainWindow(limitN)
+  const claim = windowClaims.get(due)   // Batch 7.1 — the cursor values this window was claimed with
 
   let resolved = 0
   let stillPending = 0
+  // Batch 7.1 — the last record of the claimed window this run actually took (the rewind point if it stops early)
+  let lastTaken: string | null = null
 
-  for (const doc of due) {
+  for (const [i, doc] of due.entries()) {
+    // Batch 7.1 (M-5) — never START a record at or past the cron's deadline. The rest of the claimed window stays
+    // pending; the cursor is handed back to the last record taken (compare-and-set from the value THIS run claimed, so
+    // a concurrent run that moved it meanwhile is never overridden) and the next run resumes there — none is skipped.
+    if (pastDeadline(opts)) {
+      if (claim) await compareAndSetCursor(CREDIT_DRAIN_CURSOR_KEY, claim.next, lastTaken ?? claim.after).catch(() => false)
+      return { scanned: due.length, resolved, stillPending, deferredForNextRun: due.length - i, stoppedByDeadline: true }
+    }
+    lastTaken = doc.id
     const d = doc.data() as { ledger?: PlatformTransactionData; credit?: RevenueCreditInput }
     if (!d.ledger || !d.credit) {
       // Malformed record — mark resolved-skipped so it stops being scanned.
@@ -308,7 +330,9 @@ const CREDIT_DRAIN_CLAIM_ATTEMPTS = 3
  * atomic compare-and-set (lib/reconciliation/cursor.ts compareAndSetCursor) from the value this run read. If another
  * run moved the cursor meanwhile, the claim fails, this run re-reads the cursor and claims the next window instead —
  * so overlapping runs take DIFFERENT windows, a delayed run never writes an older cursor (it never writes after
- * processing at all), and the cursor only ever moves forward round the queue. A run that cannot claim within
+ * processing at all), and the cursor only ever moves forward round the queue. Batch 7.1 — the one exception: a run its
+ * deadline stops mid-window hands the UNWORKED part back (cursor → the last record it took), by compare-and-set from the
+ * very value it claimed — applied only if no other run has moved the cursor since. A run that cannot claim within
  * CREDIT_DRAIN_CLAIM_ATTEMPTS processes nothing (the others are advancing it).
  */
 async function nextCreditDrainWindow(limitN: number): Promise<QueryDocumentSnapshot<DocumentData>[]> {
@@ -316,10 +340,16 @@ async function nextCreditDrainWindow(limitN: number): Promise<QueryDocumentSnaps
   for (let attempt = 0; attempt < CREDIT_DRAIN_CLAIM_ATTEMPTS; attempt++) {
     const after = await readCursor(CREDIT_DRAIN_CURSOR_KEY)
     const { window, next } = await creditDrainWindowAfter(after, limitN)
+    // Batch 7.1 — the cursor values this window is claimed with travel with it (a deadline stop hands the unworked part
+    // back); recorded per window object, so concurrent drains in one process never see each other's
+    windowClaims.set(window, { after, next })
     if (await compareAndSetCursor(CREDIT_DRAIN_CURSOR_KEY, after, next)) return window
   }
   return []
 }
+
+/** Batch 7.1 — the cursor values each claimed credit window was taken with, keyed by the window returned. */
+const windowClaims = new WeakMap<object, { after: string | null; next: string | null }>()
 
 /** Reads the window after `after` (wrapping at the end of the queue) and the cursor value that follows it. */
 async function creditDrainWindowAfter(after: string | null, limitN: number): Promise<{ window: QueryDocumentSnapshot<DocumentData>[]; next: string | null }> {
@@ -368,6 +398,9 @@ export interface LedgerSweepResult {
   recovered:  number   // missing ledgers credited directly
   enqueued:   number   // credit deferred to the retry drainer on transient failure
   alreadyOk:  number   // candidates whose ptx_ already existed
+  /** Batch 7.1 (M-5) — missing ledgers not attempted because the cron's deadline was reached (re-found next run). */
+  deferredForNextRun?: number
+  stoppedByDeadline?:  boolean
 }
 
 /**
@@ -376,7 +409,7 @@ export interface LedgerSweepResult {
  * idempotent recordPlatformTransactionAndCredit (ptx_<registrationId> gate) guarantee no
  * double credit; a transient failure is handed to the existing reconciliation drainer.
  */
-export async function recoverUncreditedRegistrations(limitN = 500): Promise<LedgerSweepResult> {
+export async function recoverUncreditedRegistrations(limitN = 500, opts: DrainDeadline = {}): Promise<LedgerSweepResult> {
   const now = Date.now()
   // Newest-first range on the single (auto-indexed) createdAt field — no composite index,
   // no persisted cursor. Re-examined every run so a gap on a late-settled intent is caught.
@@ -407,7 +440,10 @@ export async function recoverUncreditedRegistrations(limitN = 500): Promise<Ledg
     const recSnaps = missing.length ? await adminDb.getAll(...missing.map(i => adminDb.collection(COLLECTION).doc(i.registrationId as string))) : []
     const refusedTerminal = new Set(recSnaps.filter(r => r.exists && (r.get('status') === 'needs_review'
       || (r.get('status') === 'resolved' && r.get('resolution') === 'refunded_registration_deleted'))).map(r => r.id))
-    for (const intent of missing) {
+    for (const [i, intent] of missing.entries()) {
+      // Batch 7.1 (M-5) — no recovery is STARTED at or past the deadline. Nothing is lost: the sweep re-scans its window
+      // every run, so a ledger still missing is found again (the ones repaired here drop out as alreadyOk).
+      if (pastDeadline(opts)) return { scanned: snap.size, candidates: candidates.length, recovered, enqueued, alreadyOk, deferredForNextRun: missing.length - i, stoppedByDeadline: true }
       const registrationId = intent.registrationId as string
       if (refusedTerminal.has(registrationId)) continue
       let bundle
@@ -520,6 +556,55 @@ export interface CaptureSweepResult {
   deferredForNextRun: number
   /** True when the window held more pages than `MAX_SCAN_PAGES` allowed. Should be false. */
   scanTruncated: boolean
+  /** R-B — candidates skipped this run because they were checked within CAPTURE_RECHECK_MS (their turn comes later). */
+  deferredRecheck: number
+  /** R-B — gateway reads that timed out (handled as unreachable: inconclusive, re-checked next run). */
+  timeouts: number
+  /** R-B — the cron's deadline stopped the run before every due candidate was contacted (the rest: deferredForNextRun). */
+  stoppedByDeadline: boolean
+}
+
+/** R-B — one capture-sweep gateway read may take at most this long (then: a timeout, inconclusive). */
+export const CAPTURE_GATEWAY_TIMEOUT_MS = 8_000
+/** R-B — a candidate checked conclusively is re-checked only after this (fairness: its slot goes to others meanwhile). */
+export const CAPTURE_RECHECK_MS = 30 * 60 * 1000
+/** R-B — within this of leaving the 24 h window a candidate is ALWAYS due (the back-off never lets one age out unchecked). */
+export const CAPTURE_NEAR_EXPIRY_MS = 2 * 60 * 60 * 1000
+
+export interface CaptureLastCheck { lastCheckedAtMs: number | null; paymentState: string | null; reason: string | null }
+
+/**
+ * R-B · PURE — is this capture-sweep candidate due on this run? The back-off applies ONLY to a candidate whose last
+ * check found NO matching payment at all (paymentState not_captured — an abandoned checkout, the source of the
+ * starvation): it is re-checked after CAPTURE_RECHECK_MS, or always within CAPTURE_NEAR_EXPIRY_MS of leaving the window.
+ * Everything else is due on EVERY run, exactly as before — never checked, an inconclusive read (Razorpay unreachable /
+ * timed out), money in flight (authorized, refunded-at-gateway, a deferred settlement): a recovery is never delayed.
+ */
+export function captureCandidateDue(c: { createdAtMs: number | null; lastCheck: CaptureLastCheck | null }, nowMs: number): boolean {
+  const last = c.lastCheck
+  if (!last || last.lastCheckedAtMs === null) return true
+  if (last.paymentState !== 'not_captured') return true
+  if (c.createdAtMs !== null && nowMs - c.createdAtMs >= CAPTURE_SWEEP_LOOKBACK_MS - CAPTURE_NEAR_EXPIRY_MS) return true
+  return nowMs - last.lastCheckedAtMs >= CAPTURE_RECHECK_MS
+}
+
+const tsMillis = (v: unknown): number | null => {
+  const t = v as { toMillis?: () => number } | null | undefined
+  return typeof t?.toMillis === 'function' ? t.toMillis() : (typeof v === 'number' ? v : null)
+}
+
+/** R-B — the last check of each candidate, from its reconciliation case (doc id = orderId), read in batches. */
+async function lastCaptureChecks(orderIds: string[]): Promise<Map<string, CaptureLastCheck>> {
+  const out = new Map<string, CaptureLastCheck>()
+  const ids = orderIds.filter(id => /^[A-Za-z0-9_-]{1,120}$/.test(id))
+  for (let i = 0; i < ids.length; i += 300) {
+    const snaps = await adminDb.getAll(...ids.slice(i, i + 300).map(id => adminDb.collection(RECONCILIATION_CASES).doc(id)))
+    for (const s of snaps) {
+      if (!s.exists) continue
+      out.set(s.id, { lastCheckedAtMs: tsMillis(s.get('lastCheckedAt')), paymentState: (s.get('paymentState') as string) ?? null, reason: (s.get('reason') as string) ?? null })
+    }
+  }
+  return out
 }
 
 /**
@@ -555,11 +640,19 @@ async function recordCase(
   })
 }
 
-export async function recoverCapturedPaymentIntents(limitN = 200): Promise<CaptureSweepResult> {
+export async function recoverCapturedPaymentIntents(
+  limitN = 200,
+  /**
+   * R-B — `deadlineAtMs`: the cron's elapsed-time budget. No gateway call STARTS after it (the rest is
+   * deferredForNextRun, still due), and every call's timeout stops at it. Only a deadline: the sweep still takes no
+   * payment id from any caller. Absent ⇒ the per-call timeout alone bounds each read.
+   */
+  opts: { deadlineAtMs?: number | null } = {},
+): Promise<CaptureSweepResult> {
   const now = Date.now()
   const out: CaptureSweepResult = {
     scanned: 0, candidates: 0, recovered: 0, alreadyOk: 0, held: 0, unpaid: 0, uncertain: 0,
-    deferredForNextRun: 0, scanTruncated: false,
+    deferredForNextRun: 0, scanTruncated: false, deferredRecheck: 0, timeouts: 0, stoppedByDeadline: false,
   }
 
   // ═══ RD-FIN-04A · WHY THIS PAGINATES, AND WHY IT IS OLDEST-FIRST ═══════════
@@ -637,11 +730,25 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
       && (i.amount ?? 0) > 0 && typeof i.orderId === 'string' && !!i.orderId)
   out.candidates = allCandidates.length
 
+  // ═══ R-B · FAIRNESS — A CHECKED CANDIDATE WAITS ITS TURN ══════════════════════
+  //
+  // An abandoned checkout stays `created` for the whole 24 h window. Oldest-first with a per-run cap re-checked the
+  // SAME oldest abandoned intents every 10 minutes while newer ones — where a lost capture is likelier — waited until
+  // the old ones aged out. Now a candidate whose case was checked within CAPTURE_RECHECK_MS is skipped this run
+  // (`deferredRecheck`), freeing its slot, EXCEPT: never checked yet; last read inconclusive (Razorpay unreachable /
+  // timed out — retried next run); or within CAPTURE_NEAR_EXPIRY_MS of leaving the window (always due, so nothing ages
+  // out unchecked on account of the back-off). Among the due ones the order stays oldest-first. Every check writes the
+  // case's lastCheckedAt (recordCase), so the rotation needs no state of its own.
+  const lastChecks = await lastCaptureChecks(allCandidates.map(i => i.orderId))
+  const due = allCandidates.filter(i => captureCandidateDue(
+    { createdAtMs: tsMillis(i.createdAt), lastCheck: lastChecks.get(i.orderId) ?? null }, now))
+  out.deferredRecheck = allCandidates.length - due.length
+
   // `limitN` bounds Razorpay calls, not coverage. The list is already oldest-first, so the
   // slice keeps the records nearest to ageing out of the window and defers the youngest —
   // which still have hours of ticks ahead of them.
-  const candidates = allCandidates.slice(0, limitN)
-  out.deferredForNextRun = allCandidates.length - candidates.length
+  const candidates = due.slice(0, limitN)
+  out.deferredForNextRun = due.length - candidates.length
   if (out.deferredForNextRun > 0 || out.scanTruncated) {
     // Loud on purpose. A silently truncated sweep is indistinguishable from a clean one.
     console.warn('[captureSweep] budget reached — candidates deferred to the next run:', {
@@ -650,7 +757,14 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
     })
   }
 
-  for (const intent of candidates) {
+  for (const [idx, intent] of candidates.entries()) {
+    // R-B — no gateway call STARTS past the cron's deadline: the rest stays due for the next run (deferred, never
+    // marked failed, nothing written for them).
+    if (opts.deadlineAtMs != null && Date.now() >= opts.deadlineAtMs) {
+      out.stoppedByDeadline = true
+      out.deferredForNextRun += candidates.length - idx
+      break
+    }
     // Ask the authority. Only a payment matching the intent's OWN amount and currency
     // counts — the same defence-in-depth check the webhook applies to its payload, so a
     // mismatched or foreign payment can never settle this registration.
@@ -660,7 +774,10 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
       // RD-PAYMENT-PROVIDER-CONTRACT-04 — asked of the intent's OWN provider, so a sweep
       // over mixed-provider intents contacts the right gateway for each one. The predicate
       // is unchanged: same statuses, same amount, same currency.
-      const payments = await resolvePaymentProvider(intent.provider).fetchOrderPayments(intent.orderId)
+      // R-B — time-bounded (≤ CAPTURE_GATEWAY_TIMEOUT_MS, never past the deadline): a stalled read is a TIMEOUT, handled
+      // exactly like an unreachable gateway below (inconclusive — re-checked next run, never "unpaid", never failed).
+      const payments = await withTimeout(resolvePaymentProvider(intent.provider).fetchOrderPayments(intent.orderId),
+        readTimeoutMs(CAPTURE_GATEWAY_TIMEOUT_MS, opts.deadlineAtMs), 'captureSweep.fetchOrderPayments')
       const hit = payments.find(p =>
         (p.status === 'captured' || p.status === 'authorized') &&
         p.currency === 'INR' && p.amountPaise === intent.amount)
@@ -672,6 +789,7 @@ export async function recoverCapturedPaymentIntents(limitN = 200): Promise<Captu
       refundedPaymentId = hit ? undefined : payments.find(p => p.currency === 'INR' && p.amountPaise === intent.amount && p.status === 'refunded' && p.captured === true)?.providerPaymentId
     } catch (err) {
       // FAIL-CLOSED: unreachable is NOT unpaid. Leave the intent alone and look again.
+      if (err instanceof GatewayTimeoutError) out.timeouts++
       captureFinancialError(err, { scope: 'captureSweep.fetch_payments_failed', detail: 'left recoverable', orderId: intent.orderId })
       out.uncertain++
       // RD-PAY-RECON-02 — indeterminate, and it must READ as indeterminate. Recording this
@@ -895,14 +1013,17 @@ async function recordRefundQueueFailure(ref: FirebaseFirestore.DocumentReference
  * ledger entry already reversed is a no-op and is marked resolved. Phase 3.3:
  * bounded (backoff, attempt cap → needs_review) and paged past backed-off records.
  */
-export async function retryPendingRefundLedgerReversals(limitN = 100): Promise<RetryResult> {
+export async function retryPendingRefundLedgerReversals(limitN = 100, opts: DrainDeadline = {}): Promise<RetryResult> {
   const { due, scanned, deferred } = await dueRefundQueueRecords(REFUND_REVERSAL_COLLECTION, limitN)
 
   let resolved = 0
   let stillPending = 0
   let needsReview = 0
 
-  for (const doc of due) {
+  for (const [i, doc] of due.entries()) {
+    // Batch 7.1 (M-5) — nothing is claimed at or past the deadline: the rest stay pending and due (no lease taken), and
+    // the next run reads them first (document-id order)
+    if (pastDeadline(opts)) return { scanned, resolved, stillPending, deferred, needsReview, deferredForNextRun: due.length - i, stoppedByDeadline: true }
     const d = doc.data() as { ptxId?: string }
     if (!d.ptxId) {
       await doc.ref.set({ status: 'skipped', updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {})
@@ -965,12 +1086,40 @@ export async function recordRefundHoldClosureRetry(input: {
   }
 }
 
+/**
+ * M1 — close the settlement refund hold of a payment that is now FULLY refunded and reversed, or queue it. The closure
+ * (closeRefundHoldAfterFullRefund: one transaction, audit row included) re-checks all evidence and moves no money. A
+ * closure the evidence REFUSES (an open contradiction) is alerted and left for the Super Admin review. A closure that
+ * FAILED, or cannot run yet (ledger reversal not landed), is queued durably (refundHoldClosureReconciliation) — the hold
+ * stays in place meanwhile. Returns false only when that queue record could not be written either (the caller must then
+ * fail loudly so the work is retried).
+ * R-D — shared by the refund.processed webhook and (new) the Super Admin full-refund route, so a full refund the gateway
+ * processed at once closes its hold even when its webhook never arrives (before: only the webhook ever called this).
+ */
+export async function closeRefundHoldOrQueue(orderId: string, registrationId: string, refundId: string): Promise<boolean> {
+  try {
+    const closed = await closeRefundHoldAfterFullRefund({ orderId, registrationId })
+    if (closed.closed || closed.why === 'no_hold') return true
+    if (closed.why === 'not_reversed') return recordRefundHoldClosureRetry({ registrationId, orderId, refundId, error: 'not_reversed' })
+    captureFinancialError(new Error(`refund hold not closed after full refund: ${closed.why}`), { scope: 'razorpay.refund_processed.hold_not_closed', why: closed.why, registrationId, orderId })
+    return true
+  } catch (err) {
+    captureFinancialError(err, { scope: 'razorpay.refund_processed.hold_close_failed', registrationId, orderId })
+    return recordRefundHoldClosureRetry({ registrationId, orderId, refundId, error: err instanceof Error ? err.message : 'hold closure failed' })
+  }
+}
+
 /** Closure outcomes that end a retry record: the hold is closed (or was already closed / never held). */
 const CLOSURE_DONE = new Set(['no_hold'])
 /** Outcomes that must WAIT: the ledger reversal is itself still pending reconciliation. */
 const CLOSURE_WAIT = new Set(['not_reversed'])
 
-export interface HoldClosureRetryResult { scanned: number; closed: number; refused: number; stillPending: number; deferred: number; needsReview: number }
+export interface HoldClosureRetryResult {
+  scanned: number; closed: number; refused: number; stillPending: number; deferred: number; needsReview: number
+  /** Batch 7.1 (M-5) — due records not claimed because the cron's deadline was reached (still pending and due). */
+  deferredForNextRun?: number
+  stoppedByDeadline?: boolean
+}
 
 /**
  * Drains pending closure records by re-running closeRefundHoldAfterFullRefund — one transaction that
@@ -981,7 +1130,7 @@ export interface HoldClosureRetryResult { scanned: number; closed: number; refus
  * must land first). Phase 3.3: waiting on the reversal and failures both count bounded attempts (backoff;
  * the cap escalates to needs_review), and the drain pages past backed-off records.
  */
-export async function retryPendingRefundHoldClosures(limitN = 100): Promise<HoldClosureRetryResult> {
+export async function retryPendingRefundHoldClosures(limitN = 100, opts: DrainDeadline = {}): Promise<HoldClosureRetryResult> {
   const { due, scanned, deferred } = await dueRefundQueueRecords(HOLD_CLOSURE_COLLECTION, limitN)
   const out: HoldClosureRetryResult = { scanned, closed: 0, refused: 0, stillPending: 0, deferred, needsReview: 0 }
   const failed = async (ref: FirebaseFirestore.DocumentReference, error: string) => {
@@ -989,7 +1138,9 @@ export async function retryPendingRefundHoldClosures(limitN = 100): Promise<Hold
     if (r === 'needs_review') out.needsReview++
     else out.stillPending++
   }
-  for (const doc of due) {
+  for (const [i, doc] of due.entries()) {
+    // Batch 7.1 (M-5) — nothing is claimed at or past the deadline (the rest stay pending and due for the next run)
+    if (pastDeadline(opts)) return { ...out, deferredForNextRun: due.length - i, stoppedByDeadline: true }
     const d = doc.data() as { registrationId?: unknown; orderId?: unknown }
     if (typeof d.registrationId !== 'string' || typeof d.orderId !== 'string') {
       await doc.ref.set({ status: 'skipped', updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {})
@@ -1080,6 +1231,8 @@ export interface StrandedCaptureResult {
   scanCapped:         boolean
   /** A verdict NOT applied: another process changed the case meanwhile (resolved, held, decided or re-scheduled it). */
   superseded:         number
+  /** R-B — the cron's deadline stopped the run before every due strand was read (the rest: deferredForNextRun). */
+  stoppedByDeadline?: boolean
 }
 
 /** The case verdict a strand's outcome writes — applied together with the strand, in the same transaction. */
@@ -1092,7 +1245,11 @@ type StrandVerdict =
   | { close: Exclude<StrandedState, 'open'>; reviewReason?: string }
   | { retryAtMs: number; note: string }
 
-export async function recoverStrandedCaptures(limitN = 25, nowMs = Date.now()): Promise<StrandedCaptureResult> {
+export async function recoverStrandedCaptures(
+  limitN = 25, nowMs = Date.now(),
+  /** R-B — the cron's elapsed-time deadline (see recoverOneStrand); absent ⇒ the per-call timeout alone bounds a read. */
+  opts: { deadlineAtMs?: number | null } = {},
+): Promise<StrandedCaptureResult> {
   const out: StrandedCaptureResult = {
     adopted: 0, scanned: 0, inWindow: 0, alreadySettled: 0, alreadyHeld: 0, gatewayCalls: 0, recovered: 0, held: 0,
     gateBlocked: 0, notCaptured: 0, needsReview: 0, retryLater: 0, failures: 0, deferredForNextRun: 0, scanCapped: false, superseded: 0,
@@ -1184,11 +1341,17 @@ export async function recoverStrandedCaptures(limitN = 25, nowMs = Date.now()): 
     }
   }
 
-  for (const doc of due) {
+  for (const [idx, doc] of due.entries()) {
+    // R-B — past the cron's deadline no further strand is started: they stay due (nothing written for them)
+    if (opts.deadlineAtMs != null && Date.now() >= opts.deadlineAtMs) {
+      out.deferredForNextRun += due.length - idx
+      out.stoppedByDeadline = true
+      break
+    }
     try {
       const c = doc.data() as { orderId?: unknown; strandedEvidence?: unknown }
       const sink: StrandSink = {}
-      const v = await recoverOneStrand(doc, c, nowMs, limitN, out, sink)
+      const v = await recoverOneStrand(doc, c, nowMs, limitN, out, sink, opts.deadlineAtMs ?? null)
       if (v) await apply(doc, v, checksOf(doc), sink)
     } catch (err) {
       out.failures++
@@ -1223,6 +1386,8 @@ async function recoverOneStrand(
   nowMs: number, limitN: number, out: StrandedCaptureResult,
   /** Receives the case verdict, which the caller applies with the strand in one guarded transaction (never written here). */
   sink: StrandSink,
+  /** R-B — the cron's deadline: no gateway call starts after it; each read's timeout stops at it. */
+  deadlineAtMs: number | null = null,
 ): Promise<StrandVerdict | null> {
   const orderId = typeof c.orderId === 'string' && c.orderId ? c.orderId : doc.id
   const intentSnap = await adminDb.collection('paymentIntents').doc(orderId).get()
@@ -1255,13 +1420,17 @@ async function recoverOneStrand(
     return { close: 'held' }
   }
   if (out.gatewayCalls >= limitN) { out.deferredForNextRun++; return null }
+  // R-B — past the cron's deadline nothing is read: the strand stays due (no verdict ⇒ nothing written), next run.
+  if (deadlineAtMs != null && Date.now() >= deadlineAtMs) { out.deferredForNextRun++; out.stoppedByDeadline = true; return null }
 
   // Re-verify at the gateway: the sweep's provider contract and predicate, unchanged.
   out.gatewayCalls++
   let payment: { id?: string; status?: string } | undefined
   let refundedPaymentId: string | undefined
   try {
-    const payments = await resolvePaymentProvider(intent.provider).fetchOrderPayments(intent.orderId)
+    // R-B — time-bounded: a timeout lands in the catch below (inconclusive: nothing settled; re-checked later).
+    const payments = await withTimeout(resolvePaymentProvider(intent.provider).fetchOrderPayments(intent.orderId),
+      readTimeoutMs(CAPTURE_GATEWAY_TIMEOUT_MS, deadlineAtMs), 'strandedCaptures.fetchOrderPayments')
     const hit = payments.find(p =>
       (p.status === 'captured' || p.status === 'authorized') &&
       p.currency === 'INR' && p.amountPaise === intent.amount)

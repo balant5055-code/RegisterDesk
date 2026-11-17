@@ -243,9 +243,11 @@ function ReviewAppendix({ review }: { review: Review }) {
         <Block title="Access & registration rules">
           <dl className="grid gap-x-4 gap-y-0.5 text-[12px] sm:grid-cols-2">
             <div>Visibility: {review.visibility ?? 'public'}</div>
-            <div>Access: <strong>{access.mode.replace('_', ' ')}</strong><Badge kind="enforced" />
+            {/* Product rule (2026-11-16): the approved-contact list never restricts registration (guests always
+                may register); it only lets listed emails receive an optional attendee-portal sign-in code. */}
+            <div>Access: <strong>{access.mode.replace('_', ' ')}</strong><Badge kind={access.mode === 'approved_contacts' ? 'configured_only' : 'enforced'} />
               {access.mode === 'invite_code' ? ` · code ${access.inviteCodeConfigured ? 'set' : 'MISSING'}` : ''}
-              {access.mode === 'approved_contacts' ? ` · ${access.approvedContactCount} contacts (${access.approvedContactsWithEmail} with a verifiable email; registrants must verify that email)` : ''}
+              {access.mode === 'approved_contacts' ? ` · ${access.approvedContactCount} contacts (${access.approvedContactsWithEmail} with an email). Registration stays open to everyone; listed emails can sign in to the attendee portal with an email code.` : ''}
             </div>
             {review.registrationRules.map(r => <div key={r.label}>{r.label}: {r.value}<Badge kind={r.enforcement} /></div>)}
           </dl>

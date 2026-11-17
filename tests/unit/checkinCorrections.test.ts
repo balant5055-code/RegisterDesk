@@ -149,7 +149,12 @@ describe('5 — the undo carries three server-side limits', () => {
 
   it('`checkedInBy` is server-written, so the ownership test cannot be spoofed', () => {
     const scan = code(read('app/api/checkin/scan/route.ts'))
-    expect(scan).toContain('checkedInBy:           callerUid')
+    // RD-CHECKIN-AUDIT Gap B / Release A — the value is still decided only on the server: the caller, or under an
+    // approved offline handover the original operator read from the stored approval (never from the request);
+    // absent (operator unknown) for a legacy handover. Nothing in the request body can name it.
+    expect(scan).toContain('const admittedBy: string | null = handover ? handover.originalOperatorUid : callerUid')
+    expect(scan).toContain('...(admittedBy ? { checkedInBy: admittedBy } : { checkedInOperatorUnknown: true })')
+    expect(scan).toContain('originalOperatorUid: check.record.originalOperatorUid')
   })
 
   it('it reuses the SAME canonical primitive as the broad route', () => {

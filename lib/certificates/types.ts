@@ -309,6 +309,13 @@ export type CertificateSource = CertificateTrigger | 'bulk'
  * resolve on its own — see claimCertificateEmail.
  */
 export type CertificateEmailStatus = 'pending' | 'processing' | 'sent' | 'delivered' | 'failed'
+  /**
+   * Phase 5E — SUPPRESSED: the organizer turned certificate emails off
+   * (users/{uid}.communications.sendCertificateEmails === false). Nothing was sent. Terminal for every
+   * automatic sender (bulk "unsent" / "retry failed" never select it), so re-enabling the preference never
+   * resends it on its own; only an explicit Send / Resend may, once the preference allows it.
+   */
+  | 'skipped'
 
 /**
  * Which certificates a delivery run targets. Resolved SERVER-SIDE from this scope — the
@@ -339,8 +346,8 @@ export interface RevocationHistoryEntry {
 /** One entry in a certificate's email delivery history. */
 export interface EmailHistoryEntry {
   recipient:  string
-  provider:   string            // e.g. "ses"
-  status:     'sent' | 'delivered' | 'failed'
+  provider:   string            // e.g. "ses"; 'none' for a suppressed attempt (Phase 5E)
+  status:     'sent' | 'delivered' | 'failed' | 'skipped'
   timestamp:  string            // ISO 8601 (array-safe — not a Firestore Timestamp)
   messageId?: string
   error?:     string
@@ -755,6 +762,20 @@ export function toIsoString(v: unknown): string | null {
   return null
 }
 
+/**
+ * Phase 5E.1 — why a certificate's email was SKIPPED: the reason recorded on its latest 'skipped' history entry
+ * (written by the claim when the organizer's certificate-email setting is off). null when it is not skipped, or no
+ * reason was recorded. Pure — reads only what the list already carries.
+ */
+export function certificateEmailSkipReason(c: { emailStatus?: unknown; emailHistory?: EmailHistoryEntry[] }): string | null {
+  if (c.emailStatus !== 'skipped') return null
+  const history = Array.isArray(c.emailHistory) ? c.emailHistory : []
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i]?.status === 'skipped') return typeof history[i].error === 'string' && history[i].error ? history[i].error as string : null
+  }
+  return null
+}
+
 export function serializeCertificate(c: Certificate): SerializedCertificate {
   return {
     ...c,
@@ -822,7 +843,9 @@ export function legacyRecordToCertificate(r: CertificateRecord): Certificate {
     data:              {},
     downloadCount:     r.downloadCount,
     lastDownloadedAt:  null,
-    emailStatus:       r.emailStatus === 'sent' || r.emailStatus === 'failed' ? r.emailStatus : null,
+    // Phase 5E.1 — 'skipped' (suppressed by the organizer's certificate-email setting) passes through too, so it is
+    // never shown as never-attempted. sent / failed unchanged.
+    emailStatus:       r.emailStatus === 'sent' || r.emailStatus === 'failed' || r.emailStatus === 'skipped' ? r.emailStatus : null,
     generatedAt:       r.issuedAt,
     emailedAt:         r.emailedAt ?? null,
     revokedAt:         null,

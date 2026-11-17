@@ -25,6 +25,7 @@
 import { notFound }       from 'next/navigation'
 import type { Metadata }  from 'next'
 import { ToastProvider }  from '@/components/ui/Toast'
+import { AuthProvider }   from '@/components/auth/AuthProvider'
 import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { getEventCheckInStatus } from '@/lib/checkin/eventStatus'
 import StaffLoginClient   from '@/app/staff/login/StaffLoginClient'
@@ -52,9 +53,13 @@ export default async function EventStaffLoginPage(
   // moderated event cannot present a working gate door.
   const accepting = (await getEventCheckInStatus(slug)) === 'ok'
 
+  // RD-SEO-07 — the session is provided per surface, not at the app root; kept on this sign-in page as
+  // on /staff/login (see app/(auth)/layout.tsx for why).
   return (
+    <AuthProvider>
     <ToastProvider>
       <StaffLoginClient event={{ slug, eventId: event.draftId, name, accepting }} />
     </ToastProvider>
+    </AuthProvider>
   )
 }

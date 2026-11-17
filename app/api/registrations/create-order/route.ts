@@ -3,8 +3,9 @@
 // Security model:
 //   1. Firebase ID token in Authorization header (optional — guest checkout supported).
 //   2. Event and pass loaded from Firestore — never trust client-supplied price.
-//   3. All registration-rule checks (requireLogin, limitPerEmail, limitPerMobile)
-//      run server-side before creating the order, so the user never pays and gets blocked.
+//   3. All registration-rule checks (limitPerEmail, limitPerMobile) run server-side before
+//      creating the order, so the user never pays and gets blocked. Guest checkout is ALWAYS
+//      allowed (product rule, 2026-11-16): no "require sign-in" and no approved-contact gate.
 //   4. Gate check runs server-side.
 //   5. Payment intent written to Firestore (with authoritative amount) before returning.
 
@@ -42,8 +43,6 @@ import { resolveEffectivePassPricePaise, eventTimezone } from '@/lib/pricing/ear
 import { resolveAttendeeIdentity }   from '@/lib/registrations/attendeeIdentity'
 import type { IdentityField }        from '@/lib/registrations/attendeeIdentity'
 import { validateInviteCode }        from '@/app/api/registrations/validate-invite-code/route'
-import { checkApprovedContactAccess, verifiedRegistrationEmails } from '@/lib/registrations/approvedContactAccess'
-import type { DecodedIdToken } from 'firebase-admin/auth'
 import { validateFormResponses, sanitizeFormResponses } from '@/lib/registrations/validateFormResponses'
 import { resolveSubmittedDocuments } from '@/lib/registrations/participantUploadsServer'
 import { documentsFingerprint } from '@/lib/registrations/participantUploads'
@@ -199,14 +198,12 @@ export async function POST(
 
   // ── 1. Optional auth ───────────────────────────────────────────────────────
   let uid: string | undefined
-  let decodedToken: DecodedIdToken | null = null
   const authHeader = req.headers.get('authorization') ?? ''
   const token      = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
   if (token) {
     try {
       const decoded = await adminAuth.verifyIdToken(token)
       uid = decoded.uid
-      decodedToken = decoded
     } catch { /* fall through as guest */ }
   }
 
@@ -295,12 +292,9 @@ export async function POST(
   const registrationForm = event.registrationForm
   const regRules         = registrationForm?.registrationRules as RegistrationRules | undefined
 
-  if (regRules?.requireLogin && !uid) {
-    return NextResponse.json(
-      { error: 'You must be signed in to register for this event.', reason: 'LOGIN_REQUIRED' },
-      { status: 401 },
-    )
-  }
+  // GUEST CHECKOUT IS ALWAYS ALLOWED (product rule, 2026-11-16): the former "require sign-in" setting
+  // (registrationRules.requireLogin) is ignored — no sign-in, account, email code or Firebase login is ever a
+  // condition of creating an order. Pricing, coupons, capacity and payment below are unchanged.
 
   // Canonical attendee identity (RD-ATTENDEE-03A C1): derive the authoritative stored
   // identity from the submitted responses via the ONE shared resolver (the same the
@@ -369,17 +363,8 @@ export async function POST(
     )
   }
 
-  // ── 5c'. Approved Contact List (lib/registrations/approvedContactAccess) ──
-  // The same rule as submit: only a VERIFIED email on the event's list, registering for
-  // itself. Checked before any order, intent or payment exists; fails closed.
-  const acAccess = checkApprovedContactAccess({
-    accessControl:  event.accessControl,
-    attendeeEmail:  attendee.email,
-    verifiedEmails: await verifiedRegistrationEmails(event.accessControl, decodedToken),
-  })
-  if (!acAccess.ok) {
-    return NextResponse.json({ error: acAccess.error, reason: acAccess.reason }, { status: acAccess.status })
-  }
+  // ── 5c'. (removed 2026-11-16) The approved-contact list is NOT a registration gate: guests may always
+  //    register. A typed email is still never treated as verified identity — it simply grants nothing.
 
   // ── 5z. RD-REG-DOCS-01 · participant documents, checked BEFORE any order exists ────
   // All three upload controls read fresh; each File Upload value must reference a verified upload

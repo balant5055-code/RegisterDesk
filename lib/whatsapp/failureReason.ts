@@ -14,15 +14,20 @@
 //
 // ═══ THE DISTINCTION THIS MUST NEVER LOSE ════════════════════════════════════
 //
-//   httpStatus PRESENT  → Meta answered. The outcome is a DECISION and is definite.
-//   httpStatus ABSENT   → the request never completed (timeout / socket). Meta may already
-//                         have accepted and queued the message; the wamid needed to reconcile
-//                         it only ever arrives in the response we did not get. Delivery is
-//                         genuinely INDETERMINATE, not failed.
+//   httpStatus 4xx      → Meta answered with a REFUSAL (bad request, auth, rate limit…). Nothing
+//                         was queued. The outcome is a DECISION and is definite.
+//   httpStatus 5xx      → Meta's own server failed while handling the request (Phase 5A). It
+//                         may have failed AFTER queueing the message, and the wamid that would
+//                         prove it never came back. Delivery is INDETERMINATE, not failed.
+//   httpStatus ABSENT   → the request never completed (timeout / socket), or Meta's answer could
+//                         not be read. Meta may already have accepted and queued the message;
+//                         the wamid needed to reconcile it only ever arrives in the response we
+//                         did not get. Delivery is genuinely INDETERMINATE, not failed.
 //
-// That structural rule is the same one `sendWhatsAppConfirmation` uses to set
-// `deliveryUnknown`, and it is deliberately NOT string matching, so it cannot drift with Meta
-// error copy.
+// `isWhatsAppDeliveryUncertain` below is that structural rule, and every WhatsApp sender uses it
+// to set `deliveryUnknown` (and to keep, rather than release, the message's funding hold). It is
+// deliberately NOT string matching, so it cannot drift with Meta error copy. The failure LABELS
+// (`classifyWhatsAppFailure`) are unchanged: a 5xx is still labelled META_SERVER_ERROR.
 
 /** Stable failure categories. Behaviour branches on these, never on the message text. */
 export type WhatsAppFailureReason =
@@ -37,8 +42,23 @@ export type WhatsAppFailureReason =
   | 'UNKNOWN_ERROR'
 
 /**
+ * Phase 5A.2 / 5A.3 — the ONE sentence for an outcome with no answer from Meta at all (timeout,
+ * network interruption): delivery is unknown, not failed. Used for the stored reason
+ * (describeUncertainWhatsAppOutcome) and for the logs page headline of the transport labels below.
+ */
+export const WHATSAPP_NO_RESPONSE_MESSAGE = 'Delivery status unknown — no response from Meta.'
+
+/**
+ * Phase 5A.3 — the stored reason for an organizer WhatsApp row that was still PENDING long after its
+ * send (the process ended before the provider response was recorded, and no Meta webhook arrived).
+ * Unknown — Meta may or may not have received it.
+ */
+export const WHATSAPP_OUTCOME_UNCONFIRMED_MESSAGE = 'Delivery status unknown — the send outcome could not be confirmed.'
+
+/**
  * Organizer-facing copy. One sentence, no Meta codes, no jargon — the code and the raw
  * provider text stay available in Details, they just do not lead.
+ * Phase 5A.3 — both transport labels (no HTTP status) read the approved no-response sentence.
  */
 export const WHATSAPP_FAILURE_MESSAGE: Record<WhatsAppFailureReason, string> = {
   INVALID_WHATSAPP_NUMBER: 'This number is not registered on WhatsApp.',
@@ -47,8 +67,8 @@ export const WHATSAPP_FAILURE_MESSAGE: Record<WhatsAppFailureReason, string> = {
   AUTHENTICATION_ERROR:    'WhatsApp service authentication failed. Please check the WhatsApp configuration.',
   RATE_LIMITED:            'WhatsApp is temporarily rate-limiting messages. Please try again shortly.',
   META_SERVER_ERROR:       'WhatsApp temporarily failed to process this message.',
-  NETWORK_TIMEOUT:         'Meta did not confirm whether this message was accepted.',
-  NETWORK_ERROR:           'The WhatsApp service could not be reached.',
+  NETWORK_TIMEOUT:         WHATSAPP_NO_RESPONSE_MESSAGE,
+  NETWORK_ERROR:           WHATSAPP_NO_RESPONSE_MESSAGE,
   UNKNOWN_ERROR:           'WhatsApp delivery could not be confirmed.',
 }
 
@@ -130,7 +150,7 @@ export function classifyWhatsAppFailure(input: ClassifyInput): WhatsAppFailureRe
     return 'UNKNOWN_ERROR'
   }
 
-  // ── Meta answered: the outcome is definite ─────────────────────────────────
+  // ── Meta answered: label it (a 5xx stays UNCERTAIN — see isWhatsAppDeliveryUncertain) ──
   const code = typeof input.code === 'number' ? input.code : undefined
   if (code !== undefined && CODE_REASON[code]) return CODE_REASON[code]
 
@@ -176,12 +196,67 @@ export function classifyWhatsAppFailure(input: ClassifyInput): WhatsAppFailureRe
  * everywhere except the one case that costs money. Hence a separate, narrower predicate.
  */
 const AUTO_RETRYABLE: ReadonlySet<WhatsAppFailureReason> = new Set([
-  'RATE_LIMITED',       // Meta answered 429 / a rate-limit code — nothing was queued.
-  'META_SERVER_ERROR',  // Meta answered 5xx — it did not accept the message.
+  'RATE_LIMITED',       // Meta REFUSED with 429 / a rate-limit code — nothing was queued.
+  'META_SERVER_ERROR',  // Meta REFUSED with a "temporarily unavailable" code (1 / 2) on a 4xx.
 ])
 
+/**
+ * Is this reason, BY ITSELF, the kind of refusal a resend can fix? A reason alone is NOT enough to
+ * resend: a 5xx (labelled META_SERVER_ERROR, or RATE_LIMITED when it carries a rate-limit code) is
+ * an UNCERTAIN outcome. Automatic senders must use `mayAutoResendWhatsApp`, which checks both.
+ */
 export function isRetryableWhatsAppFailure(reason: WhatsAppFailureReason): boolean {
   return AUTO_RETRYABLE.has(reason)
+}
+
+/**
+ * Phase 5A — was this failed send's outcome UNCERTAIN (Meta may have accepted the message)?
+ *
+ *   · no HTTP status — the request never completed (timeout, dropped connection) or Meta's
+ *     answer could not be read;
+ *   · HTTP 5xx — Meta's server failed while handling it, possibly after queueing it.
+ *
+ * Only a 4xx (incl. 429) is a DEFINITE refusal. An uncertain outcome is never recorded as failed,
+ * never auto-resent, and KEEPS its funding hold for Meta's status webhook (or the hold sweep) to
+ * settle. A successful send is never uncertain.
+ */
+export function isWhatsAppDeliveryUncertain(result: { success?: boolean; httpStatus?: number | null }): boolean {
+  if (result.success === true) return false
+  const httpStatus = typeof result.httpStatus === 'number' ? result.httpStatus : undefined
+  return httpStatus === undefined || httpStatus >= 500
+}
+
+/**
+ * Phase 5A.1 — the organizer-facing sentence for a Meta 5xx: WhatsApp answered with a server error
+ * and never confirmed the message. It says "did not confirm", never "failed" — the message may have
+ * been delivered. (The HTTP status and Meta's own text stay in the row's providerResponse.)
+ */
+export const WHATSAPP_SERVER_ERROR_UNCONFIRMED_MESSAGE =
+  'WhatsApp reported a server error and did not confirm whether the message was delivered.'
+
+/**
+ * Phase 5A — the stored reason for an uncertain outcome (says "unknown", never claims non-delivery).
+ * Phase 5A.1 — a Meta 5xx uses WHATSAPP_SERVER_ERROR_UNCONFIRMED_MESSAGE. An outcome with NO answer
+ * at all (timeout, dropped connection, unreadable reply) keeps its own wording: Meta reported no
+ * server error there, so the sentence must not claim one.
+ * Phase 5A.2 — that sentence is fixed: WHATSAPP_NO_RESPONSE_MESSAGE (declared beside the message map,
+ * which uses it too). The transport detail (timeout, dropped connection) stays in the row's
+ * providerResponse, as Meta's text does for a 5xx.
+ */
+export function describeUncertainWhatsAppOutcome(result: { httpStatus?: number | null; error?: string | null }): string {
+  return typeof result.httpStatus === 'number'
+    ? WHATSAPP_SERVER_ERROR_UNCONFIRMED_MESSAGE
+    : WHATSAPP_NO_RESPONSE_MESSAGE
+}
+
+/**
+ * Phase 5A — may an AUTOMATIC sender resend this failed attempt without risking a duplicate?
+ * Only a DEFINITE refusal of a retryable kind. Anything uncertain — whatever its label — is never
+ * resent automatically.
+ */
+export function mayAutoResendWhatsApp(input: ClassifyInput): boolean {
+  if (isWhatsAppDeliveryUncertain({ httpStatus: input.httpStatus })) return false
+  return isRetryableWhatsAppFailure(classifyWhatsAppFailure(input))
 }
 
 /** Convenience: classification plus the sentence the organizer reads. */
@@ -189,9 +264,18 @@ export function describeWhatsAppFailure(
   input: ClassifyInput,
 ): { reason: WhatsAppFailureReason; message: string; recipientFault: boolean } {
   const reason = classifyWhatsAppFailure(input)
+  // Phase 5A.1 — a Meta 5xx is an UNCERTAIN outcome, not a refusal: whatever its label (META_SERVER_ERROR,
+  // or RATE_LIMITED when a 5xx carries a rate-limit code), the organizer reads that it was not confirmed.
+  // A "temporarily unavailable" code on a 4xx is a definite refusal and keeps its own sentence.
+  const serverError = typeof input.httpStatus === 'number' && input.httpStatus >= 500
+  // Phase 5A.3 — a row whose stored reason IS the approved no-response sentence (written by the
+  // transactional senders) reads that sentence, not the generic UNKNOWN_ERROR one. Label unchanged.
+  const storedNoResponse = typeof input.httpStatus !== 'number' && (input.error ?? '').trim() === WHATSAPP_NO_RESPONSE_MESSAGE
   return {
     reason,
-    message:        WHATSAPP_FAILURE_MESSAGE[reason],
+    message:        serverError ? WHATSAPP_SERVER_ERROR_UNCONFIRMED_MESSAGE
+                  : storedNoResponse ? WHATSAPP_NO_RESPONSE_MESSAGE
+                  : WHATSAPP_FAILURE_MESSAGE[reason],
     recipientFault: isRecipientFault(reason),
   }
 }

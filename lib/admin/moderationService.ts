@@ -3,13 +3,9 @@
 // /api/admin/events and /api/admin/campaigns routes hold no duplicated logic.
 
 import { FieldValue }            from 'firebase-admin/firestore'
-import { resolvePlatformEmailProvider } from '@/lib/email/platformProvider'
 import { adminDb }               from '@/lib/firebase/admin'
 import { logAdminAction }        from '@/lib/admin/audit'
-import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
-import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
-import { writeEmailLog }          from '@/lib/email-logs/write'
-import { emailShell, escHtml }   from '@/lib/email/templates/base'
+import { enqueueOutboxMessage, scheduleOutboxDelivery, type OutboxMessageInput } from '@/lib/notifications/outbox'
 import { effectiveModerationStatus } from '@/lib/admin/moderation'
 import type { ModerationStatus }     from '@/lib/admin/moderation'
 import type { AdminAuditAction, AdminAuditEntityType } from '@/lib/admin/audit'
@@ -163,112 +159,63 @@ export async function applyModeration(opts: {
   }
 }
 
-// ─── Organizer email (fire-and-forget) ───────────────────────────────────────
+// ─── Organizer email (durable) ───────────────────────────────────────────────
+//
+// EMAIL-REL-3 — the take-down / restore / under-review notice is a durable outbox message (lib/notifications/outbox:
+// one per moderation action, delivered right after the response and retried by the ops-alerts cron, per-recipient
+// record, the recipient resolved canonically at delivery — Firestore profile, then the Auth email). It used to be a
+// detached `void` send: a recycled instance dropped it with no retry. AWAITED by the callers; never throws.
 
-export function notifyOrganizerModeration(
+export async function notifyOrganizerModeration(
   organizerUid: string,
   kind:         ModerationKind,
   action:       AdminModerationAction,
   title:        string,
   reason:       string,
-): void {
-  void (async () => {
-    // Base communication-log row shared by every outcome so NO path exits silently —
-    // every moderation-email attempt is traceable (RD-AUTH-02).
-    const logBase = {
-      organizerUid: organizerUid || '',
-      eventId:      '',
-      eventSlug:    '',
-      eventName:    title,
-      templateKey:  `moderation_${action}`,
-      // RD-EMAIL-PROVIDER-04 — the provider the engine will actually use (platform choice).
-      provider:     await resolvePlatformEmailProvider(),
-      channel:      'email' as const,
-    }
-    try {
-      if (!organizerUid) {
-        void writeEmailLog({ ...logBase, recipientEmail: '', recipientName: '', subject: `Moderation: ${action}`, status: 'skipped', error: 'No organizer uid on moderated item' })
-        return
-      }
-
-      // Canonical recipient resolution: Firestore profile first, Firebase Auth as the
-      // authoritative email-identity fallback when the profile is a phantom ancestor.
-      const identity = await resolveOrganizerEmailIdentity(organizerUid)
-      const { subject, body } = buildModerationEmail(kind, action, identity.name || 'there', title, reason)
-
-      if (!notificationEngine.isAvailable(NotificationChannel.EMAIL)) {
-        void writeEmailLog({ ...logBase, recipientEmail: identity.email, recipientName: identity.name, subject, status: 'skipped', error: 'Email provider not configured' })
-        return
-      }
-      if (!identity.email) {
-        void writeEmailLog({ ...logBase, recipientEmail: '', recipientName: identity.name, subject, status: 'skipped', error: `No email on file for organizer ${organizerUid} (Firestore profile + Auth record both empty)` })
-        return
-      }
-
-      const result = await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: identity.email, subject, html: emailShell(subject, body) })
-      void writeEmailLog({
-        ...logBase,
-        recipientEmail:    identity.email,
-        recipientName:     identity.name,
-        subject,
-        status:            result.success ? 'sent' : 'failed',
-        providerMessageId: result.messageId,
-        error:             result.success ? undefined : result.error,
-      })
-    } catch (err) {
-      console.error('[email] moderation notification failed:', err)
-      void writeEmailLog({ ...logBase, recipientEmail: '', recipientName: '', subject: `Moderation: ${action}`, status: 'failed', error: err instanceof Error ? err.message : 'unknown error' })
-    }
-  })()
+  atMs:         number = Date.now(),
+): Promise<'queued' | 'duplicate' | 'failed' | 'skipped'> {
+  if (!organizerUid) {
+    console.warn('[moderation] no organizer uid on the moderated item: no notice', { kind, action })
+    return 'skipped'
+  }
+  const m = moderationNotice(organizerUid, kind, action, title, reason, atMs)
+  const queued = await enqueueOutboxMessage(m)
+  if (queued === 'queued') scheduleOutboxDelivery(m.id)
+  else if (queued === 'failed') console.error('[moderation] notice could not be queued', { organizerUid, kind, action })
+  return queued
 }
 
-function buildModerationEmail(
-  kind:   ModerationKind,
-  action: AdminModerationAction,
-  name:   string,
-  title:  string,
-  reason: string,
-): { subject: string; body: string } {
-  const noun       = kind === 'event' ? 'event' : 'campaign'
-  const safeName   = escHtml(name)
-  const safeTitle  = escHtml(title || `your ${noun}`)
-  const reasonHtml = reason
-    ? `<p style="margin:0 0 16px"><strong>Reason:</strong> ${escHtml(reason)}</p>`
-    : ''
-
+/** Pure: the moderation notice (plain text; the outbox renders it in the standard RegisterDesk email). */
+export function moderationNotice(
+  organizerUid: string,
+  kind:         ModerationKind,
+  action:       AdminModerationAction,
+  title:        string,
+  reason:       string,
+  atMs:         number,
+): OutboxMessageInput {
+  const noun  = kind === 'event' ? 'event' : 'campaign'
+  const name  = (title || `your ${noun}`).slice(0, 150)
+  const facts = reason ? [{ label: 'Reason', value: reason.slice(0, 300) }] : []
+  const id    = `moderation_${kind}_${action}_${organizerUid.replace(/[^A-Za-z0-9_-]/g, '_')}_${atMs}`.slice(0, 200)
+  const base  = { id, audience: { kind: 'organizer' as const, organizerUid }, facts }
   if (action === 'restore') {
-    const subject = `Your ${noun} has been restored`
     return {
-      subject,
-      body:
-        `<p style="margin:0 0 16px">Hi ${safeName},</p>` +
-        `<p style="margin:0 0 16px">Your ${noun} <strong>${safeTitle}</strong> has been restored and is publicly available again.</p>` +
-        reasonHtml,
+      ...base, subject: `Your ${noun} has been restored`, heading: `Your ${noun} has been restored`,
+      intro: `Your ${noun} “${name}” has been restored and is publicly available again.`,
+      path: '/dashboard', ctaLabel: 'Open your dashboard',
     }
   }
-
   if (action === 'under_review') {
-    const subject = `Your ${noun} is under review`
     return {
-      subject,
-      body:
-        `<p style="margin:0 0 16px">Hi ${safeName},</p>` +
-        `<p style="margin:0 0 16px">Your ${noun} <strong>${safeTitle}</strong> is currently under review by our team. ` +
-        `It remains live while we complete the review.</p>` +
-        reasonHtml +
-        `<p style="margin:0 0 16px">If you have questions, please contact support.</p>`,
+      ...base, subject: `Your ${noun} is under review`, heading: `Your ${noun} is under review`,
+      intro: `Your ${noun} “${name}” is currently under review by our team. It remains live while we complete the review. If you have questions, please contact support.`,
+      path: '/support', ctaLabel: 'Contact support',
     }
   }
-
-  // take_down
-  const subject = `Your ${noun} has been taken down`
   return {
-    subject,
-    body:
-      `<p style="margin:0 0 16px">Hi ${safeName},</p>` +
-      `<p style="margin:0 0 16px">Your ${noun} <strong>${safeTitle}</strong> has been taken down and is no longer publicly available. ` +
-      `${kind === 'event' ? 'New registrations are blocked.' : 'New donations are blocked.'}</p>` +
-      reasonHtml +
-      `<p style="margin:0 0 16px">If you believe this is a mistake, please contact support.</p>`,
+    ...base, subject: `Your ${noun} has been taken down`, heading: `Your ${noun} has been taken down`,
+    intro: `Your ${noun} “${name}” has been taken down and is no longer publicly available. ${kind === 'event' ? 'New registrations are blocked.' : 'New donations are blocked.'} If you believe this is a mistake, please contact support.`,
+    path: '/support', ctaLabel: 'Contact support',
   }
 }

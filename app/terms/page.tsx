@@ -29,10 +29,10 @@ export default function TermsPage() {
           'You agree not to use RegisterDesk for unlawful, fraudulent, or abusive activity, or in a way that interferes with the platform or other users.',
         ] },
         { heading: 'Organizer responsibilities', body: [
-          'As an organizer, you are responsible for the accuracy of your event information, for complying with applicable laws, and for handling your attendees’ data and refunds in line with your own published terms.',
+          'As an organizer, you are responsible for the accuracy of your event information, for complying with applicable laws, for handling your attendees’ data, and for publishing the refund terms for your event. Refunds are processed by the RegisterDesk team: you request a refund for a registration from your dashboard, RegisterDesk reviews it, and approved refunds are paid to the original payment method, as described in our Refund Policy.',
         ] },
         { heading: 'Fees and payments', body: [
-          'Event capacity, prepaid event services and transaction fees apply as described on our pricing page. Fees may be exclusive of taxes, which you are responsible for where applicable. Payments are processed through our payment provider.',
+          'Event capacity, prepaid event services and the RegisterDesk platform fee on paid tickets apply as described on our pricing page. Fees may be exclusive of taxes, which you are responsible for where applicable. Payments are processed through our payment provider.',
         ] },
         { heading: 'Intellectual property', body: [
           'RegisterDesk and the platform are owned by us. You retain ownership of the content and data you upload, and you grant us the rights needed to operate the service for you.',

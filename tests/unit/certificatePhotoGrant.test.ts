@@ -12,7 +12,9 @@ type Doc = Record<string, unknown>
 const store = new Map<string, Doc>()
 let deletedIds: string[] = []
 
-vi.mock('@/lib/env', () => ({ ATTENDEE_SESSION_SECRET: 'test-attendee-session-secret' }))
+// Attendee Auth Batch F (F2) — grant signing now enforces the attendee secret's existing 32-character minimum (no
+// fallback, fail closed), so the test secret must meet it.
+vi.mock('@/lib/env', () => ({ ATTENDEE_SESSION_SECRET: 'test-attendee-session-secret-0123456789-abc' }))
 vi.mock('firebase-admin/firestore', () => ({
   FieldValue: { serverTimestamp: () => '__NOW__', increment: (n: number) => ({ __inc: n }) },
 }))

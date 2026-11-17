@@ -7,6 +7,7 @@
 
 import { adminAuth }        from '@/lib/firebase/admin'
 import type { DecodedIdToken } from 'firebase-admin/auth'
+import { hasPrincipalClaim } from '@/lib/auth/principalClaim'
 
 function isAdminUid(uid: string): boolean {
   const raw = process.env.ADMIN_UIDS ?? ''
@@ -24,6 +25,10 @@ export async function resolveAdminUid(
   // window (reuses Firebase Admin SDK; same posture as the organizer path).
   try { decoded = await adminAuth.verifyIdToken(token, true) }
   catch { return null }
+
+  // Attendee Auth Batch A · a token carrying ANY `rd_principal` claim is an attendee principal and
+  // is never an admin — even if its uid were (mis)listed in ADMIN_UIDS. Checked first; costs no read.
+  if (hasPrincipalClaim(decoded)) return null
 
   return isAdminUid(decoded.uid) ? decoded.uid : null
 }

@@ -21,8 +21,17 @@ import { getFeePlanForOrganizer } from '@/lib/billing/feeEngine'
 import { resolveFeeConfig } from '@/lib/fees/resolveFeeConfig'
 import type { PublicPricingConfig, PublicServicePricing, PublicTicketFee } from './publicPricing'
 
-export async function getPublicPricing(): Promise<PublicPricingConfig | null> {
+/**
+ * PRICING-COPY (runtime consistency) — `fresh: true` re-reads the stored configuration ONCE before resolving (the existing
+ * getStoredLayer({ fresh }) path), so every resolver below reads current values. Why it is needed: Next builds the admin
+ * publish route and the /pricing page as separate module layers, each with its OWN businessConfig instance and 60-second
+ * cache — the publish clears only its own copy, so a /pricing regeneration triggered by revalidatePath could still render
+ * up-to-60-second-old prices. Used only by the ISR page (one read per regeneration, never per visitor); the public API keeps
+ * the cached path. No resolver, rate or calculation changes — only how recent the configuration it reads is.
+ */
+export async function getPublicPricing(opts: { fresh?: boolean } = {}): Promise<PublicPricingConfig | null> {
   try {
+    if (opts.fresh === true) await businessConfig.getStoredLayer({ fresh: true })
     const [commercial, catalog] = await Promise.all([resolveGlobalCommercialTerms(), getServiceCatalog()])
     if (!commercial.ok) return null
 

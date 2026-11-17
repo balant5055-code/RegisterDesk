@@ -133,6 +133,8 @@ export interface EventEditPayload {
   whatsappEnabled?: boolean
   certEnabled?:     boolean
   smsEnabled?:      boolean
+  /** Phase 5F.2 — the event-cancellation WhatsApp switch (one gate of several; never enables anything alone). */
+  whatsappCancellationEnabled?: boolean
   // RD-PRODUCT-01F — optional edit reason, recorded in version history (not a field edit).
   reason?: string
 }

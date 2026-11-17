@@ -16,7 +16,7 @@ type PageProps = { params: Promise<{ certificateId: string }> }
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { certificateId } = await params
   return {
-    title:       `Verify Certificate ${certificateId} – RegisterDesk`,
+    title:       `Verify Certificate ${certificateId} | RegisterDesk`,
     description: 'Verify the authenticity of a RegisterDesk certificate.',
     robots:      { index: false, follow: false },
   }

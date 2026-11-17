@@ -50,9 +50,14 @@
 // band inside it carries a second rule above the index.
 //
 // ═══ THE INDEX IS LEVEL BY CONSTRUCTION ══════════════════════════════════════
-// Three groups of 4, 5 and 4, one ledger line each. There were four: Platform held nine
-// links across two tracks until the public Platform section was retired. Its column is not
-// replaced and nothing was invented to fill the space — the band simply narrows to three.
+// Four groups of 4, 6, 5 and 4 — Discover, Platform, Solutions, Company — one ledger line each.
+//
+// RD-SEO-8B · SEO-03 (owner-approved, 2026-11-16) — the PLATFORM line is back, and it is NOT the
+// retired /platform section: it is the header registry's 'product' menu, i.e. the six live
+// commercial pages (/event-management-software … /marathon-registration). Before this, those
+// pages had no server-rendered link from the footer or the header (the header's dropdowns mount
+// their links only while open), so a crawler reached them only through each other. Derived with
+// fromNav like Solutions, so not one of its URLs is typed in this file.
 //
 // "Discover" exists because the previous horizontal line held Events, Causes, Pricing and
 // Contact and nothing else does. Folding them into a column keeps every destination the
@@ -90,10 +95,9 @@ const hrefOf = (m: NavMenu | undefined): string | null => m?.href ?? m?.featured
 /**
  * Discover — the four flat destinations, resolved from the registry rather than typed.
  *
- * "Events" resolves to /events and MUST stay there: /events is a 307 to `/`
- * (app/events/page.tsx), and that indirection is the public contract — every link,
- * bookmark and index entry that already says /events keeps working. Pointing it at `/`
- * would quietly retire a live URL.
+ * "Events" resolves to /events and MUST stay there: /events is the public event index
+ * (app/events/page.tsx) — every link, bookmark and index entry that already says /events
+ * keeps working. Pointing it at `/` would quietly retire a live URL.
  */
 const DISCOVER = {
   title: 'Discover',
@@ -121,6 +125,8 @@ function fromNav(id: string, title: string): { title: string; links: Dest[] } {
   return { title, links }
 }
 
+/** RD-SEO-8B · SEO-03 — the six commercial pages, from the header registry's 'product' menu. */
+const PLATFORM  = fromNav('product', 'Platform')
 const SOLUTIONS = fromNav('solutions', 'Solutions')
 /** Company is footer-specific; every href is a route that exists (verified). */
 const COMPANY = {
@@ -233,10 +239,11 @@ export function HomeFooter() {
             <span aria-hidden className="mt-3 block h-px w-10 bg-hero-accent-rule" />
           </div>
 
-          {/* ══ The ledger ══ Three ruled lines, hairlines BETWEEN them only. */}
+          {/* ══ The ledger ══ Four ruled lines, hairlines BETWEEN them only. */}
           <nav aria-label="Site index" className="lg:col-span-9">
             <div className="divide-y divide-border/50 border-y border-border/50 lg:border-t-0">
               <IndexRow title={DISCOVER.title} links={DISCOVER.links} />
+              <IndexRow title={PLATFORM.title} links={PLATFORM.links} />
               <IndexRow title={SOLUTIONS.title} links={SOLUTIONS.links} />
               <IndexRow title={COMPANY.title} links={COMPANY.links} />
             </div>

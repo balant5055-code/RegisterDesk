@@ -6,8 +6,16 @@
 //   • checkInSyncQueue — queued offline check-in actions awaiting replay.
 //   • meta           — small key/value records (the current event slug).
 //
-// Security model: the cache only ever holds ONE event. Selecting a different
-// event wipes both the attendee cache and the queue (see setCurrentEvent).
+// Security model: the ATTENDEE cache only ever holds ONE event. Selecting a different
+// event wipes the attendee cache (see setCurrentEvent).
+//
+// RD-CHECKIN-AUDIT H1 / L7 (2026-11-11) — the QUEUE is never wiped. It used to be cleared with the cache,
+// so an operator who admitted people offline at Event A and then opened Event B's scanner before syncing
+// silently destroyed every one of those admissions. Each queue item carries its own `eventSlug` (and, now,
+// the operator who scanned it), so the queue is isolated per event by its records, not by deletion. Only
+// items already confirmed by the server (`synced`) are ever pruned — `pending` and `conflict` stay until the
+// server has them or an operator has seen the conflict. Signing out clears the attendee cache the same way
+// and keeps the unsynced admissions for that operator's next session (clearDeviceCacheOnSignOut).
 
 export interface CachedAttendee {
   registrationId: string
@@ -31,6 +39,10 @@ export interface CachedAttendee {
   hasIdentifier?: boolean
 }
 
+/**
+ * `failed` is LEGACY: the old replay marked a 401 item `failed` and never retried it. Such items are
+ * unsynced admissions, so the replay (lib/checkin/offlineSync.isReplayable) treats them as pending.
+ */
 export type QueueStatus = 'pending' | 'synced' | 'conflict' | 'failed'
 
 export interface QueueItem {
@@ -39,10 +51,45 @@ export interface QueueItem {
   registrationId: string
   attendeeName:   string
   eventSlug:      string
-  scannedAt:      string          // ISO, when the operator scanned offline
+  /** Event name as shown to the operator when it was scanned — for the conflict list. */
+  eventName?:     string
+  scannedAt:      string          // ISO, when the operator scanned offline (device clock — evidence only)
   source:         string
   status:         QueueStatus
   message?:       string          // conflict / failure detail
+  /** The account that scanned it — replayed under that account only (absent on items from older builds). */
+  operatorUid?:   string
+  /** Gap B — that operator's display name when they scanned it, so a recovery screen can name them. */
+  operatorName?:  string
+  attempts?:      number
+  lastAttemptAt?: string
+  /** The last RETRYABLE failure (network / 5xx / 429 / credential) — the item is still pending. */
+  lastError?:     string
+  resolvedAt?:    string
+  /**
+   * RD-CHECKIN-AUDIT Gap B — the server-recorded approval under which ANOTHER account may sync this item
+   * (its original operator was removed). Added beside `operatorUid`, which never changes: the item still
+   * says who scanned it, and the server attributes the admission to that operator.
+   */
+  handover?:      QueueHandover
+}
+
+export interface QueueHandover {
+  id:          string
+  /** The owner / manager who approved it — the only account that may replay the item under it. */
+  approvedBy:  string
+  reason:      string
+  approvedAt:  string
+  expiresAtMs: number
+}
+
+/**
+ * PURE — the ONLY queue items that may be removed: those the server has already confirmed. A pending or
+ * conflicted item is an admission the server does not have yet (or one an operator must look at), so no
+ * housekeeping path — event switch, sign-out — ever deletes it.
+ */
+export function prunableQueueIds(items: QueueItem[]): number[] {
+  return items.filter(i => i.status === 'synced' && i.id != null).map(i => i.id!)
 }
 
 const DB_NAME  = 'rd-checkin'
@@ -51,6 +98,8 @@ const ATTENDEES = 'attendees'
 const QUEUE     = 'checkInSyncQueue'
 const META      = 'meta'
 const META_EVENT_KEY = 'currentEvent'
+/** RD-CHECKIN-RELEASE C — the account the ATTENDEE cache on this device belongs to. */
+const META_DEVICE_UID = 'deviceUid'
 
 function hasIDB(): boolean {
   return typeof indexedDB !== 'undefined'
@@ -117,33 +166,92 @@ export async function getCurrentEvent(): Promise<string | null> {
   } finally { db.close() }
 }
 
+/** Removes the queue items `prunableQueueIds` allows — synced ones only. */
+async function pruneSyncedQueue(db: IDBDatabase): Promise<void> {
+  const items = await tx<QueueItem[]>(db, QUEUE, 'readonly', s => s.getAll() as IDBRequest<QueueItem[]>)
+  const ids = prunableQueueIds(items)
+  if (ids.length === 0) return
+  await new Promise<void>((resolve, reject) => {
+    const t = db.transaction(QUEUE, 'readwrite')
+    const s = t.objectStore(QUEUE)
+    for (const id of ids) s.delete(id)
+    t.oncomplete = () => resolve()
+    t.onerror    = () => reject(t.error)
+  })
+}
+
 /**
- * Selects the active event. If it differs from what's cached, wipes the
- * attendee cache AND the sync queue so no other event's data ever lingers.
- * Returns true if a wipe occurred.
+ * Selects the active event. If it differs from what's cached, wipes the ATTENDEE cache so no other
+ * event's list lingers. The queue is kept (H1): unsynced admissions for the previous event stay pending
+ * and replay with their own `eventSlug`; only server-confirmed items are pruned.
+ * Returns true if the cache was wiped.
  */
-export async function setCurrentEvent(eventSlug: string): Promise<boolean> {
+export async function setCurrentEvent(eventSlug: string, operatorUid?: string | null): Promise<boolean> {
   if (!hasIDB()) return false
   const db = await openDb()
   try {
-    const rec = await tx<{ key: string; value: string } | undefined>(db, META, 'readonly', s => s.get(META_EVENT_KEY))
-    const changed = rec?.value !== eventSlug
+    const rec   = await tx<{ key: string; value: string } | undefined>(db, META, 'readonly', s => s.get(META_EVENT_KEY))
+    const owner = await tx<{ key: string; value: string } | undefined>(db, META, 'readonly', s => s.get(META_DEVICE_UID))
+    // RD-CHECKIN-RELEASE C — another account's cache is never reused, even for the same event.
+    const changed = rec?.value !== eventSlug || (!!operatorUid && owner?.value !== operatorUid)
     if (changed) {
       await clearStore(db, ATTENDEES)
-      await clearStore(db, QUEUE)
+      await pruneSyncedQueue(db)
     }
     await tx(db, META, 'readwrite', s => s.put({ key: META_EVENT_KEY, value: eventSlug }))
+    if (operatorUid) await tx(db, META, 'readwrite', s => s.put({ key: META_DEVICE_UID, value: operatorUid }))
     return changed
   } finally { db.close() }
 }
 
-export async function clearAll(): Promise<void> {
+/** Whether this browser already HAS the check-in database — answered without creating it. */
+async function checkinDbExists(): Promise<boolean> {
+  if (!hasIDB()) return false
+  const list = (indexedDB as IDBFactory & { databases?: () => Promise<{ name?: string }[]> }).databases
+  if (typeof list !== 'function') return false   // cannot tell without creating it; the in-page transition still clears
+  try { return (await list.call(indexedDB)).some(d => d.name === DB_NAME) } catch { return false }
+}
+
+/**
+ * RD-CHECKIN-RELEASE C — makes the attendee cache follow the signed-in ACCOUNT, however the session ended.
+ *
+ * Browser QA found the gap: the dashboard's sign-out calls signOut() and IMMEDIATELY navigates away, so the
+ * in-page sign-out transition (AuthProvider) started clearing the cache and was killed by the navigation —
+ * the event's attendee list (names, ticket codes) stayed on the device. Any sign-out that navigates at once
+ * (header, idle expiry, revocation) had the same race.
+ *
+ * So the rule is checked on every page load and every account change, not only at the moment of sign-out:
+ * signed out, or signed in as a DIFFERENT account than the cache was built for → attendee cache and event
+ * marker cleared, the queue pruned of server-confirmed items only. Pending / conflicted scans are never
+ * touched. Does nothing — and creates nothing — on a browser that never opened the check-in database.
+ */
+export async function reconcileDeviceAccount(uid: string | null): Promise<'absent' | 'kept' | 'cleared'> {
+  if (!await checkinDbExists()) return 'absent'
+  const db = await openDb()
+  try {
+    const owner = await tx<{ key: string; value: string } | undefined>(db, META, 'readonly', s => s.get(META_DEVICE_UID))
+    if (uid !== null && owner?.value === uid) return 'kept'
+    await clearStore(db, ATTENDEES)
+    await clearStore(db, META)
+    await pruneSyncedQueue(db)
+    if (uid) await tx(db, META, 'readwrite', s => s.put({ key: META_DEVICE_UID, value: uid }))
+    return 'cleared'
+  } finally { db.close() }
+}
+
+/**
+ * L7 — sign-out on a gate device: the attendee list (names and ticket codes of a whole event) leaves the
+ * device, and the current-event marker with it. Unsynced admissions do NOT: they are kept, owned by the
+ * operator who scanned them, and replay at that operator's next session. Never deletes a pending or
+ * conflicted item.
+ */
+export async function clearDeviceCacheOnSignOut(): Promise<void> {
   if (!hasIDB()) return
   const db = await openDb()
   try {
     await clearStore(db, ATTENDEES)
-    await clearStore(db, QUEUE)
     await clearStore(db, META)
+    await pruneSyncedQueue(db)
   } finally { db.close() }
 }
 
@@ -221,6 +329,35 @@ export async function updateQueueItem(id: number, patch: Partial<QueueItem>): Pr
   try {
     const rec = await tx<QueueItem | undefined>(db, QUEUE, 'readonly', s => s.get(id))
     if (rec) await tx(db, QUEUE, 'readwrite', s => s.put({ ...rec, ...patch, id }))
+  } finally { db.close() }
+}
+
+/**
+ * Gap B — attaches an approved handover to exactly these queue items, in one IndexedDB transaction. An item
+ * that has meanwhile been synced, or that belongs to a different original operator, is left untouched —
+ * `operatorUid` itself is never rewritten (and never added to a legacy item).
+ */
+export async function stampHandover(ids: number[], originalOperatorUid: string | null, handover: QueueHandover): Promise<number> {
+  if (!hasIDB() || ids.length === 0) return 0
+  const db = await openDb()
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      const t = db.transaction(QUEUE, 'readwrite')
+      const s = t.objectStore(QUEUE)
+      let stamped = 0
+      for (const id of ids) {
+        const r = s.get(id)
+        r.onsuccess = () => {
+          const rec = r.result as QueueItem | undefined
+          // null = a legacy (unattributed) approval: it may only ever cover items that name NO operator.
+          if (!rec || rec.status === 'synced' || (rec.operatorUid ?? null) !== originalOperatorUid) return
+          s.put({ ...rec, id, handover, status: 'pending', message: undefined })
+          stamped++
+        }
+      }
+      t.oncomplete = () => resolve(stamped)
+      t.onerror    = () => reject(t.error)
+    })
   } finally { db.close() }
 }
 

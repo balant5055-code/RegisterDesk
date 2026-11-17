@@ -61,6 +61,7 @@ import { splitVenueName } from './primitives'
 import type { PassPublic } from '@/components/event-templates/types'
 import type { PassAvailability } from '@/lib/registrations/types'
 import type { OrganizerInfo, PhysicalVenueConfig } from '@/components/wizard/eventDetailsConfig'
+import { imageDimensionAttrs, type ImageDimensions } from '@/lib/media/imageDimensions'
 
 /** The same contract SportsHero took — SportsTemplate passes it unchanged. */
 export interface SportsCoverProps {
@@ -70,6 +71,8 @@ export interface SportsCoverProps {
   discipline?:        string
   edition?:           string
   bannerUrl?:         string
+  /** RD-SEO-8F.2 · SEO-32 — the poster's stored size; reserves its box before it loads. */
+  bannerDims?:        ImageDimensions | null
   slug:               string
   startDate:          string
   startTime?:         string
@@ -112,7 +115,7 @@ const ON_MEDIA_CALENDAR = cn(ON_MEDIA_BUTTON, '[&>svg:first-child]:text-hero-acc
 
 export function SportsCover(props: SportsCoverProps) {
   const {
-    title, tagline, shortDesc, discipline, edition, bannerUrl, slug,
+    title, tagline, shortDesc, discipline, edition, bannerUrl, bannerDims, slug,
     startDate, startTime = '', endDate = '', endTime = '',
     venueType, venueName, lifecycleStatus, registrationOpen, isFreeEvent, passes, availability,
     organizer, ctaLabel, countdownLabel, distances, physical,
@@ -453,6 +456,7 @@ function calendarDate(value: string): Date | null {
                   <img
                     src={bannerUrl}
                     alt={`${title} event poster`}
+                    {...imageDimensionAttrs(bannerDims)}
                     fetchPriority="high"
                     decoding="async"
                     className="block h-auto max-h-[38vh] w-full object-contain lg:max-h-[14rem]"

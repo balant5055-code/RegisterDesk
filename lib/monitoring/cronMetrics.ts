@@ -32,6 +32,19 @@ export interface CronMetricDoc {
   updatedAt:      unknown
 }
 
+/**
+ * R-B — marks that a run STARTED (lastStartedAt), before any work. A run the platform kills at its maxDuration never
+ * reaches recordCronExecution; with this marker such a run is visible (lastStartedAt later than lastRunAt) instead of
+ * silent. Never throws, never counts a run (runCount / failureCount stay recordCronExecution's).
+ */
+export async function recordCronStart(cronName: string): Promise<void> {
+  try {
+    await adminDb.collection(OPERATIONS_METRICS).doc(cronName).set({ cronName, lastStartedAt: FieldValue.serverTimestamp() }, { merge: true })
+  } catch (e) {
+    console.error('[recordCronStart] failed (non-fatal):', cronName, e instanceof Error ? e.name : 'error')
+  }
+}
+
 /** Records one cron run into operationsMetrics/{cronName}. Fire-and-forget safe. */
 export async function recordCronExecution(cronName: string, input: CronExecutionInput): Promise<void> {
   try {

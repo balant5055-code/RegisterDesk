@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server'
 const h = vi.hoisted(() => ({ calls: [] as string[], lateThrows: false }))
 vi.mock('@/lib/cron/auth', () => ({ isAuthorizedCron: () => true, cronUnauthorized: () => new Response('no', { status: 401 }) }))
 vi.mock('@/lib/monitoring/sentry', () => ({ captureFinancialError: () => undefined, flushMonitoring: async () => undefined }))
-vi.mock('@/lib/monitoring/cronMetrics', () => ({ recordCronExecution: async () => undefined }))
+vi.mock('@/lib/monitoring/cronMetrics', () => ({ recordCronExecution: async () => undefined, recordCronStart: async () => undefined }))
 vi.mock('@/lib/payments/registrationReconciliation', () => {
   const step = (name: string) => async () => { h.calls.push(name); return { name } }
   return {
@@ -40,7 +40,10 @@ describe('P2-3 · cron ordering and isolation', () => {
     const r = await run()
     expect(r.status).toBe(200)
     expect(h.calls).toEqual(['captureSweep', 'credits', 'reversals', 'holdClosures', 'ledgerSweep', 'strandedCaptures'])
-    expect(r.body.strandedCaptures).toEqual({ error: 'simulated late-pass failure' })
+    // R-B — reported in its place with its status and error NAME (an error message is never echoed: it may carry a
+    // gateway payload); the step's own record says the same
+    expect(r.body.strandedCaptures).toEqual({ status: 'error', error: 'Error' })
+    expect((r.body.steps as Record<string, { status: string }>).strandedCaptures.status).toBe('error')
     expect(r.body.credits).toEqual({ name: 'credits' })
   })
 })

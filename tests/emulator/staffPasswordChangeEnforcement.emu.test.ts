@@ -69,6 +69,9 @@ describeEmu('RD-STAFF-PW-01 · forced password change + print downloads (real Au
     await adminDb.recursiveDelete(adminDb.doc(`users/${ORG}`)).catch(() => null)
     await adminDb.doc(`events/${DRAFT}`).delete().catch(() => null)
     await adminAuth.deleteUser(ORG).catch(() => null)
+    // RD-STAFF-SEC-02 — removal now leaves a tombstone profile and a quota document; neither outlives the test.
+    for (const d of (await adminDb.collection('staffAccounts').where('organizerUid', '==', ORG).get()).docs) await d.ref.delete()
+    await adminDb.doc(`staffQuotas/${ORG}`).delete().catch(() => null)
   }, T)
 
   it('with the TEMPORARY password every gate API refuses a direct call; /api/staff/me still answers', async () => {
@@ -90,7 +93,7 @@ describeEmu('RD-STAFF-PW-01 · forced password change + print downloads (real Au
 
   it('POST /api/staff/password stays reachable; after the change (fresh sign-in) check-in works', async () => {
     const token = await signIn(staffEmail, tempPassword)
-    const pw = await (await import('@/app/api/staff/password/route')).POST(req('/api/staff/password', token, 'POST', { password: 'MyOwnGatePassw0rd!' }))
+    const pw = await (await import('@/app/api/staff/password/route')).POST(req('/api/staff/password', token, 'POST', { currentPassword: tempPassword, password: 'MyOwnGatePassw0rd!' }))
     expect(pw.status).toBe(200)
     const fresh = await signIn(staffEmail, 'MyOwnGatePassw0rd!')
     expect((await ws.authorizeWorkspace(req('/x', fresh), 'checkin')).ok).toBe(true)
@@ -117,7 +120,7 @@ describeEmu('RD-STAFF-PW-01 · forced password change + print downloads (real Au
   it('gate-only staff are refused by both print download routes; the organizer passes authorization', async () => {
     // Change the password first so the refusal below is the ROLE, not the pending change.
     const t0 = await signIn(staffEmail, tempPassword)
-    expect((await (await import('@/app/api/staff/password/route')).POST(req('/api/staff/password', t0, 'POST', { password: 'AnotherGatePassw0rd!' }))).status).toBe(200)
+    expect((await (await import('@/app/api/staff/password/route')).POST(req('/api/staff/password', t0, 'POST', { currentPassword: tempPassword, password: 'AnotherGatePassw0rd!' }))).status).toBe(200)
     const staff = await signIn(staffEmail, 'AnotherGatePassw0rd!')
     const org = await signIn(ORG_EMAIL, ORG_PASSWORD)
     const item = await import('@/app/api/organizer/print-jobs/[jobId]/items/[registrationId]/download/route')

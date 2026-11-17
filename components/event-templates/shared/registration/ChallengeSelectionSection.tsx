@@ -139,7 +139,8 @@ export function ChallengeSelectionSection({
   const trust = [
     { icon: ShieldCheck, label: 'Secure Registration' },
     { icon: Zap,         label: 'Instant Confirmation' },
-    hasRefundPolicy && { icon: RotateCcw, label: 'Easy Refund' },
+    // Names the organiser's published refund policy; never promises an "easy" refund (decision B).
+    hasRefundPolicy && { icon: RotateCcw, label: 'Refund policy' },
   ].filter(Boolean) as { icon: LucideIcon; label: string }[]
 
   if (challenges.length === 0) return null

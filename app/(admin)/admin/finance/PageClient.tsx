@@ -27,6 +27,8 @@ import { RefundRequestsPanel } from '@/components/admin/RefundRequestsPanel'
 // PL-A7 · P2-16 — UI for the existing manual-refund and cancellation-liability APIs
 import { ManualRefundsPanel } from '@/components/admin/ManualRefundsPanel'
 import { CancellationLiabilitiesPanel } from '@/components/admin/CancellationLiabilitiesPanel'
+// Release Engine — the eligible funds event-wise (read-only; the release stays the global action)
+import { ReleaseEligibleBreakdownPanel } from '@/components/admin/ReleaseEligibleBreakdownPanel'
 import { ledgerRowMeaning } from '@/lib/finance/ledgerRowKind'
 import { formatExactINR } from '@/lib/finance/format'
 import type {
@@ -2275,6 +2277,9 @@ export default function AdminFinancePage() {
               ) : null}
             </div>
           </div>
+
+          {/* The eligible funds event-wise — reloads with the preview above (Refresh, and after a release run) */}
+          <ReleaseEligibleBreakdownPanel preview={releasePreview} onRefresh={() => void fetchReleasePreview()} />
 
           {/* P2.1A — the manual release runs, newest first (paged; the hourly runs report through scheduledRun) */}
           <div className="rounded-xl border border-border bg-card shadow-sm">

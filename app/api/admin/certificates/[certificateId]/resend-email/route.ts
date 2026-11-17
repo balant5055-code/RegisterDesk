@@ -25,6 +25,8 @@ export async function POST(
   }
 
   const r = await emailCertificate(cert, { force: true })
+  // Phase 5E — no admin bypass: the organizer's "Certificate emails" setting is off, so nothing was sent.
+  if (r.reason === 'suppressed') return NextResponse.json({ error: r.error, suppressed: true }, { status: 409 })
   if (!r.success) return NextResponse.json({ error: r.error ?? 'Email delivery failed.' }, { status: 502 })
 
   void logAdminAction({ adminUid, action: 'support.certificate_resent', entityType: 'certificate', entityId: certificateId })

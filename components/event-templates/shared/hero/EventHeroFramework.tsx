@@ -38,13 +38,14 @@
 
 import { createElement, useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
-import { motion, useReducedMotion } from 'framer-motion'
+import { useReducedMotion } from 'framer-motion'
+import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { ArrowRight, Share2, Copy, Check, Download, MoreHorizontal, ChevronDown, BadgeCheck, Users } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { AddToCalendarButton } from '@/components/event-templates/shared/ui/AddToCalendarButton'
 import { ImageLightbox } from '@/components/event-templates/shared/ui/ImageLightbox'
-import { EASE, EVENT_CONTAINER, CARD, TYPE } from '@/components/event-templates/shared/ui/framework'
+import { EVENT_CONTAINER, CARD, TYPE } from '@/components/event-templates/shared/ui/framework'
 import { pad2, useEventClock } from '@/components/event-templates/shared/hero/useEventClock'
 
 // ─── Public contract ─────────────────────────────────────────────────────────────
@@ -174,10 +175,6 @@ export function EventHeroFramework({
   const MENU_ITEM =
     'flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-fs-sm font-medium text-foreground transition-colors hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none'
 
-  const rise = (delay: number) => reduce
-    ? {}
-    : { initial: { opacity: 0, y: 14 }, animate: { opacity: 1, y: 0 },
-        transition: { duration: 0.55, ease: EASE, delay } }
 
   const cdSegments = [{ v: cd?.d, l: 'Days' }, { v: cd?.h, l: 'Hrs' }, { v: cd?.m, l: 'Min' }]
   const posterName = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'event'}-poster`
@@ -190,7 +187,7 @@ export function EventHeroFramework({
 
         {/* ── Rank 1 · Registration status · event type ────────────────────────── */}
         {(status || kicker) && (
-          <motion.div {...rise(0.04)} className="flex flex-wrap items-center gap-2">
+          <HeroIn delay={0.04} className="flex flex-wrap items-center gap-2">
             {status && (
               <span className={cn(
                 'inline-flex items-center gap-2 rounded-full px-3 py-1 text-fs-2xs font-bold',
@@ -208,18 +205,18 @@ export function EventHeroFramework({
                 {kicker}
               </span>
             )}
-          </motion.div>
+          </HeroIn>
         )}
 
         {/* ── Ranks 2 & 3 · title + description, full width above the split ────── */}
-        <motion.div {...rise(0.1)} className="mt-6 flex flex-col gap-2.5">
+        <HeroIn variant="rise" delay={0.1} className="mt-6 flex flex-col gap-2.5">
           <h1 id={headingId} className="max-w-4xl text-[clamp(28px,2.7vw,38px)] font-bold leading-[1.08] tracking-[-0.02em] text-foreground">
             {title}
           </h1>
           {tagline && (
             <p className="max-w-2xl text-[clamp(15px,1.2vw,17px)] leading-relaxed text-muted-foreground">{tagline}</p>
           )}
-        </motion.div>
+        </HeroIn>
 
         {/* ── The split · narrative (7) · registration panel (5) ────────────────
              The PANEL is first in the DOM on purpose. On mobile that puts price and
@@ -231,7 +228,7 @@ export function EventHeroFramework({
 
           {/* ═══ THE REGISTRATION PANEL — DOM-first, visually right on lg ═══════ */}
           {hasPanel && (
-            <motion.div {...rise(0.15)} className="lg:col-span-5 lg:col-start-8 lg:row-start-1">
+            <HeroIn variant="rise" delay={0.15} className="lg:col-span-5 lg:col-start-8 lg:row-start-1">
               <div className={cn(CARD, 'flex flex-col overflow-hidden')}>
 
                 {/* Decision block */}
@@ -331,7 +328,7 @@ export function EventHeroFramework({
                   )}
                 </div>
               </div>
-            </motion.div>
+            </HeroIn>
           )}
 
           {/* ═══ Narrative · metadata → secondary actions → organiser ═══════════ */}
@@ -341,7 +338,7 @@ export function EventHeroFramework({
                 Falls back to a plain list when a caller supplies unlabelled rows, so
                 a <dd> is never emitted without its <dt>. */}
             {essentials.length > 0 && (
-              <motion.div {...rise(0.16)}>
+              <HeroIn delay={0.16}>
                 {essentials.every(e => !!e.label) ? (
                   <dl className="grid gap-x-8 gap-y-5 sm:grid-cols-2">
                     {essentials.map((e, i) => (
@@ -372,11 +369,11 @@ export function EventHeroFramework({
                     ))}
                   </ul>
                 )}
-              </motion.div>
+              </HeroIn>
             )}
 
             {/* Secondary actions — deliberately after the primary CTA in the DOM */}
-            <motion.div {...rise(0.24)} className="flex flex-wrap items-center gap-2.5">
+            <HeroIn delay={0.24} className="flex flex-wrap items-center gap-2.5">
               {calendar && <AddToCalendarButton {...calendar} label="Add to Calendar" className={SECONDARY_BTN} />}
 
               {/* More — progressive disclosure for the low-frequency actions */}
@@ -423,18 +420,18 @@ export function EventHeroFramework({
                   </div>
                 )}
               </div>
-            </motion.div>
+            </HeroIn>
 
             {/* Rank 9 · organiser attribution */}
             {organizer?.name?.trim() && (
-              <motion.div {...rise(0.28)} className="flex items-center gap-2 border-t border-border/60 pt-5 text-fs-sm text-muted-foreground">
+              <HeroIn delay={0.28} className="flex items-center gap-2 border-t border-border/60 pt-5 text-fs-sm text-muted-foreground">
                 <span>Hosted by <span className="font-semibold text-foreground">{organizer.name}</span></span>
                 {organizer.verified && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-action/10 px-2 py-0.5 text-fs-2xs font-bold text-action">
                     <BadgeCheck className="size-3.5" aria-hidden />Verified
                   </span>
                 )}
-              </motion.div>
+              </HeroIn>
             )}
           </div>
         </div>

@@ -14,6 +14,7 @@ import { Dialog } from '@/components/ui/Dialog'
 import { PublishAgreementDialog } from '@/components/legal/PublishAgreementDialog'
 import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 import { PERMANENT_DELETE_TITLE, PERMANENT_DELETE_DESCRIPTION } from '@/lib/events/permanentDeleteCopy'
+import { refundWindowLabel, REFUND_WINDOW_HOURS, REFUND_DEDUCTION_PERCENT } from '@/lib/wallet/serviceRequestRules'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -44,9 +45,11 @@ async function callAction(
 // ─── Cancellation Modal ───────────────────────────────────────────────────────
 
 function CancellationModal({
-  eventId, token, onSuccess, onClose,
+  eventId, token, onSuccess, onClose, refundWindowText,
 }: {
   eventId: string; token: string; onSuccess: () => void; onClose: () => void
+  /** RD-RRW — this event's refund request window, e.g. "48 hours" (refundWindowLabel). */
+  refundWindowText: string
 }) {
   const { showToast }         = useToast()
   const [reason,  setReason]  = useState('')
@@ -110,7 +113,7 @@ function CancellationModal({
           Cancelling this event will stop all new registrations immediately and notify attendees
           via the public event page. This action cannot be undone easily. If the event took place, use
           Mark Complete instead. Unused WhatsApp, certificate and photo credits can be refunded from the
-          event&apos;s Wallet for 24 hours after closing.
+          event&apos;s Wallet for {refundWindowText} after closing.
         </span>
       </div>
       <label className="block space-y-1.5">
@@ -243,6 +246,8 @@ function CopyLinkButton({ slug }: { slug: string }) {
 type ModalState = 'none' | 'cancel' | 'close_reg' | 'reopen_reg' | 'complete' | 'archive' | 'duplicate' | 'unpublish' | 'republish' | 'restore' | 'delete_permanent'
 
 export default function EventActionsPanel({ event, token, onSuccess, mode = 'flat' }: Props) {
+  // RD-RRW — the event's own Event Wallet service-refund window (server-resolved), named in the closing dialogs.
+  const refundWindowText                = refundWindowLabel(event.refundWindowHours ?? REFUND_WINDOW_HOURS)
   const router                          = useRouter()
   const { showToast }                   = useToast()
   const [modal, setModal]               = useState<ModalState>('none')
@@ -604,6 +609,7 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
       {modal === 'cancel' && (
         <CancellationModal
           eventId={event.draftId}
+          refundWindowText={refundWindowText}
           token={token}
           onSuccess={onSuccess}
           onClose={() => setModal('none')}
@@ -639,7 +645,7 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
       {modal === 'complete' && (
         <ConfirmModal
           title="Mark as Completed"
-          description="This event will become read-only and stop taking registrations and purchases. Only archiving is allowed after completion. For 24 hours after completing it, you can request a refund of unused WhatsApp, certificate and photo credits from the event's Wallet (a 2% deduction applies)."
+          description={`This event will become read-only and stop taking registrations and purchases. Only archiving is allowed after completion. For ${refundWindowText} after completing it, you can request a refund of unused WhatsApp, certificate and photo credits from the event's Wallet (a ${REFUND_DEDUCTION_PERCENT}% deduction applies).`}
           confirmLabel="Mark Complete"
           confirmCls="bg-sky-600 hover:bg-sky-700"
           icon={CheckCircle}
@@ -652,7 +658,7 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
       {modal === 'archive' && (
         <ConfirmModal
           title="Archive Event"
-          description="This event will be hidden from active lists. It becomes permanently read-only. Refunds of unused credits are requested from the event's Wallet within 24 hours of the event being closed."
+          description={`This event will be hidden from active lists. It becomes permanently read-only. Refunds of unused credits are requested from the event's Wallet within ${refundWindowText} of the event being closed.`}
           confirmLabel="Archive Event"
           confirmCls="bg-muted-foreground hover:opacity-80"
           icon={Archive}

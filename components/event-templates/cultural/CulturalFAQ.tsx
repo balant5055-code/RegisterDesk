@@ -55,7 +55,8 @@ function buildFAQs(
     {
       id:       'refund',
       question: 'What is the refund or cancellation policy for tickets?',
-      answer:   'Tickets are non-refundable once purchased unless the event is cancelled or rescheduled by the organiser. Please contact the organiser for transfer or exchange requests.',
+      // OWNER-APPROVED refund process (decision B) — never terms the organiser did not publish.
+      answer:   'This event’s refund terms are set by its organiser. To ask for a refund, contact the organiser, who can request one from RegisterDesk; approved refunds are paid to the original payment method.',
     },
   ]
 }

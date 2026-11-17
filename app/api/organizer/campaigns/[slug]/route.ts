@@ -10,7 +10,7 @@
 //     Index: (campaignSlug ASC, status ASC, paidAt DESC) — already in firestore.indexes.json
 
 import { NextRequest, NextResponse }  from 'next/server'
-import { verifyCaller }                from '@/lib/team/access'
+import { verifyCaller, requireWorkspaceOwner } from '@/lib/team/access'
 import { getCampaignBySlug }           from '@/lib/firebase/firestore/campaigns'
 import {
   getDonationCounter,
@@ -130,6 +130,9 @@ export async function GET(
   // Auth — canonical caller verification (email-verification gate enforced).
   const caller = await verifyCaller(req)
   if (!caller) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  // RD-STAFF-SEC-02 H1 — a gate staff credential is never an organizer: refused here, server-side.
+  const ownerAccess = await requireWorkspaceOwner(caller)
+  if (!ownerAccess.ok) return NextResponse.json({ error: ownerAccess.reason }, { status: ownerAccess.status })
   const uid = caller.uid
 
   // Load campaign and verify ownership

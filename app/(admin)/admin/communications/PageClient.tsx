@@ -76,7 +76,7 @@ export default function AdminCommunicationsPage() {
             <Card title="Message status">
               <div className="grid grid-cols-2 gap-px overflow-hidden bg-border">
                 <Mini label="Total" value={fig(data.messages, 'total')} />
-                <Mini label="Status unknown" value={fig(data.messages, 'unknown')} />
+                <Mini label="Unknown" value={fig(data.messages, 'unknown')} />
                 <Mini label="Skipped" value={fig(data.messages, 'skipped')} />
                 <Mini label="Pending" value={fig(data.messages, 'queued')} />
                 <Mini label="Reminders sent" value={data.reminders.sent.toLocaleString('en-IN')} />

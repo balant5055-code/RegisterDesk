@@ -5,6 +5,7 @@
 
 import type { Metadata } from 'next'
 import { buildMetadata } from '@/lib/marketing/seo'
+import { AuthProvider } from '@/components/auth/AuthProvider'
 
 export const metadata: Metadata = buildMetadata({
   title:       'Admin sign in | RegisterDesk',
@@ -13,6 +14,8 @@ export const metadata: Metadata = buildMetadata({
   noIndex:     true,
 })
 
+// RD-SEO-07 — the session is provided per surface, not at the app root; kept on the sign-in page (see
+// app/(auth)/layout.tsx for why).
 export default function AdminAuthLayout({ children }: { children: React.ReactNode }) {
-  return <>{children}</>
+  return <AuthProvider>{children}</AuthProvider>
 }

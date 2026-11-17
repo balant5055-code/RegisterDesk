@@ -99,6 +99,10 @@ describe('source contracts', () => {
   })
   it('no financial module was given a write it did not have: the staging helper only creates the outbox document', () => {
     const a = src('lib/notifications/attendeeOutbox.ts')
-    expect(a.match(/tx\.(create|set|update|delete)\(/g)).toEqual(['tx.create('])
+    // EMAIL-REL-1 — plus the manual-retry re-arm (rearmConfirmationForRetry), which writes ONLY the outbox document too
+    expect(a.match(/tx\.(create|set|update|delete)\(/g)).toEqual(['tx.create(', 'tx.create(', 'tx.update('])
+    const rearm = a.slice(a.indexOf('export async function rearmConfirmationForRetry('))
+    expect(rearm.match(/tx\.(create|update)\(\w+/g)).toEqual(['tx.create(ref', 'tx.update(ref'])
+    expect(rearm).toContain('const ref = attendeeOutboxRef(id)')
   })
 })

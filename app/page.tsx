@@ -5,10 +5,13 @@
 // anything, and only the search capsule hydrates.
 //
 // ONE CANONICAL SOURCE. Every event on this page comes from lib/firebase/firestore/publicEvents
-// — `listPublishedEvents` for the hero and the upcoming rail. (SEO-2, 2026-11-10, owner-approved: the
-// Recently Completed rail was removed — the home page lists upcoming events only; finished events keep
-// their URLs.) It applies the SAME moderation-takedown, private-visibility and archive
-// gates and the same registration-counter join. Reading `events` directly through adminDb here
+// — `listPublishedEvents` for the hero and the upcoming rail, `listRecentlyCompletedEvents` for
+// the completed rail. Both apply the SAME moderation-takedown, private-visibility and archive
+// gates and the same registration-counter join.
+//
+// 2026-11-11 (owner): the Recently Completed rail is BACK (SEO-2 had removed it). Showing a finished
+// event is not indexing it: its page stays `noindex, follow` and out of the sitemap
+// (lib/events/eventIndexability) — a link from here only lets visitors and crawlers reach it. Reading `events` directly through adminDb here
 // would bypass all of that in a single step — so it is never done.
 //
 // They are two functions rather than one because they answer different questions.
@@ -40,17 +43,32 @@
 // throws is not cached, so the last good page keeps being served and the next request retries.
 
 import type { Metadata } from 'next'
-import { listPublishedEvents } from '@/lib/firebase/firestore/publicEvents'
-import { facetCounts } from '@/components/discovery/lib/collection'
+import { listPublishedEvents, listRecentlyCompletedEvents } from '@/lib/firebase/firestore/publicEvents'
+import { resolveCompletedDestinations } from '@/lib/firebase/firestore/completedEventDestinations'
+import type { CompletedDestinationMap } from '@/lib/discovery/completedDestinations'
+import { facetCounts, isUpcoming, withoutShown } from '@/components/discovery/lib/collection'
 import { buildMetadata, organizationJsonLd, websiteJsonLd, softwareAppJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
 import { HomeShell } from '@/components/discovery/home/HomeShell'
 import { HomeHero } from '@/components/discovery/home/HomeHero'
 import { UpcomingEvents } from '@/components/discovery/home/UpcomingEvents'
+import { RecentlyCompleted } from '@/components/discovery/home/RecentlyCompleted'
+import { OrganizerPlatformBand } from '@/components/marketing/PlatformPageLinks'
 
 export const revalidate = 60
 
 /** Enough to fill the collage and give the location pickers a genuine set of facets. */
 const HERO_POOL = 24
+
+/**
+ * Cards in the Recently Completed rail — a teaser, not an archive.
+ *
+ * It needs its OWN query rather than a slice of HERO_POOL. `listPublishedEvents` filters
+ * `lifecycleStatus == 'published'`, and a finished event has usually left that state:
+ * closing registrations moves it to 'registration_closed', the "Complete" action to
+ * 'completed'. No page size of the published listing can surface an event it structurally
+ * excludes.
+ */
+const COMPLETED_CARDS = 4
 
 
 // The canonical URL is `/` with no query string. Because the page renders identically
@@ -62,11 +80,15 @@ const HERO_POOL = 24
 //
 // RD-SEO-REWORK — BRAND-FIRST. The title used to name "Event Registration & Ticketing", which made
 // the home page compete with /event-registration-platform and /event-ticketing-platform for their
-// own terms. The home page now owns the brand and the umbrella ("event management platform"); the
-// specific intents belong to the pages built for them.
+// own terms. The home page now owns the brand; the specific intents belong to the pages built for them.
+//
+// RD-SEO-8E · SEO-22 — the title no longer claims "Event Management Platform": that phrase is
+// /event-management-software's head term, and the two pages were competing for it. The home page answers
+// the BRAND queries ("RegisterDesk", "Register Desk", "RegisterDesk event registration") and says what the
+// page is for both audiences: find an event, or run one. Rankings are not claimed — measure after deploy.
 export const metadata: Metadata = buildMetadata({
-  title:       'RegisterDesk – Event Management Platform & Events in India',
-  description: 'RegisterDesk is an event management platform for India. Organizers create, sell and run events; attendees discover and register for events across the country.',
+  title:       'RegisterDesk – Find Events & Run Event Registration in India',
+  description: 'RegisterDesk is an Indian event registration, ticketing and check-in platform. Find conferences, races, workshops and community events, or publish your own event free.',
   path:        '/',
 })
 
@@ -77,6 +99,38 @@ export default async function Home() {
   } catch (err) {
     console.error('[/] discovery query failed:', err)
     throw err
+  }
+
+  // Deliberately NOT rethrown, unlike the query above.
+  //
+  // The hero and the search facets are the page; without them there is nothing to serve, so a
+  // failure there must not be cached as an empty landing (see the ISR note at the top of this
+  // file). The completed rail is a teaser at the foot of the page: if its one bounded query
+  // fails, the right outcome is a homepage without that section, not a 500 for everyone until
+  // the next revalidation.
+  let completed: Awaited<ReturnType<typeof listRecentlyCompletedEvents>> = []
+  try {
+    completed = await listRecentlyCompletedEvents({ take: COMPLETED_CARDS })
+  } catch (err) {
+    console.error('[/] recently-completed query failed (section omitted):', err)
+  }
+  // Never the same event twice on the page: anything the upcoming rail can show is dropped here.
+  completed = withoutShown(completed, data.events.filter(e => isUpcoming(e)), COMPLETED_CARDS)
+
+  // ═══ WHICH ARCHIVE LINKS ACTUALLY EXIST ══════════════════════════════════
+  // /results/<slug> and /events/<slug>/gallery both 404 when an event has no published
+  // results and no public gallery, so the completed cards cannot offer them blind. This
+  // resolves, per event, which destinations are real; the module never throws and degrades
+  // to details-only, and the try/catch here is a second floor under that.
+  //
+  // It reads only for events already on the page (at most four), and `/` is ISR with a
+  // 60-second revalidate, so the cost is once a minute for the whole site rather than per
+  // visitor. A failure costs the extra links, never the section and never the page.
+  let completedLinks: CompletedDestinationMap = {}
+  try {
+    completedLinks = await resolveCompletedDestinations(completed.map(e => e.slug))
+  } catch (err) {
+    console.error('[/] completed destination lookup failed (details links only):', err)
   }
 
   const cityCounts  = facetCounts(data.events, 'city')
@@ -100,6 +154,10 @@ export default async function Home() {
         />
         {/* Reuses the events already fetched above — this section costs no extra reads. */}
         <UpcomingEvents events={data.events} />
+        <RecentlyCompleted events={completed} destinations={completedLinks} />
+        {/* RD-SEO-8B · SEO-03 — the closing note to organizers: the six commercial pages as
+            server-rendered links, after the attendee sections it never displaces. */}
+        <OrganizerPlatformBand />
       </HomeShell>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
     </>

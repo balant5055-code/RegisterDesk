@@ -35,6 +35,8 @@ import {
   type PrintBadgeBillingConfig,
 } from '@/lib/licensing/printBadgeCommercial'
 import { DEFAULT_PRINT_BADGE_PILOT, validatePrintBadgePilot, type PrintBadgePilotConfig } from '@/lib/licensing/printBadgePilot'
+import { PUBLIC_BASE_URL } from '@/lib/seo/canonicalBase'
+import { REFUND_WINDOW_HOURS, REFUND_WINDOW_MIN_HOURS, REFUND_WINDOW_MAX_HOURS, isValidRefundWindowHours } from '@/lib/wallet/serviceRequestRules'
 
 // ─── Section schemas ────────────────────────────────────────────────────────────
 
@@ -180,6 +182,14 @@ export interface WhatsappCommunicationConfig extends ChannelCommercialFields {
   apiVersion:                        string
   dailyLimit:                        number   // 0 = unlimited
   hourlyLimit:                       number   // 0 = unlimited
+  /**
+   * Phase 5F.2 — the event-cancellation WhatsApp: platform switch + verified Meta approval record. ABSENT BY DEFAULT
+   * (absent ⇒ off). Deliberately NOT in the defaults and NOT checked by validateCommunication: this section resolves
+   * all-or-nothing, so a malformed block there would revert every WhatsApp price and switch to code defaults. Instead
+   * lib/whatsapp/eventCancellationPolicy.parseEventCancellationWhatsApp reads it STRICTLY (malformed ⇒ off), its one
+   * writer is /api/admin/whatsapp/event-cancellation, and the generic config POST refuses to change it.
+   */
+  eventCancellation?:                Record<string, unknown>
 }
 
 /** SMS channel settings. Wallet-billed per message. */
@@ -253,6 +263,14 @@ export interface WalletConfig {
   walletExpiryDays:            number   // 0 = never
   // ── Refund routing ──
   refundDestination:           WalletRefundDestination
+  // ── RD-RRW · Event Wallet service refunds ──
+  /**
+   * The refund request window a NEW event receives at its first publish (hours, 1–720): how long after the event is
+   * completed / cancelled / archived its organizer may request refunds of unused prepaid Event Wallet services.
+   * Super Admin only (CENTRAL_PRICING_FIELDS). Events published before RD-RRW keep 24 hours; changing this never
+   * moves an existing event's window.
+   */
+  serviceRefundWindowHours:    number
   // ── Free-form future metadata ──
   metadata:                    Record<string, unknown>
 }
@@ -405,13 +423,20 @@ export interface FeatureFlagsConfig {
    * stays visible to owners/admins so they can reach the page's "not switched on" state.
    */
   whatsappInbox:     boolean
+  /**
+   * EMAIL-REL-4 — the two one-time organizer onboarding reminders (lib/organizers/onboardingReminders). DEFAULT
+   * FALSE: new behaviour, off until a Super Admin turns it on (only a Super Admin may change it —
+   * app/api/admin/business-config). Off: no new reminder is staged; a message already staged is still delivered
+   * if the account still qualifies.
+   */
+  organizerOnboardingReminders: boolean
 }
 
 export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
   'earlyBird', 'coupons', 'donations', 'certificates', 'crm', 'broadcast',
   'customDomains', 'whiteLabel', 'publicApi', 'sms', 'whatsapp',
   'pushNotifications', 'analytics', 'marketing', 'betaFeatures', 'aiAssistant',
-  'whatsappInbox',
+  'whatsappInbox', 'organizerOnboardingReminders',
 ]
 
 /** Non-secret integration OPERATIONAL policy (RD-CONF-12). Secrets/tokens/keys
@@ -448,6 +473,14 @@ export interface SecurityConfig {
   otpMaxSendsPerHour:        number
   sessionIdleTimeoutMinutes: number
   sessionWarnBeforeMinutes:  number
+  /**
+   * Phase 7.6 (M-8) — the public ticket lookup's EVENT-WIDE cap on phone-only lookups per hour (the layer that stops a
+   * distributed sweep of one event's attendee list). Effective cap = min(HARD CEILING, max(base, ⌈registrations ×
+   * perRegistration⌉)) — so a large event's ticket-day rush is not blocked while a small event keeps the tight base.
+   * The per-number and per-client limits are NOT configurable here and always apply.
+   */
+  ticketLookupEventPhoneBasePerHour:        number
+  ticketLookupEventPhonePerRegistration:    number
 }
 
 /** The full modular configuration — one object, nine sections. */
@@ -757,11 +790,13 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     walletExpiryDays:            0,
     // Refund routing — wallet-paid funds return to the wallet (current behaviour).
     refundDestination:           'wallet',
+    // RD-RRW — the window new events receive (24 h = today's rule; a stored config without it resolves here).
+    serviceRefundWindowHours:    REFUND_WINDOW_HOURS,
     // Future metadata bucket.
     metadata:                    {},
   },
   fees: {
-    platformFeePercent:      null,   // inherit the per-license fee matrix
+    platformFeePercent:      null,   // null → paid tickets use licensing.commercial.attendeeTransactionFeePercent (lib/fees/resolveFeeConfig); the tier matrix is only a last-resort fallback
     gstPercent:              18,
     gatewayFeeEnabled:       true,
     gatewayFeePercent:       2.0,     // 200 bps — matches lib/fees/config.ts
@@ -839,7 +874,9 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
   },
   branding: {
     platformName:    'RegisterDesk',
-    platformTagline: 'The Event Operations Platform',
+    // RD-SEO-8E · SEO-34 — the SAME tagline the visible brand lockup prints (BrandLockup BRAND_TAGLINE), in
+    // sentence case for structured data. It was "The Event Operations Platform", a second slogan no page showed.
+    platformTagline: 'Powering events. Simplifying operations.',
     // RD-LAUNCH-03 — the registered operating entity. RegisterDesk stays the public
     // product brand everywhere; this is the legal person behind it, and is the ONE
     // source for every ownership statement (see lib/marketing/ownership.ts).
@@ -848,9 +885,16 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     supportPhone:    '',
     // Env seeds the default deployment URL (NEXT_PUBLIC_* are inlined at build);
     // a stored config override wins at runtime. One source of truth for the base URL.
-    baseUrl:         (process.env.NEXT_PUBLIC_BASE_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? 'https://registerdesk.in').replace(/\/$/, ''),
+    // RD-SEO-8F.1 · SEO-12 — the ONE public base URL (lib/seo/canonicalBase). It no longer falls back to NEXT_PUBLIC_APP_URL,
+    // the deployment's own origin (a preview or localhost), which made canonicals disagree when NEXT_PUBLIC_BASE_URL was unset.
+    // A stored runtime override of this field is no longer read by any canonical / sitemap / robots / JSON-LD path.
+    baseUrl:         PUBLIC_BASE_URL,
     logoUrl:         '/logo/RegisterDesk-Logo.svg',
-    ogImageUrl:      '/og-image.png',
+    // RD-SEO-8D · SEO-35 — the same 1731×909 artwork as a quality-90 JPEG (4:4:4 chroma): 285 KB
+    // instead of the 1.45 MB PNG. WhatsApp drops link-preview images above roughly 300 KB, so the
+    // PNG never previewed there. public/og-image.png is kept: already-shared links and any stored
+    // override may still point at it.
+    ogImageUrl:      '/og-image.jpg',
     defaultFromName: 'RegisterDesk',
     defaultReplyTo:  '',
     defaultCountry:  'IN',
@@ -864,6 +908,7 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     publicApi: true, sms: true, whatsapp: true, pushNotifications: true,
     analytics: true, marketing: true, betaFeatures: true, aiAssistant: true,
     whatsappInbox: false,
+    organizerOnboardingReminders: false,
   },
   integrations: {
     paymentGateway:   'razorpay',
@@ -937,6 +982,8 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     otpMaxSendsPerHour:        5,
     sessionIdleTimeoutMinutes: 60,
     sessionWarnBeforeMinutes:  5,
+    ticketLookupEventPhoneBasePerHour:     300,
+    ticketLookupEventPhonePerRegistration: 0.1,
   },
 }
 
@@ -1166,6 +1213,8 @@ function validateWallet(v: unknown): ConfigValidationResult {
     [isNonNegInt(c?.walletExpiryDays), 'wallet.walletExpiryDays must be a non-negative integer (0 = never)'],
     // Refund routing.
     [c?.refundDestination === 'wallet' || c?.refundDestination === 'original' || c?.refundDestination === 'bank' || c?.refundDestination === 'mixed', "wallet.refundDestination must be one of 'wallet', 'original', 'bank', 'mixed'"],
+    // RD-RRW — whole hours, 1–720 (the same range an event's own window is held to).
+    [isValidRefundWindowHours(c?.serviceRefundWindowHours), `wallet.serviceRefundWindowHours must be a whole number of hours from ${REFUND_WINDOW_MIN_HOURS} to ${REFUND_WINDOW_MAX_HOURS}`],
     [typeof c?.metadata === 'object' && c?.metadata !== null && !Array.isArray(c?.metadata), 'wallet.metadata must be an object'],
   ])
 }
@@ -1335,6 +1384,11 @@ function validateSecurity(v: unknown): ConfigValidationResult {
     [isInt(c?.otpMaxSendsPerHour) && (c!.otpMaxSendsPerHour as number) > 0, 'security.otpMaxSendsPerHour must be a positive integer'],
     [isInt(c?.sessionIdleTimeoutMinutes) && (c!.sessionIdleTimeoutMinutes as number) > 0, 'security.sessionIdleTimeoutMinutes must be a positive integer'],
     [isNonNegInt(c?.sessionWarnBeforeMinutes), 'security.sessionWarnBeforeMinutes must be a non-negative integer'],
+    [isInt(c?.ticketLookupEventPhoneBasePerHour) && (c!.ticketLookupEventPhoneBasePerHour as number) >= 10 && (c!.ticketLookupEventPhoneBasePerHour as number) <= 5_000,
+      'security.ticketLookupEventPhoneBasePerHour must be an integer in 10..5000'],
+    [typeof c?.ticketLookupEventPhonePerRegistration === 'number' && Number.isFinite(c.ticketLookupEventPhonePerRegistration)
+      && c.ticketLookupEventPhonePerRegistration >= 0 && c.ticketLookupEventPhonePerRegistration <= 1,
+      'security.ticketLookupEventPhonePerRegistration must be a number in 0..1'],
   ])
 }
 
@@ -1599,6 +1653,9 @@ export const WALLET_FINANCIAL_CONTROL_FIELDS = [
   'lowBalanceThresholdPaise', 'autoTopupThresholdPaise', 'autoTopupAmountPaise',
 ] as const satisfies readonly (keyof WalletConfig)[]
 
+/** RD-RRW — the platform default Event Wallet service-refund request window: Super Admin only to CHANGE. */
+export const WALLET_SERVICE_REFUND_WINDOW_FIELDS = ['serviceRefundWindowHours'] as const satisfies readonly (keyof WalletConfig)[]
+
 /** Fields a non-Super Admin must not even SEE in the admin Business Configuration response / editor. */
 export const SUPER_ADMIN_ONLY_FIELDS: Partial<Record<BusinessConfigSectionKey, readonly string[]>> = {
   wallet: WALLET_FINANCIAL_CONTROL_FIELDS,
@@ -1661,7 +1718,9 @@ export const CENTRAL_PRICING_FIELDS: Partial<Record<BusinessConfigSectionKey, re
     'enabled', 'autoRelease', 'holdHours', 'frozen',
   ],
   // RD-WALLET-CFG-01 — the wallet's financial controls (negative balance, freeze, refunds, limits).
-  wallet: WALLET_FINANCIAL_CONTROL_FIELDS,
+  // RD-RRW — plus the platform default Event Wallet service-refund request window (Super Admin only to change;
+  // still visible to admins, so it is NOT in SUPER_ADMIN_ONLY_FIELDS).
+  wallet: [...WALLET_FINANCIAL_CONTROL_FIELDS, ...WALLET_SERVICE_REFUND_WINDOW_FIELDS],
 }
 
 const readPath = (obj: unknown, path: string): unknown =>

@@ -6,18 +6,32 @@
 // may read (authorizeAnyWorkspace); categories are permission-filtered via the
 // catalog so finance-sensitive items stay scoped. Filters (category / eventId /
 // search / unread) are applied in-process so NO composite index is required.
+//
+// Batch 6.1:
+//   • NC-4 — the response names the categories THIS caller may see (the chips render exactly those), and a category
+//     filter the caller may not see returns NOTHING (it used to fall back to "all visible").
+//   • NC-6 — a FILTERED page is topped up from further back in bounded batches (at most FILTER_SCAN_CAP documents per
+//     request), so a filter no longer returns an empty first page while matches exist just behind it. The cursor is the
+//     last document actually EXAMINED, so nothing is skipped; `scanLimited` says the page stopped at the cap.
+//     An unfiltered page reads exactly what it always did (pageSize + 1).
+//   • NC-9 — a malformed cursor, or one that no longer exists, ends the feed (empty page, no cursor) instead of
+//     throwing (HTTP 500) or silently restarting from the top (duplicates on the client).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }              from '@/lib/firebase/admin'
 import { authorizeAnyWorkspace } from '@/lib/team/workspace'
 import { toISO }                from '@/lib/reports/format'
-import { isNotificationCategory, canSeeCategory, visibleCategories } from '@/lib/notifications/inbox/catalog'
+import { isNotificationCategory, canSeeCategory, visibleCategories, isSafeNotificationId, notificationLinkFor, isWellFormedCategoryParam } from '@/lib/notifications/inbox/catalog'
 import type { NotificationDoc, NotificationView, NotificationFeedResponse } from '@/lib/notifications/inbox/types'
+import type { TeamPermission } from '@/lib/team/types'
 
 const DEFAULT_PAGE_SIZE = 20
 const UNREAD_SCAN_CAP    = 200   // bounded scan for the unread badge (index-free)
+/** NC-6 — the most documents one FILTERED request examines while filling its page (bounded, index-free). */
+const FILTER_SCAN_CAP    = 200
 
-function toView(id: string, d: NotificationDoc & { createdAt?: unknown }): NotificationView {
+// Batch 6.1.1 — `permissions` choose the link for THIS caller (notificationLinkFor); the stored document is unchanged.
+function toView(id: string, d: NotificationDoc & { createdAt?: unknown }, permissions: TeamPermission[]): NotificationView {
   return {
     id,
     category:       d.category,
@@ -26,7 +40,7 @@ function toView(id: string, d: NotificationDoc & { createdAt?: unknown }): Notif
     body:           d.body,
     severity:       d.severity,
     actionRequired: d.actionRequired ?? false,
-    link:           d.link ?? null,
+    link:           notificationLinkFor(d.category, d.link ?? null, d.eventId ?? null, permissions),
     eventId:        d.eventId ?? null,
     eventName:      d.eventName ?? null,
     read:           d.read ?? false,
@@ -49,48 +63,78 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const pageSize   = Number.isFinite(limitParam) && limitParam > 0 && limitParam <= 100
     ? Math.floor(limitParam) : DEFAULT_PAGE_SIZE
 
-  const allowed = new Set(visibleCategories(authz.permissions))
-  // A category filter must also be permission-visible.
-  const categoryFilter = categoryQ && isNotificationCategory(categoryQ) && allowed.has(categoryQ)
-    ? categoryQ : null
-
+  const visible = visibleCategories(authz.permissions)
+  const allowed = new Set(visible)
   const base = adminDb.collection(`users/${uid}/notifications`).orderBy('createdAt', 'desc')
-
-  let query = base
-  if (cursorId) {
-    const cursorSnap = await adminDb.doc(`users/${uid}/notifications/${cursorId}`).get()
-    if (cursorSnap.exists) query = query.startAfter(cursorSnap)
-  }
-
-  const pageSnap   = await query.limit(pageSize + 1).get()
-  const hasMore    = pageSnap.docs.length > pageSize
-  const pageDocs   = hasMore ? pageSnap.docs.slice(0, pageSize) : pageSnap.docs
-  const nextCursor = hasMore ? pageDocs[pageDocs.length - 1]!.id : null
-
-  const notifications: NotificationView[] = []
-  for (const doc of pageDocs) {
-    const d = doc.data() as NotificationDoc & { createdAt?: unknown }
-    if (!allowed.has(d.category)) continue                                   // permission gate
-    if (categoryFilter && d.category !== categoryFilter) continue
-    if (eventIdQ && d.eventId !== eventIdQ) continue
-    if (unreadOnly && d.read) continue
-    if (search) {
-      const hay = `${d.title} ${d.body} ${d.eventName ?? ''}`.toLowerCase()
-      if (!hay.includes(search)) continue
-    }
-    notifications.push(toView(doc.id, d))
-  }
 
   // Unread badge: bounded, index-free scan of the most recent notifications
   // (computed on the first page only; the client keeps it while paginating).
-  let unreadCount = 0
-  if (!cursorId) {
+  const unreadCount = async (): Promise<number> => {
+    if (cursorId) return 0
     const scan = await base.limit(UNREAD_SCAN_CAP).get()
+    let n = 0
     for (const doc of scan.docs) {
       const d = doc.data() as NotificationDoc
-      if (!d.read && canSeeCategory(d.category, authz.permissions)) unreadCount++
+      if (!d.read && canSeeCategory(d.category, authz.permissions)) n++
     }
+    return n
+  }
+  const empty = async (): Promise<NextResponse> =>
+    NextResponse.json({ notifications: [], nextCursor: null, unreadCount: await unreadCount(), visibleCategories: visible } satisfies NotificationFeedResponse)
+
+  // Phase 7.5 (L-4) — a MALFORMED category is a controlled validation error (never a 500, never a silent "all").
+  if (categoryQ !== null && !isWellFormedCategoryParam(categoryQ)) {
+    return NextResponse.json({ error: 'Unknown notification category.', code: 'INVALID_CATEGORY' }, { status: 400 })
+  }
+  // NC-4 — a category the caller may not see (or an unknown one) matches nothing.
+  if (categoryQ && !(isNotificationCategory(categoryQ) && allowed.has(categoryQ))) return empty()
+  const categoryFilter = categoryQ as NotificationDoc['category'] | null
+
+  // NC-9 — the cursor must be a usable id of a document that still exists; otherwise the feed has nothing further.
+  let query = base
+  if (cursorId) {
+    if (!isSafeNotificationId(cursorId)) return empty()
+    const cursorSnap = await adminDb.doc(`users/${uid}/notifications/${cursorId}`).get()
+    if (!cursorSnap.exists) return empty()
+    query = query.startAfter(cursorSnap)
   }
 
-  return NextResponse.json({ notifications, nextCursor, unreadCount } satisfies NotificationFeedResponse)
+  const matches = (d: NotificationDoc): boolean => {
+    if (!allowed.has(d.category)) return false                                // permission gate
+    if (categoryFilter && d.category !== categoryFilter) return false
+    if (eventIdQ && d.eventId !== eventIdQ) return false
+    if (unreadOnly && d.read) return false
+    if (search) {
+      const hay = `${d.title} ${d.body} ${d.eventName ?? ''}`.toLowerCase()
+      if (!hay.includes(search)) return false
+    }
+    return true
+  }
+
+  // NC-6 — examine documents in order until the page is full, the inbox ends, or the bounded scan cap is reached. The
+  // first batch is exactly the old page read (pageSize + 1); only a page left short by filtering reads further.
+  const notifications: NotificationView[] = []
+  let lastExamined: FirebaseFirestore.QueryDocumentSnapshot | null = null
+  let examined = 0
+  let more = false
+  let batchSize = pageSize + 1
+  let batchQuery = query
+  scan: for (;;) {
+    const snap = await batchQuery.limit(batchSize).get()
+    for (const doc of snap.docs) {
+      if (notifications.length === pageSize) { more = true; break scan }     // a further document exists
+      lastExamined = doc
+      examined++
+      const d = doc.data() as NotificationDoc & { createdAt?: unknown }
+      if (matches(d)) notifications.push(toView(doc.id, d, authz.permissions))
+    }
+    if (snap.docs.length < batchSize) break                                   // the inbox ended
+    if (examined >= FILTER_SCAN_CAP) { more = true; break }                    // bounded: stop here, the cursor continues
+    batchQuery = query.startAfter(lastExamined!)
+    batchSize = Math.min(50, FILTER_SCAN_CAP - examined)                       // never examines more than the cap
+  }
+  const nextCursor = more && lastExamined ? lastExamined.id : null
+  const scanLimited = more && notifications.length < pageSize
+
+  return NextResponse.json({ notifications, nextCursor, unreadCount: await unreadCount(), visibleCategories: visible, scanLimited } satisfies NotificationFeedResponse)
 }

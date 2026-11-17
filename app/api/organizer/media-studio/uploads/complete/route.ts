@@ -11,6 +11,7 @@
 // overwrites the same record and nets the counters out.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { sanitizeImageDimensions } from '@/lib/media/imageDimensions'
 import { storage } from '@/features/platform-storage'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
@@ -121,11 +122,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'Rendition path does not belong to this event.' }, { status: 400 })
     }
 
+    // RD-SEO-8F.2 · SEO-32 — the browser reports each rendition's canvas size. It is stored only as a valid PAIR of positive
+    // integers (lib/media/imageDimensions); zero, negative, fractional, oversized or half-present values store null
+    // for both — the upload itself is unaffected, the photo simply renders without a reserved size.
+    const dims = sanitizeImageDimensions(r.width, r.height)
     claims.push({
       rendition: rendition as MediaRendition,
       path,
-      w: typeof r.width  === 'number' ? Math.floor(r.width)  : null,
-      h: typeof r.height === 'number' ? Math.floor(r.height) : null,
+      w: dims ? dims.width  : null,
+      h: dims ? dims.height : null,
     })
   }
 

@@ -19,6 +19,8 @@ interface Reg {
   eventName: string; passName: string
   attendee: { name: string; phone: string; email: string }
   organizerUid: string; uid: string; amount: number
+  // M0 — refund state (optional; absent on most fixtures, as on free registrations)
+  paymentStatus?: string; refundAmount?: number; gatewayRefundedPaise?: number
 }
 
 let REGS: Reg[] = []
@@ -67,6 +69,9 @@ vi.mock('@/lib/rateLimit/policies', () => ({
   RATE_POLICY: { ticketLookup: { route: 'ticket-lookup', limit: 10, windowMs: 60_000 } },
   checkPolicy: () => ({ limited, retryAfter: 30 }),
 }))
+// Phase 7.5 (M-8) — the SHARED limits (Firestore) are covered by tests/unit/ticketLookupRateLimitM8 and the emulator
+// suite; here they always allow, so this suite keeps testing the lookup logic itself.
+vi.mock('@/lib/rateLimit/shared', () => ({ consumeSharedLimit: async () => ({ allowed: true, remaining: 9, resetAt: Date.now() + 60_000 }) }))
 
 vi.mock('@/lib/tickets/generate', () => ({
   signTicketToken: (id: string) => `signed-${id}`,
@@ -280,16 +285,20 @@ describe('only a ticketed registration yields a ticket', () => {
 describe('rate limiting', () => {
   it('a throttled caller gets 429 with Retry-After and no lookup happens', async () => {
     limited = true
-    const res = await POST(
-      new NextRequest('http://x/api/events/x/tickets/lookup', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticketId: 'RD-AAAA1111', mobile: '9916803664' }),
-      }),
-      { params: Promise.resolve({ slug: SLUG }) },
-    )
-    expect(res.status).toBe(429)
-    expect(res.headers.get('Retry-After')).toBe('30')
-    expect((await res.json()).success).toBe(false)
+    // Phase 7.6 — the per-client layers key on a PLATFORM-controlled header only (on Vercel: x-vercel-forwarded-for)
+    vi.stubEnv('VERCEL', '1')
+    try {
+      const res = await POST(
+        new NextRequest('http://x/api/events/x/tickets/lookup', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-vercel-forwarded-for': '1.2.3.4' },
+          body: JSON.stringify({ ticketId: 'RD-AAAA1111', mobile: '9916803664' }),
+        }),
+        { params: Promise.resolve({ slug: SLUG }) },
+      )
+      expect(res.status).toBe(429)
+      expect(res.headers.get('Retry-After')).toBe('30')
+      expect((await res.json()).success).toBe(false)
+    } finally { vi.unstubAllEnvs() }
   })
 
   it('the limit is tighter than the certificate lookup — a hit mints a download capability', async () => {
@@ -500,18 +509,20 @@ describe('the form enables Find My Ticket on EITHER field', () => {
   })
 })
 
-// ─── A known limitation of the mobile-only path ──────────────────────────────
+// ─── The mobile-only path and how the number was stored ─────────────────────
 
 describe('mobile-only matching is bounded by how the number was stored', () => {
-  it('a number stored WITH SPACES is only found when typed the same way', async () => {
-    // `attendee.phone` is stored as typed, and the mobile-only path resolves it with a
-    // Firestore `in` over a handful of spellings — a query cannot normalise the stored
-    // side. Internal spacing therefore survives only via the exact-input variant. This is
-    // inherited from the certificate centre, and it is why the Ticket ID is offered first.
+  it('Phase 7.6 (M-8) — a number stored WITH SPACES is found whichever way it is typed', async () => {
+    // `attendee.phone` is still stored as typed (no migration), but the lookup now asks for the realistic stored
+    // spellings of the ONE canonical number (lib/tickets/phoneIdentity) — "+91 99168 03664" included. This test used to
+    // pin the old gap ("only found when typed the same way").
     REGS = [reg({ attendee: { name: 'Alice R', phone: '+91 99168 03664', email: 'a@x.com' } })]
 
-    expect((await call(SLUG, { mobile: '+91 99168 03664' })).body.success).toBe(true)   // as typed
-    expect((await call(SLUG, { mobile: '9916803664' })).status).toBe(404)               // normalised
+    for (const typed of ['+91 99168 03664', '9916803664', '+919916803664', '09916803664']) {
+      expect((await call(SLUG, { mobile: typed })).body.success, typed).toBe(true)
+    }
+    // a number of ANOTHER country with the same last 10 digits is a different person
+    expect((await call(SLUG, { mobile: '+1 991 680 3664' })).status).toBe(404)
   })
 
   it('the BOTH-fields path has no such gap — it normalises both sides', async () => {
@@ -521,5 +532,107 @@ describe('mobile-only matching is bounded by how the number was stored', () => {
     for (const m of ['9916803664', '+919916803664', '919916803664', '+91 99168 03664']) {
       expect((await call(SLUG, { ticketId: 'RD-AAAA1111', mobile: m })).body.success, m).toBe(true)
     }
+  })
+})
+
+// ─── M0 · refund-aware ticket validity ────────────────────────────────────────
+
+const VOIDED_REASON = "This registration's ticket is no longer valid, so there is no ticket to download. Please contact the organizer."
+
+describe('M0 · a voided (fully refunded) confirmed registration yields no ticket', () => {
+  it('fully refunded → the existing no-ticket 409, no download link, no QR capability', async () => {
+    REGS = [reg({ paymentStatus: 'refunded', refundAmount: 150000 })]
+    const r = await call(SLUG, { ticketId: 'RD-AAAA1111', mobile: '9916803664' })
+    expect(r.status).toBe(409)
+    expect(r.body).toMatchObject({ success: false, found: true })
+    // C1: a NEUTRAL reason — payment / refund state never leaves the route.
+    expect(String(r.body.reason)).toBe(VOIDED_REASON)
+    expect(r.body.tickets).toBeUndefined()
+    const blob = JSON.stringify(r.body)
+    expect(blob).not.toContain('/pdf')
+    expect(blob).not.toContain('signed-')
+    expect(blob).not.toContain('RD-AAAA1111')
+  })
+
+  it('fully refunded, looked up by mobile alone → 409 with no ticket', async () => {
+    REGS = [reg({ paymentStatus: 'refunded' })]
+    const r = await call(SLUG, { mobile: '9916803664' })
+    expect(r.status).toBe(409)
+    expect(String(r.body.reason)).toBe(VOIDED_REASON)
+    expect(r.body.tickets).toBeUndefined()
+    expect(JSON.stringify(r.body)).not.toContain('signed-')
+  })
+
+  it('a family where one ticket is refunded returns ONLY the valid ones', async () => {
+    REGS = [
+      reg({ id: 'reg-a', ticketCode: 'RD-A', attendee: { name: 'Valid A',    phone: '9916803664', email: 'a@x.com' } }),
+      reg({ id: 'reg-b', ticketCode: 'RD-B', paymentStatus: 'refunded', attendee: { name: 'Refunded B', phone: '9916803664', email: 'b@x.com' } }),
+    ]
+    const r = await call(SLUG, { mobile: '9916803664' })
+    expect(r.status).toBe(200)
+    const list = r.body.tickets as Array<Record<string, string>>
+    expect(list.map(t => t.attendeeName)).toEqual(['Valid A'])
+    expect(JSON.stringify(r.body)).not.toContain('signed-reg-b')
+  })
+
+  it.each([
+    ['refund in progress', { paymentStatus: 'refund_pending' }],
+    ['partially refunded', { paymentStatus: 'paid', gatewayRefundedPaise: 50000 }],
+    ['paid',               { paymentStatus: 'paid' }],
+    ['no paymentStatus',   {}],
+  ])('%s → the ticket is still returned, unchanged', async (_n, patch) => {
+    REGS = [reg(patch)]
+    const r = await call(SLUG, { ticketId: 'RD-AAAA1111', mobile: '9916803664' })
+    expect(r.status).toBe(200)
+    expect(only(r.body).downloadUrl).toBe('/api/tickets/reg-alice/pdf?token=signed-reg-alice')
+  })
+
+  it('a refunded registration is NOT revealed to someone who failed the identity check', async () => {
+    REGS = [reg({ paymentStatus: 'refunded' })]
+    const r = await call(SLUG, { ticketId: 'RD-AAAA1111', mobile: '9000000000' })
+    expect(r.status).toBe(404)
+    expect(JSON.stringify(r.body)).not.toMatch(/refund/i)
+  })
+
+  it('C1 · no public response body ever contains "refund", whatever the lookup or refund shape', async () => {
+    const shapes = [
+      { paymentStatus: 'refunded', refundAmount: 150000 },
+      { paymentStatus: 'refunded' },
+      { status: 'cancelled', paymentStatus: 'refunded', refundAmount: 150000 },
+    ]
+    const lookups = [
+      { ticketId: 'RD-AAAA1111', mobile: '9916803664' },
+      { ticketId: 'RD-AAAA1111' },
+      { ticketId: 'reg-alice' },
+      { mobile: '9916803664' },
+      { ticketId: 'RD-AAAA1111', mobile: '9000000000' },
+    ]
+    for (const shape of shapes) {
+      for (const body of lookups) {
+        REGS = [reg(shape)]
+        const r = await call(SLUG, body)
+        expect([404, 409], JSON.stringify({ shape, body })).toContain(r.status)
+        const text = JSON.stringify(r.body)
+        expect(text, JSON.stringify({ shape, body })).not.toMatch(/refund/i)
+        expect(text).not.toMatch(/150000|1,500|₹/)
+        expect(text).not.toContain('paymentStatus')
+        expect(text).not.toContain('signed-')
+      }
+    }
+    // A family with one refunded and one cancelled member — the multi-result 409 is neutral too.
+    REGS = [
+      reg({ id: 'reg-a', paymentStatus: 'refunded', attendee: { name: 'A', phone: '9916803664', email: 'a@x.com' } }),
+      reg({ id: 'reg-b', status: 'cancelled',       attendee: { name: 'B', phone: '9916803664', email: 'b@x.com' } }),
+    ]
+    const fam = await call(SLUG, { mobile: '9916803664' })
+    expect(fam.status).toBe(409)
+    expect(JSON.stringify(fam.body)).not.toMatch(/refund/i)
+  })
+
+  it('C1 · a cancelled registration keeps its existing, status-specific answer', async () => {
+    REGS = [reg({ status: 'cancelled' })]
+    const r = await call(SLUG, { ticketId: 'RD-AAAA1111', mobile: '9916803664' })
+    expect(r.status).toBe(409)
+    expect(String(r.body.reason)).toBe('This registration is cancelled, so there is no ticket to download. Please contact the organizer.')
   })
 })

@@ -2,41 +2,83 @@
 //
 // Body: { email }
 //
-// Sends a 6-digit Email OTP to an attendee (someone who registered or donated
-// with that email). Anti-enumeration: ALWAYS returns { success: true } — the OTP
-// is generated/sent only when the email actually exists, so the response never
+// Sends an Email OTP to an attendee (someone who registered or donated with that
+// email). Anti-enumeration: ALWAYS returns { success: true } — the OTP is
+// generated/sent only when the email actually exists, so the response never
 // reveals whether an email is in the system.
 //
 // Storage: attendeeOtpRequests/{normalizedEmail} (one active OTP per email,
 // hashed). Rate limited per email (cooldown + hourly cap) and per IP.
+//
+// ─── Timing: why the email-dependent work runs in after() ───────────────────
+// The body was already uniform, but the TIME was not: the OTP write was awaited only
+// when the email existed, so a slower `success` meant "this email is registered".
+// Everything that depends on the email — the per-email limit, the existence lookup,
+// the OTP write and the send — runs in `after()`, once the response has been sent.
+// Validation errors and the per-IP limits are decided before any email-dependent
+// read, and cost the same for every email, so they reveal nothing either.
+//
+// ─── Limits (Phase 1A, approved values) ─────────────────────────────────────
+//   per IP     10 / minute and 60 / hour — SHARED across instances (lib/rateLimit/shared,
+//              Firestore). Fails CLOSED: if the shared check cannot run, the request is
+//              refused rather than served unthrottled.
+//   per email  cooldown (security.otpResendWaitSeconds) + hourly cap
+//              (security.otpMaxSendsPerHour), enforced ATOMICALLY with the OTP write
+//              (lib/attendee/otpIssuance) so concurrent requests cannot each mint a code.
+//
+// ─── Delivery ───────────────────────────────────────────────────────────────
+// The send result is recorded in attendeeAuthEmailLogs (lib/attendee/authEmailLog) —
+// never in the organizer Communication Log — so failures are observable without the
+// code, the address or provider internals ever being stored.
+//
+// ─── Attendee Auth Batch C — disabled accounts ───────────────────────────────
+// An email whose attendee ACCOUNT is disabled receives no sign-in code (deferred like everything else, so the answer
+// and its timing are unchanged); if the account state cannot be read, nothing is sent (fail closed). Accountless
+// emails are unaffected.
 
-import { NextRequest, NextResponse } from 'next/server'
-import { FieldValue }                from 'firebase-admin/firestore'
-import { adminDb }                   from '@/lib/firebase/admin'
+import { NextRequest, NextResponse, after } from 'next/server'
 import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { getClientIp } from '@/lib/rateLimit'
-import { checkDistributedRateLimit } from '@/lib/rateLimit/redis'
-import { normalizeEmail, attendeeEmailExists } from '@/lib/attendee/identity'
-import { generateCode, generateSalt, hashCode } from '@/lib/otp'
-import { getSecurityConfig } from '@/lib/config/resolveSecurityConfig'
+import { consumeSharedLimit } from '@/lib/rateLimit/shared'
+import { normalizeEmail } from '@/lib/attendee/identity'
+import { issueAttendeeOtp } from '@/lib/attendee/otpIssuance'
+import { attendeeAccountState } from '@/lib/attendee/accountState'
+import { classifyDelivery, writeAttendeeAuthEmailLog } from '@/lib/attendee/authEmailLog'
+import { resolvePlatformEmailProvider } from '@/lib/email/platformProvider'
+import { isStrongServerSecret } from '@/lib/security/serverKeys'
+import { isWellFormedEventSlug } from '@/lib/attendee/approvedContactEligibility'
+import { ATTENDEE_SESSION_SECRET } from '@/lib/env'
 
-const HOUR_MS  = 60 * 60 * 1_000
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+const TOO_MANY = () => NextResponse.json({ error: 'Too many requests. Please try again later.' }, { status: 429 })
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const ip = getClientIp(req)
 
-  // Per-IP cap (blunts enumeration sweeps regardless of email). Fail-open: an
-  // OTP-request flood during a Redis outage is email-cost, not a security breach.
-  const ipRl = await checkDistributedRateLimit({ key: `attendee-otp-ip:${ip}`, limit: 20, windowSeconds: HOUR_MS / 1000, failOpen: true })
-  if (!ipRl.allowed) {
-    return NextResponse.json({ error: 'Too many requests. Please try again later.' }, { status: 429 })
+  // Attendee Auth Batch F (F2) — without the attendee's own secret no session could ever be issued, so no code
+  // is sent either. Decided before the limiter and before any email-dependent work: identical for every email.
+  if (!isStrongServerSecret(ATTENDEE_SESSION_SECRET)) {
+    console.error('[attendee/request-otp] ATTENDEE_SESSION_SECRET is missing or weak — attendee sign-in disabled')
+    return NextResponse.json({ error: 'Sign-in is temporarily unavailable. Please try again later.' }, { status: 503 })
   }
 
+  // Per-IP caps, shared across instances. The minute window is checked first so a burst
+  // is refused before it can draw down the hourly allowance.
+  const perMinute = await consumeSharedLimit({ scope: 'attendee-otp-request-ip-minute', key: ip, limit: 10, windowSeconds: 60 })
+  if (!perMinute.allowed) return TOO_MANY()
+  const perHour = await consumeSharedLimit({ scope: 'attendee-otp-request-ip-hour', key: ip, limit: 60, windowSeconds: 60 * 60 })
+  if (!perHour.allowed) return TOO_MANY()
+
   let email: string
+  let eventSlug: string | null = null
   try {
     const body = await req.json() as Record<string, unknown>
     email = typeof body.email === 'string' ? body.email : ''
+    // Attendee Auth Batch E (G2) — OPTIONAL: the event a require-sign-in registration came from. A malformed value
+    // is ignored (treated as absent) rather than refused, so the answer never depends on it — it only lets the
+    // deferred eligibility check consider that event's approved-contact list.
+    if (isWellFormedEventSlug(body.eventSlug)) eventSlug = body.eventSlug
   } catch {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
@@ -46,59 +88,56 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: 'Enter a valid email address.' }, { status: 400 })
   }
 
-  // From here on, ALWAYS return success (anti-enumeration). Work is conditional.
-  const success = NextResponse.json({ success: true })
+  // From here on, ALWAYS return success (anti-enumeration). The work is conditional
+  // and deferred until after the response, so its duration reveals nothing.
+  after(() => issueOtpIfEligible(normalized, ip, eventSlug))
+  return NextResponse.json({ success: true })
+}
 
-  // ── Per-email rate limit (cooldown + hourly cap) ──────────────────────────
-  const now      = Date.now()
-  // Effective security policy (runtime override → Firestore → code default).
-  const sec          = await getSecurityConfig()
-  const resendWaitMs = sec.otpResendWaitSeconds * 1_000
-  const ttlMs        = sec.otpTtlSeconds * 1_000
-  const limitRef = adminDb.collection('attendeeOtpRateLimits').doc(normalized)
-  const limitSnap = await limitRef.get()
-  if (limitSnap.exists) {
-    const d           = limitSnap.data()!
-    const windowStart = (d.windowStart as { toMillis?(): number })?.toMillis?.() ?? 0
-    const lastSentAt  = (d.lastSentAt  as { toMillis?(): number })?.toMillis?.() ?? 0
-    if (now - lastSentAt < resendWaitMs) return success                 // cooldown — silently ok
-    if (now - windowStart < HOUR_MS && (d.count ?? 0) >= sec.otpMaxSendsPerHour) return success  // capped
+/**
+ * Issues and emails an OTP when `normalized` is eligible and its per-email limits allow
+ * it. Runs after the response; never throws (outcomes are logged, codes never are).
+ */
+async function issueOtpIfEligible(normalized: string, ip: string, eventSlug: string | null): Promise<void> {
+  // Batch C — a disabled attendee account signs in by no method; an unreadable state sends nothing (fail closed).
+  try {
+    if ((await attendeeAccountState(normalized)).kind === 'disabled') return
+  } catch (err) {
+    console.error('[attendee/request-otp] account state unavailable — nothing sent', { error: err instanceof Error ? err.name : 'unknown' })
+    return
+  }
+  let issued: Awaited<ReturnType<typeof issueAttendeeOtp>>
+  try {
+    issued = await issueAttendeeOtp(normalized, ip, { eventSlug })
+  } catch (err) {
+    console.error('[attendee/request-otp] OTP issue failed', { error: err instanceof Error ? err.name : 'unknown' })
+    return
+  }
+  if (issued.kind !== 'issued') return   // ineligible / cooldown / capped: nothing sent, nothing to log
+
+  const provider = await resolvePlatformEmailProvider().catch(() => 'unknown')
+  if (!notificationEngine.isAvailable(NotificationChannel.EMAIL)) {
+    await writeAttendeeAuthEmailLog({
+      normalizedEmail: normalized, purpose: 'login', provider,
+      outcome: { status: 'unavailable', error: 'provider_unavailable' },
+    })
+    return
   }
 
-  // ── Only send if the email belongs to a real registration/donation ────────
-  const exists = await attendeeEmailExists(normalized)
-  if (!exists) return success   // do not reveal non-existence
-
-  // ── Generate + store hashed OTP (single active per email) ─────────────────
-  const code = generateCode(sec.otpDigits)
-  const salt = generateSalt()
-  const batch = adminDb.batch()
-
-  batch.set(adminDb.collection('attendeeOtpRequests').doc(normalized), {
-    normalizedEmail: normalized,
-    codeHash:        hashCode(code, salt),
-    salt,
-    expiresAt:       new Date(now + ttlMs),
-    attempts:        0,
-    createdAt:       FieldValue.serverTimestamp(),
-    ip,
-  })
-
-  const inWindow = limitSnap.exists &&
-    now - ((limitSnap.data()!.windowStart as { toMillis?(): number })?.toMillis?.() ?? 0) < HOUR_MS
-  batch.set(limitRef, {
-    count:       inWindow ? FieldValue.increment(1) : 1,
-    windowStart: inWindow ? (limitSnap.data()!.windowStart ?? new Date(now)) : new Date(now),
-    lastSentAt:  new Date(now),
-  }, { merge: true })
-
-  await batch.commit()
-
-  // ── Send email (best-effort; OTP doc already persisted) ───────────────────
-  if (notificationEngine.isAvailable(NotificationChannel.EMAIL)) {
-    void notificationEngine.send(NotificationType.EMAIL_VERIFICATION, { to: normalized, name: normalized.split('@')[0], code })
-      .catch(err => console.error('[attendee/request-otp] email send failed:', err))
+  let outcome: ReturnType<typeof classifyDelivery>
+  try {
+    const result = await notificationEngine.send(NotificationType.EMAIL_VERIFICATION, {
+      to:               normalized,
+      name:             normalized.split('@')[0],
+      code:             issued.code,
+      variant:          'attendee_signin',
+      expiresInSeconds: issued.expiresInSeconds,
+    })
+    outcome = classifyDelivery(result)
+  } catch (err) {
+    console.error('[attendee/request-otp] email send threw', { error: err instanceof Error ? err.name : 'unknown' })
+    outcome = classifyDelivery(null, true)
   }
 
-  return success
+  await writeAttendeeAuthEmailLog({ normalizedEmail: normalized, purpose: 'login', provider, outcome })
 }

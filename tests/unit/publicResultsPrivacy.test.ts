@@ -51,7 +51,9 @@ vi.mock('@/features/finisher-badges/services/badgeService', () => ({
 }))
 
 // ── sitemap's Firestore + config ─────────────────────────────────────────────────────────────────────────────────────
+// RD-SEO-8F.1 · SEO-12 — the runtime branding override mocked below is NO LONGER read for public URLs; output uses PUBLIC_BASE_URL.
 vi.mock('@/lib/config/resolveBrandingConfig', () => ({ getBrandingConfig: async () => ({ baseUrl: 'https://rd.test', platformName: 'RegisterDesk' }) }))
+import { PUBLIC_BASE_URL } from '@/lib/seo/canonicalBase'
 vi.mock('@/lib/campaigns/linkedEventGate', () => ({ linkedEventSlugOf: () => null, linkedEventsAllowingCampaigns: async () => new Set<string>() }))
 vi.mock('@/lib/firebase/admin', () => {
   const rows = (name: string) => name === 'events' ? h.liveEvents : name === 'raceResultSnapshots' ? h.snapshots : name === 'donationCampaigns' ? h.campaigns : []
@@ -184,13 +186,15 @@ describe('sitemap', () => {
   }
   const urls = async () => {
     const { default: sitemap } = await import('@/app/sitemap')
-    return (await sitemap()).map(e => e.url.replace('https://rd.test', '') || '/')
+    return (await sitemap()).map(e => e.url.replace(PUBLIC_BASE_URL, '') || '/')
   }
 
-  it('results only for publicly viewable, non-private events — event and race URLs', async () => {
+  // RD-SEO-8A · SEO-06 (owner decision, 2026-11-16) — race leaderboards are public but `noindex, follow`, so the
+  // sitemap lists the EVENT results page only (it previously listed /results/pub/10k and /results/pub/5k as well).
+  it('results only for publicly viewable, non-private events — the event URL, never a race leaderboard', async () => {
     seed()
     const u = await urls()
-    expect(u.filter(x => x.startsWith('/results/')).sort()).toEqual(['/results/pub', '/results/pub/10k', '/results/pub/5k'])
+    expect(u.filter(x => x.startsWith('/results/')).sort()).toEqual(['/results/pub'])
     for (const s of ['priv', 'archived', 'down', 'draft', 'gone']) expect(u.some(x => x.startsWith(`/results/${s}`)), s).toBe(false)
   })
   it('the Solutions and Platform pages are listed; only live public events', async () => {

@@ -14,6 +14,7 @@ import { sendWaitlistJoinedEmail }     from '@/lib/waitlist/sendWaitlistJoinedEm
 import { resolveWaitlistSettings, type WaitlistSettingSource } from '@/lib/waitlist/waitlistSettings'
 import type { WaitlistDocument }       from '@/lib/waitlist/types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
+import { runAfterResponse } from '@/lib/server/afterResponse'
 
 interface JoinBody {
   slug:    string
@@ -184,8 +185,9 @@ export async function POST(
   // Send confirmation email (fire-and-forget)
   const baseUrl = getEmailAppUrl()
   const eventPageUrl = `${baseUrl}/events/${slug}`
-  sendWaitlistJoinedEmail(entry as WaitlistDocument, eventPageUrl)
-    .catch(e => console.error('[waitlist] joined email failed:', e))
+  // EMAIL-REL-1 — after the response through runAfterResponse (Next after() / Vercel waitUntil): the instance is kept
+  // alive until the email is sent. It used to be a detached promise that a recycled instance could drop.
+  await runAfterResponse('waitlist-joined email', () => sendWaitlistJoinedEmail(entry as WaitlistDocument, eventPageUrl))
 
   return NextResponse.json({ success: true, waitlistId: docRef.id })
 }

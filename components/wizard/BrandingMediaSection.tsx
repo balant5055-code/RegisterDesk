@@ -15,6 +15,7 @@ import { uploadEventAsset } from '@/lib/firebase/storage'
 import { getVideoEmbed } from '@/components/event-templates/shared/utils/format'
 import { GALLERY_UPLOAD_MAX, GALLERY_URL_MAX, GALLERY_COMPRESSION, countGallery } from '@/lib/events/galleryLimits'
 import { compressToBudget } from '@/lib/media/galleryCompression'
+import { sanitizeImageDimensions } from '@/lib/media/imageDimensions'
 
 // ─── Shared primitives (mirror EventDetailsBuilder theme exactly) ─────────────
 
@@ -125,7 +126,7 @@ function canEncodeWebp(): boolean {
  * The decisions live in lib/media/galleryCompression (tested); this supplies the canvas. It THROWS
  * rather than return anything over 1 MB — the original is never uploaded instead.
  */
-async function compressGalleryImage(file: File): Promise<{ dataUrl: string; ext: 'webp' | 'jpg' }> {
+async function compressGalleryImage(file: File): Promise<{ dataUrl: string; ext: 'webp' | 'jpg'; width: number; height: number }> {
   const { maxDimension, targetBytes, maxBytes } = GALLERY_COMPRESSION
   const objectUrl = URL.createObjectURL(file)
   try {
@@ -145,8 +146,9 @@ async function compressGalleryImage(file: File): Promise<{ dataUrl: string; ext:
       }
       return canvasBlob(canvas, type, quality)
     }
-    const { result } = await compressToBudget({ w: img.naturalWidth, h: img.naturalHeight }, encode, { type, maxDimension, targetBytes, maxBytes })
-    return { dataUrl: await blobToDataUrl(result), ext: webp ? 'webp' : 'jpg' }
+    const { result, w, h } = await compressToBudget({ w: img.naturalWidth, h: img.naturalHeight }, encode, { type, maxDimension, targetBytes, maxBytes })
+    // RD-SEO-8F.2 · SEO-32 — w × h is the size of the canvas that produced the uploaded bytes.
+    return { dataUrl: await blobToDataUrl(result), ext: webp ? 'webp' : 'jpg', width: w, height: h }
   } finally {
     URL.revokeObjectURL(objectUrl)
   }
@@ -596,7 +598,8 @@ function EventLogoSection({ logo, onChange, uploadContext }: {
         uploadContext.uid, uploadContext.draftId, 'logo', dataUrl, filename,
         pct => setProgress(pct),
       )
-      onChange({ source: 'url', value: downloadUrl, originalFileName: 'logo.jpg' })
+      // RD-SEO-8F.2 · SEO-32 — the cropper always outputs 512 × 512 (ImageCropperModal below), so the size is known exactly.
+      onChange({ source: 'url', value: downloadUrl, originalFileName: 'logo.jpg', width: 512, height: 512 })
       setUpState('done')
       const { w, h } = await measureImage(downloadUrl)
       setWarn(w > 0 && (w < 256 || h < 256)
@@ -793,7 +796,8 @@ function CoverBannerSection({
         pct => setProgress(pct),
       )
       onChange({
-        coverBanner:     { source: 'url', value: downloadUrl, originalFileName: 'banner.jpg' },
+        // RD-SEO-8F.2 · SEO-32 — the banner cropper always outputs 1600 × 900 (outputWidth / outputHeight below).
+        coverBanner:     { source: 'url', value: downloadUrl, originalFileName: 'banner.jpg', width: 1600, height: 900 },
         bannerPositionX: crop.offsetX,
         bannerPositionY: crop.offsetY,
         bannerScale:     crop.zoom,
@@ -1027,11 +1031,13 @@ function GallerySection({ images, onChange, uploadContext }: {
         const invalid = validateFile(f, GALLERY_LIMIT)
         if (invalid) { problems.push(`${f.name}: ${invalid}`); continue }
         try {
-          const { dataUrl, ext } = await compressGalleryImage(f)
+          const { dataUrl, ext, width, height } = await compressGalleryImage(f)
+          // RD-SEO-8F.2 · SEO-32 — stored only when valid (positive integers); otherwise the entry simply has no size.
+          const dims = sanitizeImageDimensions(width, height) ?? {}
           if (uploadContext) {
             const filename = `gallery-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`
             const downloadUrl = await uploadEventAsset(uploadContext.uid, uploadContext.draftId, 'gallery', dataUrl, filename)
-            batch.push({ source: 'url', value: downloadUrl, originalFileName: f.name, origin: 'upload' })
+            batch.push({ source: 'url', value: downloadUrl, originalFileName: f.name, origin: 'upload', ...dims })
           } else {
             batch.push({ source: 'upload', value: dataUrl, originalFileName: f.name, origin: 'upload' })
           }

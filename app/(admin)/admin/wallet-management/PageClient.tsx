@@ -31,6 +31,8 @@ import {
   type GatewayPosition, type GatewayProgress,
 } from './gatewayProgress'
 import ServiceRequestsQueue from './ServiceRequestsQueue'
+import RefundWindowPanel from './RefundWindowPanel'
+import type { RefundWindowSummary } from '@/lib/events/refundRequestWindow'
 
 // ─── API ──────────────────────────────────────────────────────────────────────
 type ApiResult<T> = { ok: true; data: T } | { ok: false; status: number; error: string; superAdminRequired: boolean }
@@ -539,6 +541,8 @@ function EventsSection({ onOpenOrganizer, onOpenEvent, unavailable }: { onOpenOr
 // ─── RD-CLOSE · one event, end to end ──────────────────────────────────────────
 type EventDetailData = {
   event: EventServiceRow; draftId: string; slug: string | null; organizerUid: string; closedAt: string | null
+  /** RD-RRW — the service-refund request window, from the same reader the organizer's submission is judged by. */
+  refundWindow: RefundWindowSummary | null
   serviceLedger: 'present' | 'not_applicable'
   orders: { orderId: string; purpose: string | null; status: string | null; amountPaise: number | null; paidAt: string | null; capacity: number | null; services: string | null }[]
   requests: { id: string; kind: string | null; service: string | null; quantity: number | null; status: string | null; approvedAmountPaise: number | null; externalReference: string | null; sourceDraftId: string | null; destinationDraftId: string | null; createdAt: string | null }[]
@@ -570,6 +574,7 @@ function EventDetail({ eventRef, onBack, onOpenOrganizer, onTransactions }: { ev
             <button type="button" className="text-[13px] text-primary hover:underline" onClick={() => onTransactions(data.organizerUid)}>Organizer transactions</button>
           </div>
           <p className="font-mono text-[11.5px] text-muted-foreground">draft {data.draftId}{data.slug ? ` · event ${data.slug}` : ' · not published'}{data.closedAt ? ` · closed ${when(data.closedAt)}` : ''}</p>
+          <RefundWindowPanel slug={data.slug} summary={data.refundWindow ?? null} onChanged={() => setAttempt(a => a + 1)} />
           {data.serviceLedger === 'not_applicable' && <Note>This event has no prepaid service ledger (it bought no WhatsApp, certificate or photo units). Its services are pay-as-you-go; only registration capacity applies.</Note>}
           <EventsTable rows={[data.event]} />
           <DetailTable title="Orders (activation, add-on, capacity)" head={['Order', 'Purpose', 'Status', 'Amount', 'Capacity', 'Services', 'Paid']}

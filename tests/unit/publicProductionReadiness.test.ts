@@ -42,19 +42,18 @@ describe('1. registration success — a soft 404 that cannot be a hard one, and 
   })
 })
 
-describe('2. the /events redirect carries its query to the discovery page', () => {
-  // RD-SEO-EVENTS — bare /events is now the public event index (a real page); /events?… still
-  // answers a 307 to /?…, from middleware.ts so the index is not rendered per request.
+describe('2. /events keeps its query string on the event index (RD-SEO-8B · SEO-14)', () => {
+  // Owner decision 2026-11-16 — supersedes RD-SEO-EVENTS: /events?… is no longer a 307 to /?…; the URL, UTM tags and
+  // ?type= stay on /events. The page does not read searchParams, so it stays an ISR prerender with canonical /events.
   const mw = code(read('middleware.ts'))
-  it('/events?… is `/?…`; still a 307; bare /events is the index', () => {
-    expect(mw).toContain("pathname === '/events' && request.nextUrl.search")
-    expect(mw).toContain('new URL(`/${request.nextUrl.search}`, request.url), 307')
+  it('/events?… is not redirected; bare /events is the index', () => {
+    expect(mw).not.toContain("pathname === '/events'")
     expect(mw).not.toContain('permanentRedirect')
     expect(code(read('app/events/page.tsx'))).toContain('listPublicEventIndex')
+    expect(code(read('app/events/page.tsx'))).not.toContain('searchParams')
   })
-  it('the middleware matches exactly /events — never /events/{slug}', () => {
-    expect(mw).toMatch(/matcher: \[[^\]]*'\/events'[^\]]*\]/)
-    expect(mw).not.toMatch(/'\/events\/:|'\/events\/\(/)
+  it('the middleware matches neither /events nor /events/{slug}', () => {
+    expect(mw).not.toMatch(/matcher:[^\]]*'\/events/)
   })
   it('the alias it now delivers is one the discovery page reads', () => {
     expect(code(read('lib/discovery/urlState.ts'))).toContain("typeAlias: 'type'")
@@ -68,11 +67,14 @@ describe('3. the sitemap lists every lifecycle state the page serves as public, 
   it('queries the public set with one single-field clause', () => {
     const src = code(read('app/sitemap.ts'))
     expect(src).toContain(".where('lifecycleStatus', 'in', [...SITEMAP_LIFECYCLE])")
-    expect(src).toContain('if (!isIndexableLiveEvent(data)) continue')
     expect(src).not.toContain("'cancelled'")
-    // Visibility and takedown are still applied in memory, as the page's own gate does.
-    expect(src).toContain('if (isPrivate(data.visibility)) continue')
-    expect(src).toContain('if (isContentTakenDown(data.moderationStatus)) continue')
+    // Visibility and takedown are still applied in memory, as the page's own gate does. RD-SEO-8F.1 · SEO-29 — the three
+    // rules are one pure function (lib/seo/sitemapAssembly) that the sitemap calls for every event row.
+    expect(src).toContain('if (!eventSitemapEligible(data)) continue')
+    const asm = code(read('lib/seo/sitemapAssembly.ts'))
+    expect(asm).toContain("if (data.visibility === 'private') return false")
+    expect(asm).toContain('if (isContentTakenDown(data.moderationStatus as ModerationStatus)) return false')
+    expect(asm).toContain('return isIndexableLiveEvent(')
   })
   it('matches the resolver: those three states plus cancelled are the public set', () => {
     const vis = code(read('lib/events/publicVisibility.ts'))

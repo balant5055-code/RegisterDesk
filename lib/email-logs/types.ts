@@ -130,6 +130,26 @@ export function isWalletSkippedWhatsAppLog(
   return e === WHATSAPP_WALLET_SKIP_REASON.toLowerCase() || e === WHATSAPP_CAPACITY_SKIP_REASON.toLowerCase()
 }
 
+/**
+ * Phase 5B — the `error` string stored on a WhatsApp row SUPPRESSED because the recipient replied STOP
+ * (the transactional senders, the retry route, and the broadcast recipient skip all store this one
+ * value; lib/whatsapp/broadcastConsent WHATSAPP_SKIP_REASONS.opted_out IS this constant).
+ */
+export const WHATSAPP_STOP_SKIP_REASON = 'Not sent — the recipient replied STOP to WhatsApp messages'
+
+/**
+ * Phase 5B.1 — was this row SUPPRESSED by STOP (status 'skipped', the STOP reason, never accepted by
+ * Meta)? Like a wallet skip, a historical fact: it makes the row a candidate for a deliberate MANUAL
+ * retry, which is offered and allowed only once the number is no longer opted out (START / UNSTOP) —
+ * decided from the STOP record by the logs list and the retry claim, never from this row. Nothing
+ * re-sends it automatically.
+ */
+export function isStopSuppressedWhatsAppLog(
+  log: { status?: string | null; error?: string | null; providerMessageId?: string | null },
+): boolean {
+  return log.status === 'skipped' && (log.error ?? '').trim() === WHATSAPP_STOP_SKIP_REASON && !log.providerMessageId
+}
+
 // ─── WhatsApp message type (RD-WA-LOGS-03) ───────────────────────────────────
 
 /**

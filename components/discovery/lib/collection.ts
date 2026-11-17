@@ -97,6 +97,17 @@ export function upcomingSoonest(events: PublicEventCard[], take: number): Public
     .sort((a, b) => (a.startDate ?? '').localeCompare(b.startDate ?? ''))
     .slice(0, take)
 }
+
+/**
+ * The completed cards a page may show beside its upcoming ones: `completed` minus any event the
+ * page ALREADY shows as upcoming (by slug), capped at `take`. The two sections can disagree at a
+ * day boundary — the homepage reads one UTC "today", /events reads each event's own time zone — and
+ * an event must never appear as a card twice on one page. Order is preserved.
+ */
+export function withoutShown(completed: PublicEventCard[], shown: readonly PublicEventCard[], take: number): PublicEventCard[] {
+  const seen = new Set(shown.map(e => e.slug))
+  return completed.filter(e => !seen.has(e.slug)).slice(0, Math.max(0, take))
+}
 /** Sort a loaded page. 'recommended' preserves the server's canonical order (publishedAt desc). */
 export function sortEvents(events: PublicEventCard[], sort: SortKey): PublicEventCard[] {
   if (sort === 'recommended') return events

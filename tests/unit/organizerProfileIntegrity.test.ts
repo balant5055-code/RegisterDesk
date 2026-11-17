@@ -14,6 +14,9 @@ const state: {
 
 vi.mock('@/lib/firebase/admin', () => ({
   adminDb: {
+    // Attendee Auth Batch A — ensureOrganizerProfile now reads attendees/{uid} (top-level `.doc(path)`) before
+    // creating a profile, and refuses (fail-closed) when that read fails. These organizers have no attendee record.
+    doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }),
     collection: () => ({
       doc: () => ({
         get: async () => ({

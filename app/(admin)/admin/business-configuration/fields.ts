@@ -60,6 +60,7 @@ export const SECTION_FIELDS: Record<BusinessConfigSectionKey, FieldDef[]> = {
     { key: 'betaFeatures',      label: 'Beta features',       kind: 'boolean' },
     { key: 'aiAssistant',       label: 'AI assistant',        kind: 'boolean' },
     { key: 'whatsappInbox',     label: 'WhatsApp Inbox',      kind: 'boolean', hint: 'Organizer inbox for attendee WhatsApp replies. Messages are stored either way.' },
+    { key: 'organizerOnboardingReminders', label: 'Organizer onboarding reminders', kind: 'boolean', hint: 'Super Admin only. Two one-time emails: verify email (24 h after signup) and publish a first event (30 days after verification). Off stops NEW reminders; one already queued is still delivered if the organizer still qualifies. No backfill of existing organizers.' },
   ],
   wallet: [
     { key: 'enabled',                     label: 'Wallet enabled',                kind: 'boolean' },
@@ -86,6 +87,8 @@ export const SECTION_FIELDS: Record<BusinessConfigSectionKey, FieldDef[]> = {
     { key: 'autoTopupAmountPaise',        label: 'Auto top-up amount (paise)',    kind: 'number', hint: 'reserved' },
     { key: 'walletExpiryEnabled',         label: 'Wallet expiry (reserved)',      kind: 'boolean' },
     { key: 'walletExpiryDays',            label: 'Wallet expiry (days)',          kind: 'number', hint: '0 = never; reserved' },
+    // RD-RRW — the window NEW events receive at first publish. Super Admin only (CENTRAL_PRICING_FIELDS.wallet).
+    { key: 'serviceRefundWindowHours',    label: 'Event Wallet refund request window (hours)', kind: 'number', hint: 'default for new events; 1–720 (24 = 1 day, 168 = 7 days); existing events keep theirs; Super Admin only' },
   ],
   // Fees has nullable overrides + a rounding-mode enum — edited by the specialized
   // FeesEditor, not the flat SectionEditor.
@@ -159,5 +162,8 @@ export const SECTION_FIELDS: Record<BusinessConfigSectionKey, FieldDef[]> = {
     { key: 'otpMaxSendsPerHour',        label: 'OTP max sends / hour',        kind: 'number' },
     { key: 'sessionIdleTimeoutMinutes', label: 'Session idle timeout (min)',  kind: 'number' },
     { key: 'sessionWarnBeforeMinutes',  label: 'Session warn-before (min)',   kind: 'number' },
+    // Phase 7.6 (M-8) — public ticket lookup: event-wide phone-only lookups per hour (capped at 5,000 in code)
+    { key: 'ticketLookupEventPhoneBasePerHour',     label: 'Ticket lookup: phone lookups / event / hour (base)',   kind: 'number' },
+    { key: 'ticketLookupEventPhonePerRegistration', label: 'Ticket lookup: extra per registration (0–1)',          kind: 'number' },
   ],
 }

@@ -22,7 +22,8 @@ describe('scan route', () => {
   it('the gate still runs AFTER eligibility and BEFORE the check-in transaction', () => {
     const gate = SCAN.indexOf('skipIdentifier && !identifierValue')
     expect(gate).toBeGreaterThan(SCAN.indexOf('EVENT_NOT_ACCEPTING_CHECKINS'))
-    expect(gate).toBeLessThan(SCAN.indexOf('adminDb.runTransaction<boolean>'))
+    // RD-CHECKIN-AUDIT M1 — the transaction now returns a verdict (admitted / already / blocked), not a boolean.
+    expect(gate).toBeLessThan(SCAN.indexOf('adminDb.runTransaction<Verdict>'))
   })
   it('every prompt response says it is optional', () => {
     expect(SCAN.match(/identifierOptional: true,/g)?.length).toBe(2)

@@ -222,7 +222,9 @@ describe('the statement', () => {
   it('exactly one h1 on the page — the descriptive line in HomeHero', () => {
     const hero = code(HERO)
     expect((hero.match(/<h1\b/g) ?? [])).toHaveLength(1)
-    expect(hero).toContain('Event Management, Registration &amp; Ticketing Platform')
+    // RD-SEO-8E · SEO-22 — the brand line no longer competes for /event-management-software's head term.
+    expect(hero).toContain('Event Registration, Ticketing &amp; Check-in Platform for India')
+    expect(hero).not.toContain('Event Management')
     for (const f of [COPY, STAGE, BACKDROP]) {
       expect(code(f), f).not.toMatch(/<(motion\.)?h1\b/)
     }

@@ -18,13 +18,22 @@
 // than being stranded in `queued` forever.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { FieldValue }                from 'firebase-admin/firestore'
+import { FieldValue, Timestamp }     from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { retryWhatsAppConfirmation, RETRYABLE_WHATSAPP_TEMPLATE_KEY } from '@/lib/email-logs/whatsappRetry'
-import { isWalletSkippedWhatsAppLog } from '@/lib/email-logs/types'
+import { whatsappPhoneKey, WHATSAPP_OPT_OUTS, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
+import { isWalletSkippedWhatsAppLog, isStopSuppressedWhatsAppLog } from '@/lib/email-logs/types'
 import { sanitizeProviderResponse }  from '@/lib/email-logs/whatsappDiagnostics'
 import type { EmailLog }             from '@/lib/email-logs/types'
+import { whatsappConfirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from '@/lib/registrations/confirmationEligibility'
+
+/**
+ * 5F.2 follow-up — the event-cancellation WhatsApp (= lib/whatsapp/eventCancellation EVENT_CANCELLED_WHATSAPP_TEMPLATE_KEY;
+ * that module is loaded lazily, only for these rows). ONLY a row skipped for missing prepaid capacity is retryable: the
+ * retry reopens the SAME outbox message, which re-checks every gate and reserves once (retryEventCancelledWhatsApp).
+ */
+const CANCELLATION_TEMPLATE_KEY = 'event_cancelled'
 
 export interface RetryWhatsAppLogResponse {
   success:   boolean
@@ -63,7 +72,15 @@ const REASON_STATUS: Record<string, number> = {
   allowance_exhausted:  402,
   // RD-COMMS-P1 — the event has no WhatsApp capacity (and no legacy balance covers it).
   allowance_required:   402,
+  // Phase 5B — the attendee replied STOP: the state conflicts with sending; nothing was sent or charged.
+  opted_out:            409,
+  // Batch 7.2 (H-1) — cancelled / refunded / not confirmed now: the state conflicts with a confirmation; nothing sent or charged.
+  registration_ineligible: 409,
 }
+
+/** Batch 7.2 (L-6) — one entry of a confirmation row's retry history: who pressed Retry, and what came of it. */
+const retryEntry = (by: string, outcome: string) =>
+  ({ retries: FieldValue.arrayUnion({ by: by || 'unknown', via: 'whatsapp_retry', outcome, at: new Date() }) })
 
 export async function POST(
   req: NextRequest,
@@ -86,7 +103,14 @@ export async function POST(
     if (l.channel !== 'whatsapp') {
       return { ok: false as const, status: 422, error: 'This log entry is not a WhatsApp message.' }
     }
-    if (l.templateKey !== RETRYABLE_WHATSAPP_TEMPLATE_KEY) {
+    // 5F.2 follow-up — a cancellation WhatsApp: claimable ONLY when it was skipped for capacity (never a failed, unknown
+    // or STOP-suppressed one — those keep their own semantics), and only with its registration and event recorded. It
+    // then takes the SAME single claim write below (skipped → queued); nothing else differs inside this transaction.
+    const cancellation = l.templateKey === CANCELLATION_TEMPLATE_KEY
+    if (cancellation && (!isWalletSkippedWhatsAppLog(l) || !l.registrationId || !l.eventSlug)) {
+      return { ok: false as const, status: 409, error: 'Only a cancellation WhatsApp that was skipped for missing WhatsApp capacity can be retried.' }
+    }
+    if (!cancellation && l.templateKey !== RETRYABLE_WHATSAPP_TEMPLATE_KEY) {
       return { ok: false as const, status: 422, error: `Retry not supported for template "${l.templateKey}"` }
     }
     // The claim accepts exactly the two histories the logs route offers a button for:
@@ -94,7 +118,9 @@ export async function POST(
     // else — sent, delivered, queued (a claim already held), or a skip for a DIFFERENT
     // reason such as a missing phone — is refused here regardless of what the UI showed.
     // The UI is not the security boundary; this transaction is.
-    if (l.status !== 'failed' && !isWalletSkippedWhatsAppLog(l)) {
+    // Phase 5B.1 — a STOP-suppressed row is a third claimable history (checked further below).
+    const stopSuppressed = isStopSuppressedWhatsAppLog(l)
+    if (l.status !== 'failed' && !isWalletSkippedWhatsAppLog(l) && !stopSuppressed) {
       return { ok: false as const, status: 409, error: 'This message is not in a retryable state (already retried or in progress).' }
     }
     if (!l.registrationId) {
@@ -108,14 +134,52 @@ export async function POST(
       return { ok: false as const, status: 409, error: 'WhatsApp accepted this message and later reported it undeliverable (usually the recipient’s number or WhatsApp account). It cannot be re-sent from here.' }
     }
 
-    tx.update(logRef, { status: 'queued', updatedAt: FieldValue.serverTimestamp() })
-    return { ok: true as const, log: l }
+    // Phase 5B.1 — a STOP-suppressed row is claimable only once the number is NO LONGER opted out
+    // (a later START / UNSTOP), and never when the confirmation was meanwhile genuinely delivered. Both
+    // are read here, inside the claim, from the registration's CURRENT number and the one STOP record;
+    // a refusal changes nothing. The send boundary re-reads STOP again before Meta is called.
+    if (stopSuppressed) {
+      const reg = await tx.get(adminDb.collection('registrations').doc(l.registrationId))
+      const regData = (reg.data() ?? {}) as { whatsappStatus?: unknown; attendee?: { phone?: unknown } }
+      if (regData.whatsappStatus === 'sent') {
+        return { ok: false as const, status: 409, error: 'This WhatsApp confirmation was already delivered.' }
+      }
+      const key = whatsappPhoneKey(typeof regData.attendee?.phone === 'string' ? regData.attendee.phone : '')
+      const stop = key ? await tx.get(adminDb.collection(WHATSAPP_OPT_OUTS).doc(key)) : null
+      if (stop?.exists && (stop.data() as { state?: unknown }).state === 'opted_out') {
+        return { ok: false as const, status: 409, error: WHATSAPP_OPTED_OUT_REASON }
+      }
+    }
+
+    // Batch 7.2 (H-1) — a CONFIRMATION is claimable only while its registration is still confirmable, read HERE, inside
+    // the claim, from the registration itself (never the log row). Refused ⇒ no claim is taken; the suppression is
+    // recorded on the row just after (below), and nothing is sent or charged.
+    if (!cancellation) {
+      const regSnap = await tx.get(adminDb.collection('registrations').doc(l.registrationId))
+      const ineligible = whatsappConfirmationSkipReason((regSnap.exists ? regSnap.data() : null) as NoticeRegistration | null)
+      if (ineligible) return { ok: false as const, status: 409, error: confirmationRefusalMessage(ineligible), ineligible }
+    }
+
+    tx.update(logRef, {
+      status: 'queued', updatedAt: FieldValue.serverTimestamp(),
+      // Phase 5B.1 — the suppression this retry supersedes is kept on the row (audit), not erased.
+      ...(stopSuppressed ? { suppressions: FieldValue.arrayUnion({ reason: l.error ?? WHATSAPP_OPTED_OUT_REASON, supersededAt: Timestamp.now(), by: 'manual_retry' }) } : {}),
+    })
+    return { ok: true as const, log: l, cancellation }
   })
 
   if (!claim.ok) {
+    // Batch 7.2 (H-1) — an ineligible registration: the row records the suppression ('skipped', the reason, the retry
+    // history) — the same convention as a STOP suppression — and is not offered for retry again.
+    if ('ineligible' in claim && claim.ineligible) {
+      await logRef.update({ status: 'skipped', error: claim.error, suppressedReason: claim.ineligible, updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, claim.ineligible) })
+        .catch(err => console.error('[whatsapp-retry] suppression record failed:', err))
+    }
     return NextResponse.json({ success: false, error: claim.error }, { status: claim.status })
   }
   const log = claim.log
+
+  if (claim.cancellation) return retryCancellation(logRef, log, uid, authz.callerUid)
 
   // The confirmation is read as a STRICT boolean from a JSON body. Anything else — a
   // truthy string, 1, a query parameter — is not a confirmation, because the risk being
@@ -136,6 +200,24 @@ export async function POST(
     code: undefined, httpStatus: undefined, providerResponse: undefined,
   }))
 
+  // Phase 5B — SUPPRESSED by STOP: the row records the suppression (status 'skipped', the STOP reason),
+  // the existing convention for a message deliberately not sent. A skipped row is not offered for
+  // retry, so nothing re-attempts it. A deliveryUnknown flag from the ORIGINAL attempt is kept: that
+  // attempt may still have been delivered.
+  if (!result.ok && result.reason === 'opted_out') {
+    await logRef.update({ status: 'skipped', error: result.error, updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, 'opted_out') })
+      .catch(err => console.error('[whatsapp-retry] suppression record failed:', err))
+    return NextResponse.json({ success: false, error: result.error }, { status: REASON_STATUS.opted_out })
+  }
+
+  // Batch 7.2 (H-1) — the registration became ineligible after the claim (re-read before funding and again before Meta):
+  // suppressed exactly like the claim-time refusal — 'skipped' with the reason; the hold (if any) was handed back.
+  if (!result.ok && result.reason === 'registration_ineligible') {
+    await logRef.update({ status: 'skipped', error: result.error, suppressedReason: result.skipReason ?? 'registration_ineligible', updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, result.skipReason ?? 'registration_ineligible') })
+      .catch(err => console.error('[whatsapp-retry] suppression record failed:', err))
+    return NextResponse.json({ success: false, error: result.error }, { status: REASON_STATUS.registration_ineligible })
+  }
+
   if (!result.ok) {
     // Release the claim so the row stays retryable, and persist the fresh diagnostics so
     // the table shows why THIS attempt failed rather than the original reason.
@@ -148,6 +230,7 @@ export async function POST(
       // confirmUnknownDelivery, gated on the registration's 'unknown' status).
       ...(result.reason === 'send_unknown' ? { deliveryUnknown: true } : {}),
       updatedAt: FieldValue.serverTimestamp(),
+      ...retryEntry(authz.callerUid, result.reason),
     }).catch(err => console.error('[whatsapp-retry] claim release failed:', err))
 
     return NextResponse.json(
@@ -186,9 +269,54 @@ export async function POST(
     ...(result.messageId ? { providerMessageId: result.messageId } : {}),
     error:     FieldValue.delete(),
     updatedAt: FieldValue.serverTimestamp(),
+    ...retryEntry(authz.callerUid, 'sent'),
   }).catch(err => console.error('[whatsapp-retry] log update failed:', err))
 
   return NextResponse.json({
     success: true, messageId: result.messageId, costPaise: result.costPaise,
   })
+}
+
+/**
+ * 5F.2 follow-up — the claimed cancellation row (queued). The SAME outbox message is reopened and delivered (every gate,
+ * STOP and a once-only prepaid hold re-checked there); the row then records what happened, so it is claimable again
+ * only if capacity is STILL missing. Nothing here reserves, charges or sends by itself.
+ */
+async function retryCancellation(logRef: FirebaseFirestore.DocumentReference, log: EmailLog, uid: string, callerUid: string): Promise<NextResponse<RetryWhatsAppLogResponse>> {
+  const settle = (patch: Record<string, unknown>, outcome: string) => logRef.update({ ...patch, retryOutcome: outcome, lastRetryAt: Timestamp.now(), updatedAt: FieldValue.serverTimestamp() })
+    .catch(err => console.error('[whatsapp-retry] cancellation row update failed:', err))
+  let r: Awaited<ReturnType<typeof import('@/lib/whatsapp/eventCancellation').retryEventCancelledWhatsApp>>
+  try {
+    const { retryEventCancelledWhatsApp } = await import('@/lib/whatsapp/eventCancellation')
+    r = await retryEventCancelledWhatsApp({ registrationId: log.registrationId as string, eventSlug: log.eventSlug, organizerUid: uid, by: callerUid })
+  } catch (err) {
+    // release the claim exactly as it was: still a capacity skip, still retryable
+    await settle({ status: 'skipped', error: log.error ?? null }, 'error')
+    console.error('[whatsapp-retry] cancellation retry error:', err instanceof Error ? err.message : err)
+    return NextResponse.json({ success: false, error: 'The retry could not be started. Nothing was sent or charged.' }, { status: 500 })
+  }
+  switch (r.kind) {
+    case 'sent':
+      await settle({ status: 'skipped', error: 'Sent on a manual retry after WhatsApp capacity was added.', retriedAt: Timestamp.now() }, 'sent')
+      return NextResponse.json({ success: true })
+    case 'still_no_capacity':
+      await settle({ status: 'skipped', error: log.error ?? null }, 'still_no_capacity')
+      return NextResponse.json({ success: false, error: 'This event still has no WhatsApp capacity. Add WhatsApp messages, then retry. Nothing was sent or charged.' }, { status: 402 })
+    case 'not_sent':
+      await settle({ status: 'skipped', error: `Not sent on retry: ${r.reason.replace(/_/g, ' ')}.` }, 'not_sent')
+      return NextResponse.json({ success: false, error: `Not sent: ${r.reason.replace(/_/g, ' ')}. Nothing was charged.` }, { status: 409 })
+    case 'queued':
+      await settle({ status: 'skipped', error: 'Retry accepted: WhatsApp refused or could not be reached; it will try again automatically.' }, 'queued')
+      return NextResponse.json({ success: false, error: 'WhatsApp did not accept the message yet; it will be retried automatically.' }, { status: 202 })
+    case 'unconfirmed':
+      await settle({ status: 'skipped', error: 'Delivery unknown on retry — it may have arrived, so it will not be re-sent.' }, 'unconfirmed')
+      return NextResponse.json({ success: false, error: 'WhatsApp gave no definite answer. It may have arrived, so it will not be re-sent.' }, { status: 504 })
+    case 'refused':
+    default: {
+      const why = r.kind === 'refused' ? r.reason : 'not_found'
+      const final = why === 'already_delivered' || why === 'not_resendable' || why === 'event_not_cancelled'
+      await settle(final ? { status: 'skipped', error: `Not retryable: ${why.replace(/_/g, ' ')}.` } : { status: 'skipped', error: log.error ?? null }, 'refused')
+      return NextResponse.json({ success: false, error: `This message cannot be retried (${why.replace(/_/g, ' ')}).` }, { status: 409 })
+    }
+  }
 }

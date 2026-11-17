@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { motion } from 'framer-motion'
+import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { Calendar, MapPin, ArrowRight, Sparkles } from 'lucide-react'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
@@ -69,11 +69,6 @@ export function CulturalHero({
 
   const priceLabel = isFreeEvent || minPrice === 0 ? 'Free Entry' : `From ${fmtINR(minPrice)}`
 
-  const fi = (delay = 0) => ({
-    initial:    { opacity: 0, y: 20 },
-    animate:    { opacity: 1, y: 0 },
-    transition: { duration: 0.6, delay, ease: [0.22, 1, 0.36, 1] as const },
-  })
 
   return (
     <section className="relative isolate min-h-[560px] overflow-hidden bg-gray-950 sm:min-h-[640px]">
@@ -103,31 +98,30 @@ export function CulturalHero({
       <div className="relative mx-auto max-w-7xl px-4 pb-16 pt-16 sm:px-6 sm:pb-20 sm:pt-20 lg:px-8">
 
         {/* Type badge */}
-        <motion.div {...fi(0)} className="mb-5">
+        <HeroIn delay={0} className="mb-5">
           <span className="inline-flex items-center gap-2 rounded-full border border-violet-400/30 bg-violet-400/10 px-4 py-1.5 backdrop-blur-sm">
             <Sparkles className="size-3 text-amber-400" aria-hidden />
             <span className="text-[11px] font-bold uppercase tracking-[0.22em] text-violet-300">
               {eventSubtype ?? 'Cultural Festival'}
             </span>
           </span>
-        </motion.div>
+        </HeroIn>
 
         {/* Title */}
-        <motion.h1
-          {...fi(0.06)}
+        <HeroIn as="h1" variant="rise" delay={0.06}
           className="mb-4 max-w-3xl text-[2.25rem] font-black leading-[1.06] tracking-[-0.03em] text-white sm:text-[3.5rem] lg:text-[4.25rem]"
         >
           {title}
-        </motion.h1>
+        </HeroIn>
 
         {tagline && (
-          <motion.p {...fi(0.11)} className="mb-7 max-w-xl text-[1.0625rem] leading-relaxed text-white/60">
+          <HeroIn as="p" delay={0.11} className="mb-7 max-w-xl text-[1.0625rem] leading-relaxed text-white/60">
             {tagline}
-          </motion.p>
+          </HeroIn>
         )}
 
         {/* Date + Venue chips */}
-        <motion.div {...fi(0.14)} className="mb-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+        <HeroIn delay={0.14} className="mb-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
           {dateLabel && (
             <div className="flex items-center gap-2.5 text-sm text-white/70">
               <Calendar className="size-4 shrink-0 text-amber-400" aria-hidden />
@@ -140,20 +134,20 @@ export function CulturalHero({
               <span className="font-medium">{locText}</span>
             </div>
           )}
-        </motion.div>
+        </HeroIn>
 
         {/* Performer count strip */}
         {performerCount > 0 && (
-          <motion.div {...fi(0.17)} className="mb-7">
+          <HeroIn delay={0.17} className="mb-7">
             <span className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-sm text-white/60 backdrop-blur-sm">
               <span className="text-base font-black text-amber-400">{performerCount}</span>
               Performing Artists
             </span>
-          </motion.div>
+          </HeroIn>
         )}
 
         {/* CTA */}
-        <motion.div {...fi(0.20)} className="flex flex-wrap items-center gap-4">
+        <HeroIn delay={0.20} className="flex flex-wrap items-center gap-4">
           {registrationOpen && active.length > 0 ? (
             <>
               <Link
@@ -187,7 +181,7 @@ export function CulturalHero({
               Tickets opening soon
             </span>
           )}
-        </motion.div>
+        </HeroIn>
 
       </div>
     </section>

@@ -85,13 +85,15 @@ describe('no public navigation points at the retired section', () => {
     }
   })
 
-  it('the footer builds no Platform column', () => {
+  it('the footer builds no column from the RETIRED section', () => {
     const src = code(read('components/discovery/home/HomeFooter.tsx'))
     expect(src).not.toContain("fromNav('platform'")
     expect(src).not.toMatch(PUBLIC_PLATFORM_HREF)
-    // Rebalanced rather than left with a gap where the column stood. Since the 2026-09-23
-    // ledger pass the index is exactly three ledger lines — Discover, Solutions, Company.
-    expect((src.match(/<IndexRow /g) ?? []).length).toBe(3)
+    // RD-SEO-8B · SEO-03 (owner-approved, 2026-11-16) — the index is four ledger lines again: Discover, Platform,
+    // Solutions, Company. The Platform line is the registry's 'product' menu — the six live root-level commercial
+    // pages — never the retired /platform/* routes, which PUBLIC_PLATFORM_HREF above still forbids.
+    expect(src).toContain("fromNav('product', 'Platform')")
+    expect((src.match(/<IndexRow /g) ?? []).length).toBe(4)
   })
 })
 
@@ -208,13 +210,12 @@ describe('the removal did not take the shared parts with it', () => {
     }
   })
 
-  it('/events?… still redirects to /?… — the filter contract is untouched (RD-SEO-EVENTS)', () => {
-    // A BARE /events is now the public event index; a /events?… request still carries its
-    // query to `/?…` (the discovery page's own filter contract), which the breadcrumb relies on.
-    // The redirect moved to middleware.ts so the index can stay an ISR prerender.
+  it('/events?… stays on /events — never redirected to / (RD-SEO-8B · SEO-14, supersedes RD-SEO-EVENTS)', () => {
+    // Owner decision 2026-11-16: UTM-tagged links and the `?type=` breadcrumb keep their URL on the event index.
+    // The page still never reads searchParams, so it stays an ISR prerender.
     const mw = code(read('middleware.ts'))
-    expect(mw).toContain("pathname === '/events' && request.nextUrl.search")
-    expect(mw).toContain('new URL(`/${request.nextUrl.search}`, request.url), 307')
+    expect(mw).not.toContain("pathname === '/events'")
+    expect(mw).not.toMatch(/matcher:[^\]]*'\/events'/)
     expect(mw).not.toContain('permanentRedirect')
     const page = code(read('app/events/page.tsx'))
     expect(page).toContain('listPublicEventIndex')

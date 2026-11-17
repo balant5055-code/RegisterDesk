@@ -7,3 +7,6 @@
 process.env.FIREBASE_SERVICE_ACCOUNT_KEY ||= 'test-service-account'
 process.env.TICKET_SECRET               ||= 'test-ticket-secret'
 process.env.NEXT_PUBLIC_APP_URL         ||= 'https://test.local'
+// Attendee Auth Batch F (F2) — the attendee secret has NO fallback to TICKET_SECRET any more, so tests get their
+// own TEST-ONLY value (≥32 chars). Suites that prove the missing/weak case unset it and re-import the module.
+process.env.ATTENDEE_SESSION_SECRET     ||= 'test-attendee-session-secret-0123456789-abcdefXYZ'

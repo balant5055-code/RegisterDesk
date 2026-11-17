@@ -6,6 +6,7 @@ import type { EventDetailProps } from '@/components/event-templates/types'
 import { LinkedCampaignSection } from '@/components/event-templates/shared/donation/LinkedCampaignSection'
 import { languageLabel, timezoneLabel, refundLines } from '@/components/event-templates/shared/ui/EventInfoSection'
 import { getVideoEmbed } from '@/components/event-templates/shared/utils/format'
+import { VideoFacade } from '@/components/event-templates/shared/media/VideoFacade'
 import type { ConferenceDetails } from '@/components/wizard/eventDetailsConfig'
 import { EventDetailsFramework } from '@/components/event-templates/EventDetailsFramework'
 import { RichText } from '@/components/event-templates/shared/ui/RichText'
@@ -174,12 +175,12 @@ export function ConferenceTemplate(props: EventDetailProps) {
               {embedUrl && (
                 <div className={cn('overflow-hidden rounded-panel border border-border/70 bg-black', description?.trim() && 'mt-8')}>
                   <div className="relative aspect-video">
-                    <iframe
+                    {/* RD-SEO-8D · SEO-25 — click-to-load (it was lazy, but still loaded the full
+                        player as soon as it neared the viewport). */}
+                    <VideoFacade
                       src={embedUrl}
                       title="Conference video"
-                      loading="lazy"
                       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                      allowFullScreen
                       className="absolute inset-0 size-full border-0"
                     />
                   </div>

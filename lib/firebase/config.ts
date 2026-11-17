@@ -1,6 +1,8 @@
 import { initializeApp, getApps, getApp } from 'firebase/app'
 
-const firebaseConfig = {
+// Attendee Auth Batch C — exported so the separate, in-memory 'rd-attendee' app (lib/firebase/attendeeApp) uses the
+// SAME project settings; it is a different Firebase App + Auth instance, never this default (organizer) one.
+export const firebaseConfig = {
   apiKey:            process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
   authDomain:        process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
   projectId:         process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
@@ -41,4 +43,6 @@ if (missingVars.length > 0) {
 }
 
 // Prevent re-initialization in Next.js hot-reload / multiple module evaluations
-export const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig)
+// Batch C — checks for the DEFAULT app by name: with the named 'rd-attendee' app also present, "any app exists" no
+// longer means "the default app exists".
+export const firebaseApp = getApps().some(a => a.name === '[DEFAULT]') ? getApp() : initializeApp(firebaseConfig)

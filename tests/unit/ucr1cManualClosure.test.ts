@@ -27,7 +27,11 @@ describe('organizer UI', () => {
     expect(panel).toMatch(/label: 'Mark Complete',\s+onClick: \(\) => \{ setDropdownOpen\(false\); setModal\('complete'\)/)
   })
   it('the confirmation explains the unused-credit refund consequence; cancelling points at Mark Complete', () => {
-    expect(panel).toMatch(/For 24 hours after completing it, you can request a refund of unused WhatsApp, certificate and photo credits from the event's Wallet \(a 2% deduction applies\)/)
+    // RD-RRW — the window is the event's own (24 hours unless the event sets another), named from the server value.
+    expect(panel).toMatch(/For \$\{refundWindowText\} after completing it, you can request a refund of unused WhatsApp, certificate and photo credits from the event's Wallet \(a \$\{REFUND_DEDUCTION_PERCENT\}% deduction applies\)/)
+    // PRICING-RECON — the percentage is the constant the deduction is computed with, never a typed "2".
+    expect(panel).toContain("import { refundWindowLabel, REFUND_WINDOW_HOURS, REFUND_DEDUCTION_PERCENT } from '@/lib/wallet/serviceRequestRules'")
+    expect(panel).toContain('const refundWindowText                = refundWindowLabel(event.refundWindowHours ?? REFUND_WINDOW_HOURS)')
     expect(panel).toMatch(/If the event took place, use\s+Mark Complete instead/)
   })
   it('the Wallet tells the organizer where to close the event', () => {

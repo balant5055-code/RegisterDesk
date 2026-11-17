@@ -12,8 +12,8 @@ import { generateIcs }     from '@/lib/calendar/ics'
 import type { EventDetailsDraft } from '@/components/wizard/eventDetailsConfig'
 import { ONLINE_PLATFORM_LABELS } from '@/components/wizard/eventDetailsConfig'
 import { stripMarkdown } from '@/components/event-templates/shared/ui/RichText'
-
-const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
+// RD-SEO-8E · SEO-12 — the shared env-derived base URL (lib/env), not a route-local copy of it.
+import { BASE_URL } from '@/lib/env'
 
 export async function GET(
   _req: Request,

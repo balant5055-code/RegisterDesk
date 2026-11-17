@@ -9,6 +9,7 @@ import { typography } from '@/lib/ds/typography'
 import { MarketingPageLayout } from '@/components/marketing/layout/MarketingPageLayout'
 import { PlatformHero, PlatformSection, CapabilityGrid, PlatformCTA } from '@/components/marketing/platform'
 import { OWNERSHIP_SENTENCE } from '@/lib/marketing/ownership'
+import { PlatformLink } from '@/components/marketing/PlatformPageLinks'
 import { buildMetadata, organizationJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
 
 export const metadata: Metadata = buildMetadata({
@@ -55,6 +56,16 @@ export default function AboutPage() {
               { iconKey: 'crm',       title: 'For every organizer',   description: 'Sports, conferences, schools, corporate, NGOs, and communities.' },
             ]}
           />
+          {/* RD-SEO-8B · SEO-03 — where each part is described in full. Hrefs come from the
+              navigation registry through PlatformLink; only the sentence is written here. */}
+          <p className={`${typography.body} mx-auto mt-10 max-w-2xl text-center text-muted-foreground`}>
+            Each part has its own page: <PlatformLink id="management">event management software</PlatformLink> for
+            running every stage in one workspace, <PlatformLink id="registration">online event registration</PlatformLink> with
+            your own form and passes, <PlatformLink id="ticketing">event ticketing</PlatformLink> with QR tickets and
+            payouts, <PlatformLink id="booking">event booking pages</PlatformLink> attendees can book from,{' '}
+            <PlatformLink id="checkin">QR code check-in</PlatformLink> that keeps working offline, and{' '}
+            <PlatformLink id="marathon">marathon registration</PlatformLink> with bibs, timing and results.
+          </p>
         </PlatformSection>
 
         {/* RD-LAUNCH-03 — who operates the platform. Placed after the story rather than

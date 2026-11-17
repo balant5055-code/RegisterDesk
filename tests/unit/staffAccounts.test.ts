@@ -147,8 +147,13 @@ describe('3 — passwords are Firebase\'s, and this code refuses only the obviou
   })
 
   it('a reset revokes existing sessions', () => {
+    // RD-STAFF-SEC-02 L1 moved the revoke below the flag-first ordering; it must still follow the password
+    // update INSIDE resetStaffPassword (not merely appear somewhere after it in the file).
     const reset = SERVICE.slice(SERVICE.indexOf('export async function resetStaffPassword'))
-    expect(reset.slice(0, 900)).toContain('revokeRefreshTokens')
+    const body  = reset.slice(0, reset.indexOf('\nexport async function', 1))
+    const setAt = body.indexOf('adminAuth.updateUser(args.staffId, { password: temporaryPassword })')
+    expect(setAt).toBeGreaterThan(-1)
+    expect(body.indexOf('adminAuth.revokeRefreshTokens(args.staffId)')).toBeGreaterThan(setAt)
   })
 
   it('changing your own password requires an authenticated, unrevoked token', () => {
@@ -216,21 +221,28 @@ describe('4 — a staff credential can never become organizer access', () => {
 
 describe('5 — a partial create leaves nothing behind', () => {
   it('the username lock is taken FIRST, with create() as the uniqueness constraint', () => {
-    expect(SERVICE).toContain('await lockRef.create({')
-    const lockAt = SERVICE.indexOf('await lockRef.create({')
-    const userAt = SERVICE.indexOf('adminAuth.createUser({')
-    expect(lockAt).toBeLessThan(userAt)
+    // RD-STAFF-SEC-02 L2 — the lock is now created inside the quota transaction (txn.create fails if the name
+    // exists, exactly like lockRef.create), and that claim still happens BEFORE the Auth user.
+    expect(SERVICE).toContain('txn.create(lockRef,')
+    const claimAt = SERVICE.indexOf('await claimUsernameAndSlot(')
+    const userAt  = SERVICE.indexOf('adminAuth.createUser({')
+    expect(claimAt).toBeGreaterThan(-1)
+    expect(claimAt).toBeLessThan(userAt)
+    expect(SERVICE).toContain("if (claim === 'TAKEN') return fail(409")
   })
 
   it('a failed Auth create releases the lock', () => {
     const seg = SERVICE.slice(SERVICE.indexOf('adminAuth.createUser({'))
-    expect(seg.slice(0, 1200)).toContain('lockRef.delete()')
+    expect(seg.slice(0, 1200)).toContain('releaseUsernameAndSlot(input.organizerUid, lockRef)')
+    // …and the release really deletes the lock.
+    const rel = SERVICE.slice(SERVICE.indexOf('async function releaseUsernameAndSlot'))
+    expect(rel.slice(0, 1200)).toContain('txn.delete(lockRef)')
   })
 
   it('a failed grant write deletes the Auth user AND the lock', () => {
     const seg = SERVICE.slice(SERVICE.indexOf('await batch.commit()'))
     expect(seg.slice(0, 900)).toContain('adminAuth.deleteUser(staffId)')
-    expect(seg.slice(0, 900)).toContain('lockRef.delete()')
+    expect(seg.slice(0, 900)).toContain('releaseUsernameAndSlot(input.organizerUid, lockRef)')
   })
 
   it('the grant and the profile are written TOGETHER', () => {
@@ -331,7 +343,10 @@ describe('7 — the check-in history is append-only by construction', () => {
     const scan = code(read('app/api/checkin/scan/route.ts'))
     expect(scan).toContain('appendCheckinHistorySafe({')
     expect(scan).toContain("action:         'CHECK_IN'")
-    expect(scan).toContain('operatorUid:    callerUid')
+    // RD-CHECKIN-AUDIT Gap B — the operator recorded is the one who ADMITTED the person: the caller, or under
+    // an approved offline handover the removed original operator (the caller is then recorded as syncedByUid).
+    expect(scan).toContain('operatorUid:    admittedBy')
+    expect(scan).toContain('const admittedBy: string | null = handover ? handover.originalOperatorUid : callerUid')
   })
 
   it('undo APPENDS a compensating entry instead of erasing evidence', () => {
@@ -353,7 +368,8 @@ describe('7 — the check-in history is append-only by construction', () => {
 
   it('walk-in records its admission too', () => {
     const walkin = code(read('app/api/checkin/walkin/route.ts'))
-    expect(walkin).toContain('appendCheckinHistorySafe({')
-    expect(walkin).toContain("method:         'walkin'")
+    // RD-CHECKIN-AUDIT Gap A — written INSIDE the registration transaction now, not appended after it.
+    expect(walkin).toContain('checkInHistoryOnCreate: {')
+    expect(walkin).toContain("method:       'walkin'")
   })
 })

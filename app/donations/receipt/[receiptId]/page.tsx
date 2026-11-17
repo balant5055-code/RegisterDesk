@@ -87,7 +87,8 @@ export default async function DonationReceiptPage({ params, searchParams }: Page
   ])
 
   const cd           = campaign?.campaignDetails
-  const organizerName = cd?.organizer?.name ?? 'Organization'
+  // M2-11 — a missing organizer name is omitted, not shown as the placeholder "Organization: Organization"
+  const organizerName = typeof cd?.organizer?.name === 'string' ? cd.organizer.name.trim() : ''
   const paidAt        = toDate(receipt.paidAt)
   const downloadUrl   = `/api/donations/receipt/${receiptId}?token=${token}`
   const isRefunded    = receipt.status === 'refunded'
@@ -124,20 +125,22 @@ export default async function DonationReceiptPage({ params, searchParams }: Page
 
           {/* Amount */}
           <div className="mb-6 rounded-2xl border border-orange-200 bg-orange-50 p-6 text-center">
-            <p className="text-xs font-semibold uppercase tracking-wider text-orange-600">
+            {/* M2-11 — orange-700 on orange-50 = 4.93:1 (WCAG AA for normal text); orange-600 was 3.38:1. Same colour as the
+                amount below, so the card keeps one orange. */}
+            <p className="text-xs font-semibold uppercase tracking-wider text-orange-700">
               Amount Donated
             </p>
             <p className="mt-1 text-4xl font-bold text-orange-700">
               {fmtINR(receipt.amountRupees)}
             </p>
-            <p className="mt-1 text-sm text-orange-600">{fmtReceiptDate(paidAt)}</p>
+            <p className="mt-1 text-sm text-orange-700">{fmtReceiptDate(paidAt)}</p>
           </div>
 
           {/* Details card */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <dl className="divide-y divide-border">
               <Row label="Campaign"       value={receipt.campaignTitle} />
-              <Row label="Organization"   value={organizerName} />
+              {organizerName && <Row label="Organization"   value={organizerName} />}
               <Row label="Donor"          value={receipt.donorName} />
               <Row label="Email"          value={receipt.donorEmail} />
               <Row label="Receipt Number" value={receipt.receiptNumber} />

@@ -34,7 +34,7 @@
 //   failedRefunds doc if the refund API itself fails. No new business rule is introduced.
 
 import crypto           from 'crypto'
-import { FieldValue }   from 'firebase-admin/firestore'
+import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb }      from '@/lib/firebase/admin'
 import { generateTicketCode, TicketCodeCollisionError } from '@/lib/registrations/ticketCode'
 import { buildCounterIncrement, buildReservationDelta } from '@/lib/firebase/firestore/registrationCounters'
@@ -57,7 +57,7 @@ import { validateInviteCode }        from '@/app/api/registrations/validate-invi
 import type { PaymentIntentRecord } from '@/lib/firebase/firestore/paymentIntents'
 import { paymentIntentFromData } from '@/lib/firebase/firestore/paymentIntents'
 import { upsertReconciliationCase } from '@/lib/payments/reconciliationCases'
-import { attendeeOutboxRef, confirmationOutboxId, deliverAttendeeNow, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
+import { attendeeOutboxRef, confirmationOutboxId, pendingApprovalOutboxId, deliverAttendeeNow, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
 import { resolveApprovalMode }       from '@/lib/registrations/approvalMode'
 import { readForAttach, attachableForSettlement, stageAttach } from '@/lib/registrations/participantUploadsServer'
 import { notifyPaymentReceived }     from '@/lib/notifications/inbox/notify'
@@ -72,6 +72,8 @@ import { captureFinancialError }     from '@/lib/monitoring/sentry'
 import { flagSuspiciousPayment }     from '@/lib/payments/flagSuspicious'
 import { whatsappConsentFields }     from '@/lib/whatsapp/broadcastConsent'
 import { resolveEventWaiver, waiverRegistrationFields } from '@/lib/registrations/waiver'
+import { resolveSettlementUid, type SettlementSession } from '@/lib/payments/settlementIdentity'
+import { resolvePaidAt, type GatewayCaptureEvidence } from '@/lib/payments/paidAtEvidence'
 
 /** Which path is settling. Only affects the unexpected-error policy and the recovery marker. */
 export type SettlementSource = 'verify' | 'webhook' | 'sweep'
@@ -371,11 +373,12 @@ export async function settleCapturedRegistration(args: {
   intent:    PaymentIntentRecord
   source:    SettlementSource
   /**
-   * The uid of the Firebase session presenting the payment, when there is one. Used only by
-   * 'verify' — an attendee who signed in AFTER creating the order still gets the
-   * registration linked to their account. Recovery paths have no session and pass nothing.
+   * R-F · A — the VERIFIED Firebase session presenting the payment, when there is one (only
+   * 'verify'; recovery paths have no session). It never overrides the uid the intent recorded
+   * at order creation; it links a GUEST checkout only when its verified email is the buyer's
+   * (lib/payments/settlementIdentity.ts). Before R-F this was `uidOverride`, which replaced it.
    */
-  uidOverride?: string
+  session?: SettlementSession
   /**
    * EXPLICIT ORPHANED-CAPTURE RECOVERY (RD-RECOVER-01). Present ONLY when the caller has
    * already proven at Razorpay that `paymentId` is a captured payment on `orderId`.
@@ -391,8 +394,24 @@ export async function settleCapturedRegistration(args: {
    * `blocked` outcome. Absent ⇒ behaviour is byte-identical to before this existed.
    */
   recovery?: { verifiedCapturedPaymentId: string }
+  /**
+   * PAID_AT-1 — a capture time the PROVIDER DOCUMENTS as such, from the payment the caller verified. Razorpay documents
+   * none (its payment `created_at` is the creation time), so no Razorpay caller passes it: the settlement time is used.
+   */
+  paidAtEvidence?: GatewayCaptureEvidence
 }): Promise<SettlementOutcome> {
-  const { orderId, paymentId, intent, source, uidOverride } = args
+  const { orderId, paymentId, intent, source, session } = args
+  // PAID_AT-1 — when the payment was taken: written with the registration AND the intent, only in the creating
+  // transaction below (never on a replay, never by a refund). The settlement commit time unless documented gateway
+  // capture evidence passes lib/payments/paidAtEvidence.ts.
+  const paid = resolvePaidAt({ evidence: args.paidAtEvidence ?? null, intentCreatedAt: intent.createdAt, nowMs: Date.now() })
+  if (paid.source === 'settlement' && paid.rejected && intent.status !== 'paid') captureFinancialError(new Error(`paidAt evidence rejected: ${paid.rejected}`), { scope: 'settleCaptured.paid_at_rejected', orderId, reason: paid.rejected })
+  const paidAtFields = () => ({ paidAt: paid.source === 'gateway_capture' ? Timestamp.fromMillis(paid.atMs) : FieldValue.serverTimestamp(), paidAtSource: paid.source })
+  // R-F · A — the registration's owner: the intent's recorded uid, never replaced by the presenting session
+  const owner = resolveSettlementUid(intent, session)
+  // a refused session is reported (the order and the reason only — never a uid or an email); the settlement goes on:
+  // the money is captured, and the registration keeps the authoritative owner (or none)
+  if (owner.conflict && intent.status !== 'paid') captureFinancialError(new Error(`settlement owner kept: ${owner.conflict}`), { scope: 'settleCaptured.owner_conflict', orderId, reason: owner.conflict })
 
   // Fast idempotency — avoids a transaction for the overwhelmingly common replay.
   if (intent.status === 'paid' && intent.registrationId) {
@@ -491,6 +510,8 @@ export async function settleCapturedRegistration(args: {
         const intentSnap = await txn.get(intentRef)
         // PL-A8B — the attendee confirmation's outbox message, READ here (before any write) so it is staged at most once
         const confirmOutboxSnap = await txn.get(attendeeOutboxRef(confirmationOutboxId(registrationId)))
+        // EMAIL-REL-2 — the paid pending-approval acknowledgement's message, read here too (staged at most once)
+        const pendingAckSnap = await txn.get(attendeeOutboxRef(pendingApprovalOutboxId(registrationId)))
         // P2.2 · G10 — normalized (a legacy intent without `provider` reads as razorpay), never a raw cast
         const intentData = paymentIntentFromData(intentSnap.data())
         if (!intentData) throw new Error('intent_vanished')
@@ -665,7 +686,8 @@ export async function settleCapturedRegistration(args: {
           ...(attachedDocs.length ? { documents: attachedDocs } : {}),
           registeredAt:    FieldValue.serverTimestamp(),
           updatedAt:       FieldValue.serverTimestamp(),
-          ...(uidOverride ?? intent.uid ? { uid: uidOverride ?? intent.uid } : {}),
+          ...paidAtFields(),
+          ...(owner.uid ? { uid: owner.uid } : {}),
           // Coupon fields — from the intent's server-side snapshot, on EVERY path.
           ...(intent.couponCode ? {
             couponCode:     intent.couponCode,
@@ -716,6 +738,7 @@ export async function settleCapturedRegistration(args: {
 
         txn.update(intentRef, {
           status: 'paid', registrationId, paymentId, updatedAt: FieldValue.serverTimestamp(),
+          ...paidAtFields(),   // PAID_AT-1 — the same value as the registration (one commit)
         })
         txn.set(ticketCodeClaimRef, { registrationId, eventSlug: intent.eventSlug, createdAt: FieldValue.serverTimestamp() })
 
@@ -732,6 +755,12 @@ export async function settleCapturedRegistration(args: {
         if (settledStatus === 'confirmed') {
           stageAttendeeNotification(txn, confirmationOutboxId(registrationId), confirmOutboxSnap,
             { kind: 'attendee', notification: 'registration_confirmation', registrationId })
+        }
+        // EMAIL-REL-2 — a PAID registration awaiting approval is ACKNOWLEDGED (payment received, NOT confirmed — no ticket),
+        // in THIS transaction; its confirmation is still the approval email, its rejection the rejection email.
+        if (settledStatus === 'pending') {
+          stageAttendeeNotification(txn, pendingApprovalOutboxId(registrationId), pendingAckSnap,
+            { kind: 'attendee', notification: 'registration_pending_approval', registrationId })
         }
       })
 
@@ -785,6 +814,8 @@ export async function settleCapturedRegistration(args: {
       // details re-read from their records), the same WhatsApp hand-off, the same email log. If this process dies here,
       // or the provider rejects it, the ops-alerts cron re-delivers it (lease + backoff); an outcome with no definite
       // answer is never re-sent. Never throws, never touches the settlement.
+      // EMAIL-REL-2 — the pending-approval acknowledgement: delivered now; the ops-alerts cron re-delivers it otherwise
+      if ((settledStatus as 'confirmed' | 'pending') === 'pending') await deliverAttendeeNow(pendingApprovalOutboxId(registrationId))
       if (settledStatus === 'confirmed') {
         const delivery = await deliverAttendeeNow(confirmationOutboxId(registrationId))
         if (delivery === 'retry' || delivery === 'failed') {

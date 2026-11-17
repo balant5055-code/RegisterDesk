@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                  from '@/lib/firebase/admin'
 import { FieldValue }               from 'firebase-admin/firestore'
-import { verifyCaller }             from '@/lib/team/access'
+import { verifyCaller, requireWorkspaceOwner } from '@/lib/team/access'
 import { validColor, validImageUrl } from '@/lib/branding/service'
 import { validatePhoneNumber }      from '@/lib/communication/phone'
 
@@ -41,16 +41,23 @@ export interface OrganizerSettings {
 // local helper skipped it — an unverified account could read/patch/DELETE its
 // profile). Scoping is unchanged: settings are the caller's own account, so the
 // caller uid is used directly (never a workspace uid).
-async function requireUid(req: NextRequest): Promise<string | null> {
+//
+// RD-STAFF-SEC-02 H1 — organizer settings are an ORGANIZER's: a gate staff credential is refused (403),
+// distinct from no / invalid token (401).
+async function requireUid(req: NextRequest): Promise<{ uid: string } | { res: NextResponse }> {
   const caller = await verifyCaller(req)
-  return caller?.uid ?? null
+  if (!caller) return { res: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) }
+  const ownerAccess = await requireWorkspaceOwner(caller)
+  if (!ownerAccess.ok) return { res: NextResponse.json({ error: ownerAccess.reason }, { status: ownerAccess.status }) }
+  return { uid: caller.uid }
 }
 
 // ─── GET /api/organizer/settings ─────────────────────────────────────────────
 
 export async function GET(req: NextRequest) {
-  const uid = await requireUid(req)
-  if (!uid) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const auth = await requireUid(req)
+  if ('res' in auth) return auth.res
+  const { uid } = auth
 
   const snap = await adminDb.collection('users').doc(uid).get()
   if (!snap.exists) return NextResponse.json({ error: 'Profile not found' }, { status: 404 })
@@ -94,8 +101,9 @@ type PatchBody =
   | { section: 'account';        data: { name: string; mobileE164?: string; mobileCountryCode?: string } }
 
 export async function PATCH(req: NextRequest) {
-  const uid = await requireUid(req)
-  if (!uid) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const auth = await requireUid(req)
+  if ('res' in auth) return auth.res
+  const { uid } = auth
 
   const body = await req.json() as PatchBody
 

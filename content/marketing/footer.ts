@@ -89,7 +89,7 @@ export const FOOTER_LEGAL: FooterLink[] = [
 // copies bought nothing — and they were the only reason the brand zone needed to be
 // a card. Removed here rather than left unread, so the registry has no dead fields.
 export const FOOTER_BRAND = {
-  description: 'The complete Event Operations Platform for registrations, payments, check-in, certificates and attendee management.',
+  description: 'An event registration, ticketing and check-in platform for organizers in India — registrations, payments, check-in, certificates and attendee management.',
   contactHref: '/contact',
   contactEmail: process.env.NEXT_PUBLIC_SUPPORT_EMAIL ?? null,
 } as const

@@ -97,7 +97,9 @@ export function HomeHero({ cityCounts, stateCounts }: HomeHeroProps) {
             geometry is untouched. */}
         <h1 className="mx-auto mt-6 max-w-3xl text-balance text-center text-fs-sm font-medium tracking-[0.01em] text-hero-ink-soft lg:mt-7">
           {/* The explicit {' '}: the compiled output dropped the bare space after </span>. */}
-          <span className="font-semibold text-hero-ink">{SITE.name}</span>{' '}– Event Management, Registration &amp; Ticketing Platform
+          {/* RD-SEO-8E · SEO-22 — the brand plus the product in one line; "event management" is left to
+              /event-management-software rather than competed for here. */}
+          <span className="font-semibold text-hero-ink">{SITE.name}</span>{' '}– Event Registration, Ticketing &amp; Check-in Platform for India
         </h1>
 
         <div className="mt-5 pb-8 lg:mt-6 lg:pb-10">

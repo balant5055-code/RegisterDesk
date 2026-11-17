@@ -24,7 +24,7 @@ import {
 } from './pricing'
 import { quoteBadgePurchase, badgeEventProblem, type BadgeQuote } from './quote'
 import { badgeOrderId, badgeOrderRef, type BadgeOrderDoc } from './orderDoc'
-import { activateBadgeOrder } from './settle'
+import { activateBadgeOrder, notifyBadgePurchase } from './settle'
 
 const now = () => FieldValue.serverTimestamp()
 
@@ -168,7 +168,10 @@ async function continueOrder(o: BadgeOrderDoc, nowMs: number, reused: boolean): 
   // Free order (net 0): the same activation transaction, no gateway.
   if (o.razorpayAmountPaise === 0) {
     const a = await activateBadgeOrder({ orderId: o.orderId, payment: { kind: 'free' }, via: 'free', nowMs })
-    if (a.kind === 'ok' || a.kind === 'already') return { kind: 'activated', orderId: o.orderId, snapshot: o.badgePurchase }
+    if (a.kind === 'ok' || a.kind === 'already') {
+      notifyBadgePurchase(o.orderId)   // EMAIL-REL-3 — the purchase confirmation (once per order)
+      return { kind: 'activated', orderId: o.orderId, snapshot: o.badgePurchase }
+    }
     if (a.kind === 'refused') return refused(409, 'NOT_ACTIVATED', `This free purchase could not be completed (${a.reason.replace(/_/g, ' ')}). Nothing was applied.`)
     return refused(409, 'ORDER_CLOSED', 'This purchase is closed. Start a new purchase.')
   }

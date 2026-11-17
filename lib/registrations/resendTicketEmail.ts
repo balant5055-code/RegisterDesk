@@ -16,8 +16,17 @@ import { resolveEventEmailProvider } from '@/lib/email/resolveEventProvider'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { meetingAccessForRegistration } from './meetingAccess'
+import { confirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from './confirmationEligibility'
 
 export type ResendResult = { ok: true } | { ok: false; error: string; status: number }
+
+/** EMAIL-REL-1 — the refusal for an ineligible resend (the wording the route always used for the three old cases). */
+function resendRefusal(reason: string): string {
+  if (reason === 'registration_cancelled') return 'Cannot resend email for a cancelled registration.'
+  if (reason === 'registration_rejected')  return 'Cannot resend email for a rejected registration.'
+  if (reason === 'payment_refunded')       return 'Cannot resend email for a refunded registration.'
+  return `Cannot resend email: ${confirmationRefusalMessage(reason)}`
+}
 
 /**
  * PL-A9B · P2-2 — one resend per registration per window. A transactional claim on the registration
@@ -37,9 +46,13 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
   if (!regSnap.exists) return { ok: false, error: 'Registration not found', status: 404 }
   const reg = regSnap.data() as RegistrationDocument
 
-  if (reg.status === 'cancelled')          return { ok: false, error: 'Cannot resend email for a cancelled registration.', status: 422 }
-  if (reg.status === 'rejected')           return { ok: false, error: 'Cannot resend email for a rejected registration.', status: 422 }
-  if (reg.paymentStatus === 'refunded')    return { ok: false, error: 'Cannot resend email for a refunded registration.', status: 422 }
+  // EMAIL-REL-1 — THE confirmation eligibility rule (lib/registrations/confirmationEligibility), the same one the outbox
+  // applies at delivery: never a cancelled / rejected / pending / refunded / refund-pending / unpaid registration. Checked
+  // here for a fast answer, and AGAIN on the registration re-read inside the claim transaction below, so a cancellation
+  // or refund committed a moment before the resend is respected. (Before: only cancelled / rejected / refunded were
+  // refused — a pending or refund-pending registration could be sent a ticket.)
+  const ineligible = confirmationSkipReason(reg as unknown as NoticeRegistration)
+  if (ineligible) return { ok: false, error: resendRefusal(ineligible), status: 422 }
   // RD-EMAIL-PROVIDER — this ticket belongs to an event; resend uses that event's transport.
   const emailProviderName = await resolveEventEmailProvider(reg.eventSlug)
   if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) {
@@ -49,12 +62,16 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
   // PL-A9B · P2-2 — claim this resend (transactional; see RESEND_WINDOW_MS)
   const regRef = adminDb.collection('registrations').doc(registrationId)
   const claimed = await adminDb.runTransaction(async tx => {
-    const at = (await tx.get(regRef)).get('ticketResendClaimedAt') as Timestamp | undefined
-    if (at && typeof at.toMillis === 'function' && Date.now() - at.toMillis() < RESEND_WINDOW_MS) return false
+    const fresh = await tx.get(regRef)
+    const now = confirmationSkipReason((fresh.exists ? fresh.data() : null) as NoticeRegistration | null)
+    if (now) return now   // EMAIL-REL-1 — the state changed since the read above: refuse, claim nothing
+    const at = fresh.get('ticketResendClaimedAt') as Timestamp | undefined
+    if (at && typeof at.toMillis === 'function' && Date.now() - at.toMillis() < RESEND_WINDOW_MS) return 'too_soon' as const
     tx.update(regRef, { ticketResendClaimedAt: Timestamp.now() })
-    return true
-  }).catch(() => false)
-  if (!claimed) return { ok: false, error: RESEND_TOO_SOON, status: 429 }
+    return 'claimed' as const
+  }).catch(() => 'too_soon' as const)
+  if (claimed === 'too_soon') return { ok: false, error: RESEND_TOO_SOON, status: 429 }
+  if (claimed !== 'claimed') return { ok: false, error: resendRefusal(claimed), status: 422 }
 
   // Event date/venue details for the email body.
   const event    = await getEventBySlug(reg.eventSlug)

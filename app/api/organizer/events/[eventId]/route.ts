@@ -16,6 +16,7 @@ import { openDeletionGate, abandonUnstartedDeletionGate, markDeletionDestruction
 import { revenueStateFrom, toConfirmedRevenueFields } from '@/lib/finance/revenueState'
 import { resolveIdentifierConfig }   from '@/lib/identifiers/config'
 import { resolveLiveEventRef, resolveOwnedEventSlug } from '@/lib/events/liveEventRef'
+import { refundWindowFactsOf, policyHoursOf } from '@/lib/events/refundRequestWindow'
 import { deriveStoredEventCapacity, resolveEventCapacitySummary } from '@/lib/registrations/capacity'
 import type { EventLifecycleStatus } from '@/types/events'
 import { feePolicyApplies } from '@/lib/legal/organizerAgreement'
@@ -134,6 +135,12 @@ export interface EventDetailResponse {
   // Cancellation metadata — present when lifecycleStatus = 'cancelled'
   cancelReason?:    string
   cancelledAt?:     string | null
+  /**
+   * RD-RRW — the Event Wallet service-refund request window that applies to this event (hours), from the shared
+   * reader over the live document (locked → event policy → legacy 24). For a draft that was never published: its
+   * own choice, else null (it receives the platform default at publish). Display only — the lifecycle dialogs name it.
+   */
+  refundWindowHours?: number | null
   // Basic info
   name:             string
   tagline:          string | null
@@ -590,6 +597,9 @@ export async function GET(
     lifecycleStatus:  isArchivedEvent(d) ? 'archived' : deriveLifecycleStatus(d),
     cancelReason:     str(d.cancelReason) ?? undefined,
     cancelledAt:      toIso(d.cancelledAt),
+    refundWindowHours: live?.ok && live.snap.exists
+      ? refundWindowFactsOf(live.snap.data() as Record<string, unknown>).effective.hours
+      : policyHoursOf(d),
     name:             str(info.name)     ?? 'Untitled Event',
     tagline:          str(info.tagline),
     shortDesc:        str(info.shortDesc),

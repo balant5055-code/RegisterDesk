@@ -2,6 +2,7 @@
 // Returns all speaker applications for the event.
 
 import { NextRequest, NextResponse }   from 'next/server'
+import { emailUrl } from '@/lib/email/appUrl'
 import { FieldValue }                  from 'firebase-admin/firestore'
 import { adminDb }                     from '@/lib/firebase/admin'
 import { authorizeWorkspace }          from '@/lib/team/workspace'
@@ -14,7 +15,8 @@ import type {
 } from '@/lib/applications/types'
 import { resolveOwnedEventSlug } from '@/lib/events/liveEventRef'
 
-const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://registerdesk.in'
+// EMAIL-REL-5 — event links in email use the canonical email origin (lib/email/appUrl), never a literal / a second env var
+const eventEmailUrl = (slug: string): string => { try { return emailUrl(`/events/${slug}`) } catch { return `https://registerdesk.in/events/${slug}` } }
 
 function toISO(ts: unknown): string {
   if (!ts) return ''
@@ -133,7 +135,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
         eventName:       meta.name,
         applicationType: 'speaker',
         status,
-        eventUrl:        `${BASE_URL}/events/${meta.slug}`,
+        eventUrl:        eventEmailUrl(meta.slug),
         note,
       }, emailProviderName)
     }

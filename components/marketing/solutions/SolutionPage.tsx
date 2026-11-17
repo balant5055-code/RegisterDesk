@@ -36,7 +36,8 @@ export function SolutionPage({ config }: { config: SolutionPageConfig }) {
   return (
     <>
       <MarketingPageLayout>
-        <PlatformHero hero={config.hero} />
+        {/* RD-SEO-8E · SEO-33 — the visible breadcrumb names the page as its BreadcrumbList JSON-LD does. */}
+        <PlatformHero hero={config.hero} breadcrumbLabel={config.breadcrumbLabel} />
 
         {config.overview && (
           <PlatformSection id="overview" eyebrow={config.overview.eyebrow} title={config.overview.title} subtitle={config.overview.subtitle}>

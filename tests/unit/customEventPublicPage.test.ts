@@ -153,7 +153,10 @@ describe('Custom template — every populated field renders', () => {
 
   it('story, film, programme, venue (physical + online), gallery', () => {
     expect(t).toContain('Stay for the founders’ Q&A.')
-    expect(html).toContain('youtube')                         // promo video embedded
+    // RD-SEO-8D · SEO-25 — the promo video is present as a click-to-load facade; the video host is
+    // requested only on Play, so the server HTML carries the Play control and not the youtube URL.
+    expect(html).toMatch(/<button type="button" aria-label="Play [^"]* — video"/)
+    expect(html).not.toContain('youtube')
     expect(t).toContain('The reveal')
     expect(t).toContain('The Glasshouse')
     expect(t).toContain('12 Lake Road')

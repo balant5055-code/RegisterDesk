@@ -1329,7 +1329,18 @@ export type EmailClaimIntent = 'send' | 'retry_failed' | 'resend' | 'resend_afte
 
 export type EmailClaimResult =
   | { ok: true;  certificate: Certificate }
-  | { ok: false; reason: 'not_found' | 'busy' | 'needs_review' | 'already_sent' | 'not_failed' }
+  /** Phase 5E — `suppressed`: the organizer turned certificate emails off; recorded, nothing claimed or sent. */
+  | { ok: false; reason: 'not_found' | 'busy' | 'needs_review' | 'already_sent' | 'not_failed' | 'suppressed' }
+
+/** Phase 5E — the organizer's preference. Missing / anything but an explicit false ⇒ enabled (existing accounts). */
+export function certificateEmailsDisabled(communications: unknown): boolean {
+  return !!communications && typeof communications === 'object'
+    && (communications as { sendCertificateEmails?: unknown }).sendCertificateEmails === false
+}
+
+/** Phase 5E — the reason recorded on a suppressed attempt and returned to whoever asked for the send. */
+export const CERTIFICATE_EMAILS_DISABLED_MESSAGE =
+  'Certificate emails are turned off in the organizer’s communication settings. Nothing was sent.'
 
 export async function claimCertificateEmail(
   certificateId: string,
@@ -1370,6 +1381,34 @@ export async function claimCertificateEmail(
     // "Retry failed" means exactly that — it must not sweep up never-attempted ones.
     if (opts.intent === 'retry_failed' && cert.emailStatus !== 'failed') {
       return { ok: false as const, reason: 'not_failed' as const }
+    }
+
+    // ── Phase 5E · the organizer's certificate-email preference ─────────────────
+    // users/{organizerUid}.communications.sendCertificateEmails — read HERE, inside the one transaction every
+    // sender passes through (organizer send/resend, bulk unsent / retry-failed jobs, admin resend, a reviewed
+    // resend), so no intent, retry, expired lease or review decision can send past it. Missing ⇒ enabled.
+    // Explicit false ⇒ SUPPRESSED: nothing is claimed and the provider is never called. The refusals above come
+    // first on purpose — they send nothing either, and a pass over them must not write.
+    if (cert.organizerUid) {
+      const owner = await tx.get(adminDb.collection('users').doc(cert.organizerUid))
+      if (certificateEmailsDisabled(owner.exists ? owner.get('communications') : undefined)) {
+        const entry: EmailHistoryEntry = {
+          recipient: cert.attendeeEmail ?? '', provider: 'none', status: 'skipped',
+          timestamp: new Date().toISOString(), error: CERTIFICATE_EMAILS_DISABLED_MESSAGE,
+        }
+        // A delivered (or review-pending) certificate keeps its status — that record stays true; the refused
+        // attempt is added to its history. Anything else becomes 'skipped' (durable, and never selected by an
+        // automatic sender again). A certificate already 'skipped' is left as it is (no repeated entries).
+        const keepStatus = cert.emailStatus === 'sent' || cert.emailStatus === 'delivered' || cert.emailStatus === 'processing'
+        if (keepStatus) tx.update(ref, { emailHistory: FieldValue.arrayUnion(entry) })
+        else if (cert.emailStatus !== 'skipped') {
+          tx.update(ref, {
+            emailStatus: 'skipped', emailLeaseExpiresAt: null, emailedAt: FieldValue.serverTimestamp(),
+            emailHistory: FieldValue.arrayUnion(entry),
+          })
+        }
+        return { ok: false as const, reason: 'suppressed' as const }
+      }
     }
 
     const attempts = typeof cert.emailAttempts === 'number' ? cert.emailAttempts : 0

@@ -17,18 +17,22 @@
 //   • the uid is linked to a team membership               → team_member
 //     (that account resolves into another organizer's workspace; an own organizer
 //     profile is not this route's call to make)
+//   • the account is an ATTENDEE principal (Attendee Auth Batch A: an `rd_principal`
+//     claim on the token or the Auth record, or an attendees/{uid} record) → attendee (403)
 
 import { NextResponse }       from 'next/server'
 import { adminAuth, adminDb } from '@/lib/firebase/admin'
 import { ensureOrganizerProfile } from '@/lib/organizer/ensureProfile'
 import { isStaffEmail, STAFF_COLLECTION } from '@/lib/staff/types'
 import { TEAM_COLLECTION } from '@/lib/team/types'
+import { isAttendeeIdentity } from '@/lib/auth/principal'
+import { hasPrincipalClaim } from '@/lib/auth/principalClaim'
 import type { DecodedIdToken } from 'firebase-admin/auth'
 import type { UserRecord } from 'firebase-admin/auth'
 
 const SOCIAL_PROVIDER_IDS = new Set(['google.com', 'microsoft.com', 'facebook.com'])
 
-export type SocialProfileReason = 'created' | 'not_social' | 'staff' | 'exists' | 'team_member' | 'failed'
+export type SocialProfileReason = 'created' | 'not_social' | 'staff' | 'exists' | 'team_member' | 'attendee' | 'failed'
 
 export async function POST(req: Request): Promise<NextResponse> {
   const bearer = req.headers.get('authorization')?.slice(7)
@@ -43,7 +47,13 @@ export async function POST(req: Request): Promise<NextResponse> {
   const uid = decoded.uid
 
   const done = (reason: SocialProfileReason) =>
-    NextResponse.json({ created: reason === 'created', reason }, { status: reason === 'failed' ? 500 : 200 })
+    NextResponse.json({ created: reason === 'created', reason },
+      { status: reason === 'failed' ? 500 : reason === 'attendee' ? 403 : 200 })
+
+  // Attendee Auth Batch A (E4) · never create an organizer profile for an attendee principal:
+  // the token's claim, or the attendees/{uid} record (fail-closed read). Refused before the Auth
+  // lookup and before ensureOrganizerProfile (which re-checks on its own as well).
+  if (await isAttendeeIdentity(uid, decoded)) return done('attendee')
 
   let authUser: UserRecord
   try {
@@ -51,6 +61,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   } catch {
     return done('failed')
   }
+  // The Auth record's custom claims are authoritative and can be NEWER than the token's.
+  if (hasPrincipalClaim(authUser.customClaims)) return done('attendee')
   // the linked providers, not the token's sign_in_provider: a social credential linked
   // onto an existing password account still counts
   if (!authUser.providerData.some(p => SOCIAL_PROVIDER_IDS.has(p.providerId))) return done('not_social')

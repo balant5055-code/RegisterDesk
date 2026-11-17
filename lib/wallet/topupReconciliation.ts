@@ -37,6 +37,7 @@
 //     query; a bounded, cursor-paged LEGACY pass gives each one a schedule (due now) first.
 
 import { FieldValue, FieldPath, Timestamp } from 'firebase-admin/firestore'
+import { scheduleOrganizerNotice, walletTopupNoticeId } from '@/lib/notifications/organizerNotice'
 import { adminDb }    from '@/lib/firebase/admin'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
 import { atomicTopupCredit, TopupCreditError } from '@/lib/firebase/firestore/wallet'
@@ -486,6 +487,8 @@ export async function retryPendingWalletTopups(limitN = RETRY_BATCH_SIZE): Promi
         duplicates++
         continue
       }
+      // EMAIL-REL-3 — the recharge notice was staged in the credit transaction; deliver it now (the cron retries)
+      if (result.credited) scheduleOrganizerNotice(walletTopupNoticeId(d.orderId))
       await finish(doc.ref, 'resolved')
       resolved++
     } catch (e) {
@@ -1003,6 +1006,7 @@ export async function sweepStaleWalletTopups(opts: { mode?: WalletTopupSweepMode
           const result = await atomicTopupCredit(o.uid, o.amountPaise, o.ref, paymentId)   // exactly-once
           if (result.credited) {
             r.credited++
+            scheduleOrganizerNotice(walletTopupNoticeId(o.id))   // EMAIL-REL-3 — staged with the credit
             // Every sweep credit means verify AND the webhook both missed a captured payment.
             captureFinancialError('wallet_topup_sweep_credited', { scope: 'walletTopupSweep.credited', detail: 'captured top-up credited by the stale sweep', orderId: o.id, paymentId })
           } else if (result.creditedPaymentId && result.creditedPaymentId !== paymentId) {

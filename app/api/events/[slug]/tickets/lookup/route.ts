@@ -43,18 +43,26 @@
 // event" and "right code, wrong mobile" are indistinguishable. The one place a specific
 // answer IS given is after BOTH identifiers matched — at that point the caller has proved
 // who they are, and telling them their registration is cancelled is help, not a leak.
+//
+// ═══ RATE LIMITS (Phase 7.5 · M-8) ═══════════════════════════════════════════
+// The in-process limiter (per instance) is only the first, free filter. The real limits are SHARED across instances
+// (lib/tickets/lookupRateLimit): per client, per (event, phone), per (event, ticket id) and — for phone-only lookups —
+// per event. The last two layers ignore the IP entirely, so a forged `x-forwarded-for` or a rotating pool of addresses
+// cannot sweep an attendee list. All are decided before any registration is read and answer one uniform 429 (503 if the
+// shared limiter cannot be read — fail closed).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
-import { getClientIp }               from '@/lib/rateLimit'
 import { RATE_POLICY, checkPolicy }  from '@/lib/rateLimit/policies'
-import { normalizePhoneNumber }      from '@/lib/communication/phone'
+import { clientKeyOf, consumeClientLookupLimits, consumeTargetLookupLimits, resolveEventPhoneCap, type LookupLimitDecision } from '@/lib/tickets/lookupRateLimit'
+import { phoneLookupVariants, samePhone } from '@/lib/tickets/phoneIdentity'
 import { signTicketToken }           from '@/lib/tickets/generate'
+import { ticketValidity }            from '@/lib/registrations/ticketValidity'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 
 export const dynamic = 'force-dynamic'
 
-/** Firestore caps an `in` filter at 10 values. */
+/** The most registrations one phone lookup returns (a family / team number). */
 const IN_CHUNK = 10
 
 type Params = { params: Promise<{ slug: string }> }
@@ -86,32 +94,16 @@ export type TicketLookupResponse =
 const NO_MATCH = 'We could not find a ticket matching those details for this event. Check your ticket ID, or the mobile number you registered with.'
 
 /**
- * Plausible spellings of a mobile number, as `attendee.phone` is stored AS TYPED.
+ * Phone identity (Phase 7.6 · M-8) — lib/tickets/phoneIdentity, shared with the rate-limit key.
  *
- * The same person may appear as "+91 99168 03664", "9916803664" or "919916803664" depending
- * on the form they filled. Comparing in-memory against this small set avoids both a data
- * migration and a second query. Mirrors the certificate lookup, deliberately.
+ * `attendee.phone` is stored AS TYPED (no migration). A supplied number is canonicalised (E.164; a bare 10-digit number
+ * is Indian, as everywhere on the platform) and the query asks for the realistic stored spellings of THAT number only —
+ * "+91 99168 03664", "99168 03664", "09916803664", "9916803664", "+919916803664", … — never a spelling of a number in
+ * another country (the old "last 10 digits" variants could match a US number against an Indian registration).
+ * The "ticket id + mobile must agree" check compares canonical numbers.
  */
-function phoneVariants(raw: string): string[] {
-  const e164 = normalizePhoneNumber(raw)
-  if (!e164) return []
-  const national = e164.length > 10 ? e164.slice(-10) : e164
-  return [...new Set([raw.trim(), e164, `+${e164}`, national, `+91${national}`, `91${national}`])]
-    .filter(v => v.length > 0)
-    .slice(0, IN_CHUNK)
-}
-
-/** True when the registration's stored phone is any plausible spelling of the supplied one. */
-function phoneMatches(stored: string | undefined, supplied: string): boolean {
-  if (!stored) return false
-  const storedE164 = normalizePhoneNumber(stored)
-  const variants   = phoneVariants(supplied)
-  if (!variants.length) return false
-  // Compare on the canonical form first, then on the raw spellings, so "+91 99168 03664"
-  // and "9916803664" are the same person without either side being migrated.
-  if (storedE164 && variants.some(v => normalizePhoneNumber(v) === storedE164)) return true
-  return variants.includes(stored.trim())
-}
+const phoneVariants = phoneLookupVariants
+const phoneMatches = (stored: string | undefined, supplied: string): boolean => samePhone(stored, supplied)
 
 /**
  * Resolves the supplied identifier to ONE registration in this event.
@@ -190,17 +182,65 @@ function toResult(id: string, d: RegistrationDocument, slug: string): TicketLook
 /** Statuses that legitimately hold an admission ticket. */
 const TICKETED_STATUSES = new Set(['confirmed'])
 
+/**
+ * M0 — a confirmed registration holds a ticket only while ticketValidity (the entry gate's own
+ * rule) does not void it: a FULLY REFUNDED registration keeps status 'confirmed' but the gate
+ * refuses it, so it gets the existing no-ticket 409 and no download capability. Refund in
+ * progress and partially refunded registrations keep their ticket, as the gate admits them.
+ */
+function holdsTicket(d: RegistrationDocument): boolean {
+  return TICKETED_STATUSES.has(d.status) && !ticketValidity(d).voided
+}
+
+/**
+ * The 409 reason for ONE identified registration that holds no ticket.
+ *
+ * A voided confirmed registration (the gate refuses it — today: fully refunded) gets a NEUTRAL
+ * reason. Payment and refund state never leave this route (see the header): a mobile number
+ * alone is enough to reach this answer, so naming the refund would disclose payment data to
+ * anyone who knows somebody's phone number.
+ */
+const VOIDED_TICKET_REASON =
+  "This registration's ticket is no longer valid, so there is no ticket to download. Please contact the organizer."
+
+function noTicketReason(d: RegistrationDocument): string {
+  if (TICKETED_STATUSES.has(d.status) && ticketValidity(d).voided) return VOIDED_TICKET_REASON
+  return `This registration is ${d.status}, so there is no ticket to download. Please contact the organizer.`
+}
+
+/** The ONE answer for every rate-limit refusal (identical whatever was asked for). */
+function tooMany(retryAfterSeconds: number): NextResponse<TicketLookupResponse> {
+  return NextResponse.json(
+    { success: false, found: false, reason: 'Too many attempts. Please wait a minute and try again.' },
+    { status: 429, headers: { 'Retry-After': String(retryAfterSeconds) } },
+  )
+}
+/** M-8 — a shared-limiter refusal: 429, or 503 when the limiter itself could not be read (fail closed). */
+function refused(d: Extract<LookupLimitDecision, { allowed: false }>): NextResponse<TicketLookupResponse> {
+  if (d.failedClosed) {
+    return NextResponse.json(
+      { success: false, found: false, reason: 'Ticket lookup is temporarily unavailable. Please try again in a few minutes.' },
+      { status: 503, headers: { 'Retry-After': '60' } },
+    )
+  }
+  return tooMany(d.retryAfterSeconds)
+}
+
 export async function POST(req: NextRequest, { params }: Params): Promise<NextResponse<TicketLookupResponse>> {
   const { slug } = await params
 
   // Enumeration guard. Tight, because a hit mints a download capability.
-  const rl = checkPolicy(getClientIp(req), RATE_POLICY.ticketLookup)
-  if (rl.limited) {
-    return NextResponse.json(
-      { success: false, found: false, reason: 'Too many attempts. Please wait a minute and try again.' },
-      { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } },
-    )
+  // Phase 7.6 — the client identity comes ONLY from platform-controlled headers (null ⇒ none is trustworthy here, and
+  // both per-client layers are skipped; the IP-independent layers below always apply).
+  const clientKey = clientKeyOf(req)
+  if (clientKey) {
+    // 1 · the free per-instance filter (absorbs a flood before any shared-limiter write)
+    const rl = checkPolicy(clientKey, RATE_POLICY.ticketLookup)
+    if (rl.limited) return tooMany(rl.retryAfter)
   }
+  // 2 · M-8 — the SHARED per-client limits (every instance counts together)
+  const client = await consumeClientLookupLimits(clientKey)
+  if (!client.allowed) return refused(client)
 
   let body: unknown
   try { body = await req.json() }
@@ -222,6 +262,13 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     return NextResponse.json({ success: false, found: false, reason: NO_MATCH }, { status: 400 })
   }
 
+  // 3 · M-8 — the IP-INDEPENDENT limits (per event + phone / ticket id, and the event-wide phone-only cap), counted
+  //     before any registration is read, so a refusal says nothing about whether the number or code exists.
+  // Phase 7.6 — the event-wide phone-only cap adapts to the event's size (security config; bounded, never unlimited).
+  const eventCap = mobileRaw && !idRaw ? await resolveEventPhoneCap(slug) : undefined
+  const target = await consumeTargetLookupLimits({ slug, ticketId: idRaw, mobile: mobileRaw }, undefined, eventCap)
+  if (!target.allowed) return refused(target)
+
   let candidates: Array<{ id: string; data: RegistrationDocument }> = []
 
   if (idRaw) {
@@ -241,9 +288,9 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     return NextResponse.json({ success: false, found: false, reason: NO_MATCH }, { status: 404 })
   }
 
-  // Only a confirmed registration holds an admission ticket. Filtering here rather than
-  // at the query keeps the status message available for the case below.
-  const ticketed = candidates.filter(c => TICKETED_STATUSES.has(c.data.status))
+  // Only a confirmed, non-voided registration holds an admission ticket. Filtering here rather
+  // than at the query keeps the status message available for the case below.
+  const ticketed = candidates.filter(c => holdsTicket(c.data))
 
   // Identity is proved from here on, so a specific answer is help rather than a leak.
   if (!ticketed.length) {
@@ -251,7 +298,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       {
         success: false, found: true,
         reason: candidates.length === 1
-          ? `This registration is ${candidates[0].data.status}, so there is no ticket to download. Please contact the organizer.`
+          ? noTicketReason(candidates[0].data)
           : 'None of the registrations for this mobile number are confirmed, so there is no ticket to download. Please contact the organizer.',
       },
       { status: 409 },

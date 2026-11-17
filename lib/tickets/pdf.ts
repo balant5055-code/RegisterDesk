@@ -47,7 +47,9 @@ export interface TicketData {
   registeredOn?:  string
   /** Raw registration status — 'confirmed' | 'cancelled' | 'pending' | … (PL-A7: 'refunded' for a refunded ticket) */
   status:         string
-  /** PL-A7 · P2-13 — refunded / cancelled: the QR is NOT drawn; the box says the ticket is not valid for entry */
+  /** PL-A7 · P2-13 — refunded / cancelled: the QR is NOT drawn; the box says the ticket is not valid for entry.
+   *  M2-10 — the route sets it for EVERY registration that is not a usable ticket (lib/tickets/publicTicketAccess),
+   *  and the entry instruction then says "not valid for entry" instead of "show this QR code". */
   voided?:        boolean
 }
 
@@ -78,8 +80,11 @@ const C_WARN      = rgb(180 / 255, 83 / 255, 9 / 255)
 // sanitises unconditionally — the same discipline the receipt generator adopted after a
 // single unsanitised literal (U+25CF) took every receipt down with a 500.
 
-function ascii(str: string): string {
-  return str.replace(/[^\x20-\x7E\xA0-\xFF]/g, '').trim()
+// M2-10 — accepts ANY value: a stored registration can lack a field the type promises (no ticket
+// code, no attendee name, no status), and `null.replace` used to take the whole PDF down with a 500.
+// A non-string prints nothing — a row or label is omitted, never filled with "null" or "undefined".
+function ascii(str: unknown): string {
+  return typeof str === 'string' ? str.replace(/[^\x20-\x7E\xA0-\xFF]/g, '').trim() : ''
 }
 
 /** Greedy word wrap measured in the real font. Hard-splits an unbreakable token. */
@@ -302,9 +307,16 @@ export async function generateTicketPdf(data: TicketData): Promise<Uint8Array> {
     x: M, y: boxY, width: CONTENT_W, height: BOX_H,
     color: C_PRIMARY_T, borderColor: C_PRIMARY, borderWidth: 0.6,
   })
-  write('KEEP THIS TICKET READY', M + 18, boxY + BOX_H - 24, { size: 9.5, bold: true, color: C_PRIMARY })
-  write('Show this QR code at the event entrance for check-in.', M + 18, boxY + BOX_H - 40,
-    { size: 9.5, color: C_INK })
+  // M2-10 — a ticket that is not valid for entry must not tell anyone to present it at the gate.
+  if (data.voided) {
+    write('NOT VALID FOR ENTRY', M + 18, boxY + BOX_H - 24, { size: 9.5, bold: true, color: C_STOP })
+    write('This ticket cannot be used for check-in. Please contact the organizer.', M + 18, boxY + BOX_H - 40,
+      { size: 9.5, color: C_INK })
+  } else {
+    write('KEEP THIS TICKET READY', M + 18, boxY + BOX_H - 24, { size: 9.5, bold: true, color: C_PRIMARY })
+    write('Show this QR code at the event entrance for check-in.', M + 18, boxY + BOX_H - 40,
+      { size: 9.5, color: C_INK })
+  }
 
   // ══ SECTION 5 · FOOTER ══════════════════════════════════════════════════════
   // Anchored to the page bottom, never to the cursor.

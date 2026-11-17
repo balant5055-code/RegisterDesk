@@ -97,6 +97,9 @@ export interface PaymentIntentRecord {
   // created; never rewritten by retries, webhooks or sweeps. Absent on intents created before it.
   feeInputs?:      CheckoutFeeInputs
   createdAt:       unknown       // Firestore Timestamp
+  /** PAID_AT-1 — written only by the settlement that marks the intent paid (same value as its registration) */
+  paidAt?:         unknown       // Firestore Timestamp
+  paidAtSource?:   'gateway_capture' | 'settlement'
   updatedAt:       unknown       // Firestore Timestamp
 }
 

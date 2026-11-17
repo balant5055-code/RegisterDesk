@@ -113,8 +113,32 @@ export function HeroStage({ backdrop, credits }: HeroStageProps) {
     return () => clearTimeout(t)
   }, [index, paused, reduce])
 
-  const next = useCallback(() => setIndex(i => (i + 1) % COUNT), [])
-  const prev = useCallback(() => setIndex(i => (i - 1 + COUNT) % COUNT), [])
+  // RD-SEO-8D · SEO-24 — which backdrops may LOAD. Every photograph is in the server HTML, and the
+  // non-first ones were `loading="lazy"` — but all three are stacked `absolute inset-0` inside the
+  // viewport (only opacity hides them), so the browser fetched all three full-width photographs on
+  // first load. An unarmed backdrop is `display: none` (app/globals.css, RD-HERO-03), which gives its
+  // lazy image no box, so nothing fetches it. The server renders `data-armed="0"`: only the first
+  // photograph. The NEXT slide is armed HALFWAY through the current one's dwell (3.8s of 7.6s), so the
+  // first page load fetches one photograph and each later one still has half a dwell to arrive before
+  // its crossfade. Once armed a slide stays armed (it must stay drawn under the incoming one during the
+  // 1.4s crossfade). Reduced motion: no autoplay, so only what is actually shown is armed. Position is
+  // absolute: arming can never shift layout.
+  //
+  // State changes only from callbacks (the React Compiler rule forbids a synchronous setState in an
+  // effect body): the pre-arm is a timer scheduled whenever the active slide changes — independent of
+  // hover-pause — and the prev / next handlers arm their target before switching to it.
+  const [armed, setArmed] = useState<readonly number[]>([0])
+  const arm = useCallback((i: number) => {
+    setArmed(prev => (prev.includes(i) ? prev : [...prev, i].sort((a, b) => a - b)))
+  }, [])
+  useEffect(() => {
+    if (reduce) return
+    const t = setTimeout(() => arm((index + 1) % COUNT), Math.round(autoplayMs() / 2))
+    return () => clearTimeout(t)
+  }, [index, reduce, arm])
+
+  const next = useCallback(() => { const n = (index + 1) % COUNT; arm(n); setIndex(n) }, [index, arm])
+  const prev = useCallback(() => { const n = (index - 1 + COUNT) % COUNT; arm(n); setIndex(n) }, [index, arm])
 
   // Left/Right step through the slides whenever focus is inside the hero — the standard
   // carousel keyboard contract. Any other key is left alone so Tab still works normally.
@@ -127,6 +151,7 @@ export function HeroStage({ backdrop, credits }: HeroStageProps) {
     <div
       data-hero-stage=""
       data-active={index}
+      data-armed={armed.join(' ')}
       data-paused={paused ? 'true' : 'false'}
       role="group"
       aria-roledescription="carousel"

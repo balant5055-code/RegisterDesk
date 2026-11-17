@@ -125,6 +125,16 @@ jobs:
             -H "Authorization: Bearer $CRON_SECRET" \
             --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
 
+      # EMAIL-REL-4 — the two ONE-TIME organizer onboarding reminders (verify email at 24 h; first event at 30
+      # days). Stages nothing while featureFlags.organizerOnboardingReminders is off (the default). A transaction
+      # per account (overlapping runs never duplicate); messages drain through ops-alerts below.
+      - name: onboarding-reminders
+        continue-on-error: true
+        run: |
+          curl -sS -X POST "$CRON_BASE_URL/api/cron/onboarding-reminders" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
+
       # RD-CAPACITY-01 — organizer capacity-threshold notifications (50/70/85/95/100%).
       # Idempotent: each threshold is claimed in a Firestore transaction that re-decides from
       # the stored state, so an overlapping run sends nothing. continue-on-error like every
@@ -141,7 +151,31 @@ jobs:
             -H "Authorization: Bearer $CRON_SECRET" \
             --retry 2 --retry-delay 5 --max-time 65 --fail-with-body
 
+  # Batch 7.1 (M-6) — operator alerts in their OWN job. As the last step of the job above they were skipped whenever that
+  # job hit its 10-minute timeout (14 sequential endpoints, each up to 3 attempts × 65 s) — i.e. exactly when the
+  # platform was degraded and alerts mattered most. This job starts after it however it ended (success, failure,
+  # cancellation or timeout: `always()`), still AFTER every endpoint above (their notices drain this tick), with its own
+  # timeout. One ops-alerts call per tick, as before.
+  # Batch 7.1.1 — each step also carries `!failure()`: a step with no `if` is `success()`, which is false once the RUN
+  # was cancelled, so after a cancellation the job would start and skip both steps. `!failure()` still runs them then,
+  # and still skips ops-alerts when the preflight failed (secrets missing).
+  alerts:
+    needs: run
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CRON_BASE_URL: ${{ secrets.CRON_BASE_URL }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+    steps:
+      - name: Preflight (secrets present)
+        if: ${{ !failure() }}
+        run: |
+          test -n "$CRON_BASE_URL" || { echo "::error::CRON_BASE_URL secret is not set"; exit 1; }
+          test -n "$CRON_SECRET"   || { echo "::error::CRON_SECRET secret is not set"; exit 1; }
+
       - name: ops-alerts
+        if: ${{ !failure() }}
         continue-on-error: true
         run: |
           curl -sS -X POST "$CRON_BASE_URL/api/cron/ops-alerts" \

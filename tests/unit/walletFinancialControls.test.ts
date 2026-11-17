@@ -28,7 +28,9 @@ const refused = (stored: Record<string, unknown>, patch: Record<string, unknown>
 describe('the restricted wallet fields', () => {
   it('are exactly the financial controls — gated on write and hidden on read', () => {
     expect([...WALLET_FINANCIAL_CONTROL_FIELDS]).toEqual(RESTRICTED)
-    expect(CENTRAL_PRICING_FIELDS.wallet).toBe(WALLET_FINANCIAL_CONTROL_FIELDS)
+    // RD-RRW — writes are gated for the financial controls AND the platform default Event Wallet service-refund
+    // request window; only the financial controls are hidden from non-Super Admins (the window is visible, read-only).
+    expect([...(CENTRAL_PRICING_FIELDS.wallet as readonly string[])]).toEqual([...RESTRICTED, 'serviceRefundWindowHours'])
     expect(SUPER_ADMIN_ONLY_FIELDS.wallet).toBe(WALLET_FINANCIAL_CONTROL_FIELDS)
     for (const f of RESTRICTED) expect(W, f).toHaveProperty(f)
   })

@@ -27,12 +27,25 @@ import type { WhatsAppLog } from '@/app/api/organizer/whatsapp-logs/route'
 // client-safe types module — importing a value from the route would bundle the Admin SDK.
 import type { WhatsAppLogType } from '@/lib/email-logs/types'
 import { BROADCAST_TEMPLATE_KEY } from '@/lib/email-logs/types'
+// Phase 5F.3 — event-cancellation rows: kind, state and retry visibility (client-safe, the same rules the API uses)
+import { MESSAGE_KIND_LABEL, LOG_STATE_LABEL, RETRY_VISIBILITY_LABEL, RETRY_OUTCOME_LABEL, cancellationRowPresentation, type RowTone } from '@/lib/notifications/cancellationNoticeStatus'
 
 const TEMPLATE_KEY_LABELS: Record<string, string> = {
   registration_confirmation: 'Registration Confirmation',
   certificate_ready:         'Certificate Ready',
   broadcast:                 'Broadcast',
+  event_cancelled:           'Event Cancellation',
 }
+
+/**
+ * 5F.3.1 (F8/F9) — a cancellation row shows ONE pill with its CURRENT state (a retried capacity row reads "Sent on
+ * retry", not "Skipped") and at most one short, unclamped note that never repeats the pill. Other templates unchanged.
+ */
+const TONE_CLS: Record<RowTone, string> = {
+  success: emailLogStatusCls.delivered, info: emailLogStatusCls.queued, warning: emailLogStatusCls.queued,
+  danger: emailLogStatusCls.failed, neutral: 'bg-muted text-muted-foreground',
+}
+const cancellationView = (log: WhatsAppLog) => cancellationRowPresentation(log)
 
 const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: '',          label: 'All Statuses' },
@@ -40,7 +53,7 @@ const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'sent',      label: 'Sent / submitted' },
   { value: 'delivered', label: 'Delivered' },
   { value: 'failed',    label: 'Failed' },
-  { value: 'unknown',   label: 'Status unknown' },
+  { value: 'unknown',   label: 'Unknown' },
   { value: 'skipped',   label: 'Skipped' },
 ]
 
@@ -63,7 +76,7 @@ function effectiveStatus(log: WhatsAppLog): string {
 
 const STATUS_LABELS: Record<string, string> = {
   queued: 'Pending', sent: 'Sent / submitted', delivered: 'Delivered',
-  read: 'Read', failed: 'Failed', skipped: 'Skipped', unknown: 'Status unknown',
+  read: 'Read', failed: 'Failed', skipped: 'Skipped', unknown: 'Unknown',
 }
 
 function fmtTime(iso: string): string {
@@ -121,8 +134,17 @@ function failureSummary(log: WhatsAppLog): string {
 function DetailsDrawer({ log, onClose }: { log: WhatsAppLog; onClose: () => void }) {
   const status = effectiveStatus(log)
   const rows: Array<[string, string]> = [
-    ['Status',              STATUS_LABELS[status] ?? status],
+    ['Status',              cancellationView(log)?.pill ?? STATUS_LABELS[status] ?? status],
     ['Message type',        logType(log) === 'broadcast' ? 'Broadcast' : 'Transactional'],
+    // Phase 5F.3 — which message (cancellation / confirmation / certificate / broadcast), and for a cancellation its
+    // own state, retry availability and the last retry's outcome
+    ['Message',             log.messageKind ? MESSAGE_KIND_LABEL[log.messageKind] : '—'],
+    ...(log.cancellationState ? [
+      // 5F.3.1 (F9) — "Status" above is the CURRENT state; this is what the original attempt recorded
+      ['Original outcome',    LOG_STATE_LABEL[log.cancellationState]] as [string, string],
+      ['Retry',               log.retryNote ? RETRY_VISIBILITY_LABEL[log.retryNote] : '—'] as [string, string],
+      ['Last retry',          log.retryOutcome ? RETRY_OUTCOME_LABEL[log.retryOutcome] : '—'] as [string, string],
+    ] : []),
     // Broadcast Campaign → this message → recipient → provider response. The campaign id is
     // written by the broadcast job onto every row it logs, so the trace needs no extra read.
     ['Campaign',            log.campaignId ?? '—'],
@@ -195,24 +217,30 @@ function LogRow({ log, onRetry, retrying, onOpen }: {
   const status = effectiveStatus(log)
   const kind   = logType(log)
   const reason = failureSummary(log)
-  const Icon = status === 'failed' ? XCircle
-    : status === 'queued' ? Clock
+  const cv = cancellationView(log)
+  const Icon = (cv ? cv.tone === 'danger' : status === 'failed') ? XCircle
+    : (cv ? cv.tone === 'info' : status === 'queued') ? Clock
     : CheckCircle2
 
   return (
     <tr className="border-b border-border last:border-0 hover:bg-muted/30">
       <td className="max-w-[240px] px-4 py-3">
         <span className={cn('inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold',
-          emailLogStatusCls[status] ?? 'bg-muted text-muted-foreground')}>
+          cv ? TONE_CLS[cv.tone] : emailLogStatusCls[status] ?? 'bg-muted text-muted-foreground')}>
           <Icon className="size-3" />
-          {STATUS_LABELS[status] ?? status}
+          {cv ? cv.pill : STATUS_LABELS[status] ?? status}
         </span>
         {log.recipientFault && (
           <div className="mt-1 text-[11px] leading-snug text-muted-foreground">
             Retrying without correcting the number will fail the same way.
           </div>
         )}
-        {reason !== String.fromCharCode(8212) && (
+        {cv ? (
+          // the short state note is NOT clamped (it is the actionable part); a failed row keeps its classified reason
+          (cv.note ?? (cv.tone === 'danger' && reason !== String.fromCharCode(8212) ? reason : null)) && (
+            <div className="mt-1 text-[11px] leading-snug text-muted-foreground">{cv.note ?? reason}</div>
+          )
+        ) : reason !== String.fromCharCode(8212) && (
           <div className="mt-1 text-[11px] leading-snug text-muted-foreground line-clamp-2">{reason}</div>
         )}
       </td>
@@ -226,6 +254,9 @@ function LogRow({ log, onRetry, retrying, onOpen }: {
           kind === 'broadcast' ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground')}>
           {kind === 'broadcast' ? 'Broadcast' : 'Transactional'}
         </span>
+        {log.messageKind === 'event_cancellation' && (
+          <div className="mt-1 text-[11px] font-semibold text-foreground">{MESSAGE_KIND_LABEL.event_cancellation}</div>
+        )}
       </td>
       <td className="max-w-[200px] px-4 py-3">
         <button type="button" onClick={() => onOpen(log)} className="text-left font-mono text-[12px] text-primary hover:underline">

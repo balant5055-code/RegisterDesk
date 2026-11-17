@@ -29,7 +29,7 @@ import { validatePhoneNumber } from '@/lib/communication/phone'
 // RD-BROADCAST-RETRY-01 — the EXISTING failure taxonomy. No new classifier was created; the
 // narrow auto-resend predicate lives beside it because retry safety is a property of the
 // taxonomy, not of this job.
-import { classifyWhatsAppFailure, isRetryableWhatsAppFailure } from '@/lib/whatsapp/failureReason'
+import { classifyWhatsAppFailure, isWhatsAppDeliveryUncertain, mayAutoResendWhatsApp } from '@/lib/whatsapp/failureReason'
 import { getEmailAppUrl }   from '@/lib/email/appUrl'
 import { logBroadcastAction } from '@/lib/broadcasts/audit'
 import { finalizeBroadcast } from './finalize'
@@ -366,8 +366,10 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
       let errorMsg: string | undefined
       let messageId: string | undefined
       let providerResponse: string | undefined
-      // RD-COMMS-P2-A — the HTTP status of the LAST attempt Meta answered; undefined ⇒ no verdict.
-      let lastHttpStatus: number | undefined
+      // RD-COMMS-P2-A / Phase 5A — was the LAST attempt's outcome UNCERTAIN (no verdict, an unreadable
+      // answer, or a Meta 5xx)? Read from THAT attempt alone: an earlier definite refusal (e.g. a 429)
+      // followed by a timeout leaves the recipient uncertain, never "refused".
+      let lastAttemptUncertain = false
 
       // RD-BROADCAST-RETRY-01 — bounded retry of DEFINITELY-REFUSED sends only.
       //
@@ -413,7 +415,6 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
             providerResponse = r.providerMessage ? `code ${r.code ?? '?'} · ${r.providerMessage}` : undefined
             code             = r.code
             httpStatus       = r.httpStatus
-            lastHttpStatus   = r.httpStatus
           } catch (err) {
             errorMsg = err instanceof Error ? err.message : 'Unknown error'
             // A throw means no response arrived, so httpStatus stays undefined and the
@@ -422,10 +423,12 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
 
           const reason = classifyWhatsAppFailure({ code, httpStatus, error: errorMsg })
           failureReason = reason
+          lastAttemptUncertain = isWhatsAppDeliveryUncertain({ httpStatus })
 
-          // Only a verdict Meta actually returned, and only one that says "not accepted",
-          // earns another attempt. Timeouts and permanent refusals stop here.
-          if (!isRetryableWhatsAppFailure(reason)) break
+          // Only a DEFINITE refusal (a 4xx) that says "not accepted, try later" earns another attempt.
+          // Timeouts, unreadable answers, Meta 5xx (Phase 5A: Meta may have queued it) and permanent
+          // refusals stop here — resending an uncertain send is how one recipient gets it twice.
+          if (!mayAutoResendWhatsApp({ code, httpStatus, error: errorMsg })) break
           if (attempt < remaining) await sleep(WAB_RETRY_BACKOFF_MS[attempt - 1] ?? 750)
         }
       }
@@ -439,7 +442,8 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
         // No verdict from Meta (transport) ⇒ delivery UNKNOWN, not failed; the webhook resolves it.
         // RD-COMMS-P2-A — structural, like the transactional paths: an attempt Meta returned no HTTP
         // status for. A definite answer with an unmapped code (UNKNOWN_ERROR + httpStatus) is a refusal.
-        ...(status === 'failed' && attemptsUsed > 0 && lastHttpStatus === undefined ? { deliveryUnknown: true } : {}),
+        // Phase 5A — and a Meta 5xx (shared rule: isWhatsAppDeliveryUncertain).
+        ...(status === 'failed' && attemptsUsed > 0 && lastAttemptUncertain ? { deliveryUnknown: true } : {}),
       })
 
       if (status === 'sent') {
@@ -490,7 +494,9 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
           // RD-COMMS-P2-A — keyed off the ABSENT httpStatus (no verdict), not the reason label: an
           // unmapped Meta error code classifies as UNKNOWN_ERROR yet is a definite refusal, and an
           // indeterminate recipient now keeps its unit at settlement.
-          const transport = attemptsUsed > 0 && lastHttpStatus === undefined
+          // Phase 5A — "no verdict" now also covers a Meta 5xx and an unreadable answer, read from the
+          // LAST attempt (isWhatsAppDeliveryUncertain), so it is never re-sent on a resume either.
+          const transport = attemptsUsed > 0 && lastAttemptUncertain
           await recipientRef
             .update({
               pendingAttemptAt: FieldValue.delete(),

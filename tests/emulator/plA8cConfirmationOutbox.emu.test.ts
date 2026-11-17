@@ -133,8 +133,19 @@ describeEmu('PL-A8C · free + approval confirmations on the durable outbox', () 
     it('walk-in / import (no opt-in) never stage a confirmation — unchanged: they never sent one', async () => {
       const slug = await seedEvent()
       const before = await allBoxes()
-      await regs.createRegistration(input(slug, { registrationSource: 'walkin', paymentMethod: 'complimentary' }))
+      // INTEGRATION — the Combined Release requires a complimentary registration to carry its reason, the granting
+      // operator and its audit record (ComplimentaryAuditRequiredError otherwise): the fixture now supplies them, as the
+      // walk-in route does. What this case pins is unchanged: without the opt-in, nothing is staged.
+      await regs.createRegistration(input(slug, {
+        registrationSource: 'walkin', paymentMethod: 'complimentary',
+        complimentary: { reason: 'Sponsor guest', grantedBy: OWNER },
+        auditOnCreate: { action: 'walkin_created', actor: OWNER, actorType: 'organizer', workspaceUid: OWNER },
+      }))
       await regs.createRegistration(input(slug, { registrationSource: 'walkin', idempotencyKey: `imp_${P}_x` }))
+      expect(await allBoxes()).toBe(before)
+      // ...and the requirement itself still holds: no reason → refused before anything is written
+      await expect(regs.createRegistration(input(slug, { registrationSource: 'walkin', paymentMethod: 'complimentary' })))
+        .rejects.toMatchObject({ name: 'ComplimentaryAuditRequiredError' })
       expect(await allBoxes()).toBe(before)
     }, T)
 

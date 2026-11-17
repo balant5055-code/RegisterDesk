@@ -40,12 +40,13 @@ export function settlementApprovedTemplate(
       <table cellpadding="0" cellspacing="0" border="0" role="presentation" width="100%">
         ${metaRow('Amount',         amountFmt)}
         ${metaRow('Requested on',   fmtDate(p.requestedAt))}
+        ${p.reference ? metaRow('Request ID', p.reference) : ''}
       </table>
     </div>
 
     <p style="margin:0;font-size:13.5px;color:#6b7280;line-height:1.7;">
-      Your payment will be processed and transferred to your registered bank account shortly.
-      You will receive another email once the payment is completed.
+      Approval means the payout is now queued for transfer — the money has not been sent to your bank account yet.
+      We will email you again with the transfer reference (UTR) once the transfer has been made.
     </p>
   `
 
@@ -96,7 +97,7 @@ export function settlementPaidTemplate(
       Payment Completed
     </h1>
     <p style="margin:0 0 22px;font-size:14px;color:#6b7280;line-height:1.6;">
-      Hi <strong style="color:#111827;">${escHtml(p.organizerName)}</strong>, your settlement payment has been transferred to your registered bank account.
+      Hi <strong style="color:#111827;">${escHtml(p.organizerName)}</strong>, your settlement payment has been transferred to your registered payout account (bank account or UPI).
     </p>
 
     <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:16px 20px;margin:0 0 22px;">

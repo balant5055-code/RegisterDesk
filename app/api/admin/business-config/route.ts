@@ -6,6 +6,7 @@
 // single section (validated + audited + versioned by the service).
 
 import { NextRequest, NextResponse } from 'next/server'
+import { revalidatePath } from 'next/cache'
 import { resolveAdminUid, resolveSuperAdminUid } from '@/lib/admin/auth'
 import { emailProviderSelectionRefusal } from '@/lib/email/providerSelection'
 import { resolveGlobalCommercialTerms } from '@/lib/licensing/resolveCommercialTerms'
@@ -124,6 +125,18 @@ export interface BusinessConfigResponse {
 // transaction enforces on fresh state; this is the early, cheap refusal).
 const PRICING_SECTIONS: readonly BusinessConfigSectionKey[] = ['licensing', 'fees']
 
+/**
+ * PRICING-COPY (runtime consistency) — /pricing is an ISR page (revalidate = 60) built from getPublicPricing(), which reads
+ * `licensing` (commercial terms, service catalog) and `fees` (the ticket fee). A Super Admin publish of either section
+ * marks ONLY that page stale, so the next request regenerates it from the new configuration instead of waiting out the
+ * 60-second window. Targeted on purpose: no other route reads these sections for display. Best-effort: the configuration
+ * is already written and audited, so a revalidation failure must never turn a successful publish into an error.
+ */
+function revalidatePublicPricing(section: BusinessConfigSectionKey): void {
+  if (!PRICING_SECTIONS.includes(section)) return
+  try { revalidatePath('/pricing') } catch (e) { console.error('[business-config] /pricing revalidation failed (ISR window still applies):', e) }
+}
+
 function isSectionKey(v: unknown): v is BusinessConfigSectionKey {
   return typeof v === 'string' && (CONFIG_SECTION_KEYS as string[]).includes(v)
 }
@@ -229,12 +242,35 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const refusal = await emailProviderSelectionRefusal((body.patch as { emailProvider?: unknown }).emailProvider)
     if (refusal) return NextResponse.json({ error: refusal, code: 'PROVIDER_NOT_CONFIGURED' }, { status: 409, headers: NO_STORE })
   }
+  // EMAIL-REL-4 — the organizer onboarding reminders switch: only a Super Admin may CHANGE it (the editor sends the
+  // whole section, so an unchanged value passes for an ordinary admin editing another flag).
+  const patchedOnboarding = body.section === 'featureFlags' ? (body.patch as { organizerOnboardingReminders?: unknown }).organizerOnboardingReminders : undefined
+  if (patchedOnboarding !== undefined && !isSuperAdmin
+    && patchedOnboarding !== (await businessConfig.getSection('featureFlags') as { organizerOnboardingReminders?: unknown }).organizerOnboardingReminders) {
+    return NextResponse.json({ error: 'Only a Super Admin can switch organizer onboarding reminders on or off.', code: 'SUPER_ADMIN_REQUIRED' }, { status: 403, headers: NO_STORE })
+  }
   // RD-WA-TEMPLATES-01 — the WhatsApp template review mode has ONE writer: the Super Admin
   // WhatsApp Templates page (reason required, its own audit action). Never edited from here. The
   // editor sends the whole section, so an UNCHANGED value passes; only a change is refused.
   const patchedReviewMode = body.section === 'integrations' ? (body.patch as { whatsappTemplateReviewMode?: unknown }).whatsappTemplateReviewMode : undefined
   if (patchedReviewMode !== undefined && patchedReviewMode !== (await businessConfig.getSection('integrations') as { whatsappTemplateReviewMode?: unknown }).whatsappTemplateReviewMode) {
     return NextResponse.json({ error: 'Change the WhatsApp template review mode from Admin → WhatsApp Templates.', code: 'USE_TEMPLATE_GOVERNANCE' }, { status: 403, headers: NO_STORE })
+  }
+  // Phase 5F.2 — the event-cancellation WhatsApp block has ONE writer (/api/admin/whatsapp-templates/event-cancellation:
+  // verified against Meta, Super Admin, audited). The editor sends the whole section, so an UNCHANGED copy (compared with
+  // a FRESH read, never the cache) is accepted and then dropped from the patch — this path never writes the block.
+  if (body.section === 'communication') {
+    const pw = (body.patch as { whatsapp?: unknown }).whatsapp
+    if (pw && typeof pw === 'object' && !Array.isArray(pw) && Object.prototype.hasOwnProperty.call(pw, 'eventCancellation')) {
+      const { stored, loadFailed } = await businessConfig.getStoredLayer({ fresh: true })
+      const current = (stored.communication as { whatsapp?: { eventCancellation?: unknown } } | undefined)?.whatsapp?.eventCancellation
+      if (loadFailed || JSON.stringify((pw as { eventCancellation?: unknown }).eventCancellation ?? null) !== JSON.stringify(current ?? null)) {
+        return NextResponse.json({ error: 'Change the event-cancellation WhatsApp from Admin → WhatsApp Templates.', code: 'USE_CANCELLATION_WHATSAPP_SETTINGS' }, { status: 403, headers: NO_STORE })
+      }
+      const { eventCancellation: _unchanged, ...rest } = pw as Record<string, unknown>
+      void _unchanged
+      body.patch = { ...(body.patch as Record<string, unknown>), whatsapp: rest }
+    }
   }
 
   // RD-EVENT-COMMERCE-05 — SAVE-TIME sale readiness for prepaid services: a service may not be
@@ -272,6 +308,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         ...(body.section === 'licensing' ? { stageInTransaction: badgeSettingsGuard(adminUid, body.reason) } : {}),
       },
     )
+    revalidatePublicPricing(body.section)
     return NextResponse.json({ ok: true, version: result.version, section: result.section }, { headers: NO_STORE })
   } catch (e) {
     if (e instanceof BadgeSettingsError) {

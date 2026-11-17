@@ -474,18 +474,26 @@ describeEmu('RD-WALLET-REQ · refund and carry-forward requests (real routes, re
       const [ok] = await svcMod.submitServiceRequests({ uid: U, callerUid: U, kind: 'refund', draftId: id, services: ['whatsapp'], note: '', nowMs: CLOSED + 23 * HOUR + 59 * 60_000 })
       expect(ok).toMatchObject({ status: 'submitted', quantity: 10 })
       // Refund-history S1 — the window evidence is SNAPSHOTTED as accepted
-      const snapshot = { closureAt: '2026-10-10T10:00:00.000Z', deadlineAt: '2026-10-11T10:00:00.000Z', submittedAt: new Date(CLOSED + 23 * HOUR + 59 * 60_000).toISOString(), submittedWithinWindow: true }
+      // RD-RRW — the snapshot also records WHICH window was in force (an event with no policy: the legacy 24 hours)
+      const snapshot = { closureAt: '2026-10-10T10:00:00.000Z', deadlineAt: '2026-10-11T10:00:00.000Z', submittedAt: new Date(CLOSED + 23 * HOUR + 59 * 60_000).toISOString(), submittedWithinWindow: true, windowHours: 24, windowSource: 'legacy' }
       expect(ok.window).toEqual(snapshot)
       expect((await adminDb.doc(`walletServiceRequests/${ok.id}`).get()).get('window')).toEqual(snapshot)
       // Super Admin evidence: judged at the server's submission instant (23h59m) ⇒ inside the window,
       // with the event's lifecycle, closure and deadline
       const adminView = await svcMod.getAdminRequest(ok.id) as unknown as { current: { event: Record<string, unknown> } }
       expect(adminView.current.event).toMatchObject({ lifecycle: lc, closedAt: '2026-10-10T10:00:00.000Z', refundDeadline: '2026-10-11T10:00:00.000Z', submittedWithinWindow: true })
-      // S1 — restore and re-close the event 2 days later: the CURRENT evidence follows the new closure,
-      // the historical snapshot on the request does not change.
-      await lifecycle(U, id, { restoredAt: FS.Timestamp.fromMillis(CLOSED + 30 * HOUR), lifecycleStatus: 'completed', completedAt: FS.Timestamp.fromMillis(CLOSED + 48 * HOUR) })
+      // S1 — restore and re-close the event 2 days later. RD-RRW (approved): a restore no longer starts a new closure —
+      // the CURRENT evidence stays on the FIRST manual closure (no fresh window), and the historical snapshot on the
+      // request does not change either. The patch is what the real transitions leave on the live event: the restore
+      // records the first closure it undoes (lib/events/lifecycle; real-transition proof in refundRequestWindow.emu E4/E5),
+      // then the re-closure stamps a new time — for 'completed' it OVERWRITES completedAt, so only the record keeps it.
+      await lifecycle(U, id, {
+        refundWindowClosure: { closedAt: FS.Timestamp.fromMillis(CLOSED), hours: 24, source: 'legacy', recordedBy: 'restore' },
+        restoredAt: FS.Timestamp.fromMillis(CLOSED + 30 * HOUR), lifecycleStatus: 'completed', completedAt: FS.Timestamp.fromMillis(CLOSED + 48 * HOUR),
+      })
       const later = await svcMod.getAdminRequest(ok.id) as unknown as { request: { window: unknown }; current: { event: Record<string, unknown> } }
-      expect(later.current.event.closedAt).toBe(new Date(CLOSED + 48 * HOUR).toISOString())
+      expect(later.current.event.closedAt).toBe('2026-10-10T10:00:00.000Z')
+      expect(later.current.event.refundDeadline).toBe('2026-10-11T10:00:00.000Z')
       expect(later.request.window).toEqual(snapshot)
       // a duplicate request for the same units is refused while the first is open
       await expect(svcMod.submitServiceRequests({ uid: U, callerUid: U, kind: 'refund', draftId: id, services: ['whatsapp'], note: '', nowMs: CLOSED + HOUR }))
@@ -493,14 +501,15 @@ describeEmu('RD-WALLET-REQ · refund and carry-forward requests (real routes, re
     }, T)
   }
 
-  it('D6 window: no recorded closure fails closed; a restore starts a new closure', async () => {
+  it('D6 window: no recorded closure fails closed; a restore does NOT start a new closure (RD-RRW)', async () => {
     const unknown = await seedClosed('nostamp', {})
     expect(svc((await orgGet(U, `?event=${unknown}`)).body)).toMatchObject({ refund: { eligible: false, code: 'CLOSURE_DATE_UNKNOWN' }, carryForward: { eligible: true } })
-    // cancelled 60 d ago → archived → restored 10 d ago → completed 2 h ago: the window runs from the NEW closure.
+    // cancelled 60 d ago → archived → restored 10 d ago → completed 2 h ago. Before RD-RRW the window ran from the NEW
+    // closure (the restore loophole); now the FIRST manual closure (60 d ago) is authoritative: the window is long spent.
     const reopened = await seedClosed('reopened', { cancelledAt: closedDaysAgo(60), archivedAt: closedDaysAgo(59), restoredAt: closedDaysAgo(10), completedAt: closedHoursAgo(2) })
     const v = await orgGet(U, `?event=${reopened}`)
-    expect(svc(v.body).refund).toMatchObject({ eligible: true })
-    expect(Math.round((Date.now() - Date.parse(v.body.closedAt as string)) / 3_600_000)).toBe(2)
+    expect(svc(v.body).refund).toMatchObject({ eligible: false, code: 'REFUND_WINDOW_CLOSED' })
+    expect(Math.round((Date.now() - Date.parse(v.body.closedAt as string)) / 86_400_000)).toBe(60)
   }, T)
 
   it('the window is a SUBMISSION rule: a request made in time can still be approved after 24 h', async () => {

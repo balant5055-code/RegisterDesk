@@ -82,22 +82,46 @@ describe('navigation (owner choice: header dropdowns, footer unchanged)', () => 
     expect(nav).toContain('if (!href && subItems.length) {')          // a dropdown renders as a labelled group
     expect(nav).not.toContain('NAV_LABEL_SHORT')                      // four items fit with the full labels
   })
-  it('the footer is unchanged: Discover 4 + Solutions 5 + Company 4 (the Platform menu never reaches it)', () => {
+  // RD-SEO-8B · SEO-03 (owner-approved, 2026-11-16) — supersedes "the Platform menu never reaches the footer": the
+  // rendered footer (HomeFooter) now carries a Platform line built from this same 'product' menu. FOOTER_COLUMNS, the
+  // separate content registry, is unchanged.
+  it('the rendered footer gains the Platform line from the product menu; FOOTER_COLUMNS is unchanged', () => {
     expect(FOOTER_COLUMNS.map(c => [c.id, c.links.length])).toEqual([['discover', 4], ['solutions', 5], ['company', 4]])
-    expect(read('components/discovery/home/HomeFooter.tsx')).not.toContain("fromNav('product'")
+    expect(read('components/discovery/home/HomeFooter.tsx')).toContain("fromNav('product', 'Platform')")
   })
 })
 
-describe('upcoming events only on / and /events', () => {
-  it('the homepage renders no Recently Completed rail', () => {
+// 2026-11-11 (owner) — upcoming stays the PRIMARY listing on / and /events; a secondary Recently Completed
+// section (at most four cards, best-effort) sits below it. Indexing is untouched: what is indexable, counted
+// and put in structured data is still decided by upcoming events alone (seo1LiveIndexing pins the pages).
+describe('upcoming primary, Recently Completed secondary, on / and /events', () => {
+  it('the homepage renders Upcoming, then Recently Completed — the completed reads are best-effort', () => {
     const home = read('app/page.tsx')
-    expect(home).not.toMatch(/<RecentlyCompleted|listRecentlyCompletedEvents\(|resolveCompletedDestinations\(/)
     expect(home).toContain('<UpcomingEvents events={data.events} />')
+    expect(home).toContain('<RecentlyCompleted events={completed} destinations={completedLinks} />')
+    expect(home.indexOf('<UpcomingEvents')).toBeLessThan(home.indexOf('<RecentlyCompleted'))
+    expect(home).toContain('const COMPLETED_CARDS = 4')
+    expect(home).toContain('completed = await listRecentlyCompletedEvents({ take: COMPLETED_CARDS })')
+    // each completed read has its own catch that LOGS and does not rethrow — the hero query alone rethrows
+    expect(home).toContain("console.error('[/] recently-completed query failed (section omitted):', err)")
+    expect(home).toContain("console.error('[/] completed destination lookup failed (details links only):', err)")
+    expect(home.match(/throw err/g)).toHaveLength(1)
+    expect(home).toMatch(/withoutShown\(completed, data\.events\.filter\(e => isUpcoming\(e\)\), COMPLETED_CARDS\)/)
   })
-  it('/events lists upcoming events only, by the shared live rule', () => {
+  it('/events: upcoming is the primary list and the ONLY thing counted, indexed or put in the ItemList', () => {
     const page = read('app/events/page.tsx')
-    expect(page).not.toMatch(/Past events|events-past-heading|\.\.\.past/)
+    // no full archive of past events — a capped secondary section only
+    expect(page).not.toMatch(/Past events|events-past-heading|\.\.\.past|index\.past/)
     expect(page).toContain('const empty = index !== null && index.upcoming.length === 0')
+    expect(page).toContain('const total = upcoming.length')
+    expect(page).toContain('itemListElement: upcoming.map(')
+    expect(page).toContain('const COMPLETED_CARDS = 4')
+    expect(page).toContain('withoutShown(await listRecentlyCompletedEvents({ take: COMPLETED_READ }), upcoming, COMPLETED_CARDS)')
+    expect(page).toContain("console.error('[/events] recently-completed query failed (section omitted):', err)")
+    expect(page.indexOf('<EventGrid events={upcoming}')).toBeLessThan(page.indexOf('<RecentlyCompleted'))
+    // the completed section never feeds metadata: generateMetadata reads the index alone
+    const meta = page.slice(page.indexOf('export async function generateMetadata'), page.indexOf('function EventGrid'))
+    expect(meta).not.toMatch(/completed|RecentlyCompleted/i)
     expect(read('lib/firebase/firestore/publicEvents.ts')).toContain('live: isIndexableLiveEvent(raw, now)')
     expect(read('lib/firebase/firestore/publicEvents.ts')).toContain('const isPast = (k: (typeof kept)[number]) => !k.live')
   })

@@ -5,9 +5,8 @@ import { useRouter }              from 'next/navigation'
 import { useAuth }                from '@/components/auth/AuthProvider'
 // RD-RT1.0: framer-motion, Fragment and the event-meta icons left with the presentation
 // components that moved to ./RegistrationUI — this module no longer renders them.
-import { ShieldCheck, RotateCcw, Check, AlertTriangle, Tag, ChevronUp, Lock, Clock3, UserRound, Ruler } from 'lucide-react'
+import { ShieldCheck, RotateCcw, Check, AlertTriangle, Tag, ChevronUp, Lock, Clock3, Ruler } from 'lucide-react'
 import { cn }                     from '@/lib/utils/cn'
-import { buildRegisterHref }      from '@/lib/events/registerHref'
 import { buttonVariants }         from '@/components/ui/button'
 import { CustomSelect }           from '@/components/ui/CustomSelect'
 import type { FormSection, FormField, ConditionalRule, FieldType } from '@/components/wizard/registrationFormConfig'
@@ -31,12 +30,12 @@ import type { FeeBreakdownRecord } from '@/lib/fees/types'
 import { buildAttendeeFeeBreakdown, formatPaise, type AttendeeFeeBreakdown } from '@/lib/fees/attendeeBreakdown'
 // RD-RT1.0: the presentation layer now lives in RegistrationUI. Logic stays here.
 import {
-  CheckoutTopBar, CheckoutBreadcrumb, CheckoutFooter, RegistrationMasthead, FormSectionCard,
+  CheckoutTopBar, CheckoutFooter, RegistrationMasthead, FormSectionCard,
   SummaryPanel, SummaryDigest, PassSwitcher, estimateMinutes,
   type EventIdentity, type SummaryPricing,
 } from './RegistrationUI'
 // RD-RT4.0: the route's shared surface tokens (server-safe module).
-import { CANVAS_STYLE, CANVAS, PAGE, PANEL, PANEL_BODY } from './registerTheme'
+import { CANVAS_STYLE, CANVAS, PAGE, PANEL } from './registerTheme'
 // RD-RT2.0: one visual system for every control.
 import {
   FieldShell, FieldError, FIELD_HINT, controlCls, textareaCls,
@@ -74,6 +73,7 @@ import {
   type RazorpayCheckoutPayload,
 } from '@/lib/payments/checkout/clientCheckout'
 import type { CheckoutHandoff } from '@/lib/payments/providers/types'
+import type { ImageDimensions } from '@/lib/media/imageDimensions'
 
 /** Razorpay's signed browser result — the body verify-payment expects, unchanged. */
 type RazorpayPaymentSuccess = RazorpayCheckoutPayload
@@ -123,6 +123,8 @@ export interface RegisterClientProps {
   startDate:          string | null
   startTime?:         string | null
   bannerUrl?:         string
+  /** RD-SEO-8F.2 · SEO-32 — the poster's stored size (display only). */
+  bannerDims?:        ImageDimensions | null
   venueName?:         string
   venueCity?:         string
   venueType?:         string
@@ -146,7 +148,6 @@ export interface RegisterClientProps {
   sections:           FormSection[]
   conditionalRules:   ConditionalRule[]
   approvalMode:       'auto' | 'manual'
-  requireLogin:       boolean
   requiresInviteCode: boolean
   /** RD-RT3.0: policy URLs for the review consent rows. Empty string = not published. */
   termsUrl?:          string
@@ -653,6 +654,7 @@ export function RegisterClient({
   startDate,
   startTime    = null,
   bannerUrl    = '',
+  bannerDims   = null,
   venueName    = '',
   venueCity    = '',
   venueType    = 'physical',
@@ -663,7 +665,6 @@ export function RegisterClient({
   sections,
   conditionalRules,
   approvalMode,
-  requireLogin,
   requiresInviteCode,
   termsUrl,
   refundPolicyUrl,
@@ -1043,9 +1044,9 @@ export function RegisterClient({
     }
   }
 
-  // H3: Always subscribe so logged-in users are linked to registrations
-  const [authChecked, setAuthChecked] = useState(!requireLogin)
-  const [isLoggedIn,  setIsLoggedIn]  = useState(false)
+  // H3: Always subscribe so logged-in users are linked to registrations. The form never waits for, or asks
+  // for, a sign-in: guest registration is always allowed (product rule, 2026-11-16 — no "require sign-in").
+  const [authChecked, setAuthChecked] = useState(true)
   const [authToken,   setAuthToken]   = useState<string | null>(null)
 
   const { user: authUser, getToken } = useAuth()
@@ -1074,7 +1075,7 @@ export function RegisterClient({
     if (authUser === undefined) return
     let cancelled = false
     const run = async () => {
-      setIsLoggedIn(!!authUser)
+      // (Batch E: the Firebase user no longer decides the require-sign-in gate — only H3 linking uses its token.)
       const t = authUser ? await getToken() : null
       if (cancelled) return
       setAuthToken(t)
@@ -1955,6 +1956,7 @@ export function RegisterClient({
         eventSlug={eventSlug}
         eventName={eventName}
         bannerUrl={bannerUrl}
+        bannerDims={bannerDims}
         startDate={startDate}
         startTime={startTime}
         venueName={venueName}
@@ -1980,35 +1982,7 @@ export function RegisterClient({
     )
   }
 
-  // ── Auth gate ──────────────────────────────────────────────────────────────
-  if (requireLogin && !isLoggedIn) {
-    return (
-      <div style={CANVAS_STYLE} className={cn('flex min-h-screen flex-col', CANVAS)}>
-        <CheckoutTopBar eventSlug={eventSlug} secure={false} />
-        <main className={cn(PAGE, 'flex flex-1 flex-col pt-5 sm:pt-7')}>
-          <CheckoutBreadcrumb eventSlug={eventSlug} eventName={eventName} />
-          <div className="flex flex-1 items-center justify-center py-10">
-            <div className={cn(PANEL, PANEL_BODY, 'w-full max-w-md text-center')}>
-              <div className="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <UserRound className="size-6" aria-hidden />
-              </div>
-              <h1 className="text-fs-lg font-bold tracking-tight text-foreground">Sign in to Register</h1>
-              <p className="mx-auto mt-2 max-w-sm text-fs-base leading-relaxed text-muted-foreground">
-                The organiser requires you to be signed in before registering for this event.
-              </p>
-              <a
-                href={`/login?redirect=${encodeURIComponent(buildRegisterHref(eventSlug, pass.id))}`}
-                className={cn(buttonVariants({ variant: 'primary', size: 'lg' }), 'mt-6 w-full')}
-              >
-                Sign In to Continue
-              </a>
-            </div>
-          </div>
-        </main>
-        <CheckoutFooter />
-      </div>
-    )
-  }
+  // (No sign-in gate: every event allows guest registration — product rule, 2026-11-16.)
 
   // ── Derived values ─────────────────────────────────────────────────────────
   const priceLabel = !isPaid
@@ -2065,6 +2039,7 @@ export function RegisterClient({
     eventSlug,
     eventName,
     bannerUrl:  bannerUrl ?? '',
+    bannerDims,
     dateLabel:  fmtDay(startDate),
     timeLabel:  fmtClock(startTime),
     venueLabel: isOnlineVenue

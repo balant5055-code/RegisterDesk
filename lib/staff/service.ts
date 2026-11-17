@@ -28,7 +28,7 @@ import {
 } from '@/lib/team/types'
 import { logTeamAction }          from '@/lib/team/audit'
 import {
-  STAFF_COLLECTION, STAFF_USERNAME_COLLECTION, MAX_STAFF_ACCOUNTS,
+  STAFF_COLLECTION, STAFF_USERNAME_COLLECTION, STAFF_QUOTA_COLLECTION, MAX_STAFF_ACCOUNTS,
   TEMP_PASSWORD_BYTES, formatTempPassword,
   isValidUsername, normalizeUsername, staffEmailForUsername, passwordProblem,
   type StaffAccountDocument, type StaffAccountView, type StaffStatus,
@@ -79,16 +79,86 @@ export function generateTempPassword(): string {
 
 // ─── List ────────────────────────────────────────────────────────────────────
 
+/** M2 — the statuses of a LIVE account. A 'removed' tombstone is history, never a member of the workspace. */
+const LIVE_STATUSES: StaffStatus[] = ['active', 'suspended']
+
 export async function listStaffAccounts(organizerUid: string): Promise<StaffAccountView[]> {
-  // Single equality — served by the automatic index, and bounded by MAX_STAFF_ACCOUNTS
-  // at creation time, so this can never become an unbounded read.
+  // Equality filters only (served by merged single-field indexes), and bounded by MAX_STAFF_ACCOUNTS at
+  // creation time. RD-STAFF-SEC-02 M2 — live accounts only: removed tombstones accumulate over time and must
+  // neither appear here nor crowd live accounts out of the bounded read.
   const snap = await adminDb.collection(STAFF_COLLECTION)
     .where('organizerUid', '==', organizerUid)
+    .where('status', 'in', LIVE_STATUSES)
     .limit(MAX_STAFF_ACCOUNTS + 1)
     .get()
   return snap.docs
     .map(d => toView(d.data() as StaffAccountDocument))
     .sort((a, b) => a.displayName.localeCompare(b.displayName))
+}
+
+// ─── Username + quota slot (RD-STAFF-SEC-02 L2) ──────────────────────────────
+
+type DocRef = FirebaseFirestore.DocumentReference
+
+/**
+ * Claims `username` and one of the workspace's MAX_STAFF_ACCOUNTS slots, atomically.
+ *
+ * The quota document is read inside the transaction, so two concurrent creations conflict on it and the
+ * loser retries against the winner's count — the cap cannot be exceeded. A workspace with no quota document
+ * yet (accounts created before it existed) is seeded from its LIVE accounts by a query inside the same
+ * transaction; the missing quota document is still part of the read set, so concurrent first creations
+ * serialise as well. The username lock is created with `txn.create` — it fails if the name exists, exactly
+ * as the old `lockRef.create()` did.
+ */
+async function claimUsernameAndSlot(organizerUid: string, username: string, lockRef: DocRef): Promise<'OK' | 'FULL' | 'TAKEN'> {
+  const quotaRef = adminDb.collection(STAFF_QUOTA_COLLECTION).doc(organizerUid)
+  try {
+    return await adminDb.runTransaction(async txn => {
+      const quota = await txn.get(quotaRef)
+      let count: number
+      if (quota.exists && typeof quota.data()?.count === 'number') {
+        count = quota.data()!.count as number
+      } else {
+        const live = await txn.get(adminDb.collection(STAFF_COLLECTION)
+          .where('organizerUid', '==', organizerUid)
+          .where('status', 'in', LIVE_STATUSES)
+          .limit(MAX_STAFF_ACCOUNTS + 1))
+        count = live.size
+      }
+      if (count >= MAX_STAFF_ACCOUNTS) return 'FULL' as const
+      const lock = await txn.get(lockRef)
+      if (lock.exists) return 'TAKEN' as const
+      txn.create(lockRef, { username, organizerUid, createdAt: FieldValue.serverTimestamp() })
+      txn.set(quotaRef, { organizerUid, count: count + 1, updatedAt: FieldValue.serverTimestamp() })
+      return 'OK' as const
+    })
+  } catch (err) {
+    // ALREADY_EXISTS on the lock — a concurrent creation committed the same name first.
+    if ((err as { code?: number | string }).code === 6 || (err as { code?: string }).code === 'already-exists') return 'TAKEN'
+    throw err
+  }
+}
+
+/**
+ * Gives back what claimUsernameAndSlot took: deletes the username lock and returns the slot. Used by every
+ * compensating path of a failed creation and by removal. Best-effort and never throws — a failure leaves the
+ * count ONE HIGH (refuses early, never admits past the cap), and is logged.
+ */
+async function releaseUsernameAndSlot(organizerUid: string, lockRef: DocRef): Promise<void> {
+  const quotaRef = adminDb.collection(STAFF_QUOTA_COLLECTION).doc(organizerUid)
+  await adminDb.runTransaction(async txn => {
+    const [quota, lock] = await Promise.all([txn.get(quotaRef), txn.get(lockRef)])
+    // A slot is held exactly while its username lock exists — so a second release (a retried delete) finds no
+    // lock and returns nothing twice.
+    if (!lock.exists) return
+    // Never release a name another workspace holds (every lock records its owner, old ones included).
+    if (lock.data()?.organizerUid !== organizerUid) return
+    txn.delete(lockRef)
+    const count = quota.exists ? quota.data()?.count : undefined
+    if (typeof count === 'number' && count > 0) {
+      txn.set(quotaRef, { count: count - 1, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    }
+  }).catch(err => console.error('[staff] releasing username/slot failed:', (err as { code?: unknown }).code ?? err))
 }
 
 // ─── Create ──────────────────────────────────────────────────────────────────
@@ -147,28 +217,15 @@ export async function createStaffAccount(input: CreateStaffInput): Promise<Staff
       : 'Password is not valid.')
   }
 
-  const existing = await adminDb.collection(STAFF_COLLECTION)
-    .where('organizerUid', '==', input.organizerUid)
-    .limit(MAX_STAFF_ACCOUNTS)
-    .get()
-  if (existing.size >= MAX_STAFF_ACCOUNTS) {
-    return fail(409, `A workspace can hold at most ${MAX_STAFF_ACCOUNTS} staff accounts.`)
-  }
-
-  // ── 1. Claim the username ─────────────────────────────────────────────────
-  // `.create()` on a deterministic id IS the uniqueness constraint — the same
-  // pattern identifierLocks uses. A second writer gets ALREADY_EXISTS, not a
-  // silent overwrite, so two organizers cannot both own one username.
+  // ── 1. Claim the username AND a quota slot — one transaction (RD-STAFF-SEC-02 L2) ─────────────────────
+  // The cap used to be a plain count read BEFORE the lock, so concurrent creations could all see room and
+  // all proceed past it. Now the workspace's live count (`staffQuotas/{organizerUid}`) and the username lock
+  // are read and written together: concurrent creations serialise on the quota document and retry, so the
+  // cap holds exactly. The lock stays a deterministic id — the global uniqueness constraint it always was.
   const lockRef = adminDb.collection(STAFF_USERNAME_COLLECTION).doc(username)
-  try {
-    await lockRef.create({
-      username,
-      organizerUid: input.organizerUid,
-      createdAt:    FieldValue.serverTimestamp(),
-    })
-  } catch {
-    return fail(409, 'That username is already taken. Choose another.')
-  }
+  const claim = await claimUsernameAndSlot(input.organizerUid, username, lockRef)
+  if (claim === 'FULL')  return fail(409, `A workspace can hold at most ${MAX_STAFF_ACCOUNTS} staff accounts.`)
+  if (claim === 'TAKEN') return fail(409, 'That username is already taken. Choose another.')
 
   const email = staffEmailForUsername(username)
   const role  = input.role as TeamRole
@@ -187,7 +244,7 @@ export async function createStaffAccount(input: CreateStaffInput): Promise<Staff
     })
     staffId = user.uid
   } catch (err) {
-    await lockRef.delete().catch(() => {})
+    await releaseUsernameAndSlot(input.organizerUid, lockRef)
     const code = (err as { code?: string }).code ?? ''
     if (code === 'auth/email-already-exists') {
       return fail(409, 'That username is already taken. Choose another.')
@@ -241,7 +298,7 @@ export async function createStaffAccount(input: CreateStaffInput): Promise<Staff
     // resolve to their OWN empty workspace, which is a confusing dead end rather
     // than an exposure — but it is still a credential nobody issued on purpose.
     await adminAuth.deleteUser(staffId).catch(() => {})
-    await lockRef.delete().catch(() => {})
+    await releaseUsernameAndSlot(input.organizerUid, lockRef)
     console.error('[staff] grant write failed:', err)
     return fail(500, 'Could not create the staff account. Please try again.')
   }
@@ -284,6 +341,8 @@ export async function updateStaffAccount(input: UpdateStaffInput): Promise<Staff
   // Ownership: a staff account belongs to exactly one workspace, and the id alone
   // is never sufficient to act on it.
   if (doc.organizerUid !== input.organizerUid) return fail(404, 'Staff account not found.')
+  // M2 — a removed account's tombstone is history, not an account: it cannot be edited back to life.
+  if (doc.status === 'removed') return fail(404, 'Staff account not found.')
 
   const patch: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() }
   const memberPatch: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() }
@@ -329,8 +388,20 @@ export async function updateStaffAccount(input: UpdateStaffInput): Promise<Staff
   const memberId = staffMemberId(input.organizerUid, input.staffId)
   const batch = adminDb.batch()
   batch.update(ref, patch)
-  batch.set(adminDb.collection(TEAM_COLLECTION).doc(memberId), memberPatch, { merge: true })
-  await batch.commit()
+  // RD-STAFF-SEC-02 L4 — `update`, never `set(…, { merge: true })`: when the member row is missing, a merge
+  // CREATED a fragment (status / role, but no organizerUid / memberUid). That fragment authorized nothing, but
+  // it was a team record nobody issued. `update` fails NOT_FOUND instead, and the batch — profile included —
+  // commits nothing.
+  batch.update(adminDb.collection(TEAM_COLLECTION).doc(memberId), memberPatch)
+  try {
+    await batch.commit()
+  } catch (err) {
+    const code = (err as { code?: number | string }).code
+    if (code === 5 || code === 'not-found') {
+      return fail(409, 'This staff account’s access record is missing. Remove the account and create it again.')
+    }
+    throw err
+  }
 
   // Suspension must take effect NOW, not when the current ID token expires.
   // verifyCaller calls verifyIdToken(token, checkRevoked = true), so revoking here
@@ -384,14 +455,36 @@ export async function resetStaffPassword(args: {
   const doc = snap.data() as StaffAccountDocument
   if (doc.organizerUid !== args.organizerUid) return fail(404, 'Staff account not found.')
 
+  if (doc.status === 'removed') return fail(404, 'Staff account not found.')   // M2 — a tombstone has no sign-in
+
+  // RD-STAFF-SEC-02 L1 — ORDER IS THE GUARANTEE. The flag is set FIRST, so at no instant does the temporary
+  // password exist without "must change" (authorizeWorkspace refuses every gate route until it is changed):
+  //   1. mustChangePassword = true      fails → nothing changed at all
+  //   2. Auth password = temporary      fails → the flag is put back as it was; the old password still works
+  //   3. revoke every session           fails → logged; the reset stands (sessions expire within the hour)
+  // It used to change the password first and set the flag last, so a failure in between left the temporary
+  // password as a permanent one.
   const temporaryPassword = generateTempPassword()
-  await adminAuth.updateUser(args.staffId, { password: temporaryPassword })
-  // Any device holding the old session is signed out — a reset is usually a
-  // response to a lost or shared device.
-  await adminAuth.revokeRefreshTokens(args.staffId).catch(() => {})
+  const flagWas = doc.mustChangePassword === true
   await ref.update({ mustChangePassword: true, updatedAt: FieldValue.serverTimestamp() })
+  try {
+    await adminAuth.updateUser(args.staffId, { password: temporaryPassword })
+  } catch (err) {
+    await ref.update({ mustChangePassword: flagWas, updatedAt: FieldValue.serverTimestamp() })
+      .catch(e => console.error('[staff] reset: restoring the change flag failed:', (e as { code?: unknown }).code ?? e))
+    console.error('[staff] reset: Auth update failed:', (err as { code?: unknown }).code ?? err)
+    return fail(500, 'Could not issue a new password. Nothing was changed — please try again.')
+  }
+  // Any device holding the old session is signed out — a reset is usually a response to a lost or shared device.
+  await adminAuth.revokeRefreshTokens(args.staffId).catch(err =>
+    console.error('[staff] reset: revokeRefreshTokens failed:', (err as { code?: unknown }).code ?? err))
 
   // The FACT of a reset is auditable; the password is not, and never reaches here.
+  //
+  // RD-STAFF-SEC-02 L7 — `actorUid` is the WORKSPACE uid here (and in delete), deliberately: these routes are
+  // owner-only (requireStaffManager → requireWorkspaceOwner), and a workspace's owner IS its uid, so the
+  // organizer uid is the human who acted. If staff management is ever delegated to team members, the route must
+  // pass the caller's uid down as actorUid — as createStaffAccount / updateStaffAccount already do.
   void logTeamAction({
     organizerUid: args.organizerUid, actorUid: args.organizerUid,
     action: 'staff.password_reset',
@@ -402,18 +495,41 @@ export async function resetStaffPassword(args: {
   return { ok: true, data: { temporaryPassword } }
 }
 
-/** Staff changing their OWN password. Requires the current one, verified by the client. */
-export async function setOwnStaffPassword(staffId: string, password: string): Promise<StaffResult> {
+/**
+ * Staff changing their OWN password.
+ *
+ * RD-STAFF-SEC-02 M1 — the CURRENT password is verified server-side by the route (lib/staff/verifyPassword)
+ * before this runs; it used to be "verified by the client", i.e. not at all. After the change every session
+ * of the account is revoked — other devices, and this one (the client signs in again with the new password) —
+ * and the change is audited. Nothing here ever logs the password.
+ */
+export async function setOwnStaffPassword(staffId: string, password: string): Promise<StaffResult<{ sessionsRevoked: boolean }>> {
   const problem = passwordProblem(password)
   if (problem) {
     return fail(400, problem === 'TOO_SHORT'
       ? 'Password must be at least 10 characters.'
       : 'Password is not valid.')
   }
+  const ref = adminDb.collection(STAFF_COLLECTION).doc(staffId)
+  const snap = await ref.get()
+  const doc = snap.exists ? snap.data() as StaffAccountDocument : null
+  if (!doc || doc.status !== 'active') return fail(403, 'This account is not active.')
+
   await adminAuth.updateUser(staffId, { password })
-  await adminDb.collection(STAFF_COLLECTION).doc(staffId)
-    .set({ mustChangePassword: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
-  return { ok: true, data: undefined }
+  await ref.set({ mustChangePassword: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+  const sessionsRevoked = await adminAuth.revokeRefreshTokens(staffId).then(() => true, err => {
+    console.error('[staff] self-change: revokeRefreshTokens failed:', (err as { code?: unknown }).code ?? err)
+    return false
+  })
+
+  void logTeamAction({
+    organizerUid: doc.organizerUid, actorUid: staffId,
+    action: 'staff.password_changed',
+    memberId: staffMemberId(doc.organizerUid, staffId),
+    metadata: { staffId, username: doc.username, sessionsRevoked },
+  }).catch(() => { /* audit is best-effort */ })
+
+  return { ok: true, data: { sessionsRevoked } }
 }
 
 // ─── Delete ──────────────────────────────────────────────────────────────────
@@ -426,6 +542,8 @@ export async function deleteStaffAccount(args: {
   if (!snap.exists) return fail(404, 'Staff account not found.')
   const doc = snap.data() as StaffAccountDocument
   if (doc.organizerUid !== args.organizerUid) return fail(404, 'Staff account not found.')
+  // Already removed: idempotent — the tombstone is the end state.
+  if (doc.status === 'removed') return { ok: true, data: undefined }
 
   // Order matters: revoke the grant BEFORE anything else, so a delete that fails
   // half-way leaves an account that can sign in but reach nothing, rather than one
@@ -446,8 +564,24 @@ export async function deleteStaffAccount(args: {
       return fail(500, 'The staff sign-in could not be removed. Their access is already revoked — please try removing them again.')
     }
   }
-  await adminDb.collection(STAFF_USERNAME_COLLECTION).doc(doc.username).delete().catch(() => {})
-  await ref.delete()
+  // The username and the quota slot are given back (the name may be issued again — to a NEW uid, so history,
+  // which keys on the uid, never confuses the two).
+  await releaseUsernameAndSlot(args.organizerUid, adminDb.collection(STAFF_USERNAME_COLLECTION).doc(doc.username))
+
+  // RD-STAFF-SEC-02 M2 — the profile becomes a TOMBSTONE instead of being deleted. Check-in history and exports
+  // name operators by resolving their uid against this document (lib/checkin/operators); deleting it turned a
+  // removed operator's past admissions into "Unknown operator". The tombstone keeps only what that needs —
+  // name and username — and grants nothing: no Auth user (deleted above), no member row (deleted first), no
+  // events, never listed, never editable. A staff profile still marks the uid as a staff credential, so it
+  // can never be mistaken for an organizer (lib/admin/organizerStatus, firestore.rules).
+  await ref.update({
+    status:             'removed' as StaffStatus,
+    eventIds:           [],
+    mustChangePassword: false,
+    removedAt:          FieldValue.serverTimestamp(),
+    removedBy:          args.organizerUid,
+    updatedAt:          FieldValue.serverTimestamp(),
+  })
 
   void logTeamAction({
     organizerUid: args.organizerUid, actorUid: args.organizerUid,

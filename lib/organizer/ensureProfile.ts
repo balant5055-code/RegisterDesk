@@ -27,6 +27,8 @@ import { FieldValue }            from 'firebase-admin/firestore'
 import { adminAuth, adminDb }    from '@/lib/firebase/admin'
 import { ORGANIZER_ROLE }        from '@/lib/organizer/identity'
 import { isStaffEmail }          from '@/lib/staff/types'
+import { isAttendeeIdentity }    from '@/lib/auth/principal'
+import { hasPrincipalClaim }     from '@/lib/auth/principalClaim'
 
 // Mirrors app/api/auth/verify-otp EMAIL_VERIFIED_SCORE (20 base + 25 email). Kept in
 // sync so a healed profile is byte-identical to what the canonical flows would write
@@ -51,6 +53,17 @@ export async function ensureOrganizerProfile(uid: string): Promise<Record<string
     const snap = await ref.get()
     if (snap.exists) return snap.data() ?? {}
 
+    // ═══ Attendee Auth Batch A (E4) · an attendee is NEVER healed into an organizer ══════
+    // Checked only on the creation path (an existing profile is returned untouched and costs
+    // nothing extra). Two independent facts, either one refuses — returning null, which every
+    // caller already treats as "no profile" (best-effort contract above):
+    //   1. the authoritative attendees/{uid} account record (fail-closed: unreadable ⇒ refuse);
+    //   2. the Auth record's custom claims (below, once the record is read): any `rd_principal`.
+    if (await isAttendeeIdentity(uid)) {
+      console.warn('[ensureOrganizerProfile] refused: attendee principal')
+      return null
+    }
+
     // Missing profile — reconstruct from the authoritative Auth record (email identity).
     let email = ''
     let displayName = ''
@@ -66,6 +79,10 @@ export async function ensureOrganizerProfile(uid: string): Promise<Record<string
     let authResolved = false
     try {
       const authUser = await adminAuth.getUser(uid)
+      if (hasPrincipalClaim(authUser.customClaims)) {
+        console.warn('[ensureOrganizerProfile] refused: attendee principal claim')
+        return null
+      }
       email             = authUser.email ?? ''
       displayName       = authUser.displayName ?? ''
       authEmailVerified = authUser.emailVerified

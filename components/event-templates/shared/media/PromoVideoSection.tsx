@@ -9,6 +9,7 @@
 
 import { getVideoEmbed } from '@/components/event-templates/shared/utils/format'
 import { SectionShell } from '@/components/event-templates/shared/ui/framework'
+import { VideoFacade } from '@/components/event-templates/shared/media/VideoFacade'
 
 export function PromoVideoSection({ promoVideoUrl, className }: {
   promoVideoUrl: string
@@ -22,11 +23,11 @@ export function PromoVideoSection({ promoVideoUrl, className }: {
     <SectionShell id="video" measure="narrow" className={className}>
       <div className="overflow-hidden rounded-2xl bg-black shadow-lg">
         <div className="relative" style={{ paddingBottom: '56.25%' }}>
-          <iframe
+          {/* RD-SEO-8D · SEO-25 — click-to-load: nothing is requested from the video host until play. */}
+          <VideoFacade
             src={embedUrl}
             className="absolute inset-0 h-full w-full"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
             title="Event promo video"
           />
         </div>

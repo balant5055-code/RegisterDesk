@@ -168,10 +168,19 @@ describe('A-F · the notification is downstream of the commit', () => {
     expect((src.match(/runTransaction/g) ?? [])).toHaveLength(1)
   })
 
-  it('the existing welcome email still goes to the organizer, unchanged', () => {
-    expect(src).toContain('NotificationType.ACCOUNT_WELCOME, { to: email, name, orgName }')
-    // exactly one welcome dispatch — the admin notice did not duplicate it
-    expect((src.match(/ACCOUNT_WELCOME/g) ?? [])).toHaveLength(1)
+  it('the existing welcome email still goes to the organizer — now durably, once per account (EMAIL-REL-1)', () => {
+    // staged on the outbox IN the activation transaction, only when THIS commit activated the account and none exists
+    expect(src).toContain('if (activated && !welcomeSnapT.exists) stageOutboxMessage(tx, welcomeMessage(uid))')
+    expect(src).toContain("audience: { kind: 'organizer', organizerUid: uid }, template: 'account_welcome'")
+    expect(src).toContain('if (outcome.activated) scheduleOutboxDelivery(welcomeOutboxId(uid))')
+    // no direct (detachable) welcome send is left in the route
+    expect(src).not.toMatch(/ACCOUNT_WELCOME/)
+    // delivered with the EXISTING template, its fields read at delivery (EMAIL-REL-3: through the organizer-notice
+    // resolver, which also refuses a suspended / banned / never-activated account)
+    expect(readFileSync(resolve(process.cwd(), 'lib/notifications/outbox.ts'), 'utf8'))
+      .toContain('await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never)')
+    expect(readFileSync(resolve(process.cwd(), 'lib/notifications/organizerNoticeDelivery.ts'), 'utf8'))
+      .toContain("return { kind: 'send', type: NotificationType.ACCOUNT_WELCOME, payload: { name: who.name, orgName: who.orgName, ...appOrigin() } }")   // EMAIL-REL-5: + canonical origin
   })
 })
 

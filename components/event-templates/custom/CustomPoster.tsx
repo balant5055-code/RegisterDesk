@@ -11,8 +11,10 @@
 import { useState } from 'react'
 import { Maximize2 } from 'lucide-react'
 import { ImageLightbox } from '@/components/event-templates/shared/ui/ImageLightbox'
+// RD-SEO-8F.2 · SEO-32 — a known size reserves the poster's box before it loads; unknown renders exactly as before.
+import { imageDimensionAttrs, type ImageDimensions } from '@/lib/media/imageDimensions'
 
-export function CustomPoster({ src, title }: { src: string; title: string }) {
+export function CustomPoster({ src, title, dims }: { src: string; title: string; dims?: ImageDimensions | null }) {
   const [open, setOpen] = useState(false)
   const alt = `${title} — event poster`
 
@@ -33,6 +35,7 @@ export function CustomPoster({ src, title }: { src: string; title: string }) {
             <img
               src={src}
               alt={alt}
+              {...imageDimensionAttrs(dims)}
               className="mx-auto block h-auto max-h-[26rem] w-full object-contain transition-transform duration-700 ease-out group-hover:scale-[1.015] motion-reduce:transition-none"
               fetchPriority="high"
             />

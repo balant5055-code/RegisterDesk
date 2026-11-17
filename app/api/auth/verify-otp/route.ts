@@ -15,8 +15,23 @@ import { ORGANIZER_ROLE } from '@/lib/organizer/identity'
 import { isStaffEmail } from '@/lib/staff/types'
 import { getSecurityConfig } from '@/lib/config/resolveSecurityConfig'
 import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
+import { outboxRef, stageOutboxMessage, scheduleOutboxDelivery, type OutboxMessageInput } from '@/lib/notifications/outbox'
+
+/** EMAIL-REL-1 — one welcome per organizer account (deterministic id). */
+const welcomeOutboxId = (uid: string) => `welcome_${uid}`.slice(0, 200)
+/** EMAIL-REL-1 — delivered with the EXISTING welcome template (ACCOUNT_WELCOME); name / organization read at delivery. */
+function welcomeMessage(uid: string): OutboxMessageInput {
+  return {
+    id: welcomeOutboxId(uid), audience: { kind: 'organizer', organizerUid: uid }, template: 'account_welcome',
+    subject: 'Welcome to RegisterDesk', heading: 'Welcome to RegisterDesk',
+    intro: 'Your account is verified. You can now create and publish your first event.', facts: [],
+    path: '/dashboard', ctaLabel: 'Open your dashboard',
+  }
+}
 import { getClientIp } from '@/lib/rateLimit'
 import { checkDistributedRateLimit } from '@/lib/rateLimit/redis'
+import { isAttendeeIdentity } from '@/lib/auth/principal'
+import { ATTENDEE_ACCOUNTS_COLLECTION, ATTENDEE_PRINCIPAL_ERROR } from '@/lib/auth/principalClaim'
 import type { DecodedIdToken } from 'firebase-admin/auth'
 
 // Trust score granted for email verification (adds to the 20-point base)
@@ -37,6 +52,15 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   const uid = decoded.uid
+
+  // ── Attendee Auth Batch A (E4) · this route CREATES or REPAIRS an organizer profile ──
+  // (the users/{uid} self-heal and the pending → active promotion below). An attendee principal —
+  // any `rd_principal` claim, or an attendees/{uid} record (fail-closed read) — is refused here,
+  // before the body is read, before the rate-limit write and before the transaction. The
+  // transaction re-checks the record atomically with the profile write (see `attendee` below).
+  if (await isAttendeeIdentity(uid, decoded)) {
+    return NextResponse.json({ error: ATTENDEE_PRINCIPAL_ERROR }, { status: 403 })
+  }
 
   // ── Parse body ──────────────────────────────────────────────────────────────
   let body: { otpId?: string; code?: string }
@@ -77,6 +101,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   // stays atomic with marking the OTP verified.
   type VerifyOutcome =
     | { kind: 'not_found' }
+    | { kind: 'attendee' }
     | { kind: 'forbidden' }
     | { kind: 'already' }
     | { kind: 'expired' }
@@ -93,7 +118,14 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   const outcome = await adminDb.runTransaction<VerifyOutcome>(async (tx) => {
     // READS FIRST (Firestore transaction rule).
-    const [otpSnapT, userSnapT] = await Promise.all([tx.get(otpRef), tx.get(userRef)])
+    // EMAIL-REL-1 — the welcome message's outbox document is read here too (read-then-stage: one welcome per account)
+    const [otpSnapT, userSnapT, welcomeSnapT, attendeeSnapT] = await Promise.all([
+      tx.get(otpRef), tx.get(userRef), tx.get(outboxRef(welcomeOutboxId(uid))),
+      // Attendee Auth Batch A — read in the SAME transaction as the profile write, so an attendee
+      // record created concurrently can never be followed by an organizer profile for that uid.
+      tx.get(adminDb.collection(ATTENDEE_ACCOUNTS_COLLECTION).doc(uid)),
+    ])
+    if (attendeeSnapT.exists) return { kind: 'attendee' }   // no write scheduled
     if (!otpSnapT.exists) return { kind: 'not_found' }
     const otp = otpSnapT.data()!
 
@@ -191,10 +223,16 @@ export async function POST(req: Request): Promise<NextResponse> {
       }, { merge: true })
       activated = true
     }
+    // EMAIL-REL-1 — the organizer WELCOME, staged on the durable outbox IN this transaction, only when THIS commit
+    // activated the account and no welcome was ever staged for it: it exists iff the activation committed, is delivered
+    // right after the response and retried by the ops-alerts cron until delivered (it used to be a fire-and-forget send
+    // that a recycled instance could drop), and an account that merely re-verifies is never welcomed twice.
+    if (activated && !welcomeSnapT.exists) stageOutboxMessage(tx, welcomeMessage(uid))
     return { kind: 'ok', recipient: (otp.recipient as string | undefined) ?? '', activated }
   })
 
   switch (outcome.kind) {
+    case 'attendee':  return NextResponse.json({ error: ATTENDEE_PRINCIPAL_ERROR }, { status: 403 })
     case 'not_found': return NextResponse.json({ error: 'OTP_NOT_FOUND' }, { status: 404 })
     case 'forbidden': return NextResponse.json({ error: 'FORBIDDEN' }, { status: 403 })
     case 'already':   return NextResponse.json({ error: 'ALREADY_VERIFIED' }, { status: 400 })
@@ -233,7 +271,8 @@ export async function POST(req: Request): Promise<NextResponse> {
       const name    = (userDoc.data()?.name as string | undefined) ?? ''
       const email   = (userDoc.data()?.email as string | undefined) ?? outcome.recipient
       const orgName = (userDoc.data()?.organizationName as string | undefined) ?? ''
-      void notificationEngine.send(NotificationType.ACCOUNT_WELCOME, { to: email, name, orgName }).catch(() => {})
+      // EMAIL-REL-1 — the welcome is no longer sent here: it was staged on the outbox in the activation transaction.
+      if (outcome.activated) scheduleOutboxDelivery(welcomeOutboxId(uid))
 
       if (outcome.activated) {
         // The recipient is resolved SERVER-SIDE from the branding config — the same

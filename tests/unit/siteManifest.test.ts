@@ -31,8 +31,11 @@ describe('site.webmanifest', () => {
     }
   })
 
-  it('keeps the current theme and display', () => {
-    expect(manifest.theme_color).toBe('#ffffff')
+  // RD-SEO-8E · SEO-34 — supersedes "keeps the current theme": theme_color is now the brand action colour, the SAME
+  // value app/layout declares as <meta name="theme-color"> (#4F46E5 = --action). White disagreed with every page.
+  it('uses the brand theme colour the pages declare, a white background and standalone display', () => {
+    expect(manifest.theme_color).toBe('#4F46E5')
+    expect(readFileSync('app/layout.tsx', 'utf8')).toContain("themeColor: '#4F46E5'")
     expect(manifest.background_color).toBe('#ffffff')
     expect(manifest.display).toBe('standalone')
   })

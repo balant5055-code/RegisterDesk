@@ -12,6 +12,7 @@ import type { Metadata } from 'next'
 import Link from 'next/link'
 import { ArrowUpRight, LifeBuoy, Mail, MessageCircle, Scale } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
+import { appEntryPrefetch } from '@/lib/marketing/cta'
 import { typography } from '@/lib/ds/typography'
 import { Card } from '@/components/marketing/Card'
 import { IconChip } from '@/components/marketing/IconChip'
@@ -47,7 +48,8 @@ function TopicCard({ topic }: { topic: SupportTopic }) {
         <ul className="mt-4 flex flex-wrap gap-x-4 gap-y-2">
           {topic.links.map(l => (
             <li key={l.href}>
-              <Link href={l.href} className={LINK_CLS}>{l.label}</Link>
+              {/* RD-SEO-07 — 'Organizer sign-in' (/login) is not prefetched; see appEntryPrefetch. */}
+              <Link href={l.href} prefetch={appEntryPrefetch(l.href)} className={LINK_CLS}>{l.label}</Link>
             </li>
           ))}
         </ul>
@@ -189,7 +191,7 @@ export default function SupportPage() {
               <h3 className="mt-3 text-[14.5px] font-semibold text-foreground">Legal & policies</h3>
               <ul className="mt-2 flex flex-1 flex-col gap-1.5">
                 {LEGAL_LINKS.map(l => (
-                  <li key={l.href}><Link href={l.href} className={LINK_CLS}>{l.label}</Link></li>
+                  <li key={l.href}><Link href={l.href} prefetch={appEntryPrefetch(l.href)} className={LINK_CLS}>{l.label}</Link></li>
                 ))}
               </ul>
             </Card>

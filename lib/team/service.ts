@@ -163,6 +163,17 @@ export async function setMemberStatus(args: {
   if (isStaffRow(m.email)) return fail(409, STAFF_ROW_REFUSAL)
   if (m.status === 'invited') return fail(409, 'Pending invitations cannot be suspended.')
 
+  // RD-STAFF-SEC-02 L5 — why suspending an INVITED (email) member does NOT revoke their sessions.
+  //
+  // An invited member signs in with their OWN Firebase identity — the same uid that may own a workspace of its
+  // own, or hold an active membership in another organizer's team. `revokeRefreshTokens(uid)` is global to that
+  // identity: it would sign them out of EVERY workspace and of their own organizer account, which one workspace
+  // owner must not be able to do to another. So suspension is enforced at WORKSPACE level instead, and it is
+  // immediate: every server request re-reads membership (resolveTeamAccess / activeMemberships filter
+  // status == 'active'), so the very next request after this update is refused in THIS workspace while the same
+  // token keeps its legitimate access elsewhere. Known limitation: a page already rendered keeps what it showed
+  // until its next request. Gate staff credentials are different — they belong to exactly one workspace — and
+  // lib/staff/service does disable + revoke them on suspend.
   await ref.update({ status: args.status, updatedAt: FieldValue.serverTimestamp() })
 
   void logTeamAction({
@@ -192,7 +203,10 @@ export async function removeMember(args: {
 
   void logTeamAction({
     organizerUid: args.organizerUid, actorUid: args.ownerUid,
-    action: 'team.removed', memberId: args.memberId, metadata: { email: m.email, role: m.role },
+    // RD-CHECKIN-RELEASE B — the member's uid, so a removed member's unsynced offline scans can later be proven
+    // to belong to this workspace (lib/checkin/handover.resolveOperatorStanding) instead of matched by email.
+    action: 'team.removed', memberId: args.memberId,
+    metadata: { email: m.email, role: m.role, ...(m.memberUid ? { memberUid: m.memberUid } : {}) },
   }).catch(() => { /* best-effort */ })
 
   return { ok: true, data: undefined }

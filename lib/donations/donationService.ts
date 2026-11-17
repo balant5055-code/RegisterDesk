@@ -30,6 +30,7 @@ import { buildDonationLedgerAndCredit }       from '@/lib/donations/donationLedg
 import { recordDonationFinancialReconciliation } from '@/lib/donations/donationReconciliation'
 import { enqueueWebhook }                  from '@/lib/integrations/webhooks'
 import { crmRecordDonation }               from '@/lib/crm/service'
+import { attendeeOutboxRef, attendeeOutboxDoc, donationReceiptOutboxId, scheduleAttendeeDelivery } from '@/lib/notifications/attendeeOutbox'
 
 // ─── System-level limits ──────────────────────────────────────────────────────
 
@@ -407,6 +408,14 @@ export async function completeDonation(
       issuedAt:      FieldValue.serverTimestamp(),
     })
 
+    // EMAIL-REL-2 — the donor's receipt email, staged on the durable outbox IN this commit: it exists iff the receipt was
+    // generated (the winning completion only — the receipt id is fresh per attempt), references only. Delivery re-reads
+    // the donation and the receipt, and sends the 80G variant only when the generated receipt is an 80G receipt AND the
+    // campaign's 80G record is complete and current; otherwise the standard receipt.
+    txn.create(attendeeOutboxRef(donationReceiptOutboxId(receiptId)), attendeeOutboxDoc({
+      kind: 'attendee', notification: 'donation_receipt', donationId: input.donationId, receiptId,
+    }))
+
     return { completed: true, receiptId, receiptNumber }
   })
 
@@ -416,6 +425,8 @@ export async function completeDonation(
   if (!outcome.completed) {
     return { donationId: input.donationId, receiptId: outcome.receiptId, receiptNumber: outcome.receiptNumber }
   }
+  // EMAIL-REL-2 — deliver the receipt email after the response; the ops-alerts cron delivers it otherwise
+  scheduleAttendeeDelivery(donationReceiptOutboxId(outcome.receiptId))
 
   // 5. FINANCIAL — atomic ledger + revenue-wallet credit (registration pattern),
   //    immediately after the commit (the payment record + receipt are already in it).
