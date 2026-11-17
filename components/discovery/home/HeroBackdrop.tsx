@@ -26,7 +26,9 @@ import Image from 'next/image'
 import { HERO_SLIDES } from './heroSlides'
 
 /**
- * Curated photography — an auditorium audience · a crowd under confetti · runners at dawn.
+ * Curated photography (2026-11-12, owner: "related to my platform", five slides) — a
+ * microphone before a conference audience · a concert crowd · marathon runners · a speaker on stage · a crowd
+ * under confetti. Every one probed for a 200.
  *
  * Chosen to be DARK IN THEMSELVES rather than darkened by the scrim. The first set was
  * lit and busy (a conference photograph whose subject was a projected screenshot), and
@@ -37,9 +39,11 @@ import { HERO_SLIDES } from './heroSlides'
  * landing page and on sign-in reads as a stock library, not as a brand.
  */
 const CURATED_IMAGES = [
-  'https://images.unsplash.com/photo-1531058020387-3be344556be6?w=2200&q=82&auto=format&fit=crop',
-  'https://images.unsplash.com/photo-1533174072545-7a4b6ad7a6c3?w=2200&q=82&auto=format&fit=crop',
-  'https://images.unsplash.com/photo-1552674605-db6ffd4facb5?w=2200&q=82&auto=format&fit=crop',
+  'https://images.unsplash.com/photo-1475721027785-f74eccf877e2?w=2200&q=82&auto=format&fit=crop',
+  'https://images.unsplash.com/photo-1501281668745-f7f57925c3b4?w=2200&q=82&auto=format&fit=crop',
+  'https://images.unsplash.com/photo-1452626038306-9aae5e071dd3?w=2200&q=82&auto=format&fit=crop',
+  'https://images.unsplash.com/photo-1560439513-74b037a25d84?w=2200&q=82&auto=format&fit=crop',
+  'https://images.unsplash.com/photo-1505236858219-8359eb29e329?w=2200&q=82&auto=format&fit=crop',
 ] as const
 
 const COUNT = HERO_SLIDES.length

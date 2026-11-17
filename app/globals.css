@@ -479,13 +479,17 @@ body {
 [data-hero-backdrop] > img { transform-origin: 50% 40%; }
 [data-hero-stage][data-active='0'] [data-hero-backdrop='0'],
 [data-hero-stage][data-active='1'] [data-hero-backdrop='1'],
-[data-hero-stage][data-active='2'] [data-hero-backdrop='2'] {
+[data-hero-stage][data-active='2'] [data-hero-backdrop='2'],
+[data-hero-stage][data-active='3'] [data-hero-backdrop='3'],
+[data-hero-stage][data-active='4'] [data-hero-backdrop='4'] {
   opacity: 1;
   z-index: 1;
 }
 [data-hero-stage][data-active='0'] [data-hero-backdrop='0'] > img,
 [data-hero-stage][data-active='1'] [data-hero-backdrop='1'] > img,
-[data-hero-stage][data-active='2'] [data-hero-backdrop='2'] > img {
+[data-hero-stage][data-active='2'] [data-hero-backdrop='2'] > img,
+[data-hero-stage][data-active='3'] [data-hero-backdrop='3'] > img,
+[data-hero-stage][data-active='4'] [data-hero-backdrop='4'] > img {
   animation: rdHeroBackdropDrift calc(var(--hero-autoplay) + 1400ms) linear forwards;
 }
 [data-hero-stage][data-paused='true'] [data-hero-backdrop] > img { animation-play-state: paused; }
@@ -493,7 +497,9 @@ body {
    data-armed, e.g. "0 1"). display:none gives its lazy next/image no box, so the browser does not
    fetch it; the first photograph is never hidden. Absolute positioning: no layout shift. */
 [data-hero-stage]:not([data-armed~='1']) [data-hero-backdrop='1'],
-[data-hero-stage]:not([data-armed~='2']) [data-hero-backdrop='2'] { display: none; }
+[data-hero-stage]:not([data-armed~='2']) [data-hero-backdrop='2'],
+[data-hero-stage]:not([data-armed~='3']) [data-hero-backdrop='3'],
+[data-hero-stage]:not([data-armed~='4']) [data-hero-backdrop='4'] { display: none; }
 
 /* Paper grain over the photograph: an inline SVG turbulence tile, 160px, repeated.
    Static by design — a moving grain is film, a still grain is print. */

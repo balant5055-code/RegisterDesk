@@ -90,14 +90,25 @@ describe('SEO-08 · hero entrances need no JavaScript', () => {
 // ═══ SEO-24 ═════════════════════════════════════════════════════════════════════════════════════════════════════════
 
 describe('SEO-24 · the homepage hero downloads only the first photograph', () => {
-  it('the stage renders data-armed="0" on the server; slides 2 and 3 are display:none until armed', async () => {
+  it('the stage renders data-armed="0" on the server; every slide after the first is display:none until armed', async () => {
     const { HeroStage } = await import('@/components/discovery/home/HeroStage')
-    const html = renderToStaticMarkup(createElement(HeroStage, { backdrop: null, credits: [null, null, null] }))
+    const { HERO_SLIDES } = await import('@/components/discovery/home/heroSlides')
+    const html = renderToStaticMarkup(createElement(HeroStage, { backdrop: null, credits: HERO_SLIDES.map(() => null) }))
     expect(html).toContain('data-armed="0"')
-    const css = read('app/globals.css')
-    expect(css).toContain("[data-hero-stage]:not([data-armed~='1']) [data-hero-backdrop='1'],")
-    expect(css).toContain("[data-hero-stage]:not([data-armed~='2']) [data-hero-backdrop='2'] { display: none; }")
+    const css = read('app/globals.css').replace(/\r\n/g, '\n')
+    // The ONE "hide until armed" rule: every selector pairs :not([data-armed~='N']) with [data-hero-backdrop='N'] (same N),
+    // and the rule's only declaration is display: none — which gives the lazy image no box, so it is never fetched early.
+    const rule = /((?:\[data-hero-stage\]:not\(\[data-armed~='\d'\]\) \[data-hero-backdrop='\d'\],?\s*)+)\{ display: none; \}/.exec(css)
+    expect(rule, 'SEO-24 hide-until-armed rule present').not.toBeNull()
+    const pairs = [...rule![1].matchAll(/:not\(\[data-armed~='(\d)'\]\) \[data-hero-backdrop='(\d)'\]/g)].map(m => [m[1], m[2]])
+    for (const [armed, backdrop] of pairs) expect(armed, `selector pairs armed~='${armed}' with backdrop='${backdrop}'`).toBe(backdrop)
+    // Every slide after the first is deferred — today indices 1, 2, 3 and 4 (five slides). A slide added to HERO_SLIDES
+    // without its CSS deferral line fails here instead of silently loading its photograph on first paint.
+    const deferred = pairs.map(([, b]) => Number(b)).sort((a, b) => a - b)
+    expect(deferred).toEqual(HERO_SLIDES.map((_, i) => i).slice(1))
+    expect(deferred).toEqual([1, 2, 3, 4])
     expect(css).not.toMatch(/data-armed~='0'/)                                  // the first photograph is never hidden
+    expect(css).not.toMatch(/data-hero-backdrop='0'\][^{]*\{ display: none; \}/)
   })
   it('the backdrop keeps the first photo priority/eager and the rest lazy (unchanged)', () => {
     const src = code(read('components/discovery/home/HeroBackdrop.tsx'))

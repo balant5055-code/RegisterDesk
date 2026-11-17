@@ -134,7 +134,7 @@ describe('the landing primary CTA', () => {
     // treatment. This is the check that keeps a copy edit from doing that unnoticed.
     const slides = read(`${LANDING_DIR}/heroSlides.ts`)
     const accents = [...slides.matchAll(/headlineAccent: '([^']+)',\s*\n\s*headlineEmphasis: '([^']+)'/g)]
-    expect(accents.length).toBe(3)
+    expect(accents.length).toBe(5)
     for (const [, accent, emphasis] of accents) {
       expect(accent, `"${emphasis}" is not in "${accent}"`).toContain(emphasis)
       // And it must be a PART of the line, never the whole of it.

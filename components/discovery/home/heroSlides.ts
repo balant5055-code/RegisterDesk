@@ -97,6 +97,34 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
       { icon: 'sparkles', label: 'Impact',      detail: 'Create something meaningful' },
     ],
   },
+  {
+    id: 'organize',
+    eyebrow: 'Built for organizers.',
+    headlineLead: 'Run Your Event.',
+    headlineAccent: 'From One Desk.',
+    headlineEmphasis: 'One Desk.',
+    description:
+      'Registrations, payments, check-in and results — everything an organizer needs, in one place.',
+    highlights: [
+      { icon: 'ticket',   label: 'Register', detail: 'Simple, secure sign-ups' },
+      { icon: 'users',    label: 'Check-in', detail: 'Fast entry at the venue' },
+      { icon: 'sparkles', label: 'Results',  detail: 'Certificates and photos' },
+    ],
+  },
+  {
+    id: 'causes',
+    eyebrow: 'Give back. Together.',
+    headlineLead: 'Support Causes.',
+    headlineAccent: 'Celebrate Together.',
+    headlineEmphasis: 'Together.',
+    description:
+      'Join fundraisers, charity runs and community drives that turn a shared moment into lasting change.',
+    highlights: [
+      { icon: 'heart', label: 'Give',     detail: 'Support what you care about' },
+      { icon: 'flag',  label: 'Join',     detail: 'Runs, drives and fundraisers' },
+      { icon: 'users', label: 'Together', detail: 'Stronger as a community' },
+    ],
+  },
 ] as const
 
 /**
