@@ -5,7 +5,8 @@ active.** No object has been copied, no bucket setting or environment variable h
 and the gallery still serves every image as a signed URL from the private bucket. Every
 public-copy step is a no-op until `R2_PUBLIC_BUCKET` is configured (§3c).
 
-This release contains **no** reconciliation, repair or backfill tooling (§3d).
+An **offline / emulator-only reconciler** and a **dry-run backfill planner** exist (RD-STORAGE Commit 1, §3d). There
+is **no** repair, copy, delete or execution tooling, and nothing in it reads production data or the real buckets.
 
 ## 1. Bucket responsibilities
 
@@ -183,8 +184,9 @@ closed).
    upload window, or manual bucket edits). URL resolution compares against the *recorded*
    version and does not re-read the bucket.
    - The public copy still holds the *verified* bytes, so nothing unverified is served.
-   - But the record can disagree with the bucket. **Still open:** no tool in this release re-reads
-     the bucket to detect this (§3d).
+   - But the record can disagree with the bucket. **Still open:** nothing re-reads the REAL buckets
+     to detect this. The offline reconciler (§3d) finds such disagreements only in a sanitized copy
+     inspected locally; reading production is the locked, separately approved activation step.
 3. **Public copy deleted outside the app.** The confirmation would still point at a missing object
    (a broken image, not an exposure). **Still open** for the same reason.
 
@@ -242,12 +244,32 @@ product decision):
 6. **Event deletion doesn't delete `mediaAssets` records** (pre-existing). The revocation job
    invalidates their confirmations; the public objects are removed by the prefix sweep.
 
-## 3d. Not in this release: reconciliation and backfill
+## 3d. Offline reconciliation and dry-run planning (RD-STORAGE Commit 1)
 
-This release ships **no** reconciliation engine, reconciliation CLI or backfill planner, and no
-job or script that compares records with the buckets or repairs them. The gaps in §3b and §3c that
-say "still open" or "a future tool" stay open until such tooling is separately built, reviewed
-and approved.
+**What exists** (RD-STORAGE Commit 1 — see RD-STORAGE-05 and RD-STORAGE-09 for the full design):
+- A **read-only reconciliation engine** (`features/media-studio/reconciliation/`) that compares photo
+  records, private sources, public copies and confirmations, and reports findings.
+- An **offline / emulator-only** way to run it: a sanitized, signed dataset is imported into a
+  **dedicated local Firestore emulator project** (`demo-rdinv-…`, never the shared development
+  emulator), scanned in signed segments, and merged (`scripts/import-inventory-dataset.ts`,
+  `scripts/inventory-emulator.ts`, `scripts/merge-reconcile-reports.ts`). The scan refuses an
+  emulator whose contents changed after the import, and datasets older than 30 days.
+- The reconcile CLI against a local emulator (`scripts/reconcile-public-media.ts`), whose reader refuses
+  anything but a dedicated loopback emulator.
+- A **dry-run backfill planner** (`scripts/plan-public-backfill.ts`): it classifies what a backfill
+  *would* do and labels the plan `READY_FOR_REVIEW` or `NOT_READY` (also `NOT_READY` when its dataset
+  is older than 7 days). Every plan says `writesAuthorized: false`.
+
+**What does not exist:**
+- **No repair, copy, delete or execution** tooling: nothing applies a plan, publishes, unpublishes,
+  confirms or invalidates anything, and no job or route runs any of this.
+- **Nothing reads production.** The tools for extracting a sanitized dataset from production exist only
+  in a **locked** state: every production factory refuses, `PRODUCTION_ACTIVATION` is `approved: false`
+  and the extraction CLI allows no network. Activation is a separate, separately approved commit.
+
+The gaps in §3b and §3c that say "still open" or "a future tool" therefore stay open for the **real**
+buckets until production inventory is activated and a repair/execution step is separately built,
+reviewed and approved.
 
 ## 4. Preview / Production isolation
 
@@ -288,8 +310,10 @@ the public bucket enabled, that host is the public bucket's domain, which is the
    - **Done in this release (Phase 2A, §3c):** public copy synchronisation — copy on upload
      completion and on a switch to PUBLIC; remove on a switch away from PUBLIC, on delete, on
      cleanup, on event takedown, and when the public gallery is disabled.
-   - **Not built yet:** a reconciler, and a backfill script (dry run by default, with a ledger)
-     driven by Firestore.
+   - **Built, offline only (RD-STORAGE Commit 1, §3d):** a read-only reconciler and a dry-run
+     backfill planner, run against a sanitized dataset in a dedicated local emulator.
+   - **Not built yet:** reading the production buckets (locked; separate activation), and any
+     backfill *execution* (with a ledger) — the planner never writes.
    - **Not built yet:** the gallery lightbox switching to the `medium` rendition (it still opens
      the original); originals stay signed downloads.
 2. **Infrastructure:**
@@ -301,8 +325,8 @@ the public bucket enabled, that host is the public bucket's domain, which is the
    - Add the response header `X-Content-Type-Options: nosniff` on that domain (see §3a).
 3. Set `R2_PUBLIC_BUCKET` and `R2_PUBLIC_BUCKET_ENV`, leaving `R2_PUBLIC_URL` **unset**, then
    deploy. Copies start; visitors still get signed URLs.
-4. Run the backfill (needs the backfill script from step 1, not yet built): dry run, review,
-   execute, verify.
+4. Run the backfill: dry run (the planner exists, §3d), review, then execute and verify — the
+   execution step is not built yet and needs its own approval.
 5. Verify through the domain:
    - an allow-listed key returns 200;
    - a deliberately fake `certificates/` key returns 404 or 403;
