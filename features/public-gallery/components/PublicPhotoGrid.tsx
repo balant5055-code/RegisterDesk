@@ -49,6 +49,12 @@ export function PublicPhotoGrid({
   const [lightbox, setLightbox] = useState<number | null>(null)
   // Which photo is being fetched, so its button can show progress and refuse a second click.
   const [downloading, setDownloading] = useState<string | null>(null)
+  // PH-25 — tiles whose image failed to load (an expired signature on a page left open, or a
+  // missing object). They show a placeholder instead of the browser's broken-image icon.
+  const [broken, setBroken] = useState<ReadonlySet<string>>(() => new Set())
+  const markBroken = useCallback((url: string) => {
+    setBroken(prev => (prev.has(url) ? prev : new Set(prev).add(url)))
+  }, [])
 
   const sentinelRef = useRef<HTMLDivElement>(null)
   // Mirrors state for the observer callback, which closes over its first render otherwise.
@@ -196,16 +202,23 @@ export function PublicPhotoGrid({
               {/* A plain <img>: the source is a durable public object-storage URL already
                   sized by Media Studio, and next/image would add a second optimisation pass
                   over an already-optimised file. `loading="lazy"` is the lazy loading. */}
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={photo.url}
-                alt={photoAltText(eventName, galleryName, i)}
-                width={photo.width ?? undefined}
-                height={photo.height ?? undefined}
-                loading="lazy"
-                decoding="async"
-                className="aspect-square w-full object-cover"
-              />
+              {broken.has(photo.url) ? (
+                <span className="flex aspect-square w-full items-center justify-center p-2 text-center text-fs-2xs text-muted-foreground">
+                  Image unavailable — refresh the page to try again
+                </span>
+              ) : (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={photo.url}
+                  alt={photoAltText(eventName, galleryName, i)}
+                  width={photo.width ?? undefined}
+                  height={photo.height ?? undefined}
+                  loading="lazy"
+                  decoding="async"
+                  className="aspect-square w-full object-cover"
+                  onError={() => markBroken(photo.url)}
+                />
+              )}
             </button>
 
             <button

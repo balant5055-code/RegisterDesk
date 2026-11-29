@@ -4,7 +4,8 @@
 // client (which performs the compression) and the server (which validates what it was told).
 //
 // The organizer NEVER compresses an image by hand: they choose a profile, and the browser
-// applies it. `custom` exists for the operator who knows exactly what they want.
+// applies it. PO-1: only the presets exist — every new photo is an optimized JPEG; there is
+// no custom or untouched-original profile.
 
 export interface CompressionProfile {
   id:          string
@@ -12,10 +13,10 @@ export interface CompressionProfile {
   /** 1–5, for the ★ rating in the picker. */
   stars:       number
   description: string
-  /** Target size in bytes for a full-size photo. null ⇒ untouched original. */
-  targetBytes: number | null
-  /** Longest edge in px. null ⇒ no resize. */
-  maxWidth:    number | null
+  /** Approximate size in bytes for a full-size photo (an estimate — the encoder uses quality). */
+  targetBytes: number
+  /** Longest edge in px. PO-1: always set — every master is resized (at most 4000 px). */
+  maxWidth:    number
   /** 1–100. */
   jpegQuality: number
   webpQuality: number
@@ -26,7 +27,7 @@ const MB = 1024 * 1024
 
 /**
  * The presets. Target sizes are the mid-point of the brief's ranges, and every profile
- * except `original` re-encodes — which is what makes the saving predictable.
+ * re-encodes — which is what makes the saving predictable.
  */
 export const COMPRESSION_PROFILES: readonly CompressionProfile[] = [
   // RD-MS-CLEANUP-01 · `original` (no compression) and `premium` (3.5 MB / 6000px) were
@@ -34,9 +35,9 @@ export const COMPRESSION_PROFILES: readonly CompressionProfile[] = [
   // product. Nothing about the pipeline changed — `balanced`, `web` and `ultra` still
   // produce the same three renditions through the same code path.
   //
-  // An organizer who wants an uncompressed or near-original result can still build a custom
-  // profile, so the capability is narrowed rather than removed. Events already configured
-  // with either id keep working — see the fallback in `findProfile`.
+  // PO-1 removed the custom profile as well (it had no UI and no non-test caller): untouched
+  // originals are not stored for new uploads. Events already configured with any withdrawn
+  // id keep working — see the fallback in `findProfile`.
   {
     id: 'balanced', name: 'Balanced', stars: 4,
     description: 'Excellent quality at roughly half the size. Right for almost every race.',
@@ -57,7 +58,13 @@ export const COMPRESSION_PROFILES: readonly CompressionProfile[] = [
 
 export const DEFAULT_PROFILE_ID = 'balanced'
 
-export const CUSTOM_PROFILE_ID = 'custom'
+/**
+ * PO-1 · The ONLY profile ids that may be WRITTEN (organizer settings, admin/event overrides):
+ * the presets. `custom` is no longer accepted — there is no custom profile any more. Stored
+ * legacy ids (`custom`, `original`, `premium`, anything unknown) are still READ, and resolve
+ * to Balanced through `findProfile` below; no data migration is needed.
+ */
+export const WRITABLE_PROFILE_IDS: ReadonlySet<string> = new Set(COMPRESSION_PROFILES.map(p => p.id))
 
 /**
  * Resolves a profile id to a profile.
@@ -71,9 +78,9 @@ export const CUSTOM_PROFILE_ID = 'custom'
  *
  * So an UNKNOWN id resolves to the default rather than to null. That is a deliberate change
  * of contract: this function no longer reports "no such profile". Nothing relied on it for
- * that — `/media-studio/overrides` validates writes against its own `VALID_PROFILE_IDS` set
- * (derived from the array above, so it tightened automatically), and `resolveProfile`
- * handles `custom` before it ever reaches here.
+ * that — writes are validated against `WRITABLE_PROFILE_IDS` (the presets only). PO-1: a
+ * stored `custom` id now also resolves to Balanced here (it already did at the only
+ * production call site, ImportClient; the custom-profile builder had no non-test caller).
  */
 export function findProfile(id: string): CompressionProfile {
   return COMPRESSION_PROFILES.find(p => p.id === id) ?? defaultProfile()
@@ -91,72 +98,6 @@ export function defaultProfile(): CompressionProfile {
   return COMPRESSION_PROFILES.find(p => p.id === DEFAULT_PROFILE_ID) ?? COMPRESSION_PROFILES[0]
 }
 
-// ─── Custom profile ───────────────────────────────────────────────────────────
-
-export interface CustomProfileInput {
-  targetBytes: number | null
-  maxWidth:    number | null
-  jpegQuality: number
-  webpQuality: number
-}
-
-/** Bounds a custom profile must respect. Rejecting is better than clamping silently: an
- *  organizer who typed 5 should learn that quality 5 is not offered. */
-export const CUSTOM_LIMITS = {
-  minTargetBytes: 50 * 1024,        // 50 KB
-  maxTargetBytes: 50 * MB,
-  minWidth:       320,
-  maxWidth:       12000,
-  minQuality:     40,
-  maxQuality:     100,
-} as const
-
-export type CustomProfileResult =
-  | { ok: true;  profile: CompressionProfile }
-  | { ok: false; error: string }
-
-export function buildCustomProfile(input: CustomProfileInput): CustomProfileResult {
-  const { targetBytes, maxWidth, jpegQuality, webpQuality } = input
-
-  if (targetBytes !== null) {
-    if (!Number.isFinite(targetBytes) || targetBytes < CUSTOM_LIMITS.minTargetBytes || targetBytes > CUSTOM_LIMITS.maxTargetBytes) {
-      return { ok: false, error: `Target size must be between ${Math.round(CUSTOM_LIMITS.minTargetBytes / 1024)} KB and ${CUSTOM_LIMITS.maxTargetBytes / MB} MB.` }
-    }
-  }
-  if (maxWidth !== null) {
-    if (!Number.isInteger(maxWidth) || maxWidth < CUSTOM_LIMITS.minWidth || maxWidth > CUSTOM_LIMITS.maxWidth) {
-      return { ok: false, error: `Maximum width must be between ${CUSTOM_LIMITS.minWidth} and ${CUSTOM_LIMITS.maxWidth} pixels.` }
-    }
-  }
-  for (const [label, q] of [['JPEG', jpegQuality], ['WEBP', webpQuality]] as const) {
-    if (!Number.isInteger(q) || q < CUSTOM_LIMITS.minQuality || q > CUSTOM_LIMITS.maxQuality) {
-      return { ok: false, error: `${label} quality must be between ${CUSTOM_LIMITS.minQuality} and ${CUSTOM_LIMITS.maxQuality}.` }
-    }
-  }
-
-  return {
-    ok: true,
-    profile: {
-      id: CUSTOM_PROFILE_ID, name: 'Custom', stars: 3,
-      description: 'Your own compression settings.',
-      targetBytes, maxWidth, jpegQuality, webpQuality,
-    },
-  }
-}
-
-/** Resolves a profile id, accepting an inline custom definition. */
-export function resolveProfile(
-  id: string,
-  custom?: CustomProfileInput | null,
-): CompressionProfile | null {
-  if (id === CUSTOM_PROFILE_ID) {
-    if (!custom) return null
-    const built = buildCustomProfile(custom)
-    return built.ok ? built.profile : null
-  }
-  return findProfile(id)
-}
-
 // ─── Estimation ───────────────────────────────────────────────────────────────
 
 /**
@@ -170,7 +111,6 @@ export function resolveProfile(
  * `min(source, target)`. That matches what the encoder actually does.
  */
 export function estimateCompressedBytes(sourceBytes: number, profile: CompressionProfile): number {
-  if (profile.targetBytes === null) return sourceBytes           // Original — untouched
   if (sourceBytes <= profile.targetBytes) return sourceBytes     // never inflate
   return profile.targetBytes
 }

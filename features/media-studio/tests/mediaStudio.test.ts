@@ -10,10 +10,11 @@
 
 import { describe, it, expect } from 'vitest'
 import {
-  COMPRESSION_PROFILES, CUSTOM_LIMITS, DEFAULT_PROFILE_ID,
-  buildCustomProfile, estimateBatch, estimateCompressedBytes, estimateStoredBytes,
-  findProfile, resolveProfile,
+  COMPRESSION_PROFILES, DEFAULT_PROFILE_ID, WRITABLE_PROFILE_IDS,
+  estimateBatch, estimateCompressedBytes, estimateStoredBytes,
+  findProfile,
 } from '@/features/media-studio/utils/compressionProfiles'
+import { MASTER_JPEG_QUALITY_MAX, MASTER_MAX_EDGE } from '@/features/media-studio/utils/browserImage'
 import {
   MAX_CONCURRENT_UPLOADS, canTransition, countByState, isQueueSettled, isRetryable,
   isTerminal, nextState, queueProgressPercent, selectNextToStart,
@@ -67,30 +68,25 @@ describe('compression profiles', () => {
     }
   })
 
-  it('a custom profile is NOT swallowed by the fallback', () => {
-    // The trap this fallback could have created: `custom` is resolved before findProfile is
-    // reached, so an inline definition still wins and a missing one is still null.
-    expect(resolveProfile('custom', null)).toBeNull()
+  it('PO-1 · a stored legacy `custom` id resolves to Balanced (read compatibility, no migration)', () => {
+    expect(findProfile('custom').id).toBe('balanced')
   })
   it('orders star ratings so a higher rating never means a smaller target', () => {
-    const rated = COMPRESSION_PROFILES.filter(p => p.targetBytes !== null)
+    const rated = COMPRESSION_PROFILES
     for (let i = 1; i < rated.length; i++) {
       if (rated[i].stars < rated[i - 1].stars) {
-        expect(rated[i].targetBytes!).toBeLessThanOrEqual(rated[i - 1].targetBytes!)
+        expect(rated[i].targetBytes).toBeLessThanOrEqual(rated[i - 1].targetBytes)
       }
     }
   })
 
-  it('leaves a null-target profile untouched', () => {
-    // RD-MS-CLEANUP-01 · was the "Original" preset, which is no longer offered. A CUSTOM
-    // profile can still carry a null target, so this arithmetic is still reachable and
-    // still worth pinning.
-    const built = buildCustomProfile({
-      targetBytes: null, maxWidth: null, jpegQuality: 100, webpQuality: 100,
-    })
-    expect(built.ok).toBe(true)
-    if (!built.ok) return
-    expect(estimateCompressedBytes(12 * MB, built.profile)).toBe(12 * MB)
+  it('PO-1 · every preset re-encodes: a finite target, a set max edge ≤ 4000 and quality ≤ 85; Balanced is exactly 4000 / 85', () => {
+    for (const p of COMPRESSION_PROFILES) {
+      expect(Number.isFinite(p.targetBytes), p.id).toBe(true)
+      expect(Number.isInteger(p.maxWidth) && p.maxWidth > 0 && p.maxWidth <= MASTER_MAX_EDGE, p.id).toBe(true)
+      expect(p.jpegQuality, p.id).toBeLessThanOrEqual(MASTER_JPEG_QUALITY_MAX)
+    }
+    expect(findProfile('balanced')).toMatchObject({ maxWidth: 4000, jpegQuality: 85 })
   })
 
   it('never INFLATES a photo already smaller than the target', () => {
@@ -104,43 +100,22 @@ describe('compression profiles', () => {
   })
 })
 
-describe('custom profile', () => {
-  const valid = { targetBytes: 2 * MB, maxWidth: 3000, jpegQuality: 85, webpQuality: 80 }
-
-  it('accepts sane settings', () => {
-    const out = buildCustomProfile(valid)
-    expect(out.ok).toBe(true)
-    if (out.ok) expect(out.profile.id).toBe('custom')
+describe('PO-1 · write-time profile ids', () => {
+  it('accepts exactly the three presets', () => {
+    expect([...WRITABLE_PROFILE_IDS].sort()).toEqual(['balanced', 'ultra', 'web'])
   })
 
-  it('rejects a target size outside the documented bounds', () => {
-    expect(buildCustomProfile({ ...valid, targetBytes: 1024 }).ok).toBe(false)
-    expect(buildCustomProfile({ ...valid, targetBytes: 500 * MB }).ok).toBe(false)
+  it('refuses custom and every withdrawn id at write time', () => {
+    for (const id of ['custom', 'original', 'premium', '', 'nope']) expect(WRITABLE_PROFILE_IDS.has(id), id).toBe(false)
   })
 
-  it('rejects an implausible width', () => {
-    expect(buildCustomProfile({ ...valid, maxWidth: 10 }).ok).toBe(false)
-    expect(buildCustomProfile({ ...valid, maxWidth: 99999 }).ok).toBe(false)
-  })
-
-  it('rejects a quality outside 40–100 rather than silently clamping', () => {
-    expect(buildCustomProfile({ ...valid, jpegQuality: 5 }).ok).toBe(false)
-    expect(buildCustomProfile({ ...valid, webpQuality: 200 }).ok).toBe(false)
-    expect(buildCustomProfile({ ...valid, jpegQuality: CUSTOM_LIMITS.minQuality }).ok).toBe(true)
-  })
-
-  it('allows a null target (resize only)', () => {
-    expect(buildCustomProfile({ ...valid, targetBytes: null }).ok).toBe(true)
-  })
-
-  it('resolveProfile handles both presets and inline custom', () => {
-    expect(resolveProfile('web')?.id).toBe('web')
-    expect(resolveProfile('custom', valid)?.id).toBe('custom')
-    expect(resolveProfile('custom', null)).toBeNull()      // custom needs a definition
-    // RD-MS-CLEANUP-01 · an unknown id now resolves to the default rather than null, so a
-    // legacy `original` / `premium` setting keeps working. `custom` without a definition
-    // is still null — that branch is handled before findProfile is reached.
-    expect(resolveProfile('nope')?.id).toBe('balanced')
+  it('the settings and overrides routes validate against the shared presets-only set', async () => {
+    const fs = await import('node:fs')
+    for (const f of ['app/api/organizer/media-studio/settings/route.ts', 'app/api/organizer/media-studio/overrides/route.ts']) {
+      const src = fs.readFileSync(`${process.cwd()}/${f}`, 'utf8')
+      expect(src, f).toMatch(/const VALID_PROFILE_IDS = WRITABLE_PROFILE_IDS/)
+      expect(src, f).not.toMatch(/CUSTOM_PROFILE_ID|'custom'/)
+    }
   })
 })
 
@@ -171,14 +146,10 @@ describe('upload preview estimates', () => {
     expect(out.savingsPercent).toBeLessThanOrEqual(100)
   })
 
-  it('reports NO saving when nothing is compressed — an honest zero', () => {
-    // RD-MS-CLEANUP-01 · was the "Original" preset; a custom null-target profile is the
-    // remaining way to ask for no compression.
-    const built = buildCustomProfile({
-      targetBytes: null, maxWidth: null, jpegQuality: 100, webpQuality: 100,
-    })
-    if (!built.ok) throw new Error('custom profile rejected')
-    const out = estimateBatch([5 * MB, 5 * MB], built.profile, {
+  it('reports NO saving when the photos are already below the target — an honest zero', () => {
+    // PO-1 · there is no "no compression" profile any more; a batch already smaller than the
+    // target is the case where the estimate must still say zero rather than invent a saving.
+    const out = estimateBatch([1 * MB, 1 * MB], findProfile('balanced'), {
       keepOriginal: true, generateMedium: false, generateThumbnail: false,
     })
     expect(out.savedBytes).toBe(0)

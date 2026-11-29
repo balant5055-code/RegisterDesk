@@ -11,7 +11,6 @@
 // overwrites the same record and nets the counters out.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { sanitizeImageDimensions } from '@/lib/media/imageDimensions'
 import { storage } from '@/features/platform-storage'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
@@ -19,7 +18,7 @@ import { readObjectHead } from '@/lib/uploads/readObjectHead'
 import { contentMatchesDeclared, IMAGE_SNIFF_BYTES } from '@/lib/uploads/contentCheck'
 import { getOwnedAlbum, getOwnedGallery } from '@/features/media-studio/repositories/galleryRepo'
 import { registerAsset, serializeAsset, UnreservedAssetError, getOwnedAsset } from '@/features/media-studio/repositories/assetRepo'
-import { resolveRenditionUrl, storedRenditionSizeError } from '@/features/media-studio/services/uploadService'
+import { mediaStudioStoredFormatError, resolveRenditionUrl, storedRenditionSizeError } from '@/features/media-studio/services/uploadService'
 import { checkSize } from '@/lib/config/mediaLimitLayers'
 // RD-MS-CLOSURE-01 · ONE configuration source for the upload path.
 //
@@ -32,6 +31,10 @@ import { checkSize } from '@/lib/config/mediaLimitLayers'
 // stored and rendered — and every photo still landed PUBLIC. A privacy control that reports
 // success and does nothing is worse than one that is absent.
 import { resolveMediaConfig } from '@/lib/config/resolveMediaConfig'
+import { publishEligibleAssetCopies } from '@/features/media-studio/services/publicCopyLifecycle'
+import {
+  JPEG_POLICY_SCAN_BYTES, boundProfileId, evaluateJpegRendition, jpegPolicyRejectionLog,
+} from '@/features/media-studio/services/jpegUploadPolicy'
 import { enqueueableKinds, isAutoAnalyzeOnUpload, tryEnqueueAsset } from '@/features/ai'
 import {
   MEDIA_RENDITIONS, type MediaAssetView, type MediaRendition, type RenditionRecord,
@@ -40,6 +43,9 @@ import {
 export interface CompleteUploadResponse { asset: MediaAssetView }
 
 const isSha256 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)
+
+/** PH-17 — the largest source file a browser could plausibly hand to the encoder (2 GiB). */
+const MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeMedia(req)
@@ -59,8 +65,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const galleryId = typeof raw.galleryId === 'string' ? raw.galleryId.trim() : ''
   const albumId   = typeof raw.albumId   === 'string' && raw.albumId.trim() !== ''
     ? raw.albumId.trim() : null
-  const profileId = typeof raw.profileId === 'string' ? raw.profileId.trim() : 'unknown'
+  // Task 1.1 P2 — `raw.profileId` is deliberately NOT read: the profile is the one bound to the
+  // reservation at /prepare (see `profileId` below), so a completion cannot loosen it.
   const checksum  = isSha256(raw.checksum) ? raw.checksum : ''
+  // PH-17 — a non-finite or absurd source size would corrupt the gallery's "space saved" counters.
+  if (raw.bytesOriginalSource !== undefined && raw.bytesOriginalSource !== null
+      && (typeof raw.bytesOriginalSource !== 'number' || !Number.isFinite(raw.bytesOriginalSource)
+        || raw.bytesOriginalSource < 0 || raw.bytesOriginalSource > MAX_SOURCE_BYTES)) {
+    return NextResponse.json({ error: 'bytesOriginalSource must be a file size in bytes.' }, { status: 400 })
+  }
   const bytesOriginalSource = typeof raw.bytesOriginalSource === 'number'
     ? Math.max(0, Math.floor(raw.bytesOriginalSource)) : 0
 
@@ -103,7 +116,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // ── Validate every claim BEFORE touching the network ──
   // Cheap, synchronous and fail-fast: a malformed or out-of-tenant path must be rejected
   // without having issued a single storage request.
-  const claims: { rendition: MediaRendition; path: string; w: number | null; h: number | null }[] = []
+  const claims: { rendition: MediaRendition; path: string }[] = []
+  const claimed = new Set<string>()
   for (const entry of raw.renditions) {
     if (typeof entry !== 'object' || entry === null) {
       return NextResponse.json({ error: 'Malformed rendition.' }, { status: 400 })
@@ -115,6 +129,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (!(MEDIA_RENDITIONS as readonly string[]).includes(rendition) || !path) {
       return NextResponse.json({ error: 'Malformed rendition.' }, { status: 400 })
     }
+    // PH-03 — each rendition at most once (registerAsset then requires the exact reserved set).
+    if (claimed.has(rendition)) {
+      return NextResponse.json({ error: `Duplicate rendition: ${rendition}` }, { status: 400 })
+    }
+    claimed.add(rendition)
 
     // The key must sit under THIS event's prefix. A signed URL is scoped to one key, but
     // this stops a caller registering someone else's object into their own gallery.
@@ -122,16 +141,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'Rendition path does not belong to this event.' }, { status: 400 })
     }
 
-    // RD-SEO-8F.2 · SEO-32 — the browser reports each rendition's canvas size. It is stored only as a valid PAIR of positive
-    // integers (lib/media/imageDimensions); zero, negative, fractional, oversized or half-present values store null
-    // for both — the upload itself is unaffected, the photo simply renders without a reserved size.
-    const dims = sanitizeImageDimensions(r.width, r.height)
-    claims.push({
-      rendition: rendition as MediaRendition,
-      path,
-      w: dims ? dims.width  : null,
-      h: dims ? dims.height : null,
-    })
+    // Task 1.1 P2 — the width/height the browser reports are no longer used. The stored size
+    // (RD-SEO-8F.2 · SEO-32) is the REAL frame size, read from each JPEG's own header below.
+    claims.push({ rendition: rendition as MediaRendition, path })
   }
 
   // ── RD-MEDIA-PERF-03: HEAD every rendition CONCURRENTLY ──
@@ -180,8 +192,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // The signed PUT binds the declared Content-Type, not the content. Only the leading bytes are
   // read. A definite mismatch is handled exactly like a size violation above (this upload's own
   // pending objects only); bytes that could not be read are "not verified" — refused, left pending.
+  //
+  // Task 1.1 P2 — ONE bounded range read per rendition (≤ 64 KB, never the whole object) serves
+  // both checks: the magic check below sees exactly the first IMAGE_SNIFF_BYTES it always saw, and
+  // the JPEG policy further down parses the header from the same bytes.
   const heads = await Promise.all(metas.map(async ({ c, meta }) => ({
-    c, meta, head: await readObjectHead(c.path, IMAGE_SNIFF_BYTES),
+    c, meta, head: await readObjectHead(c.path, JPEG_POLICY_SCAN_BYTES),
   })))
   if (heads.some(h => h.head === null)) {
     return NextResponse.json(
@@ -189,31 +205,68 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       { status: 503 },
     )
   }
-  const notImage = heads.find(h => !contentMatchesDeclared(h.head, h.meta?.mimeType ?? ''))
+  // PO-1 — and it must be JPEG: by stored Content-Type AND by its leading bytes. A PNG/WebP/AVIF
+  // with a perfectly valid signature is refused exactly like a mismatch (same cleanup rule).
+  const sniff = (head: Uint8Array | null) => head ? head.subarray(0, IMAGE_SNIFF_BYTES) : head
+  const notImage = heads.find(h => !contentMatchesDeclared(sniff(h.head), h.meta?.mimeType ?? '')
+    || mediaStudioStoredFormatError(h.meta?.mimeType ?? '', sniff(h.head)) !== null)
   if (notImage) {
     const ownPending = !!reservation && reservation.status === 'pending'
       && reservation.eventSlug === gallery.eventSlug
       && claims.every(c => reservation.renditions?.[c.rendition]?.path === c.path)
     if (ownPending) await Promise.all(claims.map(c => storage.delete(c.path).catch(() => undefined)))
     return NextResponse.json(
-      { error: `The ${notImage.c.rendition} file is not a valid image of the type it was uploaded as.`, code: 'UPLOAD_CONTENT_REJECTED' },
+      {
+        error: mediaStudioStoredFormatError(notImage.meta?.mimeType ?? '', sniff(notImage.head)) && contentMatchesDeclared(sniff(notImage.head), notImage.meta?.mimeType ?? '')
+          ? `The ${notImage.c.rendition} file is not a JPEG. Media Studio stores optimized JPEG photos only.`
+          : `The ${notImage.c.rendition} file is not a valid image of the type it was uploaded as.`,
+        code: 'UPLOAD_CONTENT_REJECTED',
+      },
       { status: 415 },
     )
   }
 
+  // ── Task 1.1 P2: the JPEG must satisfy the policy of the profile bound at /prepare ──
+  // Real structure from each rendition's own header: well-formed and supported, no EXIF / XMP /
+  // IPTC / COM (ICC colour profiles are allowed), and the longest edge within the bound profile's
+  // master edge, 1600 px (medium) or 400 px (thumbnail). The profile comes ONLY from the
+  // reservation — or, for an idempotent replay, the ready record it became — never from the body.
+  // Anything the parser cannot establish as safe is refused. Same cleanup rule as above: only this
+  // upload's own still-pending objects are deleted; a ready asset is never touched.
+  const profileId = boundProfileId(reservation?.profileId)
+  const verified = new Map<MediaRendition, { width: number; height: number }>()
+  for (const { c, head } of heads) {
+    const verdict = evaluateJpegRendition(c.rendition, profileId, head)
+    if (!verdict.ok) {
+      console.warn(jpegPolicyRejectionLog(c.rendition, profileId, verdict))
+      const ownPending = !!reservation && reservation.status === 'pending'
+        && reservation.eventSlug === gallery.eventSlug
+        && claims.every(x => reservation.renditions?.[x.rendition]?.path === x.path)
+      if (ownPending) await Promise.all(claims.map(x => storage.delete(x.path).catch(() => undefined)))
+      return NextResponse.json({ error: verdict.message, code: verdict.code }, { status: 422 })
+    }
+    verified.set(c.rendition, { width: verdict.width, height: verdict.height })
+  }
+
   for (const { c, meta } of metas) {
     if (!meta) continue   // unreachable: the guard above returned
+    const dims = verified.get(c.rendition) ?? null   // always present: every claim passed the policy above
     renditions[c.rendition] = {
-      path: c.path, size: meta.size, mimeType: meta.mimeType, width: c.w, height: c.h,
+      path: c.path, size: meta.size, mimeType: meta.mimeType, width: dims?.width ?? null, height: dims?.height ?? null,
+      // RD-STORAGE-04 F2 — the verified source version, from the HEAD above (no extra call). A
+      // public-copy confirmation is only ever valid for exactly this version.
+      ...(meta.checksum ? { etag: meta.checksum } : {}),
     }
     bytesStored += meta.size
-    if (c.rendition === 'original') { width = c.w; height = c.h; mimeType = meta.mimeType }
+    if (c.rendition === 'original') { width = dims?.width ?? null; height = dims?.height ?? null; mimeType = meta.mimeType }
   }
 
   // RD-PHOTO-01 — the photo's unit of paid event capacity was taken at /uploads/prepare, together
   // with its `pending` reservation. `registerAsset` only promotes THAT reservation (same organizer,
   // event and object keys) to `ready`; a completion without one is refused (UnreservedAssetError).
   // The organizer-level Media Credits consumption that used to ride this write is retired.
+  // PH-03 — set by registerAsset from INSIDE its transaction (see `onOutcome` below).
+  let promoted = false
   const runRegister = () => registerAsset({
     assetId,
     organizerUid: authz.workspaceUid,
@@ -237,7 +290,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // reaches the photo it was set for.
     visibility: mediaConfig.defaultVisibility,
     uploadedBy: authz.callerUid,
-  })
+  }, { onOutcome: o => { promoted = o.promoted } })
 
   let asset: Awaited<ReturnType<typeof registerAsset>>
   try {
@@ -249,6 +302,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     throw err
   }
 
+  // PH-03 — a repeated (or concurrent) completion of a photo that was already READY is a no-op:
+  // registerAsset left the record untouched, and nothing below may re-queue it or re-publish it
+  // (its visibility may have been changed by the organizer since). Only the call that promoted it
+  // continues.
+  if (!promoted) {
+    const replayThumb = asset.renditions.thumbnail ?? asset.renditions.medium ?? asset.renditions.original
+    const replayUrl = replayThumb ? await resolveRenditionUrl(replayThumb.path, asset.visibility) : null
+    return NextResponse.json({ asset: serializeAsset(asset, replayUrl) } satisfies CompleteUploadResponse,
+      { status: 201, headers: { 'Cache-Control': 'no-store' } })
+  }
+
   // ── RD-AI-01: hand the finished photo to the AI pipeline ────────────────────
   // This is the "Media Upload → AI Queue" edge, and it is INERT: `isAutoAnalyzeOnUpload()`
   // requires BOTH a configured provider (there is none) AND an explicit opt-in env flag, so
@@ -256,6 +320,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   //
   // FAIL-SOFT by construction: `tryEnqueueAsset` swallows its own failures and the whole
   // block is wrapped, because a photo upload must never fail because AI is unavailable.
+
   if (isAutoAnalyzeOnUpload()) {
     try {
       for (const kind of enqueueableKinds()) {
@@ -274,6 +339,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       console.error('[media-studio/uploads/complete] AI enqueue failed:', err)
     }
   }
+
+  // RD-STORAGE-04 Phase 2A — copy + confirm the allow-listed renditions of a PUBLIC photo on an
+  // eligible event. Never throws and never fails the upload; a no-op while public storage is off.
+  await publishEligibleAssetCopies(asset)
 
   const thumb = asset.renditions.thumbnail ?? asset.renditions.medium ?? asset.renditions.original
   const thumbnailUrl = thumb ? await resolveRenditionUrl(thumb.path, asset.visibility) : null

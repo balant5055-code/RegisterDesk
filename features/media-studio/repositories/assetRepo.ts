@@ -7,17 +7,18 @@
 // as the asset write, so a dashboard total can never drift from what is actually stored.
 
 import crypto from 'crypto'
-import { FieldValue, Timestamp } from 'firebase-admin/firestore'
+import { FieldPath, FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import {
   MEDIA_ALBUMS, MEDIA_ASSETS, MEDIA_GALLERIES, MEDIA_SCHEMA_VERSION, RECLAIMABLE_STATUSES,
   type AssignableVisibility, type MediaAssetDoc, type MediaAssetStatus, type MediaAssetView, type MediaRendition,
-  type RenditionRecord,
+  type PublicCopyRendition, type RenditionRecord,
 } from '@/features/media-studio/types'
 import type { ExistingAssetRef } from '@/features/media-studio/utils/duplicates'
 import { photoUsageLockRef, txnReleaseHeldPhoto } from '@/features/media-studio/repositories/photoUsageLock'
 import { deliveryRecord, photoDeliveryRef, txnReleaseDeliveredPhoto } from '@/features/media-studio/repositories/photoDeliveryLedger'
 import { PHOTO_CAPACITY_STATUSES } from '@/lib/licensing/photoCapacity'
+import { RECLAIM_AFTER_MS } from '@/features/media-studio/utils/bulkOps'
 
 const assets    = () => adminDb.collection(MEDIA_ASSETS)
 const galleries = () => adminDb.collection(MEDIA_GALLERIES)
@@ -137,6 +138,12 @@ export interface ReserveAssetInput {
   renditions:   Partial<Record<MediaRendition, RenditionRecord>>
   visibility:   AssignableVisibility
   uploadedBy:   string
+  /**
+   * Task 1.1 P2 — the compression profile validated at /prepare. /complete enforces the stored
+   * JPEG against THIS id, never against one the client sends later. Omitted ⇒ 'unknown', which
+   * completion resolves to Balanced.
+   */
+  profileId?:   string
 }
 
 /**
@@ -165,7 +172,7 @@ export function reservationData(input: ReserveAssetInput): Record<string, unknow
     mimeType:      'application/octet-stream',
     width:  null,
     height: null,
-    profileId:  'unknown',
+    profileId:  input.profileId ?? 'unknown',
     status:     'pending',
     visibility: input.visibility,
     uploadedBy: input.uploadedBy,
@@ -201,9 +208,10 @@ export interface RegisterAssetInput {
 /**
  * Writes the asset record and moves every counter in ONE transaction.
  *
- * `set` with a caller-supplied id makes this idempotent: a retried "complete" call after a
- * dropped response overwrites the identical record. The counter delta is computed from the
- * PREVIOUS document inside the transaction, so a retry cannot double-count.
+ * Idempotent per asset id (PH-03): only a PENDING reservation is promoted to READY, which writes the
+ * record and moves the counters exactly once. A repeated "complete" for a record that is already
+ * READY (for example after a dropped response) writes nothing and returns the record unchanged, so a
+ * retry can neither double-count nor undo what the organizer has changed since.
  */
 /**
  * MC-03 · Optional hook that runs INSIDE this function's transaction, just before commit.
@@ -233,8 +241,20 @@ export class UnreservedAssetError extends Error {
   }
 }
 
+/** PH-20 — promotion stops this long before the reclamation sweep may select a reservation. */
+const PROMOTION_MARGIN_MS = 60 * 60 * 1000
+
+/** PH-23 — the message when the upload's gallery or album no longer exists ("gallery not found" → missing_target). */
+const TARGET_GONE = 'Gallery not found — it was deleted while this photo was uploading. Pick a gallery and upload the photo again.'
+
 export interface RegisterAssetOptions {
   beforeCommit?: (tx: FirebaseFirestore.Transaction) => Promise<void>
+  /**
+   * PH-03 — told, after commit, whether THIS call promoted the reservation (false: it was already
+   * READY and was returned unchanged). Decided inside the transaction, so two concurrent completions
+   * of one photo cannot both believe they promoted it.
+   */
+  onOutcome?: (outcome: { promoted: boolean }) => void
 }
 
 /**
@@ -245,34 +265,76 @@ export async function registerAsset(
   input: RegisterAssetInput,
   options?: RegisterAssetOptions,
 ): Promise<MediaAssetDoc> {
+  return (await registerAssetOutcome(input, options)).asset
+}
+
+/** PH-03 — `promoted` is false when the record was already `ready` and was returned unchanged. */
+export interface RegisterAssetOutcome {
+  asset:    MediaAssetDoc
+  promoted: boolean
+}
+
+/** PH-03 — the reserved rendition set and the completed one must be identical, key for key. */
+function sameRenditionSet(
+  reserved: Partial<Record<MediaRendition, RenditionRecord>> | undefined,
+  completed: Partial<Record<MediaRendition, RenditionRecord>>,
+): boolean {
+  const reservedKeys  = Object.keys(reserved ?? {}).sort()
+  const completedKeys = Object.keys(completed).sort()
+  return reservedKeys.length > 0
+    && reservedKeys.length === completedKeys.length
+    && reservedKeys.every((k, i) => k === completedKeys[i])
+    && (completedKeys as MediaRendition[]).every(r => reserved?.[r]?.path === completed[r]?.path)
+}
+
+export async function registerAssetOutcome(
+  input: RegisterAssetInput,
+  options?: RegisterAssetOptions,
+): Promise<RegisterAssetOutcome> {
   const ref = assets().doc(input.assetId)
+  let promoted = false
 
   await adminDb.runTransaction(async tx => {
+    promoted = false
     const existing    = await tx.get(ref)
     const galleryRef  = galleries().doc(input.galleryId)
     const gallerySnap = await tx.get(galleryRef)
-    if (!gallerySnap.exists) throw new Error('Gallery not found')
+    // PH-23 — a gallery or album deleted while this upload was in flight: a structured 409 the
+    // upload queue understands (it then releases the reservation), not an unclassified 500.
+    if (!gallerySnap.exists) throw new UnreservedAssetError(TARGET_GONE)
 
     const albumRef = input.albumId ? albums().doc(input.albumId) : null
     if (albumRef) {
       const albumSnap = await tx.get(albumRef)
-      if (!albumSnap.exists) throw new Error('Album not found')
+      if (!albumSnap.exists) throw new UnreservedAssetError(TARGET_GONE)
     }
 
     const previous = existing.exists ? (existing.data() as MediaAssetDoc) : null
     // RD-PHOTO-01 — only a reservation THIS organizer made for THIS event (still pending, or already
     // ready = an idempotent replay), for exactly the object keys it authorized, can be registered.
-    const reservedKeysMatch = !!previous && (Object.keys(input.renditions) as MediaRendition[])
-      .every(r => previous.renditions?.[r]?.path === input.renditions[r]?.path)
+    const reservedKeysMatch = !!previous && sameRenditionSet(previous.renditions, input.renditions)
     if (!previous || previous.organizerUid !== input.organizerUid || previous.eventId !== input.eventId
         || previous.galleryId !== input.galleryId || (previous.albumId ?? null) !== (input.albumId ?? null)
         || !(previous.status === 'pending' || previous.status === 'ready') || !reservedKeysMatch) {
       throw new UnreservedAssetError()
     }
-    // Idempotency: a re-run nets out against whatever this record already contributed.
-    const priorBytes  = previous?.status === 'ready' ? previous.bytesStored : 0
-    const priorSource = previous?.status === 'ready' ? previous.bytesOriginalSource : 0
-    const priorCount  = previous?.status === 'ready' ? 1 : 0
+    // PH-03 — a repeated completion of a READY photo changes nothing: its visibility, renditions,
+    // counters and public copies are exactly what the organizer last left them as.
+    if (previous.status === 'ready') return
+    // PH-20 — a reservation old enough for the reclamation sweep to be deleting its objects is
+    // never promoted: the sweep selects `pending` by this same `updatedAt`, so a promotion it races
+    // would leave a READY photo whose bytes are gone. The browser completes within minutes of its
+    // 15-minute upload links; only a very late direct call reaches this.
+    const reservedAt = (previous.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.()
+    if (typeof reservedAt === 'number' && Date.now() - reservedAt >= RECLAIM_AFTER_MS - PROMOTION_MARGIN_MS) {
+      throw new UnreservedAssetError('This upload took too long to finish and has expired. Please upload the photo again.')
+    }
+    // Only a PENDING reservation reaches this point (a READY record returned above), and a pending
+    // reservation has added nothing to the gallery or album counters, so nothing is netted out:
+    // the photo is counted once, here.
+    const priorBytes  = 0
+    const priorSource = 0
+    const priorCount  = 0
     // Financial remediation Phase 8 — the photo's DELIVERY record (photoDeliveries/{assetId}), read
     // before any write. Created once, by the promotion that delivers it; a replayed completion finds
     // it and adds nothing, so a retry or duplicate callback never consumes another unit.
@@ -300,6 +362,12 @@ export async function registerAsset(
       uploadedBy:    input.uploadedBy,
       uploadedAt:    previous?.uploadedAt ?? FieldValue.serverTimestamp(),
       updatedAt:     FieldValue.serverTimestamp(),
+      // RD-STORAGE-04 Phase 2A — a replayed registration rewrites the record (dropping any
+      // confirmation, by design) but must NOT drop a pending public cleanup: that is the only
+      // record of a public object still to be removed.
+      ...(previous?.publicCleanupPending && previous.publicCleanupPaths?.length
+        ? { publicCleanupPending: true, publicCleanupPaths: previous.publicCleanupPaths }
+        : {}),
     }
 
     // MC-03 — enrol the caller's work into THIS transaction.
@@ -336,10 +404,11 @@ export async function registerAsset(
         updatedAt:   FieldValue.serverTimestamp(),
       })
     }
-
+    promoted = true
   })
 
-  return (await ref.get()).data() as MediaAssetDoc
+  options?.onOutcome?.({ promoted })
+  return { asset: (await ref.get()).data() as MediaAssetDoc, promoted }
 }
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
@@ -465,7 +534,18 @@ export async function getOwnedAsset(assetId: string, organizerUid: string): Prom
  * object storage separately. Deleting the record first would strand the objects with no
  * way to find them.
  */
-export async function markAssetDeleted(assetId: string): Promise<{ ok: boolean; paths: string[] }> {
+export interface MarkAssetDeletedOptions {
+  /**
+   * PH-05 — release ONLY a still-`pending` reservation. Checked inside the transaction, so an upload
+   * whose completion committed (its response lost, or a later step failing) is never deleted by the
+   * browser's clean-up call.
+   */
+  onlyPending?: boolean
+}
+
+export async function markAssetDeleted(
+  assetId: string, options?: MarkAssetDeletedOptions,
+): Promise<{ ok: boolean; paths: string[]; notPending?: MediaAssetStatus }> {
   const ref = assets().doc(assetId)
 
   return adminDb.runTransaction(async tx => {
@@ -473,6 +553,9 @@ export async function markAssetDeleted(assetId: string): Promise<{ ok: boolean; 
     if (!snap.exists) return { ok: false, paths: [] }
 
     const doc = snap.data() as MediaAssetDoc
+    if (options?.onlyPending && doc.status !== 'pending') {
+      return { ok: false, paths: [], notPending: doc.status }
+    }
     if (doc.status === 'deleted') {
       // Idempotent: already gone, nothing to reverse.
       return { ok: true, paths: [] }
@@ -491,7 +574,8 @@ export async function markAssetDeleted(assetId: string): Promise<{ ok: boolean; 
     // but never its delivered unit (photoDeliveryLedger). A pending one was never delivered.
     const deliverySnap = doc.status === 'ready' ? await tx.get(photoDeliveryRef(assetId)) : null
 
-    tx.update(ref, { status: 'deleted', updatedAt: FieldValue.serverTimestamp() })
+    // RD-STORAGE-04 F2 — a deleted photo has no valid public copy: the confirmation goes in the same write.
+    tx.update(ref, { status: 'deleted', publicCopies: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() })
     if (doc.status === 'pending' || doc.status === 'ready') txnReleaseHeldPhoto(tx, lockSnap, doc.eventId)
     if (deliverySnap) txnReleaseDeliveredPhoto(tx, doc, deliverySnap, lockSnap)
     // RD-PHOTO-01 — only a READY photo ever added to the gallery / album counters (a `pending`
@@ -689,9 +773,143 @@ export async function setAssetVisibility(params: {
       return { ok: false as const, status: 409, error: 'Only a fully uploaded photo can be published.' }
     }
 
-    tx.update(ref, { visibility: params.visibility, updatedAt: FieldValue.serverTimestamp() })
-    return { ok: true as const, asset: { ...doc, visibility: params.visibility } }
+    // RD-STORAGE-04 F2 — leaving PUBLIC invalidates every public-copy confirmation in the SAME write,
+    // so no later read can find a confirmation for a photo that is no longer public. (The public
+    // object itself is removed by the later public-copy synchronisation phase.)
+    const leavingPublic = params.visibility !== 'PUBLIC'
+    tx.update(ref, {
+      visibility: params.visibility,
+      ...(leavingPublic ? { publicCopies: FieldValue.delete() } : {}),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+    const next: MediaAssetDoc = { ...doc, visibility: params.visibility }
+    if (leavingPublic) delete next.publicCopies
+    return { ok: true as const, asset: next }
   })
+}
+
+// ═══════════════ RD-STORAGE-04 F2 · Public-copy confirmation ═══════════════
+//
+// The ONLY writers of `publicCopies`. Neither is called by any route yet: public writes begin in a
+// later, separately approved phase (features/media-studio/services/publicCopyService.ts).
+
+export type PublicCopyConfirmOutcome =
+  | { ok: true }
+  | { ok: false; reason: 'not_found' | 'not_ready' | 'not_public' | 'rendition_changed' | 'source_changed' }
+
+/**
+ * Records that `rendition`'s public copy exists and was verified at `sourceEtag`. In one
+ * transaction it re-reads the asset and refuses (writing NOTHING) unless the photo is still ready,
+ * still PUBLIC, the rendition still has `path`, and its RECORDED source version is `sourceEtag`. So
+ * a confirmation can only ever describe the asset's current state.
+ */
+export async function confirmPublicCopy(params: {
+  assetId: string; organizerUid: string; rendition: PublicCopyRendition; path: string; sourceEtag: string
+}): Promise<PublicCopyConfirmOutcome> {
+  const ref = assets().doc(params.assetId)
+  return adminDb.runTransaction(async tx => {
+    const snap = await tx.get(ref)
+    if (!snap.exists) return { ok: false as const, reason: 'not_found' as const }
+    const doc = snap.data() as MediaAssetDoc
+    if (doc.organizerUid !== params.organizerUid) return { ok: false as const, reason: 'not_found' as const }
+    if (doc.status !== 'ready') return { ok: false as const, reason: 'not_ready' as const }
+    if (doc.visibility !== 'PUBLIC') return { ok: false as const, reason: 'not_public' as const }
+    const record = doc.renditions?.[params.rendition]
+    if (!record || record.path !== params.path) return { ok: false as const, reason: 'rendition_changed' as const }
+    if (!record.etag || record.etag !== params.sourceEtag) return { ok: false as const, reason: 'source_changed' as const }
+    tx.update(ref, {
+      [`publicCopies.${params.rendition}`]: { path: params.path, sourceEtag: params.sourceEtag, confirmedAt: FieldValue.serverTimestamp() },
+    })
+    return { ok: true as const }
+  })
+}
+
+/**
+ * Removes the confirmation for one rendition, or for all of them. Idempotent; a missing asset is
+ * a no-op. Called BEFORE a public object is removed and after any failed (re)verification, so a
+ * confirmation never outlives the evidence it records.
+ */
+export async function invalidatePublicCopy(params: { assetId: string; rendition?: PublicCopyRendition }): Promise<void> {
+  const ref = assets().doc(params.assetId)
+  const field = params.rendition ? `publicCopies.${params.rendition}` : 'publicCopies'
+  try {
+    await ref.update({ [field]: FieldValue.delete() })
+  } catch (err) {
+    // NOT_FOUND (the asset is gone) leaves nothing to invalidate. Anything else must surface:
+    // the caller has to know the confirmation may still stand.
+    if ((err as { code?: unknown })?.code === 5) return
+    throw err
+  }
+}
+
+// ═══════════════ RD-STORAGE-04 Phase 2A · public-copy cleanup records ═══════════════
+
+/**
+ * Records public-bucket paths whose removal FAILED (their confirmation is already invalidated).
+ * Idempotent (arrayUnion). A missing asset is ignored — nothing to retry against.
+ */
+export async function recordPendingPublicCleanup(assetId: string, paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) return
+  try {
+    await assets().doc(assetId).update({
+      publicCleanupPending: true,
+      publicCleanupPaths:   FieldValue.arrayUnion(...paths),
+      updatedAt:            FieldValue.serverTimestamp(),
+    })
+  } catch (err) {
+    if ((err as { code?: unknown })?.code === 5) return
+    throw err
+  }
+}
+
+/** Removes `paths` from the pending list; clears both fields once nothing is left. Idempotent. */
+export async function clearPendingPublicCleanup(assetId: string, paths: readonly string[]): Promise<void> {
+  const ref = assets().doc(assetId)
+  await adminDb.runTransaction(async tx => {
+    const snap = await tx.get(ref)
+    if (!snap.exists) return
+    const doc = snap.data() as MediaAssetDoc
+    const remaining = (doc.publicCleanupPaths ?? []).filter(p => !paths.includes(p))
+    tx.update(ref, remaining.length === 0
+      ? { publicCleanupPending: FieldValue.delete(), publicCleanupPaths: FieldValue.delete() }
+      : { publicCleanupPaths: remaining })
+  })
+}
+
+/** Assets with a pending public cleanup, oldest-first not guaranteed (single-field equality, auto-indexed). */
+export async function listPendingPublicCleanups(limit: number): Promise<MediaAssetDoc[]> {
+  const snap = await assets().where('publicCleanupPending', '==', true).limit(Math.max(1, Math.min(limit, 500))).get()
+  return snap.docs.map(d => d.data() as MediaAssetDoc)
+}
+
+/**
+ * One page of an event's READY assets, by document id — for an event-wide public-copy revocation.
+ * Uses the existing (organizerUid, eventId, status) index; `__name__` ordering is implicit in it.
+ */
+export async function listEventReadyAssetsPage(params: {
+  organizerUid: string; eventId: string; cursor: string | null; limit: number
+}): Promise<{ assets: MediaAssetDoc[]; nextCursor: string | null }> {
+  return listEventAssetsByStatusPage({ ...params, status: 'ready' })
+}
+
+/**
+ * Phase 2B.1 — READ-ONLY. One page of an event's assets in ONE status, by document id, on the
+ * existing (organizerUid, eventId, status) index. Reconciliation pages each status separately so it
+ * never needs an index the deployment does not have.
+ */
+export async function listEventAssetsByStatusPage(params: {
+  organizerUid: string; eventId: string; status: MediaAssetStatus; cursor: string | null; limit: number
+}): Promise<{ assets: MediaAssetDoc[]; nextCursor: string | null }> {
+  let q = assets()
+    .where('organizerUid', '==', params.organizerUid)
+    .where('eventId', '==', params.eventId)
+    .where('status', '==', params.status)
+    .orderBy(FieldPath.documentId())
+    .limit(Math.max(1, Math.min(params.limit, 500)))
+  if (params.cursor) q = q.startAfter(params.cursor)
+  const snap = await q.get()
+  const list = snap.docs.map(d => d.data() as MediaAssetDoc)
+  return { assets: list, nextCursor: snap.docs.length === Math.max(1, Math.min(params.limit, 500)) ? snap.docs[snap.docs.length - 1].id : null }
 }
 
 // ═══════════════ RD-MEDIA-04 · Reclamation ═══════════════

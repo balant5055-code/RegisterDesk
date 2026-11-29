@@ -30,6 +30,9 @@ import {
 import {
   assertExtensionConsistent, assertMimeAllowed, assertSizeAllowed, assertVisibilityAllowed,
 } from '@/features/platform-storage/utils/validation'
+import {
+  assertPublicListPrefix, assertPublicObjectKey, isPublicObjectKey,
+} from '@/features/platform-storage/utils/publicObjects'
 
 export class StorageService {
   private readonly provider: StorageProvider
@@ -110,8 +113,9 @@ export class StorageService {
 
     return {
       metadata,
-      // A private object has no durable URL, by design.
-      publicUrl: visibility === 'PUBLIC' ? this.provider.publicUrl(key) : null,
+      // A private object has no durable URL, by design. RD-STORAGE-04 — nor does a PUBLIC one
+      // outside the public-object allow-list (see `publicUrl`).
+      publicUrl: visibility === 'PUBLIC' ? this.publicUrl(key) : null,
     }
   }
 
@@ -191,6 +195,8 @@ export class StorageService {
     mimeType?:  string
     /** RD-CERT-ARTIFACT-01 — `read` only; see SignedUrlOptions. */
     responseContentDisposition?: string
+    /** P2.2A — `write` only, opt-in; see SignedUrlOptions. */
+    writeOnce?: { contentLength: number }
   }): Promise<string> {
     assertSafeKey(params.path)
     return this.provider.generateSignedUrl({
@@ -199,6 +205,8 @@ export class StorageService {
       expiresIn: params.expiresIn ?? SIGNED_URL_DEFAULT_SECONDS,
       mimeType:  params.mimeType,
       responseContentDisposition: params.responseContentDisposition,
+      // Spread only when asked for, so every existing call reaches the provider unchanged.
+      ...(params.writeOnce ? { writeOnce: params.writeOnce } : {}),
     })
   }
 
@@ -217,11 +225,12 @@ export class StorageService {
     assertSafeKey(params.path)
 
     if (params.visibility === 'PUBLIC') {
-      const url = this.provider.publicUrl(params.path)
+      const url = this.publicUrl(params.path)
       if (!url) {
         throw new StorageError(
           'NOT_CONFIGURED',
-          'This object is PUBLIC but the bucket has no public base URL configured (R2_PUBLIC_URL).',
+          'This object is PUBLIC but has no durable public URL: either public delivery is not enabled '
+          + 'for this deployment, or the object is not an approved public object.',
         )
       }
       return url
@@ -237,9 +246,64 @@ export class StorageService {
     return this.generateSignedUrl({ path: params.path, operation: 'read', expiresIn: params.expiresIn })
   }
 
-  /** The durable public URL, or null. Does not throw — for optional rendering. */
+  /**
+   * The durable public URL, or null. Does not throw — for optional rendering.
+   *
+   * RD-STORAGE-04 — null for ANY key outside the public-object allow-list
+   * (utils/publicObjects.ts), whatever the provider would say. The policy lives here, above
+   * the provider, so every provider inherits it; the R2 provider enforces it again itself.
+   */
   publicUrl(path: string): string | null {
+    if (!isPublicObjectKey(path)) return null
     return this.provider.publicUrl(path)
+  }
+
+  // ── RD-STORAGE-04 · the separate PUBLIC bucket ──────────────────────────────
+  // Not called by any feature yet (public copy synchronisation is a later phase). Each validates
+  // the key against the allow-list before the provider is touched.
+
+  /**
+   * Copy an allow-listed object from the private bucket to the public bucket (same key).
+   * RD-STORAGE-04 F2 — `expectedEtag` pins the copy to a recorded source version; resolves with
+   * the source version actually verified and copied.
+   */
+  async publishCopy(path: string, options?: { expectedEtag?: string }): Promise<{ sourceEtag: string }> {
+    assertPublicObjectKey(path)
+    return this.provider.copyToPublic(path, options)
+  }
+
+  /** Remove an allow-listed object from the public bucket. The private copy is untouched. */
+  async unpublish(path: string): Promise<void> {
+    assertPublicObjectKey(path)
+    return this.provider.deleteFromPublic(path)
+  }
+
+  /** Whether an allow-listed object currently exists in the public bucket. */
+  async isPublished(path: string): Promise<boolean> {
+    assertPublicObjectKey(path)
+    return this.provider.existsInPublic(path)
+  }
+
+  /**
+   * RD-STORAGE-04 Phase 2A — the public copies under ONE event's approved rendition folder
+   * (`publicListPrefixesForEvent`). Only those prefixes can ever be listed.
+   */
+  async listPublished(prefix: string, options?: { limit?: number; cursor?: string | null }): Promise<ListResult> {
+    assertPublicListPrefix(prefix)
+    return this.provider.listPublic({ prefix, limit: options?.limit, cursor: options?.cursor ?? null })
+  }
+
+  /** Phase 2B.1 — READ-ONLY: HEAD one allow-listed public copy. */
+  async publishedMetadata(path: string): Promise<ObjectMetadata> {
+    assertPublicObjectKey(path)
+    return this.provider.getPublicMetadata(path)
+  }
+
+  /** Phase 2B.1 — READ-ONLY: one bounded page of the whole public bucket (reconciliation only). */
+  async scanPublishedBucket(options: { prefix?: string; limit?: number; cursor?: string | null } = {}): Promise<ListResult> {
+    const prefix = options.prefix ?? ''
+    if (prefix !== '') assertSafeKey(prefix)
+    return this.provider.scanPublic({ prefix, limit: options.limit, cursor: options.cursor ?? null })
   }
 }
 

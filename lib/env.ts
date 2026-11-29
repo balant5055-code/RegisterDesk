@@ -201,6 +201,23 @@ export const R2_BUCKET            = optional('R2_BUCKET')
 export const R2_ACCESS_KEY_ID     = optional('R2_ACCESS_KEY_ID')
 export const R2_SECRET_ACCESS_KEY = optional('R2_SECRET_ACCESS_KEY')
 export const R2_PUBLIC_URL        = optional('R2_PUBLIC_URL')
+// RD-STORAGE-04 — the separate PUBLIC bucket and deployment isolation. All OPTIONAL and
+// server-only (never NEXT_PUBLIC_). Absent ⇒ public storage is off and R2_BUCKET is used exactly
+// as before. Rules: features/platform-storage/utils/storageTopology.ts.
+//   R2_PUBLIC_BUCKET      the public bucket's name; must differ from R2_BUCKET.
+//   R2_PUBLIC_BUCKET_ENV  production | preview | development — REQUIRED for the public bucket to
+//                         be used; must equal this deployment's VERCEL_ENV.
+//   R2_BUCKET_ENV         production | preview | development — optional declaration for the
+//                         PRIVATE bucket; when set it must equal VERCEL_ENV or storage is refused.
+// R2_PUBLIC_URL, when the public bucket is enabled, is the PUBLIC bucket's custom domain only.
+export const R2_PUBLIC_BUCKET     = optional('R2_PUBLIC_BUCKET')
+export const R2_PUBLIC_BUCKET_ENV = optional('R2_PUBLIC_BUCKET_ENV')
+export const R2_BUCKET_ENV        = optional('R2_BUCKET_ENV')
+// Vercel's deployment environment (production | preview | development); unset locally.
+export const VERCEL_ENV           = optional('VERCEL_ENV')
+// P2.2B.2 — staging-only R2 write-once verification. Set ONLY in a local, temporary env file. It cannot name a bucket:
+// any value other than the hard-coded staging bucket is a refusal (lib/emulatorIsolation.ts `r2StagingTestVerdict`).
+export const R2_STAGING_TEST_BUCKET = optional('R2_STAGING_TEST_BUCKET')
 
 // ─── AI pipeline (RD-AI-01) ──────────────────────────────────────────────────
 // Whether a finished photo upload automatically enters the AI queue. OPTIONAL and

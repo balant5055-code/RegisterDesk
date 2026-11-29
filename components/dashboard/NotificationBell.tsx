@@ -25,7 +25,7 @@ import { useRouter } from 'next/navigation'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Bell, CheckCheck, RefreshCw } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
-import { useNotifications } from '@/lib/hooks/useNotifications'
+import { useNotifications, throttledMarkAllMessage } from '@/lib/hooks/useNotifications'
 import { categoryMeta } from '@/lib/notifications/inbox/catalog'
 import { iconForKey, SEVERITY_ICON, relativeTime } from './notifications/presentation'
 import type { NotificationView } from '@/lib/notifications/inbox/types'
@@ -35,7 +35,7 @@ const MAX_IN_DROPDOWN = 8
 
 export function NotificationBell() {
   const router = useRouter()
-  const { recent, unreadCount, error, markRead, markAllRead, refresh } = useNotifications()
+  const { recent, unreadCount, error, markRead, markAllReadOutcome, refresh } = useNotifications()
   const [open, setOpen] = useState(false)
   const [announcement, setAnnouncement] = useState('')
   const containerRef = useRef<HTMLDivElement>(null)
@@ -79,8 +79,10 @@ export function NotificationBell() {
 
   async function handleMarkAll() {
     headingRef.current?.focus()                          // the button disappears on success: keep focus in the panel
-    const ok = await markAllRead()
-    setAnnouncement(ok ? 'All notifications marked as read' : 'Couldn’t mark notifications as read. Nothing was changed.')
+    const o = await markAllReadOutcome()
+    setAnnouncement(o.status === 'done' ? 'All notifications marked as read'
+      : o.status === 'throttled' ? throttledMarkAllMessage(o.partial)          // RD-SRCH-NTF WP1 — a 429
+      : 'Couldn’t mark notifications as read. Nothing was changed.')
   }
 
   const known = unreadCount !== null

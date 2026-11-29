@@ -24,6 +24,18 @@ async function call(method: 'GET' | 'POST', body?: unknown) {
   return res
 }
 
+/**
+ * RD-SRCH-NTF WP1 — what one feed response does to the bell. A 429 (the per-admin feed throttle)
+ * KEEPS what is shown: it says "not now", never "you are not a Super Admin", so the list must not
+ * empty. Every other outcome is unchanged: a refusal / failure hides the feed (items null), a
+ * success replaces it.
+ */
+export function bellUpdate(status: number | null, body: { items?: Item[]; unread?: number } | null): { items: Item[] | null; unread: number } | 'keep' {
+  if (status === 429) return 'keep'
+  if (status === null || status < 200 || status >= 300) return { items: null, unread: 0 }
+  return { items: body?.items ?? [], unread: body?.unread ?? 0 }
+}
+
 const when = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''
 
@@ -35,9 +47,10 @@ export function AdminNotificationsBell() {
 
   const load = useCallback(async () => {
     const res = await call('GET')
-    if (!res || !res.ok) { setItems(null); setUnread(0); return }
-    const body = await res.json().catch(() => null) as { items?: Item[]; unread?: number } | null
-    setItems(body?.items ?? []); setUnread(body?.unread ?? 0)
+    const body = res?.ok ? await res.json().catch(() => null) as { items?: Item[]; unread?: number } | null : null
+    const next = bellUpdate(res ? res.status : null, body)
+    if (next === 'keep') return
+    setItems(next.items); setUnread(next.unread)
   }, [])
   useEffect(() => {
     const t = setTimeout(() => { void load() }, 0)
@@ -55,7 +68,8 @@ export function AdminNotificationsBell() {
   const markAll = async () => {
     const ids = (items ?? []).filter(i => !i.read).map(i => i.id)
     if (ids.length === 0) return
-    await call('POST', { ids })
+    const res = await call('POST', { ids })
+    if (res?.status === 429) return   // throttled: nothing changed, keep the list as shown
     await load()
   }
 

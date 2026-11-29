@@ -150,6 +150,20 @@ export async function applyModeration(opts: {
     metadata:   { reason: opts.reason || null, oldStatus, newStatus },
   }).catch((err: unknown) => console.error('[audit] moderation log failed:', err))
 
+  // RD-STORAGE-04 Phase 2A — a TAKEN-DOWN event's photos are no longer publicly eligible. Delivery
+  // already stops at the public gate (isContentTakenDown); this enqueues the event-wide revocation of
+  // confirmations and public objects. Lazy, only when a public bucket is configured; never fails the
+  // moderation action.
+  if (opts.collection === 'events' && newStatus === 'taken_down' && (process.env.R2_PUBLIC_BUCKET ?? '').trim()
+      && typeof d.uid === 'string' && typeof d.draftId === 'string') {
+    try {
+      const { enqueueEventPublicCopyRevocation } = await import('@/features/media-studio/jobs/publicCopyRevokeJob')
+      await enqueueEventPublicCopyRevocation({ organizerUid: d.uid, eventId: d.draftId, eventSlug: opts.slug, reason: 'takedown', createdBy: opts.adminUid })
+    } catch (err) {
+      console.error('[moderation] public-copy revocation could not be enqueued:', { slug: opts.slug, err: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
   return {
     ok:           true,
     oldStatus,

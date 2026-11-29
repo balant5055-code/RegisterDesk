@@ -140,10 +140,11 @@ export function bulkRestoreStrategy(): JobStrategy<RegistrationBulkJob, BulkCtx,
 }
 
 // EA-4 S3: one grouped Notification-Center entry when a bulk job finishes.
-function notifyBulkOnComplete(job: RegistrationBulkJob, action: string): void {
+async function notifyBulkOnComplete(job: RegistrationBulkJob, action: string): Promise<void> {   // awaited by the job runner
   const j = job as unknown as { organizerUid?: string; eventId?: string | null; eventSlug?: string | null }
   if (!j.organizerUid) return
-  void notifyBulkComplete({
+  // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+  await notifyBulkComplete({
     workspaceUid: j.organizerUid, jobId: job.jobId, action,
     eventId: j.eventId ?? j.eventSlug ?? null,
     succeeded: job.counts.succeeded, failed: job.counts.failed,

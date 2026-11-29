@@ -25,9 +25,21 @@ import type { MediaRendition } from '@/features/media-studio/types'
 import { placeOverlay } from '@/features/photo-branding/utils/placement'
 import type { BrandingStyle } from '@/features/photo-branding/utils/artworkSpec'
 
-/** Longest edge for each derivative. */
-export const MEDIUM_MAX_EDGE    = 1600
-export const THUMBNAIL_MAX_EDGE = 400
+/**
+ * PO-1 · Approved output policy (optimized JPEG only). The master follows the selected preset
+ * (Balanced = exactly 4000 px / q85) but can never exceed these ceilings; medium takes the
+ * preset quality capped at 82; the thumbnail is always q72. Never upscaled (`fit`).
+ * Task 1.1: the values live in the PURE ./renditionPolicy module (shared with the server's
+ * verification) and are re-exported here so existing importers are unchanged.
+ */
+import {
+  MASTER_JPEG_QUALITY_MAX, MASTER_MAX_EDGE, MEDIUM_JPEG_QUALITY_MAX, MEDIUM_MAX_EDGE,
+  RENDITION_OUTPUT_MIME, THUMBNAIL_JPEG_QUALITY, THUMBNAIL_MAX_EDGE,
+} from './renditionPolicy'
+export {
+  MASTER_JPEG_QUALITY_MAX, MASTER_MAX_EDGE, MEDIUM_JPEG_QUALITY_MAX, MEDIUM_MAX_EDGE,
+  RENDITION_OUTPUT_MIME, THUMBNAIL_JPEG_QUALITY, THUMBNAIL_MAX_EDGE,
+}
 
 /**
  * RD-PHOTO-03 · An overlay, already decoded, ready to be drawn.
@@ -118,8 +130,7 @@ function dimensionsOf(source: ImageBitmap | HTMLImageElement): SourceInfo {
 }
 
 /** Scales to fit `maxEdge`, never enlarging — upscaling a photo adds bytes and no detail. */
-function fit(width: number, height: number, maxEdge: number | null): { w: number; h: number } {
-  if (maxEdge === null) return { w: width, h: height }
+function fit(width: number, height: number, maxEdge: number): { w: number; h: number } {
   const longest = Math.max(width, height)
   if (longest <= maxEdge) return { w: width, h: height }
   const scale = maxEdge / longest
@@ -163,6 +174,15 @@ async function render(
 
   const ctx = canvas.getContext('2d')
   if (!ctx) throw new Error('The browser could not create a drawing surface.')
+
+  // PO-1 · JPEG has no alpha channel. A canvas starts fully transparent, and a JPEG encoder
+  // turns transparent pixels into black, so a transparent PNG (logo, cut-out) used to come
+  // out with a black background. Paint solid white first; the photo is then drawn over it.
+  // Opaque sources are unaffected: they cover every white pixel.
+  if (mimeType === 'image/jpeg') {
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, w, h)
+  }
 
   ctx.imageSmoothingEnabled = true
   ctx.imageSmoothingQuality = 'high'
@@ -208,10 +228,9 @@ export interface ProcessResult {
 /**
  * Produces every rendition for one photo.
  *
- * `original` under a non-`original` profile means "the full-size image, compressed to the
- * profile" — not the untouched file. Only the `original` profile (targetBytes === null)
- * passes the source bytes through verbatim, AND ONLY WHEN THERE IS NO OVERLAY: bytes that
- * never touch a canvas cannot carry branding. See the branch below.
+ * `original` is the optimized MASTER: the full-size image re-encoded to the profile (at most
+ * 4000 px / q85). PO-1 removed the untouched-original passthrough — the source File is
+ * never uploaded verbatim, so no source EXIF/GPS or source container survives.
  *
  * Output is JPEG throughout: it is universally decodable, and mixing formats per rendition
  * would complicate every downstream URL for no gain at this stage.
@@ -249,41 +268,32 @@ export async function processImage(
   const source = await decode(new Blob([bytes], { type: file.type || 'image/jpeg' }))
   const dims   = dimensionsOf(source)
 
-  if (dims.width === 0 || dims.height === 0) {
-    throw new Error('This image has no readable dimensions.')
-  }
-
   const renditions: ProcessedImage[] = []
-  const outputMime = 'image/jpeg'
+  const outputMime = RENDITION_OUTPUT_MIME
 
-  onStage?.('encode')
   try {
+    // PH-16 — inside the try, so a refused image still has its bitmap closed below.
+    if (dims.width === 0 || dims.height === 0) {
+      throw new Error('This image has no readable dimensions.')
+    }
+    onStage?.('encode')
     if (plan.keepOriginal) {
-      // The passthrough is only correct for UNBRANDED imports. With an overlay the file has
-      // to go through a canvas — otherwise the "Original" profile would silently store the
-      // one unbranded copy in the whole event, which is exactly the mixed gallery the
-      // branding lock exists to prevent.
-      if (profile.targetBytes === null && !overlay) {
-        renditions.push({
-          rendition: 'original', blob: file,
-          width: dims.width, height: dims.height,
-          mimeType: file.type || outputMime,
-        })
-      } else {
-        const { w, h } = fit(dims.width, dims.height, profile.maxWidth)
-        renditions.push({
-          rendition: 'original',
-          blob: await render(source, w, h, outputMime, profile.jpegQuality, overlay),
-          width: w, height: h, mimeType: outputMime,
-        })
-      }
+      // PO-1 · The optimized MASTER. There is no passthrough any more: the source File is
+      // never uploaded as-is — every stored rendition is a fresh canvas encode (no source
+      // EXIF/GPS, no source container), clamped to the approved master ceilings.
+      const { w, h } = fit(dims.width, dims.height, Math.min(profile.maxWidth, MASTER_MAX_EDGE))
+      renditions.push({
+        rendition: 'original',
+        blob: await render(source, w, h, outputMime, Math.min(profile.jpegQuality, MASTER_JPEG_QUALITY_MAX), overlay),
+        width: w, height: h, mimeType: outputMime,
+      })
     }
 
     if (plan.generateMedium) {
       const { w, h } = fit(dims.width, dims.height, MEDIUM_MAX_EDGE)
       renditions.push({
         rendition: 'medium',
-        blob: await render(source, w, h, outputMime, Math.min(profile.jpegQuality, 82), overlay),
+        blob: await render(source, w, h, outputMime, Math.min(profile.jpegQuality, MEDIUM_JPEG_QUALITY_MAX), overlay),
         width: w, height: h, mimeType: outputMime,
       })
     }
@@ -292,7 +302,7 @@ export async function processImage(
       const { w, h } = fit(dims.width, dims.height, THUMBNAIL_MAX_EDGE)
       renditions.push({
         rendition: 'thumbnail',
-        blob: await render(source, w, h, outputMime, 72, overlay),
+        blob: await render(source, w, h, outputMime, THUMBNAIL_JPEG_QUALITY, overlay),
         width: w, height: h, mimeType: outputMime,
       })
     }

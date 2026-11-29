@@ -18,6 +18,13 @@
 // (galleryChangeProblem), so a gallery saved under the old 20-upload limit can still be edited,
 // reordered and trimmed — it just cannot grow while it is over.
 
+// RD-STORAGE-04 F6 — a deliberate DEEP import: this module is bundled into client components, and the
+// platform-storage barrel pulls in the S3 SDK. storageTopology.ts has NO imports at all (pure,
+// isomorphic), so it is safe here; the barrel is not.
+import {
+  validatedPublicMediaHost, validatePublicMediaHostname,
+} from '@/features/platform-storage/utils/storageTopology'
+
 export const GALLERY_UPLOAD_MAX = 6
 export const GALLERY_URL_MAX    = 20
 
@@ -36,12 +43,22 @@ const rec = (v: unknown): Rec => (v && typeof v === 'object' && !Array.isArray(v
 /** The platform's own storage hosts — where an UPLOADED gallery image lives. */
 export function platformStorageHosts(): string[] {
   const hosts = ['firebasestorage.googleapis.com', 'storage.googleapis.com']
-  // The R2 public host: inlined for the browser as NEXT_PUBLIC_R2_PUBLIC_HOST, read from
-  // R2_PUBLIC_URL on the server. Either may be absent (no public R2 domain configured).
-  const r2 = (process.env.NEXT_PUBLIC_R2_PUBLIC_HOST ?? '').trim()
-  if (r2) hosts.push(r2.toLowerCase())
-  const raw = (process.env.R2_PUBLIC_URL ?? '').trim()
-  if (raw) { try { hosts.push(new URL(raw).hostname.toLowerCase()) } catch { /* not a URL — ignored */ } }
+  // RD-STORAGE-04 F6 — the R2 public host is trusted only when it is VALIDATED public storage:
+  //   • server: derived from the full public-bucket topology (a distinct R2_PUBLIC_BUCKET declared
+  //     for this deployment + a valid R2_PUBLIC_URL). A bare R2_PUBLIC_URL is no longer trusted.
+  //     When the server's storage config is present it is AUTHORITATIVE: the browser variable is
+  //     then ignored unless it names the same host.
+  //   • browser (no server env): NEXT_PUBLIC_R2_PUBLIC_HOST, accepted only as a bare, valid
+  //     hostname that is not the private R2 API endpoint.
+  const serverConfigPresent = !!(process.env.R2_BUCKET ?? '').trim()
+  const serverHost = validatedPublicMediaHost({
+    R2_BUCKET: process.env.R2_BUCKET, R2_PUBLIC_BUCKET: process.env.R2_PUBLIC_BUCKET,
+    R2_PUBLIC_URL: process.env.R2_PUBLIC_URL, R2_PUBLIC_BUCKET_ENV: process.env.R2_PUBLIC_BUCKET_ENV,
+    VERCEL_ENV: process.env.VERCEL_ENV,
+  })
+  const browserHost = validatePublicMediaHostname(process.env.NEXT_PUBLIC_R2_PUBLIC_HOST)
+  const r2 = serverConfigPresent ? serverHost : browserHost
+  if (r2 && !hosts.includes(r2)) hosts.push(r2)
   return hosts
 }
 

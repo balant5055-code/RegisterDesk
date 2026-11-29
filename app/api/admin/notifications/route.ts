@@ -9,6 +9,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireSuperAdmin } from '@/lib/admin/financialGuard'
 import { captureError } from '@/lib/monitoring/sentry'
 import { listAdminNotifications, markAdminNotificationsRead } from '@/lib/notifications/adminInbox'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 
 export const dynamic = 'force-dynamic'
 const NO_STORE = { 'Cache-Control': 'no-store' }
@@ -16,6 +17,9 @@ const NO_STORE = { 'Cache-Control': 'no-store' }
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const gate = await requireSuperAdmin(req)
   if (gate.response) return gate.response
+  // RD-SRCH-NTF WP1 — per-admin feed throttle (the bell polls every 120 s; a burst is never legitimate).
+  const limited = rateLimitedResponse(gate.uid, RATE_POLICY.notificationFeed, NO_STORE)
+  if (limited) return limited
   try {
     return NextResponse.json(await listAdminNotifications(gate.uid), { headers: NO_STORE })
   } catch (err) {
@@ -27,6 +31,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const gate = await requireSuperAdmin(req)
   if (gate.response) return gate.response
+  const limited = rateLimitedResponse(gate.uid, RATE_POLICY.adminNotificationMarkRead, NO_STORE)
+  if (limited) return limited
   let body: { ids?: unknown }
   try { body = await req.json() as typeof body } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: NO_STORE }) }
   if (!Array.isArray(body.ids) || !body.ids.every(i => typeof i === 'string')) {

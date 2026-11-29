@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { financialViewFor } from '@/lib/admin/financialGuard'
 import { resolveAdminUid } from '@/lib/admin/auth'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { adminDb } from '@/lib/firebase/admin'
 import { getCertificate } from '@/lib/certificates/firestore'
 
@@ -43,6 +44,9 @@ function toRegHit(id: string, d: Record<string, unknown>): RegHit {
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const adminUid = await resolveAdminUid(req.headers.get('authorization'))
   if (!adminUid) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  // RD-SRCH-NTF WP1 — every call is a search: throttled per admin (shared admin-search bucket).
+  const limited = rateLimitedResponse(adminUid, RATE_POLICY.adminSearch)
+  if (limited) return limited
 
   const q = (req.nextUrl.searchParams.get('q') ?? '').trim()
   if (!q) return NextResponse.json({ error: 'q is required' }, { status: 400 })

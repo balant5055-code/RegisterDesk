@@ -32,6 +32,7 @@ import {
 } from './gatewayProgress'
 import ServiceRequestsQueue from './ServiceRequestsQueue'
 import RefundWindowPanel from './RefundWindowPanel'
+import PurchaseEmailReviews from './PurchaseEmailReviews'
 import type { RefundWindowSummary } from '@/lib/events/refundRequestWindow'
 
 // ─── API ──────────────────────────────────────────────────────────────────────
@@ -723,6 +724,8 @@ function ReconciliationTab({ onOpenOrganizer }: { onOpenOrganizer: (uid: string)
   const [scope, setScope] = useState<'wallet' | 'service_refunds'>('wallet')
   return (
     <div className="space-y-3">
+      {/* RD-SRCH-NTF WP2 · CP5 — purchase-email reviews; the review bell item links to this tab. */}
+      <PurchaseEmailReviews />
       <div className="overflow-x-auto">
         <FilterTabs options={[{ value: 'wallet', label: 'Communication wallet' }, { value: 'service_refunds', label: 'Service refunds' }]}
           value={scope} onChange={v => setScope(v as 'wallet' | 'service_refunds')} aria-label="Reconciliation area" className="w-fit" />

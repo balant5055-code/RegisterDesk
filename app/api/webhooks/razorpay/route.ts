@@ -69,7 +69,7 @@ import { reconcileCancellationLiabilityRefunds } from '@/lib/settlements/cancell
 import { recoverLicensePaymentCapturedGuarded } from '@/lib/licensing/captureAfterRefund'   // OP-A3 · PAY-9 — guarded wrapper (the recovery itself is unchanged)
 import { releaseRegistrationSessions } from '@/lib/sessions/allocation'
 import { recordRefundLedgerReconciliation, recordRefundHoldClosureRetry, escalateRefundReversalForMissingRegistration, closeRefundHoldOrQueue } from '@/lib/payments/registrationReconciliation'
-import { enqueueOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
+import { enqueueOutboxDurably, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { refundAttentionAlert, type RefundAttention } from '@/lib/notifications/actionAlerts'
 import { syncRefundRequestsForGatewayRefund } from '@/lib/refunds/refundRequests'
 import { linkOperationFromGateway } from '@/lib/refunds/refundOperationStore'
@@ -84,8 +84,12 @@ import { deliveryKeyFor, PROVIDER_EVENT_ID_HEADER } from '@/lib/disputes/dispute
  * webhook never alerts twice. Enqueued after the refund's own commit; never throws into the webhook.
  */
 async function alertRefundAttention(attention: RefundAttention, refundId: string, reason: string, a: { registrationId: string | null; eventSlug: string | null; amountPaise: number | null }): Promise<void> {
-  const m = refundAttentionAlert({ attention, key: `${refundId}_${reason}`, registrationId: a.registrationId ?? '—', eventSlug: a.eventSlug, amountPaise: a.amountPaise, reason, when: istNow() })
-  if (await enqueueOutboxMessage(m) === 'queued') scheduleOutboxDelivery(m.id)
+  // RD-SRCH-NTF WP2 · CP3 — durable: bounded retry, then the replay queue (a redelivery of this webhook usually exits
+  // early, so a failed first enqueue used to lose the alert). Never throws into the webhook; its response is unchanged.
+  try {
+    const m = refundAttentionAlert({ attention, key: `${refundId}_${reason}`, registrationId: a.registrationId ?? '—', eventSlug: a.eventSlug, amountPaise: a.amountPaise, reason, when: istNow() })
+    if (await enqueueOutboxDurably(m) === 'queued') scheduleOutboxDelivery(m.id)
+  } catch { /* the review flag and Sentry alert already exist; an alert failure never affects the refund */ }
 }
 
 // ─── Signature verification ────────────────────────────────────────────────────

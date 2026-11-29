@@ -16,6 +16,13 @@ Full design: [`docs/RD-STORAGE-ARCHITECTURE.md`](../../docs/RD-STORAGE-ARCHITECT
 4. **Server-only.** This module reads secrets and computes signatures; importing it from a
    client component would put credentials in the browser bundle.
 5. **Certificates and reports are never `PUBLIC`.** Enforced in code, not just documented.
+6. **RD-STORAGE-04 — the public bucket holds allow-listed COPIES only.**
+   - Private (`R2_BUCKET`) is the default and the source of truth.
+   - The separate public bucket is reached only through `publishCopy`, `unpublish` and
+     `isPublished`. A durable `publicUrl` is produced only for keys passing
+     `assertPublicObjectKey` (photo `medium` and `thumbnail`).
+   - Never widen the allow-list without approval.
+   - See [`docs/RD-STORAGE-04-PUBLIC-BUCKET.md`](../../docs/RD-STORAGE-04-PUBLIC-BUCKET.md).
 
 ## Usage
 

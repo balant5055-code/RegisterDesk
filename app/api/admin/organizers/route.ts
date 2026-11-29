@@ -29,6 +29,7 @@ import type { DocumentSnapshot }     from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { resolveAdminUid }           from '@/lib/admin/auth'
 import { isOrganizer }               from '@/lib/organizer/identity'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import {
   resolveAccountStatus,
   resolveEmailVerification,
@@ -71,6 +72,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get('pageSize') ?? '25', 10)))
   const cursor   = searchParams.get('cursor') ?? ''
   const search   = (searchParams.get('search') ?? '').trim().toLowerCase()
+  // RD-SRCH-NTF WP1 — a SEARCH can scan up to SCAN_CAP profiles: throttled per admin. Plain
+  // listing (no search) is unchanged.
+  if (search) {
+    const limited = rateLimitedResponse(adminUid, RATE_POLICY.adminSearch)
+    if (limited) return limited
+  }
   const statusRaw = searchParams.get('status') ?? ''
   const status: AccountStatus | null =
     statusRaw === 'active' || statusRaw === 'pending'

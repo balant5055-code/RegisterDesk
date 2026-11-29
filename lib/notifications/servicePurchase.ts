@@ -20,16 +20,18 @@ import { LICENSE_ORDERS_COLLECTION, type CapacityChargeSnapshot } from '@/lib/li
 import { viewOf, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
 import type { ServiceChargeItem } from '@/lib/licensing/serviceAllowances'
 import { currentCapacityFromEvent, soldFromCounter } from '@/lib/licensing/capacityChange'
-import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import type { ServicePurchaseLine, ServicePurchaseBalance, ServicePurchasedEmailParams } from './catalog'
-import { enqueueOrganizerNotice, scheduleOrganizerNotice, servicePurchaseNoticeId, rupees } from './organizerNotice'
-import { writeAdminNotification } from './adminInbox'
+import { enqueueOrganizerNotice, scheduleOrganizerNotice, servicePurchaseNoticeId, rupees, type OrganizerNoticeInput } from './organizerNotice'
+import { writeAdminNotification, type AdminNotificationInput } from './adminInbox'
 import { superAdminRecipients } from './superAdminRecipients'
-import { uniqueMailboxes } from './mailbox'
+import { outboxRef, stageOutboxMessage, scheduleOutboxDelivery } from './outbox'
+import { servicePurchaseAdminMessage, servicePurchaseAdminOutboxId } from './servicePurchaseAdminNotice'
 import { emailUrl } from '@/lib/email/appUrl'
 import { after } from 'next/server'
 
 export const PURCHASE_NOTIFICATIONS = 'purchaseNotifications'
+/** RD-SRCH-NTF WP2 · CP4 — written on every claim this code creates; a claim WITHOUT it is a legacy (direct-send) claim. */
+export const PURCHASE_CLAIM_SCHEMA_VERSION = 2
 /** The Wallet link for the email (the shared email origin; a relative path if it is not configured). */
 function walletLink(draftId: string | null): string {
   const path = `/dashboard/wallet${draftId ? `?eventId=${encodeURIComponent(draftId)}` : ''}`
@@ -76,9 +78,13 @@ export type ServicePurchaseContext = {
   licenceActivation: boolean
 }
 
-export async function servicePurchaseContext(orderId: string): Promise<{ kind: 'ok'; ctx: ServicePurchaseContext } | { kind: 'not_paid' | 'skipped' }> {
+/** RD-SRCH-NTF WP2 · CP5 — how the context reads a document: directly (live path) or through a transaction's tx.get. */
+export type DocReader = (ref: FirebaseFirestore.DocumentReference) => Promise<FirebaseFirestore.DocumentSnapshot>
+const directRead: DocReader = ref => ref.get()
+
+export async function servicePurchaseContext(orderId: string, read: DocReader = directRead): Promise<{ kind: 'ok'; ctx: ServicePurchaseContext } | { kind: 'not_paid' | 'skipped' }> {
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(orderId)) return { kind: 'skipped' }
-  const oSnap = await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId).get()
+  const oSnap = await read(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId))
   const order = oSnap.exists ? oSnap.data() as Rec : null
   if (!order || order.status !== 'paid') return { kind: 'not_paid' }
   const lines = purchaseLines(order)
@@ -89,13 +95,13 @@ export async function servicePurchaseContext(orderId: string): Promise<{ kind: '
   // The draft id keys the ledger: activation / add-on orders key it directly; capacity orders
   // carry it as allowanceDraftId, or the live event maps its slug back to it.
   const slugFromOrder = order.purpose === 'capacity_increase' || order.purpose === 'capacity_decrease' ? eventId : null
-  const evSnap = slugFromOrder ? await adminDb.doc(`events/${slugFromOrder}`).get() : null
+  const evSnap = slugFromOrder ? await read(adminDb.doc(`events/${slugFromOrder}`)) : null
   const ev = evSnap?.exists ? evSnap.data() as Rec : null
   const draftId = str(order.allowanceDraftId) ?? (slugFromOrder ? str(ev?.draftId) : eventId)
   const [userSnap, draftSnap, ledgerSnap] = await Promise.all([
-    adminDb.doc(`users/${uid}`).get(),
-    draftId ? adminDb.doc(`users/${uid}/eventDrafts/${draftId}`).get() : Promise.resolve(null),
-    draftId ? adminDb.doc(`eventServiceAllowances/${draftId}`).get() : Promise.resolve(null),
+    read(adminDb.doc(`users/${uid}`)),
+    draftId ? read(adminDb.doc(`users/${uid}/eventDrafts/${draftId}`)) : Promise.resolve(null),
+    draftId ? read(adminDb.doc(`eventServiceAllowances/${draftId}`)) : Promise.resolve(null),
   ])
   const user = (userSnap.data() ?? {}) as Rec
   const draft = draftSnap?.exists ? draftSnap.data() as Rec : null
@@ -107,7 +113,7 @@ export async function servicePurchaseContext(orderId: string): Promise<{ kind: '
   // Balances after the purchase (best-effort; a figure that cannot be read is null, never 0).
   const balances: ServicePurchaseBalance[] = []
   if (order.capacityChange && slug) {
-    const [e2, cSnap] = await Promise.all([adminDb.doc(`events/${slug}`).get(), adminDb.doc(`registrationCounters/${slug}`).get()])
+    const [e2, cSnap] = await Promise.all([read(adminDb.doc(`events/${slug}`)), read(adminDb.doc(`registrationCounters/${slug}`))])
     // RD-CE-FIX C1 · the slug may come from the client-writable draft: figures are shown only for
     // a live document that is this organizer's event.
     const owned = e2.exists && (e2.data() as Rec).uid === uid
@@ -144,6 +150,47 @@ export function servicePurchasedPayload(c: ServicePurchaseContext): Omit<Service
 }
 
 /**
+ * RD-SRCH-NTF WP2 · CP5 — S1 as data: the organizer notice for one paid order (the live path enqueues it; the
+ * reconciliation repair stages it inside its fenced transaction). One builder, so both write identical content.
+ */
+export function servicePurchaseNoticeInput(ctx: ServicePurchaseContext): OrganizerNoticeInput {
+  const lineText = purchaseLineText(ctx)
+  return {
+    id: servicePurchaseNoticeId(ctx.orderId), organizerUid: ctx.uid, template: 'service_purchased', templateRef: { orderId: ctx.orderId },
+    subject: ctx.licenceActivation ? `Event licence activated — ${ctx.eventName}` : `Purchase confirmed — ${ctx.eventName}`,
+    heading: ctx.licenceActivation ? 'Event licence activated' : 'Purchase confirmed',
+    intro: `Your payment for ${ctx.eventName} was received and applied: ${lineText}.`,
+    facts: [{ label: 'Amount paid', value: rupees(ctx.amountPaise) }, { label: 'Order', value: ctx.orderId }],
+    path: `/dashboard/wallet${ctx.draftId ? `?eventId=${encodeURIComponent(ctx.draftId)}` : ''}`, ctaLabel: 'Open Wallet',
+  }
+}
+
+/** RD-SRCH-NTF WP2 · CP5 — S2 as data: the Super Admin feed item adminNotifications/purchase-{orderId}. */
+export function servicePurchaseFeedItem(ctx: ServicePurchaseContext): AdminNotificationInput {
+  const { orderId, uid, eventName, amountPaise, paymentId, draftId, userEmail } = ctx
+  return {
+    dedupeId: `purchase-${orderId}`, kind: 'service_purchase',
+    title: `${eventName}: ${purchaseLineText(ctx)}`,
+    body: `₹${(amountPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })} paid by ${ctx.userName || userEmail || uid} · order ${orderId}`,
+    // RD-CLOSE — straight to this event in Wallet Management (services, orders, refunds).
+    href: draftId ? `/admin/wallet-management?tab=events&event=${encodeURIComponent(draftId)}` : `/admin/wallet-management`,
+    metadata: { orderId, organizerUid: uid, draftId: draftId ?? null, amountPaise, paymentId },
+  }
+}
+
+const purchaseLineText = (ctx: ServicePurchaseContext) => ctx.lines.map(l => `${l.quantity.toLocaleString('en-IN')} ${l.label.toLowerCase()}`).join(', ')
+
+/** RD-SRCH-NTF WP2 · CP5 — S3 as data: a NEW claim (schemaVersion 2) for an order whose admin email is enqueued now. */
+export function servicePurchaseClaimDoc(orderId: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    orderId, status: 'queued_outbox', schemaVersion: PURCHASE_CLAIM_SCHEMA_VERSION, organizerNoticeId: servicePurchaseNoticeId(orderId),
+    outboxId: servicePurchaseAdminOutboxId(orderId), errors: [], createdAt: FieldValue.serverTimestamp(),
+    sent: { organizer: 'outbox', admins: 'outbox', inbox: true },
+    ...extra,
+  }
+}
+
+/**
  * Notifies once for a paid order. Returns what happened (for logs / tests); never throws.
  *
  * EMAIL-REL-3 — the ORGANIZER email is a durable notice (lib/notifications/organizerNotice: one per order, id
@@ -152,6 +199,16 @@ export function servicePurchasedPayload(c: ServicePurchaseContext): Omit<Service
  * create a second. The platform copy (support inbox + Super Admins + the admin feed) keeps its once-only claim.
  * A claim written BEFORE this change (no organizerNoticeId) means the organizer was already emailed directly: nothing
  * is enqueued for it.
+ *
+ * RD-SRCH-NTF WP2 · CP4 — the three steps, each idempotent:
+ *   S1 the organizer notice (above, unchanged);
+ *   S2 the Super Admin feed item adminNotifications/purchase-{orderId} — create-only, every caller (a repeat is a no-op);
+ *   S3 ONE transaction: only if the claim is ABSENT, create it ({status 'queued_outbox', schemaVersion 2, outboxId}) AND
+ *      stage the admin email as the outbox message svc-purchase-admin_{orderId} (servicePurchaseAdminNotice: private
+ *      source-keyed recipients, rendered from the order at delivery, no feed mirror). The outbox owns delivery from
+ *      here: per-recipient claims, retries of definite rejections only, 'unconfirmed' never re-sent, the cron deadline.
+ * An EXISTING claim — a legacy direct-send claim in any status, or a queued_outbox one — is never re-sent: 'duplicate'.
+ * 'sent' now means "accepted for delivery" (the email is sent by the outbox right after the response, or by the cron).
  */
 export async function notifyServicePurchase(orderId: string): Promise<'sent' | 'duplicate' | 'not_paid' | 'skipped' | 'failed'> {
   try {
@@ -164,53 +221,34 @@ export async function notifyServicePurchase(orderId: string): Promise<'sent' | '
 
     // 1. The organizer notice — durable, once per order (every caller enqueues; a repeat is a no-op).
     const noticeId = servicePurchaseNoticeId(orderId)
-    const lineText = ctx.lines.map(l => `${l.quantity.toLocaleString('en-IN')} ${l.label.toLowerCase()}`).join(', ')
-    const queued = ctx.uid ? await enqueueOrganizerNotice({
-      id: noticeId, organizerUid: ctx.uid, template: 'service_purchased', templateRef: { orderId },
-      subject: ctx.licenceActivation ? `Event licence activated — ${ctx.eventName}` : `Purchase confirmed — ${ctx.eventName}`,
-      heading: ctx.licenceActivation ? 'Event licence activated' : 'Purchase confirmed',
-      intro: `Your payment for ${ctx.eventName} was received and applied: ${lineText}.`,
-      facts: [{ label: 'Amount paid', value: rupees(ctx.amountPaise) }, { label: 'Order', value: orderId }],
-      path: `/dashboard/wallet${ctx.draftId ? `?eventId=${encodeURIComponent(ctx.draftId)}` : ''}`, ctaLabel: 'Open Wallet',
-    }) : 'failed'
+    const queued = ctx.uid ? await enqueueOrganizerNotice(servicePurchaseNoticeInput(ctx)) : 'failed'
     if (queued === 'queued') scheduleOrganizerNotice(noticeId)
 
-    // 2. The platform copy — the claim: exactly one caller proceeds.
-    try {
-      await claim.create({ orderId, status: 'sending', organizerNoticeId: noticeId, createdAt: FieldValue.serverTimestamp() })
-    } catch (err) {
-      if ((err as { code?: number }).code === 6) return 'duplicate'  // ALREADY_EXISTS
-      throw err
-    }
-    const { uid, eventName, lines, amountPaise, paymentId, purchasedAt, draftId, userEmail } = ctx
-    const errors: string[] = queued === 'failed' ? ['organizer: notice not queued'] : []
-    const emailOn = notificationEngine.isAvailable(NotificationChannel.EMAIL)
-    // The platform copy goes to the support inbox AND to every Super Admin (ADMIN_UIDS) — each address
-    // once, however many of those lists it appears on.
-    // RD-NOTIFY-DEDUP-02 — one copy per MAILBOX, exactly as the outbox does: the support inbox and the
-    // admin accounts can spell one mailbox differently (case, +tag, Gmail dots / googlemail.com).
-    const adminRecipients = emailOn ? uniqueMailboxes(await superAdminRecipients()) : []
-    for (const to of adminRecipients) {
-      await notificationEngine.send(NotificationType.SERVICE_PURCHASE_ADMIN, {
-        to, organizerName: ctx.userName, organizerEmail: userEmail ?? '', organizerUid: uid,
-        eventName, lines, amountPaise, orderId, paymentId, purchasedAt,
-      }).then(r => { if (r && r.success === false) errors.push(`admin ${to}: not sent`) })
-        .catch((e: unknown) => { errors.push(`admin ${to}: ${e instanceof Error ? e.message : 'send failed'}`) })
-    }
-    await writeAdminNotification({
-      dedupeId: `purchase-${orderId}`, kind: 'service_purchase',
-      title: `${eventName}: ${lineText}`,
-      body: `₹${(amountPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })} paid by ${ctx.userName || userEmail || uid} · order ${orderId}`,
-      // RD-CLOSE — straight to this event in Wallet Management (services, orders, refunds).
-      href: draftId ? `/admin/wallet-management?tab=events&event=${encodeURIComponent(draftId)}` : `/admin/wallet-management`,
-      metadata: { orderId, organizerUid: uid, draftId: draftId ?? null, amountPaise, paymentId },
-    }).catch((e: unknown) => { errors.push(`inbox: ${e instanceof Error ? e.message : 'write failed'}`) })
+    // 2. S2 — the Super Admin feed item, create-only (a repeat — any caller, any time — is a no-op).
+    // RD-CLOSE — its link goes straight to this event in Wallet Management (servicePurchaseFeedItem).
+    const itemOk = await writeAdminNotification(servicePurchaseFeedItem(ctx)).then(() => true, () => false)
 
-    await claim.set({
-      status: errors.length ? 'failed' : 'sent', errors, finishedAt: FieldValue.serverTimestamp(),
-      // What was attempted, for follow-up (addresses only — no content). The organizer email is the outbox notice.
-      sent: { organizer: queued === 'failed' ? false : 'outbox', admins: adminRecipients.length, inbox: !errors.some(e => e.startsWith('inbox')) },
-    }, { merge: true })
+    // 3. S3 — the platform email: the claim and the outbox message in ONE transaction; exactly one caller proceeds.
+    const errors: string[] = [
+      ...(queued === 'failed' ? ['organizer: notice not queued'] : []),
+      ...(itemOk ? [] : ['inbox: write failed']),
+    ]
+    const outboxId = servicePurchaseAdminOutboxId(orderId)
+    const message = servicePurchaseAdminMessage(orderId)
+    const s3 = await adminDb.runTransaction(async tx => {
+      const [c, o] = await Promise.all([tx.get(claim), tx.get(outboxRef(outboxId))])
+      if (c.exists) return 'duplicate' as const
+      tx.create(claim, {
+        orderId, status: 'queued_outbox', schemaVersion: PURCHASE_CLAIM_SCHEMA_VERSION, organizerNoticeId: noticeId, outboxId,
+        errors, createdAt: FieldValue.serverTimestamp(),
+        // What was done, for follow-up (no addresses, no content). Both emails are outbox messages now.
+        sent: { organizer: queued === 'failed' ? false : 'outbox', admins: 'outbox', inbox: itemOk },
+      })
+      if (!o.exists) stageOutboxMessage(tx, message)
+      return 'queued' as const
+    })
+    if (s3 === 'duplicate') return 'duplicate'
+    scheduleOutboxDelivery(outboxId)
     return errors.length ? 'failed' : 'sent'
   } catch (err) {
     console.error('[service-purchase] notification failed', { orderId, err })

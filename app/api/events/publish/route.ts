@@ -36,6 +36,7 @@ import { getLicenseCatalog, getLicenseCatalogV2 } from '@/lib/licensing/resolveC
 import { pickVersionedDefinition } from '@/lib/licensing/licenseCatalogShared'
 import { getPublishingMode }          from '@/lib/platform/publishing'
 import { sendEventReviewEmail }        from '@/lib/events/reviewNotifications'
+import { notifyEventReviewed } from '@/lib/notifications/inbox/notify'
 import { safeImageUrl }                from '@/lib/utils/imageUrl'
 import { governPublish, recordPublish, extractIdentity } from '@/lib/events/governance'
 import { buildEventSlug }              from '@/lib/events/slug'
@@ -962,6 +963,8 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
     console.info(`[wa-trace][EVENT_SUBMITTED] STEP 1  Event submitted ✓ · slug=${slug} organizerUid=${uid}`)
     console.info(`[wa-trace][EVENT_SUBMITTED] STEP 2  Notification scheduled via after() ✓ (runs after response)`)
     // occurrenceId = this submission's history entry, so a repeated delivery lands in the inbox once.
+    // RD-SRCH-NTF WP2 · CP2 — the in-app item is written (awaited) before the response; email + WhatsApp stay in after().
+    await notifyEventReviewed({ workspaceUid: uid, eventName, kind: 'submitted', eventId: draftId, occurrenceId: submitEntryRef?.id })
     after(() => sendEventReviewEmail({ organizerUid: uid, eventName, kind: 'submitted', eventId: draftId, occurrenceId: submitEntryRef?.id }))
     if (reviewAlert) scheduleOutboxDelivery(reviewAlert.id)
   }

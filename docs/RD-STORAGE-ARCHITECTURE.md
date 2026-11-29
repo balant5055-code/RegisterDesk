@@ -1,5 +1,11 @@
 # RegisterDesk Platform Storage — Architecture
 
+> **RD-STORAGE-04 (Phases 1–2A):** private/public bucket routing, guards and the public-copy lifecycle now exist. `R2_BUCKET` is
+> the private source of truth. An optional, separate `R2_PUBLIC_BUCKET` may hold only allow-listed
+> copies (photo `medium` and `thumbnail`), and `R2_PUBLIC_URL` is that bucket's domain, never the
+> private bucket's. Public delivery is not active yet. See
+> [RD-STORAGE-04-PUBLIC-BUCKET.md](RD-STORAGE-04-PUBLIC-BUCKET.md).
+
 **RD-STORAGE-01 (Sprint 5).** The platform storage layer. Cloudflare R2 is the first
 provider, not the only possible one.
 

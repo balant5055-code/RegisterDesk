@@ -13,6 +13,7 @@
 // so results are authoritative regardless of how many events the organizer owns.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeAnyWorkspace }     from '@/lib/team/workspace'
 
@@ -230,6 +231,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // RD-EVENTS-TABS-02 · 'all' is the union, so it takes the unfiltered fast path like no tab.
   const tab        = parseListingFilter(url.searchParams.get('tab'))
   const searchTerm = normalizeListingSearch(url.searchParams.get('search'))
+  // RD-SRCH-NTF WP1 — a SEARCH scans drafts in batches: throttled per member. Plain listing is unchanged.
+  if (searchTerm) {
+    const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, RATE_POLICY.organizerSearch)
+    if (limited) return limited
+  }
   const hasFilter  = (tab !== null && tab !== 'all') || searchTerm.length > 0
 
   const draftsCol = adminDb.collection(`users/${uid}/eventDrafts`)

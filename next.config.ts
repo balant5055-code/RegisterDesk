@@ -242,16 +242,45 @@ const securityHeaders = [
  * image allow-list meaningful, and an unconfigured deployment simply cannot serve photos —
  * which is the correct outcome, not a security hole.
  */
+//
+// RD-STORAGE-04 F6 — the host is trusted ONLY when it is VALIDATED public storage: a distinct
+// R2_PUBLIC_BUCKET (never R2_BUCKET), declared for THIS deployment (R2_PUBLIC_BUCKET_ENV ===
+// VERCEL_ENV), with a valid https R2_PUBLIC_URL that is not the private R2 API endpoint and not
+// r2.dev in production. A bare R2_PUBLIC_URL is no longer enough. The pathname is narrowed from
+// `/**` to the two allow-listed display renditions.
+//
+// Why this is a self-contained COPY of features/platform-storage/utils/storageTopology.ts
+// (evaluatePublicBucket) rather than an import: "Module resolution in next.config.ts is currently
+// limited to CommonJS" (Next docs, 02-typescript.md), and native TypeScript resolution depends on the
+// Node version, which differs between local (22.x) and Vercel (24.x) builds. A pure inline copy
+// cannot break the build. tests/unit/publicStorageHosts.test.ts proves the two stay identical.
+const R2_DEPLOYMENT_ENVS = ['production', 'preview', 'development']
+const R2_BUCKET_NAME_RE = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/
+
 function r2RemotePattern(): NonNullable<NonNullable<NextConfig['images']>['remotePatterns']> {
-  const raw = (process.env.R2_PUBLIC_URL ?? '').trim()
+  const env = process.env
+  const privateBucket = (env.R2_BUCKET ?? '').trim()
+  const publicBucket  = (env.R2_PUBLIC_BUCKET ?? '').trim()
+  if (!publicBucket || !privateBucket) return []
+  if (publicBucket.toLowerCase() === privateBucket.toLowerCase()) return []
+  if (!R2_BUCKET_NAME_RE.test(publicBucket)) return []
+  const vercelEnv  = (env.VERCEL_ENV ?? '').trim().toLowerCase()
+  const deployment = R2_DEPLOYMENT_ENVS.includes(vercelEnv) ? vercelEnv : 'development'
+  if ((env.R2_PUBLIC_BUCKET_ENV ?? '').trim().toLowerCase() !== deployment) return []
+
+  const raw = (env.R2_PUBLIC_URL ?? '').trim()
   if (!raw) return []
-  try {
-    const url = new URL(raw)
-    if (url.protocol !== 'https:') return []
-    return [{ protocol: 'https', hostname: url.hostname, port: '', pathname: '/**' }]
-  } catch {
-    return []
-  }
+  let url: URL
+  try { url = new URL(raw) } catch { return [] }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return []
+  const host = url.hostname.toLowerCase()
+  if (host === 'r2.cloudflarestorage.com' || host.endsWith('.r2.cloudflarestorage.com')) return []
+  if (deployment === 'production' && (host === 'r2.dev' || host.endsWith('.r2.dev'))) return []
+
+  const prefix = url.pathname.replace(/\/+$/, '')
+  return ['medium', 'thumbnail'].map(rendition => ({
+    protocol: 'https' as const, hostname: host, port: '', pathname: `${prefix}/events/*/photos/${rendition}/*`,
+  }))
 }
 
 const nextConfig: NextConfig = {

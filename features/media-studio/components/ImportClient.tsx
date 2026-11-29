@@ -48,6 +48,7 @@ import { UploadRow } from './UploadProgress'
 // RD-MEDIA-UX-01 — the workspace shell pieces.
 import { ImportWorkspaceBar } from './ImportWorkspaceBar'
 import { ImportSummaryRail, type RailState } from './ImportSummaryRail'
+import { railStateFor } from '@/features/media-studio/utils/railState'
 // RD-PHOTO-01 — the event's PAID photo capacity gates the import (no credits, no purchase here).
 import { PhotoCapacityCard, photoCapacityVerdict, type PhotoCapacityView } from './PhotoCapacityCard'
 import type { MediaLimitsResponse } from '@/app/api/organizer/media-studio/limits/route'
@@ -359,9 +360,8 @@ export function ImportClient() {
   )
 
   /** Which face the summary rail shows. */
-  const railState: RailState = queue.running
-    ? 'uploading'
-    : (queue.counts.completed > 0 && queue.counts.queued === 0) ? 'complete' : 'ready'
+  // PH-09 — a paused queue has its own face (Resume / Cancel), never "complete" or "ready".
+  const railState: RailState = railStateFor(queue)
 
   const storedBytes = useMemo(
     () => queue.items.reduce((n, i) => n + i.storedBytes, 0),
@@ -435,6 +435,15 @@ export function ImportClient() {
   const photosToUpload = queue.counts.queued
   const capacityVerdict = photoCapacityVerdict(capacity, capacityLoading, photosToUpload)
   const capacityAllowsStart = capacityVerdict === 'ok'
+
+  // PH-07 / PH-08 — Retry and "Upload them anyway" re-queue in the hook; when no run is going they
+  // continue through Start's own path, so they upload to the destination, branding and profile on
+  // screen NOW and pass the same gates as the Start button (never the previous run's target).
+  const continueUpload = useCallback(() => {
+    if (!queue.running && capacityAllowsStart) startUpload()
+  }, [queue.running, capacityAllowsStart, startUpload])
+  const retryFailed = useCallback(() => { queue.retryFailed(); continueUpload() }, [queue, continueUpload])
+  const uploadDuplicatesAnyway = useCallback(() => { queue.resolveDuplicates('upload'); continueUpload() }, [queue, continueUpload])
   // The server's own refusal mid-batch (another tab used the last units, or a refund lowered them).
   const capacityStop = queue.failures.find(f => f.kind === 'photo_capacity') ?? null
 
@@ -611,6 +620,8 @@ export function ImportClient() {
 
               <input
                 ref={fileRef} type="file" multiple accept={ACCEPT} className="sr-only"
+                // PH-27 — reachable only through the visible buttons below, so out of the Tab order.
+                tabIndex={-1} aria-label="Choose photos"
                 onChange={e => { onPick(e.target.files); e.target.value = '' }}
               />
               {/* webkitdirectory is the only way to select a directory tree. It is not in
@@ -624,6 +635,7 @@ export function ImportClient() {
                   }
                 }}
                 type="file" multiple className="sr-only"
+                tabIndex={-1} aria-label="Choose a folder of photos"
                 onChange={e => { onPick(e.target.files); e.target.value = '' }}
               />
 
@@ -676,11 +688,12 @@ export function ImportClient() {
                   {/* RD-PHOTO-01 · Hidden while the stop is a photo-capacity refusal: retrying is
                       guaranteed to fail until more capacity is bought on License & Services. */}
                   {queue.counts.failed > 0 && !capacityStop && (
-                    <Button size="xs" variant="outline" onClick={queue.retryFailed}>
+                    <Button size="xs" variant="outline" onClick={retryFailed}>
                       <RefreshCw className="size-3.5" aria-hidden /> Retry {queue.counts.failed}
                     </Button>
                   )}
-                  <Button size="xs" variant="ghost" onClick={queue.clear}>
+                  {/* PH-27 — Clear is for a finished or idle queue; a running one is stopped with Cancel. */}
+                  <Button size="xs" variant="ghost" onClick={queue.clear} disabled={queue.running}>
                     <X className="size-3.5" aria-hidden /> Clear
                   </Button>
                 </div>
@@ -705,6 +718,14 @@ export function ImportClient() {
                 </Banner>
               )}
 
+              {/* PH-11 — the duplicate check could not run; say so rather than implying "no duplicates". */}
+              {queue.duplicateScanFailed && !queue.scanning && (
+                <Banner tone="warning" title="Duplicate check unavailable" className="mt-2">
+                  These photos could not be checked against what is already in this event, so a
+                  photo you uploaded before may be uploaded again.
+                </Banner>
+              )}
+
               {/* MS-FINAL-01 · duplicates found. The decision is the organizer's, and until
                   they make it these photos upload nothing. */}
               {queue.counts.duplicate > 0 && (
@@ -723,7 +744,7 @@ export function ImportClient() {
                       Skip all duplicates
                     </Button>
                     <Button size="xs" variant="outline"
-                            onClick={() => queue.resolveDuplicates('upload')}>
+                            onClick={uploadDuplicatesAnyway}>
                       <Upload className="size-3.5" aria-hidden />
                       Upload them anyway
                     </Button>
@@ -814,6 +835,7 @@ export function ImportClient() {
             currentPhoto={currentPhoto}
             onStart={startUpload}
             onPause={queue.pause}
+            onResume={queue.resume}
             onCancel={queue.cancelAll}
             onUploadMore={queue.clear}
             galleryHref={event ? withEvent(ROUTES.MEDIA_STUDIO_GALLERIES, event.eventId) : null}

@@ -23,6 +23,17 @@ export async function authorizeMedia(req: Request): Promise<MediaAuthz> {
   return { ok: true, callerUid: authz.callerUid, workspaceUid: authz.workspaceUid }
 }
 
+/**
+ * PH-18 — whether the workspace still owns this event at all (its draft exists). A permanently
+ * deleted event keeps its galleries' documents, but no photo may be uploaded into it: that would
+ * take paid capacity and storage for an event that no longer exists. Deliberately NOT a lifecycle
+ * check — archived, unpublished and taken-down events are unchanged (an owner decision).
+ */
+export async function ownedEventExists(workspaceUid: string, eventId: string): Promise<boolean> {
+  if (!eventId) return false
+  return (await adminDb.doc(`users/${workspaceUid}/eventDrafts/${eventId}`).get()).exists
+}
+
 export interface ResolvedEvent {
   eventId:   string
   eventSlug: string

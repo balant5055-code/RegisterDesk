@@ -190,9 +190,13 @@ describe('visibility', () => {
 
   it('returns a public URL only for PUBLIC assets', async () => {
     const { service } = make()
+    // RD-STORAGE-04 — only an allow-listed public object (photo medium/thumbnail) gets a
+    // durable URL; a PUBLIC banner is no longer addressable by an arbitrary-key public URL.
+    const medium = await service.upload(upload({ type: 'event-photo-medium', mimeType: 'image/jpeg' }))
     const banner = await service.upload(upload())
     const cert   = await service.upload(upload({ type: 'event-certificate', mimeType: 'application/pdf' }))
-    expect(banner.publicUrl).toContain('/events/coimbatore-marathon-2026/banners/')
+    expect(medium.publicUrl).toContain('/events/coimbatore-marathon-2026/photos/medium/')
+    expect(banner.publicUrl).toBeNull()
     expect(cert.publicUrl).toBeNull()
   })
 
@@ -211,8 +215,18 @@ describe('visibility', () => {
 describe('resolveUrl', () => {
   it('returns the durable URL for PUBLIC', async () => {
     const { service } = make()
-    const url = await service.resolveUrl({ path: 'marketing/logos/a.png', visibility: 'PUBLIC' })
-    expect(url).toBe('https://cdn.test/marketing/logos/a.png')
+    // RD-STORAGE-04 — only an allow-listed public object has a durable URL.
+    const key = 'events/e/photos/medium/0f8fad5b-d9cb-469f-a165-70867728950e.jpg'
+    const url = await service.resolveUrl({ path: key, visibility: 'PUBLIC' })
+    expect(url).toBe(`https://cdn.test/${key}`)
+  })
+
+  it('RD-STORAGE-04: refuses a durable URL for a PUBLIC object outside the allow-list', async () => {
+    const { service } = make()
+    await expectCode(
+      service.resolveUrl({ path: 'marketing/logos/a.png', visibility: 'PUBLIC' }),
+      'NOT_CONFIGURED',
+    )
   })
 
   it('mints a signed URL for SIGNED_URL', async () => {

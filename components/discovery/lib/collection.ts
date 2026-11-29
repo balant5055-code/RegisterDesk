@@ -1,9 +1,17 @@
 import type { PublicEventCard } from '@/lib/firebase/firestore/publicEvents'
 import type { SortKey } from '@/components/marketing/discovery/discoveryTaxonomy'
 
-/** Today as YYYY-MM-DD, so date comparisons stay plain string comparisons. */
-export function todayISO(): string {
-  return new Date().toISOString().slice(0, 10)
+/**
+ * Today as YYYY-MM-DD in India time (Asia/Kolkata), so date comparisons stay plain string
+ * comparisons.
+ *
+ * 2026-11-29 — it used to be the UTC date, which is still YESTERDAY in India until 05:30 IST: for
+ * those hours an event that had ended the previous Indian day still counted as upcoming. Event
+ * dates are Indian calendar days, so "today" is too — the same fallback zone the event page, the
+ * sitemap and listRecentlyCompletedEvents use (lib/events/eventIndexability).
+ */
+export function todayISO(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
 }
 
 /**
@@ -49,11 +57,11 @@ export function isCompleted(event: PublicEventCard, today = todayISO()): boolean
 /**
  * `days` before today, as YYYY-MM-DD.
  *
- * UTC, deliberately — it is the same clock `todayISO` reads, and a window whose two ends
- * came from different clocks would drift by a day for part of every day.
+ * Counted from the same India-time day `todayISO` reads, so a window's two ends never come from
+ * different clocks; an explicit `from` is read as a UTC calendar day.
  */
-export function daysAgoISO(days: number, from: Date = new Date()): string {
-  const d = new Date(from.getTime())
+export function daysAgoISO(days: number, from?: Date): string {
+  const d = new Date(`${from ? from.toISOString().slice(0, 10) : todayISO()}T00:00:00.000Z`)
   d.setUTCDate(d.getUTCDate() - days)
   return d.toISOString().slice(0, 10)
 }

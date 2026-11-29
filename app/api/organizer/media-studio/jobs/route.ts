@@ -13,6 +13,7 @@ import { serializeJob, type SerializedJob } from '@/lib/jobs/serialize'
 import { cancelJob, getJob } from '@/lib/jobs/kernel'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import { createBulkJob, bulkJobId, type MediaBulkJob } from '@/features/media-studio/jobs/bulkAssetJob'
+import { isPublicCopyRevokeJob } from '@/features/media-studio/jobs/publicCopyRevokeJob'
 import {
   MEDIA_JOBS, MEDIA_BULK_ACTIONS, isAssignableVisibility, isMediaBulkAction,
 } from '@/features/media-studio/types'
@@ -102,7 +103,9 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
   if (!jobId) return NextResponse.json({ error: 'jobId is required' }, { status: 400 })
 
   const job = await getJob<MediaBulkJob>(MEDIA_JOBS, jobId)
-  if (!job || job.organizerUid !== authz.workspaceUid) {
+  // RD-STORAGE-04 Phase 2A — a public-copy REVOCATION (e.g. after an admin takedown) shares this
+  // queue but is never the organizer's to cancel; it answers exactly like a job that is not theirs.
+  if (!job || job.organizerUid !== authz.workspaceUid || isPublicCopyRevokeJob(job)) {
     return NextResponse.json({ error: 'Job not found' }, { status: 404 })
   }
 

@@ -59,14 +59,17 @@ export const metadata: Metadata = {
   applicationName: NAME,
 
   icons: {
-    // /favicon.ico is emitted automatically from app/favicon.ico (the file convention), so
-    // it is not listed here — listing it again only duplicated the <link>.
+    // /favicon.ico is emitted automatically from app/favicon.ico (the file convention, a byte copy
+    // of public/favicon/favicon.ico), so it is not listed here — listing it again only duplicated
+    // the <link>.
+    //
+    // 2026-11-29 — the RD ticket favicon set (public/favicon). This used to declare ONLY
+    // favicon-96x96.png; that file was retired with the new set, so the one PNG <link> 404'd and
+    // browsers kept showing whichever icon they had cached. The 192/512 icons belong to the web
+    // manifest, not here.
     icon: [
-      {
-        url: '/favicon/favicon-96x96.png',
-        sizes: '96x96',
-        type: 'image/png',
-      },
+      { url: '/favicon/favicon-16x16.png', sizes: '16x16', type: 'image/png' },
+      { url: '/favicon/favicon-32x32.png', sizes: '32x32', type: 'image/png' },
     ],
     apple: '/favicon/apple-touch-icon.png',
   },

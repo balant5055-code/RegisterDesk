@@ -27,6 +27,8 @@ import {
 } from '@/features/media-studio/repositories/assetRepo'
 import { getOwnedAlbum, getOwnedGallery } from '@/features/media-studio/repositories/galleryRepo'
 import { removeObjects } from '@/features/media-studio/services/uploadService'
+import { syncAssetPublicCopies } from '@/features/media-studio/services/publicCopyLifecycle'
+import { deleteLinksForAsset } from '@/features/bib-detection/repositories/photoBibLinkRepo'
 // PURE — kept out of this file so a route or a test can read the id rule without booting
 // the Admin SDK.
 import { bulkJobId } from '@/features/media-studio/utils/bulkOps'
@@ -101,30 +103,24 @@ const strategy: JobStrategy<MediaBulkJob, Ctx, MediaAssetDoc> = {
   },
 
   /**
-   * Pages over the SOURCE gallery.
+   * Pages over the SOURCE gallery, always by cursor.
    *
-   * A `move` and a `delete` both empty the page they just processed, so the cursor is NOT
-   * advanced for them — the next page is read from the start of what remains. Advancing a
-   * cursor past documents that have left the query is how a bulk operation silently skips
-   * half its scope.
+   * PH-12 — this used to "drain" deletes and moves (re-read from the top until a page came back
+   * empty). That never ended when processed photos stayed in scope: a whole-gallery move into an
+   * album of the same gallery, or any page whose items kept failing. The cursor is a document
+   * snapshot (`startAfter` on its `uploadedAt`), so it stays exact even after that document has left
+   * the query (deleted, or moved out): nothing is skipped and no photo is processed twice.
    */
-  async fetchPage(job, ctx, cursor, limit): Promise<JobPage<MediaAssetDoc>> {
-    const drains = ctx.action === 'delete' || ctx.action === 'move'
-
+  async fetchPage(job, _ctx, cursor, limit): Promise<JobPage<MediaAssetDoc>> {
     const page = await listAssets({
       organizerUid: job.organizerUid,
       galleryId:    job.galleryId,
       albumId:      job.albumId,
       limit,
-      cursor:       drains ? null : cursor,
+      cursor,
     })
 
     const items = page.assets.filter(a => a.status === 'ready')
-
-    if (drains) {
-      // More work remains exactly while this page returned anything.
-      return { items, nextCursor: null, hasMore: items.length > 0 }
-    }
     return { items, nextCursor: page.nextCursor, hasMore: page.nextCursor !== null }
   },
 
@@ -138,6 +134,11 @@ const strategy: JobStrategy<MediaBulkJob, Ctx, MediaAssetDoc> = {
         // orphaned object, which the reclamation sweep picks up — the record is already
         // marked `deleted` and keeps its paths.
         await removeObjects(outcome.paths)
+        // PH-22 — exactly what the single-photo DELETE route does: links to a deleted photo go with
+        // it, fail-soft (a photo the organizer deleted is reported deleted even if this stumbles).
+        try { await deleteLinksForAsset(asset.assetId) } catch (err) {
+          console.error('[media-studio/bulk] bib link cleanup failed:', { assetId: asset.assetId, err })
+        }
         return { ok: true }
       }
 
@@ -156,7 +157,11 @@ const strategy: JobStrategy<MediaBulkJob, Ctx, MediaAssetDoc> = {
         organizerUid: ctx.organizerUid,
         visibility:   ctx.visibility as AssignableVisibility,
       })
-      return outcome.ok ? { ok: true } : { ok: false, error: outcome.error }
+      if (!outcome.ok) return { ok: false, error: outcome.error }
+      // RD-STORAGE-04 Phase 2A — same as the single-photo route: public copies follow visibility.
+      // Never throws; a no-op while public storage is off.
+      await syncAssetPublicCopies(outcome.asset)
+      return { ok: true }
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message.slice(0, 200) : 'Failed' }
     }
@@ -172,6 +177,13 @@ export interface CreateBulkJobInput {
   toGalleryId?: string | null
   toAlbumId?:   string | null
   visibility?:  AssignableVisibility | null
+}
+
+/** PH-02 — does a running batch carry exactly the target this request asks for? */
+function sameBulkRequest(job: MediaBulkJob, input: CreateBulkJobInput): boolean {
+  return (job.visibility ?? null) === (input.visibility ?? null)
+    && (job.toGalleryId ?? null) === (input.toGalleryId ?? null)
+    && (job.toAlbumId ?? null) === (input.toAlbumId ?? null)
 }
 
 export type CreateBulkOutcome =
@@ -217,7 +229,17 @@ export async function createBulkJob(input: CreateBulkJobInput): Promise<CreateBu
 
   const jobId = bulkJobId(input.galleryId, input.albumId, input.action)
   const existing = await getJob<MediaBulkJob>(MEDIA_JOBS, jobId)
-  if (existing && existing.status !== 'completed' && existing.status !== 'cancelled') {
+  // PH-24 — a FAILED batch is replaced like a completed one, so the organizer can re-run it.
+  if (existing && (existing.status === 'pending' || existing.status === 'processing')) {
+    // PH-02 — the id names the scope and action only. A running batch is resumed ONLY by the same
+    // request; a different target (PUBLIC vs PRIVATE, another destination) must never be reported
+    // as queued while the opposite batch keeps running.
+    if (!sameBulkRequest(existing, input)) {
+      return {
+        ok: false, status: 409,
+        error: 'Another batch is still running on these photos. Wait for it to finish, then try again.',
+      }
+    }
     return { ok: true, job: existing }
   }
 
@@ -243,6 +265,9 @@ export async function createBulkJob(input: CreateBulkJobInput): Promise<CreateBu
 }
 
 /** Advances one batch by a chunk. Safe to call repeatedly — it resumes. */
+/** The strategy, exported so its per-item behaviour can be integration-tested without the job kernel. */
+export { strategy as bulkAssetStrategy }
+
 export async function runBulkChunk(jobId: string, budgetMs = 40_000): Promise<ProcessResult> {
   return runJobChunk<MediaBulkJob, Ctx, MediaAssetDoc>(jobId, strategy, {
     collection: MEDIA_JOBS,

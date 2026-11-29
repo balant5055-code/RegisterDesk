@@ -29,12 +29,19 @@ vi.mock('@/lib/team/access', () => ({
 vi.mock('@/lib/team/workspace', () => ({
   resolveWorkspaceUid: async () => ({ ...ctx }),
 }))
+// SEC-1 — the workspace owner's moderation status. Every uid in this set reads as suspended/banned.
+const moderated = new Set<string>()
+const moderationChecks: string[] = []
+vi.mock('@/lib/admin/organizerStatus', () => ({
+  MODERATION_DENIAL_MESSAGE: 'This organizer account is restricted. Contact support if you believe this is an error.',
+  isModerated: async (uid: string) => { moderationChecks.push(uid); return moderated.has(uid) },
+}))
 
 const { authorizeCrm } = await import('@/lib/crm/access')
 
 const ALL_ROLES = Object.keys(ROLE_PERMISSIONS) as TeamRole[]
 
-beforeEach(() => { callerOk = true; ctx.role = 'owner'; ctx.isOwner = true })
+beforeEach(() => { callerOk = true; ctx.role = 'owner'; ctx.isOwner = true; ctx.workspaceUid = 'ws-1'; moderated.clear(); moderationChecks.length = 0 })
 
 describe('RD-NAV-AUDIT-01 · authorizeCrm denies every gate-only role', () => {
   it('refuses an unauthenticated caller before resolving anything', async () => {
@@ -92,5 +99,49 @@ describe('RD-NAV-AUDIT-01 · authorizeCrm denies every gate-only role', () => {
       expect(r.canWrite, `${role} canWrite`).toBe(true)
       expect(r.workspaceUid, `${role} workspace`).toBe('ws-1')
     }
+  })
+})
+
+describe('SEC-1 · a suspended or banned workspace OWNER freezes CRM for every member', () => {
+  it('refuses every non-gate member role with 403 and the shared moderation sentence', async () => {
+    moderated.add('ws-1')
+    for (const role of ALL_ROLES.filter(r => r !== 'owner' && !isCheckinOnlyRole(r))) {
+      ctx.role = role; ctx.isOwner = false
+      const r = await authorizeCrm(new Request('https://x.test/'))
+      expect(r.ok, `${role} ok`).toBe(false)
+      expect(r.status, `${role} status`).toBe(403)
+      expect(r.error).toBe('This organizer account is restricted. Contact support if you believe this is an error.')
+      // A denial carries nothing usable.
+      expect(r.workspaceUid, `${role} leaks a workspace`).toBe('')
+      expect(r.canWrite, `${role} can write`).toBe(false)
+    }
+  })
+
+  it('checks the OWNER uid (the workspace), not only the caller', async () => {
+    ctx.role = 'manager'; ctx.isOwner = false
+    await authorizeCrm(new Request('https://x.test/'))
+    expect(moderationChecks).toEqual(['ws-1'])
+  })
+
+  it('lets members of an ACTIVE owner through unchanged', async () => {
+    moderated.add('some-other-workspace')
+    ctx.role = 'admin'; ctx.isOwner = false
+    const r = await authorizeCrm(new Request('https://x.test/'))
+    expect(r.ok).toBe(true)
+    expect(r.workspaceUid).toBe('ws-1')
+  })
+
+  it('does not double-read for the owner themself (verifyCaller already moderated the caller)', async () => {
+    ctx.workspaceUid = 'caller-1'
+    const r = await authorizeCrm(new Request('https://x.test/'))
+    expect(r.ok).toBe(true)
+    expect(moderationChecks).toEqual([])
+  })
+
+  it('a moderated CALLER is refused by verifyCaller before any workspace read (401, unchanged)', async () => {
+    callerOk = false   // verifyCaller returns null for a moderated caller
+    const r = await authorizeCrm(new Request('https://x.test/'))
+    expect(r.status).toBe(401)
+    expect(moderationChecks).toEqual([])
   })
 })

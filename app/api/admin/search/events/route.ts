@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { resolveAdminUid }           from '@/lib/admin/auth'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import type { EventSearchHit, EventSearchResponse } from '@/lib/admin/globalSearchTypes'
 
 const RECENT_WINDOW = 60
@@ -32,6 +33,9 @@ function toHit(id: string, ev: Record<string, unknown>): EventSearchHit {
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const adminUid = await resolveAdminUid(req.headers.get('authorization'))
   if (!adminUid) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  // RD-SRCH-NTF WP1 — every call is a search (up to ~61 reads): throttled per admin.
+  const limited = rateLimitedResponse(adminUid, RATE_POLICY.adminSearch)
+  if (limited) return limited
 
   const q = (req.nextUrl.searchParams.get('q') ?? '').trim()
   if (q.length < 2) return NextResponse.json({ events: [] } satisfies EventSearchResponse)

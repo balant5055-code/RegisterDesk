@@ -205,7 +205,8 @@ export function BulkActionsPanel({
           onClick={() => void confirmThen(
             'visibility',
             'Withdraw every photo?',
-            `All ${scopeCount.toLocaleString('en-IN')} photos in ${scopeLabel} will become private. Public links stop working.`,
+            // PH-26 — says what PRIVATE actually does (unchanged behaviour; the wording was incomplete).
+            `All ${scopeCount.toLocaleString('en-IN')} photos in ${scopeLabel} will become private: they leave the public gallery, participants can no longer see them on their own photo pages, and they cannot be previewed or downloaded here until you publish them again.`,
             'Withdraw all',
             { visibility: 'PRIVATE' },
           )}
@@ -238,7 +239,8 @@ export function BulkActionsPanel({
                 'Move every photo?',
                 `All ${scopeCount.toLocaleString('en-IN')} photos in ${scopeLabel} will move to the album you chose.`,
                 'Move all',
-                { toAlbumId: moveTo },
+                // PH-12 — the album list is this gallery's, so the destination gallery is this one.
+                { toGalleryId: galleryId, toAlbumId: moveTo },
               )}
             >
               <FolderInput className="size-3.5" aria-hidden />

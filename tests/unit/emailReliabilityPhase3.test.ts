@@ -201,7 +201,7 @@ describe('source contracts — staged in the committing transaction, no direct s
     const s = src('lib/notifications/servicePurchase.ts')
     expect(s).not.toMatch(/NotificationType\.SERVICE_PURCHASED,/)
     expect(s).toContain("if (prior.exists && typeof prior.get('organizerNoticeId') !== 'string') return 'duplicate'")
-    expect(s.indexOf('enqueueOrganizerNotice(')).toBeLessThan(s.indexOf('await claim.create('))
+    expect(s.indexOf('enqueueOrganizerNotice(')).toBeLessThan(s.indexOf('const s3 = await adminDb.runTransaction('))
     expect(src('lib/licensing/serviceOrderSweep.ts')).toContain("if (s.kind === 'applied' || s.kind === 'already_applied') scheduleServicePurchaseNotification(o.orderId)")
     expect(src('lib/licensing/printBadgePurchase/settle.ts')).toContain("if (a.kind === 'ok' || a.kind === 'already') notifyBadgePurchase(input.orderId)")
     expect(src('lib/licensing/printBadgePurchase/orders.ts')).toContain('notifyBadgePurchase(o.orderId)')

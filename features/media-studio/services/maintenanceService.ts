@@ -26,7 +26,11 @@ import { runBulkChunk, type MediaBulkJob } from '@/features/media-studio/jobs/bu
 import {
   reclaimAbandonedObjects, type ReclaimReport,
 } from '@/features/media-studio/services/reclamationService'
-import { countByStatus } from '@/features/media-studio/repositories/assetRepo'
+import { countByStatus, listPendingPublicCleanups } from '@/features/media-studio/repositories/assetRepo'
+import { isPublicCopyRevokeJob, runPublicCopyRevokeChunk } from '@/features/media-studio/jobs/publicCopyRevokeJob'
+import {
+  defaultLifecycleDeps, retryPendingPublicCleanup, type LifecycleDeps,
+} from '@/features/media-studio/services/publicCopyLifecycle'
 import { isStorageReady } from '@/features/media-studio/services/uploadService'
 
 /**
@@ -69,6 +73,8 @@ export interface MaintenanceRun {
 
   /** Set when the pipeline could not run. */
   reason?: MaintenanceSkipReason
+  /** RD-STORAGE-04 Phase 2A — present only when public storage is writable and the retry step ran. */
+  publicCleanup?: { scanned: number; removed: number; stillPending: number }
   /** Who asked. Null for a scheduler. */
   ranBy?: string | null
 }
@@ -130,7 +136,10 @@ export async function runMediaMaintenance(params?: {
     for (const job of jobs) {
       if (Date.now() - started > bulkBudgetMs) break   // yield; the next run resumes
       try {
-        await runBulkChunk(job.jobId, bulkBudgetMs - (Date.now() - started))
+        // RD-STORAGE-04 Phase 2A — the same queue also carries event-wide public-copy revocations;
+        // dispatch on `kind` (bulk jobs have none, exactly as before).
+        if (isPublicCopyRevokeJob(job)) await runPublicCopyRevokeChunk(job.jobId, bulkBudgetMs - (Date.now() - started))
+        else await runBulkChunk(job.jobId, bulkBudgetMs - (Date.now() - started))
         bulk.advanced += 1
       } catch (err) {
         // One batch's failure must not stop the driver. The job keeps its cursor.
@@ -156,15 +165,46 @@ export async function runMediaMaintenance(params?: {
     reclaim = emptyReclaim()
   }
 
+  // ── 3. RD-STORAGE-04 Phase 2A · retry failed public-copy removals ───────────
+  // Only when public storage is writable — otherwise nothing is queried and the run is unchanged.
+  const publicCleanup = await retryPendingPublicCleanups()
+
   const run: MaintenanceRun = {
     trigger, ranBy,
     ranAt: new Date().toISOString(),
     durationMs: Date.now() - started,
     bulk, reclaim,
+    ...(publicCleanup ? { publicCleanup } : {}),
   }
 
   await recordRun(run)
   return run
+}
+
+/**
+ * RD-STORAGE-04 Phase 2A — retries the public removals recorded on assets (`publicCleanupPaths`).
+ * Null when public storage is not writable (the step does not run at all). Never throws.
+ */
+export async function retryPendingPublicCleanups(
+  limit = 100, deps: LifecycleDeps = defaultLifecycleDeps, list = listPendingPublicCleanups,
+): Promise<{ scanned: number; removed: number; stillPending: number } | null> {
+  if (!deps.writable()) return null
+  const report = { scanned: 0, removed: 0, stillPending: 0 }
+  try {
+    for (const asset of await list(limit)) {
+      report.scanned += 1
+      try {
+        const r = await retryPendingPublicCleanup(asset, deps)
+        report.removed += r.removed.length
+        report.stillPending += r.stillPending.length
+      } catch (err) {
+        console.error('[media-maintenance] public cleanup retry failed:', { assetId: asset.assetId, err: err instanceof Error ? err.message : String(err) })
+      }
+    }
+  } catch (err) {
+    console.error('[media-maintenance] public cleanup scan failed:', err instanceof Error ? err.message : String(err))
+  }
+  return report
 }
 
 /**

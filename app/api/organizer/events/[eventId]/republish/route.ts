@@ -14,6 +14,7 @@ import { authorizeWorkspace }   from '@/lib/team/workspace'
 import { applyLifecycleTransition, deriveLifecycleStatus } from '@/lib/events/lifecycle'
 import { validateEventPublish } from '@/lib/events/validatePublish'
 import { sendEventReviewEmail } from '@/lib/events/reviewNotifications'
+import { notifyEventReviewed } from '@/lib/notifications/inbox/notify'
 import { governPublish, recordPublish, extractIdentity } from '@/lib/events/governance'
 import { liveEventBelongsTo } from '@/lib/events/liveEventRef'
 import { checkPublishAgreement, feePolicyApplies, agreementRefusal, buildAgreementRecord } from '@/lib/legal/organizerAgreement'
@@ -123,6 +124,8 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
   // Schedule via after() (not a dangling void) so the email + organizer WhatsApp
   // complete after the response instead of being cut off when the route returns —
   // matches the publish/review sites (reviewNotifications header requirement).
+  // RD-SRCH-NTF WP2 · CP2 — the in-app item is written (awaited) before the response; email + WhatsApp stay in after().
+  await notifyEventReviewed({ workspaceUid: uid, eventName, kind: 'resubmitted', eventId, occurrenceId: result.reviewEntryId })
   after(() => sendEventReviewEmail({ organizerUid: uid, eventName, kind: 'resubmitted', eventId, occurrenceId: result.reviewEntryId }))
 
   return NextResponse.json(

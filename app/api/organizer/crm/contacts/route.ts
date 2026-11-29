@@ -3,6 +3,7 @@
 // checkin_staff → denied.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { authorizeCrm } from '@/lib/crm/access'
 import { listContacts, type ContactFilter } from '@/lib/crm/queries'
 import { getFeatureFlags } from '@/lib/config/resolveFeatureFlags'
@@ -14,6 +15,11 @@ const FILTERS: ContactFilter[] = ['all', 'donors', 'repeat', 'checked_in', 'not_
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeCrm(req)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-SRCH-NTF WP1 — a SEARCH re-scans up to CRM_SCAN_CAP contacts: throttled per member.
+  if ((req.nextUrl.searchParams.get('search') ?? '').trim()) {
+    const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, RATE_POLICY.organizerSearch)
+    if (limited) return limited
+  }
 
   // Feature flag (Business Configuration) — global CRM master switch.
   if (!(await getFeatureFlags()).crm) {

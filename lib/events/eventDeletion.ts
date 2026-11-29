@@ -77,6 +77,8 @@ export type DeletionStep =
   | { kind: 'subcollection'; label: string; parentPath: string; name: string }
   /** Every R2 object under `events/{eventSlug}/`. */
   | { kind: 'storage'; label: string; eventSlug: string }
+  /** RD-STORAGE-04 Phase 2A — every PUBLIC-bucket copy under the event's approved rendition prefixes. */
+  | { kind: 'public-storage'; label: string; eventSlug: string; eventId: string; organizerUid: string }
 
 export interface DeletionTarget {
   /** The public slug — `events/{slug}`, and the key most event data is scoped by. */
@@ -195,6 +197,9 @@ export function buildDeletionManifest(t: DeletionTarget): DeletionStep[] {
     { kind: 'subcollection', label: 'events/reviewHistory', parentPath: `events/${slug}`, name: 'reviewHistory' },
 
     // ── Object storage, everything under this event's prefix ─────────────────
+    // RD-STORAGE-04 Phase 2A — the PUBLIC bucket's copies first (approved rendition prefixes only),
+    // swept from the bucket listing so it never depends on a media record surviving.
+    { kind: 'public-storage', label: 'r2-public:events/' + slug, eventSlug: slug, eventId: t.eventId, organizerUid: t.organizerUid },
     { kind: 'storage', label: 'r2:events/' + slug, eventSlug: slug },
 
     // ── Anchors, last ────────────────────────────────────────────────────────
@@ -278,6 +283,29 @@ async function runDeletionStep(
         // A page that deleted nothing but reported failures would loop forever; stop
         // advancing only while real progress is being made.
         if (failures.length === page.objects.length) return advance(next)
+        return { progress: next, done: false }
+      }
+
+      case 'public-storage': {
+        // RD-STORAGE-04 Phase 2A. Nothing to do (and nothing loaded) unless a public bucket is
+        // configured; the sweep itself re-checks that public writes are enabled.
+        if (!(process.env.R2_PUBLIC_BUCKET ?? '').trim()) return advance(progress)
+        const { sweepEventPublicPrefixes } = await import('@/features/media-studio/services/publicCopyLifecycle')
+        const { enqueueEventPublicCopyRevocation } = await import('@/features/media-studio/jobs/publicCopyRevokeJob')
+        // Media records are not deleted by this manifest: their confirmations are revoked by the
+        // (deduplicated, idempotent) event-wide job.
+        await enqueueEventPublicCopyRevocation({
+          organizerUid: step.organizerUid, eventId: step.eventId, eventSlug: step.eventSlug, reason: 'event_deleted',
+        }).catch((err: unknown) => captureError(err, { scope: 'event_delete_public_revoke', area: 'event' }))
+        const r = await sweepEventPublicPrefixes(step.eventSlug)
+        if (r.done) return advance(progress)
+        const next = {
+          ...progress,
+          deleted:  progress.deleted + r.removed,
+          failures: [...progress.failures, ...r.failed],
+        }
+        // Same rule as `storage`: repeat while progress is made; stop (reported failed) otherwise.
+        if (r.removed === 0) return advance(next)
         return { progress: next, done: false }
       }
     }

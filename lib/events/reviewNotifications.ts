@@ -10,7 +10,6 @@ import { resolvePlatformEmailProvider } from '@/lib/email/platformProvider'
 import { sendOrganizerWhatsApp } from '@/lib/notifications/organizerWhatsApp'
 import { writeEmailLog }         from '@/lib/email-logs/write'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
-import { notifyEventReviewed }   from '@/lib/notifications/inbox/notify'
 import { emailUrl }              from '@/lib/email/appUrl'
 import { eventEditorPath }       from '@/lib/events/editorPath'
 
@@ -66,17 +65,9 @@ export async function sendEventReviewEmail(args: ReviewNotificationArgs): Promis
   const _traceType = KIND_TO_TYPE[args.kind]
   console.info(`[wa-trace][${_traceType}] STEP 2b sendEventReviewEmail running · kind=${args.kind} → dispatching email + WhatsApp concurrently`)
 
-  // H.4.3: record the review event in the organizer's Notification Center inbox.
-  // Single choke point for all five review transitions; best-effort (never throws).
-  void notifyEventReviewed({
-    workspaceUid: args.organizerUid,
-    eventName:    args.eventName,
-    eventId:      args.eventId ?? null,
-    kind:         args.kind,
-    reason:       args.reason,
-    comment:      args.comment,
-    occurrenceId: args.occurrenceId,
-  })
+  // RD-SRCH-NTF WP2 · CP2 — the in-app item is NOT written here any more. This function runs inside after(), which
+  // is not guaranteed to finish, so each review route now awaits notifyEventReviewed (same arguments) BEFORE it
+  // schedules this email + WhatsApp send.
 
   const emailTask = (async () => {
     const type = KIND_TO_TYPE[args.kind]

@@ -18,17 +18,18 @@ import { PLATFORM_LIMIT_KEYS } from '@/lib/config/mediaLimitLayers'
 import {
   getEventOverride, saveEventOverride,
 } from '@/features/media-studio/repositories/settingsRepo'
-import { COMPRESSION_PROFILES, CUSTOM_PROFILE_ID } from '@/features/media-studio/utils/compressionProfiles'
+import { WRITABLE_PROFILE_IDS } from '@/features/media-studio/utils/compressionProfiles'
 import type { MediaOverridableConfig } from '@/lib/config/businessConfig'
+import { resolveMediaConfig } from '@/lib/config/resolveMediaConfig'
+import { enqueueEventPublicCopyRevocation } from '@/features/media-studio/jobs/publicCopyRevokeJob'
 
 export interface OverridesResponse {
   eventId:   string
   overrides: Partial<MediaOverridableConfig>
 }
 
-const VALID_PROFILE_IDS = new Set<string>([
-  ...COMPRESSION_PROFILES.map(p => p.id), CUSTOM_PROFILE_ID,
-])
+// PO-1 · presets only — `custom` (and every withdrawn id) is refused at write time.
+const VALID_PROFILE_IDS = WRITABLE_PROFILE_IDS
 
 // ─── MS-SETTINGS-01: platform limits are ADMIN-ONLY ──────────────────────────
 //
@@ -135,6 +136,21 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
   // An empty object CLEARS every override for this event — "inherit everything" is a
   // legitimate destination, and it must not require deleting the event.
   await saveEventOverride(authz.workspaceUid, eventId, overrides)
+
+  // RD-STORAGE-04 Phase 2A — if the EFFECTIVE public-gallery switch (the same global → plan → event
+  // resolution the public gate uses) is now off for this event, its photos are no longer publicly
+  // eligible: enqueue the event-wide revocation. Covers an explicit `false` AND clearing an override
+  // so an inherited `false` applies. Only when a public bucket is configured; never fails the save.
+  if ((process.env.R2_PUBLIC_BUCKET ?? '').trim()) {
+    try {
+      const effective = await resolveMediaConfig({ organizerUid: authz.workspaceUid, eventId })
+      if (!effective.publicGalleryEnabled) {
+        await enqueueEventPublicCopyRevocation({ organizerUid: authz.workspaceUid, eventId, reason: 'gallery_disabled', createdBy: authz.callerUid })
+      }
+    } catch (err) {
+      console.error('[media-studio/overrides] public-copy revocation could not be enqueued:', { eventId, err: err instanceof Error ? err.message : String(err) })
+    }
+  }
 
   const body: OverridesResponse = { eventId, overrides }
   return NextResponse.json(body, { headers: { 'Cache-Control': 'no-store' } })

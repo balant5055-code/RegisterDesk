@@ -134,12 +134,13 @@ describe('SEO-32 · renderers reserve the box only when the size is known; prese
   })
 })
 
-describe('SEO-32 · Media Studio stores a claimed size only when valid', () => {
-  it('the complete route validates through the shared rule (both or neither); the upload itself is unaffected', () => {
+describe('SEO-32 · Media Studio stores the VERIFIED size (Task 1.1 P2)', () => {
+  it('the complete route stores each rendition\'s real frame size from its JPEG header, never the client\'s claim', () => {
     const r = src('app/api/organizer/media-studio/uploads/complete/route.ts')
-    expect(r).toContain('const dims = sanitizeImageDimensions(r.width, r.height)')
-    expect(r).toContain('w: dims ? dims.width  : null,')
-    expect(r).toContain('h: dims ? dims.height : null,')
+    expect(r).toContain('const verdict = evaluateJpegRendition(c.rendition, profileId, head)')
+    expect(r).toContain('verified.set(c.rendition, { width: verdict.width, height: verdict.height })')
+    expect(r).toContain('width: dims?.width ?? null, height: dims?.height ?? null,')
+    expect(r).not.toMatch(/r\.width|r\.height|sanitizeImageDimensions/)       // client-reported sizes are not read at all
     expect(r).not.toContain('Math.floor(r.width)')
   })
 })

@@ -117,10 +117,10 @@ describe('NC-5 · atomic dedupe (create, never overwrite)', () => {
     expect(h.creates).toBe(1)
     expect(h.sets).toBe(0)
   })
-  it('auto-id notifications (no dedupeId) keep the plain write', async () => {
+  it('auto-id notifications (no dedupeId) use create(), never a plain set()', async () => {
     await writeNotification({ ...input, dedupeId: undefined })
-    expect(h.sets).toBe(1)
-    expect(h.creates).toBe(0)
+    expect(h.creates).toBe(1)
+    expect(h.sets).toBe(0)
   })
   it('the writer no longer reads-then-writes', () => {
     const w = code(read('lib/notifications/inbox/write.ts'))

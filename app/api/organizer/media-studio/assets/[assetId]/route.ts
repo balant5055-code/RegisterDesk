@@ -15,7 +15,8 @@ import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import {
   getOwnedAsset, markAssetDeleted, moveAsset, setAssetVisibility,
 } from '@/features/media-studio/repositories/assetRepo'
-import { resolveRenditionUrl } from '@/features/media-studio/services/uploadService'
+import { resolveAssetRenditionUrl } from '@/features/media-studio/services/uploadService'
+import { syncAssetPublicCopies } from '@/features/media-studio/services/publicCopyLifecycle'
 import { serializeAsset } from '@/features/media-studio/repositories/assetRepo'
 import { isAssignableVisibility, type MediaAssetView } from '@/features/media-studio/types'
 import { removeObjects } from '@/features/media-studio/services/uploadService'
@@ -87,8 +88,13 @@ export async function PATCH(req: NextRequest, { params }: Params): Promise<NextR
   const updated = await getOwnedAsset(assetId, authz.workspaceUid)
   if (!updated) return NextResponse.json({ error: 'Photo not found' }, { status: 404 })
 
-  const thumb = updated.renditions.thumbnail ?? updated.renditions.medium ?? updated.renditions.original
-  const thumbnailUrl = thumb ? await resolveRenditionUrl(thumb.path, updated.visibility) : null
+  // RD-STORAGE-04 Phase 2A — make public copies match the new visibility: publish a now-PUBLIC
+  // photo (eligible event only), revoke a no-longer-PUBLIC one (its confirmation was already cleared
+  // in the visibility write). Never throws; a no-op while public storage is off.
+  if (wantsVisibility) await syncAssetPublicCopies(updated)
+
+  // RD-STORAGE-04 F2 — confirmation-aware: public only for a confirmed public copy, else signed.
+  const thumbnailUrl = await resolveAssetRenditionUrl(updated, ['thumbnail', 'medium', 'original'])
 
   const body: AssetPatchResponse = { asset: serializeAsset(updated, thumbnailUrl) }
   return NextResponse.json(body, { headers: { 'Cache-Control': 'no-store' } })
@@ -103,7 +109,16 @@ export async function DELETE(req: NextRequest, { params }: Params): Promise<Next
   const existing = await getOwnedAsset(assetId, authz.workspaceUid)
   if (!existing) return NextResponse.json({ error: 'Photo not found' }, { status: 404 })
 
-  const outcome = await markAssetDeleted(assetId)
+  // PH-05 — `?pendingOnly=1` is the upload queue's clean-up: it may release an unfinished
+  // reservation, never a photo whose completion already committed.
+  const pendingOnly = req.nextUrl.searchParams.get('pendingOnly') === '1'
+  const outcome = await markAssetDeleted(assetId, { onlyPending: pendingOnly })
+  if (!outcome.ok && outcome.notPending) {
+    return NextResponse.json(
+      { error: 'This photo is no longer an unfinished upload.', code: 'ASSET_NOT_PENDING', status: outcome.notPending },
+      { status: 409, headers: { 'Cache-Control': 'no-store' } },
+    )
+  }
   if (!outcome.ok) return NextResponse.json({ error: 'Photo not found' }, { status: 404 })
 
   const { removed, failed } = await removeObjects(outcome.paths)

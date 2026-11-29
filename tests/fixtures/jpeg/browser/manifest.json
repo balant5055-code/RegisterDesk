@@ -1,0 +1,146 @@
+{
+  "generatedAt": "2026-11-18T15:50:05.252Z",
+  "generator": "canvas.toBlob(\"image/jpeg\", q) in a real browser; synthetic drawn content only",
+  "safari": "UNAVAILABLE — Windows host, no Safari/WebKit build; no Safari fixture exists",
+  "results": [
+    {
+      "browser": "chrome",
+      "version": "157.0.8103.52",
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+      "displayP3Context": "display-p3",
+      "orientation": {
+        "createImageBitmap": true,
+        "decodedWidth": 200,
+        "decodedHeight": 300
+      },
+      "files": [
+        {
+          "file": "chrome-master-balanced-q85.jpg"
+        },
+        {
+          "file": "chrome-master-web-q78.jpg"
+        },
+        {
+          "file": "chrome-master-ultra-q68.jpg"
+        },
+        {
+          "file": "chrome-medium-q82.jpg"
+        },
+        {
+          "file": "chrome-thumbnail-q72.jpg"
+        },
+        {
+          "file": "chrome-portrait-q85.jpg"
+        },
+        {
+          "file": "chrome-transparent-whitefill-q85.jpg"
+        },
+        {
+          "file": "chrome-transparent-nofill-q85.jpg"
+        },
+        {
+          "file": "chrome-display-p3-q85.jpg",
+          "contextColorSpace": "display-p3"
+        },
+        {
+          "file": "chrome-reencoded-from-exif-orientation6-q85.jpg",
+          "decodedWidth": 200,
+          "decodedHeight": 300
+        }
+      ]
+    },
+    {
+      "browser": "edge",
+      "version": "157.0.4341.60",
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0",
+      "displayP3Context": "display-p3",
+      "orientation": {
+        "createImageBitmap": true,
+        "decodedWidth": 200,
+        "decodedHeight": 300
+      },
+      "files": [
+        {
+          "file": "edge-master-balanced-q85.jpg"
+        },
+        {
+          "file": "edge-master-web-q78.jpg"
+        },
+        {
+          "file": "edge-master-ultra-q68.jpg"
+        },
+        {
+          "file": "edge-medium-q82.jpg"
+        },
+        {
+          "file": "edge-thumbnail-q72.jpg"
+        },
+        {
+          "file": "edge-portrait-q85.jpg"
+        },
+        {
+          "file": "edge-transparent-whitefill-q85.jpg"
+        },
+        {
+          "file": "edge-transparent-nofill-q85.jpg"
+        },
+        {
+          "file": "edge-display-p3-q85.jpg",
+          "contextColorSpace": "display-p3"
+        },
+        {
+          "file": "edge-reencoded-from-exif-orientation6-q85.jpg",
+          "decodedWidth": 200,
+          "decodedHeight": 300
+        }
+      ]
+    },
+    {
+      "browser": "firefox",
+      "version": "156.0.1",
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:156.0) Gecko/20100101 Firefox/156.0",
+      "displayP3Context": "srgb",
+      "orientation": {
+        "createImageBitmap": true,
+        "decodedWidth": 200,
+        "decodedHeight": 300
+      },
+      "files": [
+        {
+          "file": "firefox-master-balanced-q85.jpg"
+        },
+        {
+          "file": "firefox-master-web-q78.jpg"
+        },
+        {
+          "file": "firefox-master-ultra-q68.jpg"
+        },
+        {
+          "file": "firefox-medium-q82.jpg"
+        },
+        {
+          "file": "firefox-thumbnail-q72.jpg"
+        },
+        {
+          "file": "firefox-portrait-q85.jpg"
+        },
+        {
+          "file": "firefox-transparent-whitefill-q85.jpg"
+        },
+        {
+          "file": "firefox-transparent-nofill-q85.jpg"
+        },
+        {
+          "file": "firefox-display-p3-q85.jpg",
+          "contextColorSpace": "srgb"
+        },
+        {
+          "file": "firefox-reencoded-from-exif-orientation6-q85.jpg",
+          "decodedWidth": 200,
+          "decodedHeight": 300
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

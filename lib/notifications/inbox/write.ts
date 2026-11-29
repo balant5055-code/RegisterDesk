@@ -10,6 +10,10 @@
 import { FieldValue, type DocumentReference } from 'firebase-admin/firestore'
 import { adminDb }    from '@/lib/firebase/admin'
 import { CATEGORY_META } from './catalog'
+import { captureError } from '@/lib/monitoring/sentry'
+import {
+  deferInboxReplay, inboxImmutable, canonicalJson, isAlreadyExistsError, isTransientFirestoreError, firestoreErrorCode, uidTag,
+} from '../replay'
 import type { WriteNotificationInput } from './types'
 
 function collectionFor(workspaceUid: string) {
@@ -53,31 +57,71 @@ export function prepareNotification(input: WriteNotificationInput): { ref: Docum
 /**
  * Persist one inbox notification under the owner's workspace.
  * Returns the document id (or '' on failure / skipped duplicate). Never throws.
+ *
+ * RD-SRCH-NTF WP2 · CP1 — durable:
+ *   • CREATE-ONLY, always. A deterministic id (dedupeId) was already created, never overwritten (NC-5). An auto-id item
+ *     now uses create() on its pre-generated reference too, so a retry after an ambiguous commit finds it and stops —
+ *     a second set() used to reset an already-read item to unread.
+ *   • Bounded in-line retry: up to 3 attempts (0 / 150 / 450 ms), ONLY for transient status codes, always on the same
+ *     reference.
+ *   • An id that already exists is compared on its IMMUTABLE fields; a different item under the same id is reported
+ *     (ids only) and left untouched. The return value is unchanged (the id), exactly as before.
+ *   • When the write still fails, the item goes to the replay queue (lib/notifications/replay.ts): a transient failure
+ *     is retried later by the cron drain; a permanent one is parked 'dead' (visible, never retried). Only when even that
+ *     write fails is the loss logged and reported — ids and codes only, never the item's text.
  */
 export async function writeNotification(input: WriteNotificationInput): Promise<string> {
   try {
     const prepared = prepareNotification(input)
     if (!prepared) return ''
+    const { ref, data } = prepared   // (ref/data are prepared.ref / prepared.data)
 
-    // Batch 6.1 (NC-5) — de-dupe ATOMICALLY: a deterministic id is CREATED, never overwritten. The old read-then-set
-    // let two concurrent writers both see "absent" and the second `set` reset an already-read item to unread (and
-    // re-stamp createdAt). create() fails with ALREADY_EXISTS instead — that is the "already recorded" answer. Same ids,
-    // same workspace path; auto-id notifications (no dedupeId) cannot collide and keep the plain write.
-    if (input.dedupeId) {
+    let lastErr: unknown = null
+    for (const delay of WRITE_RETRY_DELAYS_MS) {
+      if (delay > 0) await sleep(delay)
       try {
         await prepared.ref.create(prepared.data)
+        return ref.id
       } catch (err) {
-        const code = (err as { code?: unknown }).code
-        if (code === 6 || code === 'already-exists' || /already exists/i.test(String((err as Error)?.message))) return prepared.ref.id
-        throw err
+        if (isAlreadyExistsError(err)) {
+          await reportIfDifferent(ref, data)
+          return ref.id
+        }
+        lastErr = err
+        if (!isTransientFirestoreError(err)) break
       }
-      return prepared.ref.id
     }
 
-    await prepared.ref.set(prepared.data)
-    return prepared.ref.id
+    const code = firestoreErrorCode(lastErr)
+    const deferred = await deferInboxReplay({
+      workspaceUid: input.workspaceUid, notificationId: ref.id, item: inboxImmutable(data),
+      permanent: !isTransientFirestoreError(lastErr), errorCode: code,
+    })
+    if (!deferred) {
+      console.error('[notify-durability] LOST', { kind: 'organizer_inbox', notificationId: ref.id, workspace: uidTag(input.workspaceUid), code })
+      captureError(new Error('notification write and its replay record both failed'), {
+        scope: 'notifications.durability.lost', kind: 'organizer_inbox', notificationId: ref.id,
+        workspace: uidTag(input.workspaceUid), code,
+      })
+    }
+    return ''
   } catch (err) {
     console.error('[notifications] write failed:', err)
     return ''
   }
+}
+
+const WRITE_RETRY_DELAYS_MS = [0, 150, 450]
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+/** An id that already exists: report a DIFFERENT item under it (ids only). Never modifies it. Never throws. */
+async function reportIfDifferent(ref: DocumentReference, data: Record<string, unknown>): Promise<void> {
+  try {
+    const s = await ref.get()
+    if (!s.exists) return
+    if (canonicalJson(inboxImmutable(s.data())) === canonicalJson(inboxImmutable(data))) return
+    captureError(new Error('notification id already used by different content'), {
+      scope: 'notifications.durability.id_conflict', kind: 'organizer_inbox', notificationId: ref.id,
+    })
+  } catch { /* reporting must never fail the caller */ }
 }

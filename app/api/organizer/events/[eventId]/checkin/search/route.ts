@@ -40,6 +40,8 @@
 //      one, so nothing here can be used to probe for existence elsewhere.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
+import { classifySearch } from '@/lib/registrations/search'
 import type { Query }                from 'firebase-admin/firestore'
 import { adminDb }        from '@/lib/firebase/admin'
 import { authorizeEvent } from '@/lib/team/workspace'
@@ -231,6 +233,14 @@ export async function GET(
 
   const authz = await authorizeEvent(req, 'checkin', eventId)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-SRCH-NTF WP1 — throttled per operator. A ticket code (every QR scan resolves through here) is an
+  // exact one-read lookup with its own, higher budget so gate scanning is never refused; free text
+  // (name, email, phone, bib) keeps the shared 120/min search budget. Classified exactly as planLookup does.
+  const policy = classifySearch(req.nextUrl.searchParams.get('q') ?? '') === 'ticket'
+    ? RATE_POLICY.checkinTicketLookup
+    : RATE_POLICY.organizerSearch
+  const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, policy)
+  if (limited) return limited
   const uid = authz.workspaceUid
 
   // ── 2. Event readiness — the ONE resolver ──────────────────────────────────

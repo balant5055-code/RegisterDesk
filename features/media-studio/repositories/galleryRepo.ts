@@ -5,10 +5,10 @@
 // never drift from reality through a concurrent upload.
 
 import crypto from 'crypto'
-import { FieldValue } from 'firebase-admin/firestore'
+import { FieldPath, FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import {
-  MEDIA_ALBUMS, MEDIA_GALLERIES, MEDIA_SCHEMA_VERSION,
+  MEDIA_ALBUMS, MEDIA_ASSETS, MEDIA_GALLERIES, MEDIA_SCHEMA_VERSION,
   type AlbumDoc, type AlbumView, type GalleryDoc, type GalleryPreset, type GalleryView,
 } from '@/features/media-studio/types'
 
@@ -92,6 +92,21 @@ export async function listGalleries(organizerUid: string, eventId: string): Prom
  * resolving each name with its own `get()` would be the N+1 the performance budget forbids.
  * Tenant-checked: another workspace's gallery is absent, never an error.
  */
+/**
+ * Phase 2B.1 — READ-ONLY. One page of ALL galleries, by document id (the automatic single-field
+ * index) — how a reconciliation scan enumerates the events that hold media, bounded and resumable.
+ */
+export async function listGalleriesPage(cursor: string | null, limit: number): Promise<{ galleries: GalleryDoc[]; nextCursor: string | null }> {
+  const n = Math.max(1, Math.min(limit, 500))
+  let q = galleries().orderBy(FieldPath.documentId()).limit(n)
+  if (cursor) q = q.startAfter(cursor)
+  const snap = await q.get()
+  return {
+    galleries:  snap.docs.map(d => d.data() as GalleryDoc),
+    nextCursor: snap.docs.length === n ? snap.docs[snap.docs.length - 1].id : null,
+  }
+}
+
 export async function getGalleriesByIds(
   galleryIds: readonly string[], organizerUid: string,
 ): Promise<Map<string, GalleryDoc>> {
@@ -148,11 +163,29 @@ export async function deleteEmptyGallery(galleryId: string): Promise<{ ok: boole
     if (doc.albumCount > 0) {
       return { ok: false, reason: `This gallery still has ${doc.albumCount} album(s). Delete them first.` }
     }
+    // PH-23 — `assetCount` counts READY photos only. An upload still in flight (a recent `pending`
+    // reservation) would otherwise lose its gallery underneath it. The NEWEST pending reservation
+    // decides, read through the existing (organizerUid, galleryId, status, uploadedAt↓) index; an
+    // abandoned one older than the window no longer blocks the delete.
+    const newest = await tx.get(adminDb.collection(MEDIA_ASSETS)
+      .where('organizerUid', '==', doc.organizerUid)
+      .where('galleryId', '==', galleryId)
+      .where('status', '==', 'pending')
+      .orderBy('uploadedAt', 'desc')
+      .limit(1))
+    const at = newest.docs[0]?.get('uploadedAt') as { toMillis?: () => number } | undefined
+    const inFlight = typeof at?.toMillis === 'function' && at.toMillis() >= Date.now() - UPLOAD_IN_FLIGHT_WINDOW_MS
+    if (inFlight) {
+      return { ok: false, reason: 'Photos are still uploading into this gallery. Try again when the upload has finished.' }
+    }
 
     tx.delete(ref)
     return { ok: true }
   })
 }
+
+/** PH-23 — how recent a pending reservation must be to count as an upload still in flight. */
+const UPLOAD_IN_FLIGHT_WINDOW_MS = 60 * 60 * 1000
 
 // ─── Albums ───────────────────────────────────────────────────────────────────
 

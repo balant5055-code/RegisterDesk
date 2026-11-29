@@ -13,6 +13,9 @@ import type {
   DownloadResult, ListOptions, ListResult, ObjectMetadata, SignedUrlOptions,
 } from '@/features/platform-storage/types'
 import type { ProviderPutInput, StorageProvider } from '@/features/platform-storage/interfaces/StorageProvider'
+import {
+  assertPublicListPrefix, assertPublicObjectKey, verifyPublicCopySource,
+} from '@/features/platform-storage/utils/publicObjects'
 
 interface StoredObject {
   body:         Uint8Array
@@ -31,6 +34,8 @@ export interface FakeProviderOptions {
   missingBucket?: boolean
   /** Public base URL; empty string ⇒ the bucket has no public domain. */
   publicBase?: string
+  /** RD-STORAGE-04 — simulate a separate public bucket that copies may be written to. */
+  publicBucketWritable?: boolean
 }
 
 export class FakeStorageProvider implements StorageProvider {
@@ -145,12 +150,101 @@ export class FakeStorageProvider implements StorageProvider {
     this.guard(`sign ${options.path}`)
     this.signed.push(options)
     const exp = options.expiresIn ?? 300
-    return `https://signed.test/${options.path}?op=${options.operation}&exp=${exp}&sig=fake`
+    // P2.2A — a write-once URL is marked so a test can see the option reached the provider.
+    const once = options.writeOnce ? `&once=1&len=${options.writeOnce.contentLength}` : ''
+    return `https://signed.test/${options.path}?op=${options.operation}&exp=${exp}${once}&sig=fake`
   }
 
   publicUrl(key: string): string | null {
     if (!this.isConfigured()) return null
     const base = this.opts.publicBase ?? 'https://cdn.test'
     return base === '' ? null : `${base}/${key}`
+  }
+
+  // ── RD-STORAGE-04 · a simulated separate public bucket ──────────────────────
+  /** Objects copied to the simulated PUBLIC bucket (the private store is `objects`). */
+  readonly publicObjects = new Map<string, StoredObject>()
+
+  private publicGuard(context: string, key: string): void {
+    assertPublicObjectKey(key)   // same allow-list as the real provider, checked first
+    this.guard(context)
+    if (!this.opts.publicBucketWritable) {
+      throw new StorageError('NOT_CONFIGURED', `${context}: public storage is disabled.`)
+    }
+  }
+
+  /** The fake's version fingerprint for a stored object (stands in for the bucket's ETag). */
+  etagOf(key: string): string | null {
+    const obj = this.objects.get(key)
+    return obj ? (obj.metadata.etag ?? `fake-${obj.updatedAt || 'etag'}`) : null
+  }
+
+  async copyToPublic(key: string, options?: { expectedEtag?: string }): Promise<{ sourceEtag: string }> {
+    this.publicGuard(`publish ${key}`, key)
+    const obj = this.objects.get(key)
+    if (!obj) throw new StorageError('NOT_FOUND', `publish ${key}: object not found.`)
+    // Same source verification as the real provider (F3).
+    const etag = this.etagOf(key) ?? ''
+    const verdict = verifyPublicCopySource(key, {
+      contentType: obj.mimeType, contentLength: obj.body.byteLength, etag,
+    })
+    if (!verdict.ok) throw new StorageError(verdict.code, `publish ${key}: refused — ${verdict.reason}`)
+    if (options?.expectedEtag !== undefined && options.expectedEtag !== etag) {
+      throw new StorageError('CONFLICT', `publish ${key}: the source is no longer the recorded version.`)
+    }
+    // Like R2 (CopyObject of a single-part object): the copy's ETag equals the source's.
+    this.publicObjects.set(key, { ...obj, mimeType: verdict.mimeType, metadata: { etag }, cacheControl: 'public, max-age=3600' })
+    return { sourceEtag: etag }
+  }
+
+  async deleteFromPublic(key: string): Promise<void> {
+    this.publicGuard(`unpublish ${key}`, key)
+    if (this.failPublicDeletes.has(key)) throw new StorageError('PROVIDER_ERROR', `unpublish ${key}: simulated failure.`)
+    this.publicObjects.delete(key)
+  }
+
+  async existsInPublic(key: string): Promise<boolean> {
+    this.publicGuard(`public exists ${key}`, key)
+    return this.publicObjects.has(key)
+  }
+
+  /** Test hook: keys whose public deletion fails (simulates a transient R2 error). */
+  readonly failPublicDeletes = new Set<string>()
+
+  /** Paginated, like R2: the cursor is the last key returned. */
+  private pagePublic(keys: string[], options: ListOptions): ListResult {
+    const sorted = keys.sort()
+    const start = options.cursor ? sorted.indexOf(options.cursor) + 1 : 0
+    const limit = options.limit ?? 1000
+    const page = sorted.slice(start, start + limit)
+    return {
+      objects: page.map(k => {
+        const o = this.publicObjects.get(k)!
+        return { path: k, size: o.body.byteLength, mimeType: 'application/octet-stream', updatedAt: null, checksum: o.metadata.etag ?? null }
+      }),
+      nextCursor: start + limit < sorted.length ? page[page.length - 1] : null,
+    }
+  }
+
+  async listPublic(options: ListOptions): Promise<ListResult> {
+    assertPublicListPrefix(options.prefix)
+    this.guard(`public list ${options.prefix}`)
+    if (!this.opts.publicBucketWritable) throw new StorageError('NOT_CONFIGURED', 'public storage is disabled.')
+    return this.pagePublic([...this.publicObjects.keys()].filter(k => k.startsWith(options.prefix)), options)
+  }
+
+  async getPublicMetadata(key: string): Promise<ObjectMetadata> {
+    assertPublicObjectKey(key)
+    this.guard(`public metadata ${key}`)
+    if (!this.opts.publicBucketWritable) throw new StorageError('NOT_CONFIGURED', 'public storage is disabled.')
+    const o = this.publicObjects.get(key)
+    if (!o) throw new StorageError('NOT_FOUND', `public metadata ${key}: object not found.`)
+    return { path: key, size: o.body.byteLength, mimeType: o.mimeType, updatedAt: o.updatedAt || null, checksum: o.metadata.etag ?? null }
+  }
+
+  async scanPublic(options: ListOptions): Promise<ListResult> {
+    this.guard('public scan')
+    if (!this.opts.publicBucketWritable) throw new StorageError('NOT_CONFIGURED', 'public storage is disabled.')
+    return this.pagePublic([...this.publicObjects.keys()].filter(k => k.startsWith(options.prefix)), options)
   }
 }

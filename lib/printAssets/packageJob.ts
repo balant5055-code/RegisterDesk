@@ -162,7 +162,8 @@ export function printPackageStrategy(): JobStrategy<PrintPackageJob, PackageCtx,
     // EA-4 S3: one grouped Notification-Center entry when packaging finishes.
     async onComplete(job) {
       const j = job as unknown as { organizerUid?: string; eventSlug?: string | null; stats?: { packaged?: number; failed?: number } }
-      if (j.organizerUid) void notifyPrintJobComplete({
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      if (j.organizerUid) await notifyPrintJobComplete({
         workspaceUid: j.organizerUid, jobId: job.jobId, kind: 'package', eventId: j.eventSlug ?? null,
         succeeded: j.stats?.packaged ?? job.counts.succeeded, failed: j.stats?.failed ?? job.counts.failed,
       })

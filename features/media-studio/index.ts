@@ -34,9 +34,9 @@ export type { MediaEventRow } from './hooks/useMediaEvents'
 
 // ── Pure engines (no SDK, no DOM, no I/O — unit-tested) ─────────────────────
 export {
-  COMPRESSION_PROFILES, CUSTOM_PROFILE_ID, DEFAULT_PROFILE_ID, CUSTOM_LIMITS,
-  buildCustomProfile, defaultProfile, estimateBatch, estimateCompressedBytes,
-  estimateStoredBytes, findProfile, resolveProfile,
+  COMPRESSION_PROFILES, DEFAULT_PROFILE_ID, WRITABLE_PROFILE_IDS,
+  defaultProfile, estimateBatch, estimateCompressedBytes,
+  estimateStoredBytes, findProfile,
 } from './utils/compressionProfiles'
 export type { CompressionProfile, BatchEstimate } from './utils/compressionProfiles'
 

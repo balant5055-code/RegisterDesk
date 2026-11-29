@@ -275,7 +275,7 @@ function certificateJobStrategy(eventCtx: JobEventContext): JobStrategy<Certific
     processItem(reg, job, ctx) {
       return generateForReg(reg, job, ctx.event, ctx.template, ctx.prefetched)
     },
-    onComplete(job, ctx) {
+    async onComplete(job, ctx) {   // the runner awaits this hook (lib/jobs/runner.ts)
       // RD-CERT-SCALE P2-4 — ONE usage write for the whole job, replacing one per
       // certificate. Same meaning (`usageCount` = certificates generated from this
       // template), ~10,000× fewer writes to a single hot document at 10k scale.
@@ -284,7 +284,8 @@ function certificateJobStrategy(eventCtx: JobEventContext): JobStrategy<Certific
 
       // H.4.3: record the terminal job once in the organizer inbox (final counts).
       // Best-effort — never affects job processing.
-      void notifyCertificateJobComplete({
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      await notifyCertificateJobComplete({
         workspaceUid: job.organizerUid,
         jobId:        job.jobId,
         eventId:      job.eventId,

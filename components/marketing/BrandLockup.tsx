@@ -34,67 +34,46 @@ export const BRAND_NAME = 'RegisterDesk'
 export const BRAND_TAGLINE = 'POWERING EVENTS. SIMPLIFYING OPERATIONS.'
 
 /**
- * ═══ THE CANONICAL MARK IS THE SVG ITSELF ════════════════════════════════════
+ * ═══ THE CANONICAL MARK ══════════════════════════════════════════════════════
  *
- * `public/logo/RegisterDesk-Logo.svg` is THE brand asset. Every surface that draws the
- * RegisterDesk mark loads this one path and nothing else.
+ * 2026-11-28 (owner-approved rebrand): the mark is the gradient "RD" ticket with its yellow
+ * sparks — `public/logo/RegisterDesk-Mark.png`, 256×256, transparent, the glyph filling the
+ * square almost edge to edge (250×229). It is THE asset every surface that draws the mark
+ * loads — this lockup on light AND photographic grounds, the dashboard sidebar, and
+ * MarketingLogo — and nothing else. It replaced the indigo "R" monogram
+ * (`/logo/RegisterDesk-Logo.svg`), which no component references any more.
  *
- * This previously pointed at `/logo/RegisterDesk-Logo-optimized.webp`, a raster derived from an
- * earlier version of the artwork. That file is not in `public/` — the request 404s, which is
- * exactly the broken-image icon that appeared beside the wordmark on every public page, in the
- * dashboard sidebar and in the checkout bar. There is no derivative to fall back to and, by
- * standing rule, the source SVG is what ships.
+ * Because it is transparent it needs no per-tone variant: the same file sits on white and on
+ * the homepage photograph. (The favicon and app icons are the PLAIN ticket, without the
+ * sparks — at 16–48 px the rays read as noise. They live in public/favicon, not here.)
  */
-const ICON_SRC = '/logo/RegisterDesk-Logo.svg'
+const ICON_SRC = '/logo/RegisterDesk-Mark.png'
 
 /**
- * The SAME mark with its white ground removed and trimmed tight (public/logo/
- * RegisterDesk-Mark.png, 256×256, generated from ICON_SRC — never redrawn). The canonical
- * file is a raster on a white square, which on the homepage photograph read as a white
- * app-icon tile. tone='media' draws this instead, so the R sits directly on the image.
- */
-const MARK_ON_MEDIA_SRC = '/logo/RegisterDesk-Mark.png'
-
-/**
- * ═══ WHY `unoptimized` IS REQUIRED, AND WHY IT IS NOT A WORKAROUND ═══════════
+ * ═══ WHY `unoptimized` ═══════════════════════════════════════════════════════
  *
- * `next/image` routes every src through `/_next/image`, and that endpoint REFUSES SVG unless
- * `images.dangerouslyAllowSVG` is set — it answers 400 `"url" parameter is valid but image type
- * is not allowed`. So simply repointing `src` at the .svg swaps one broken image for another.
+ * The mark is a 57 KB first-party PNG already sized for a 2–3× display; routing it through
+ * `/_next/image` would only add a request hop and a cache entry per width. `unoptimized` emits
+ * `src` verbatim and the static handler serves it.
  *
- * The global switch is the wrong lever. `images.remotePatterns` already admits organiser-supplied
- * hosts (Firebase Storage, R2, Cloudinary), so enabling SVG optimisation platform-wide would let
- * an uploaded SVG — an active document that can carry script — be served back from our own
- * origin. That is a stored-XSS surface opened to fix a logo.
+ * It also keeps this component off the optimizer if the mark ever returns to SVG: that
+ * endpoint REFUSES SVG unless `images.dangerouslyAllowSVG` is set, and that global switch must
+ * stay off — `images.remotePatterns` admits organiser-supplied hosts, so it would let an uploaded
+ * SVG (an active document that can carry script) be served from our own origin.
  *
- * `unoptimized` is scoped to this one first-party asset: the element emits `src` verbatim, the
- * optimizer is never consulted, and the SVG is served by the static handler as `image/svg+xml`.
- * The platform SVG policy is untouched.
- *
- * `sizes` is deliberately absent. It existed to steer the optimizer's srcset; with no optimizer
- * in the path there is no srcset to steer, and leaving it would describe behaviour that no
- * longer happens.
+ * `sizes` is deliberately absent: with no optimizer in the path there is no srcset to steer.
  */
 const ICON_UNOPTIMIZED = true
 
 /**
- * The LAYOUT box: the source file's own viewBox, `0 0 1254 1254`.
+ * The LAYOUT box: the file's own pixel size, 256×256.
  *
  * These reserve the correct box before the image loads, which is what keeps the lockup from
  * shifting mid-load, and they are what `w-auto` resolves the width against. The artwork is
- * SQUARE — the mark drawn at `h-[38px]` therefore occupies 38×38 rather than the 33×38 the
- * previous portrait asset did.
- *
- * ⚠ Two properties of the artwork that are the file's, not this component's, and that only a
- * re-export from the design source can change:
- *   • It has NO transparency — an opaque near-white (#fefefe) plate fills the square, so the
- *     mark carries a pale rectangle on any non-white surface.
- *   • The glyph occupies ~72% of the height and ~69% of the width; the rest is the artwork's
- *     own safe-area margin. The mark therefore reads slightly smaller in a given box than a
- *     tightly-cropped asset would.
+ * square and tightly cropped, so the drawn height IS the glyph's height.
  */
-const ICON_W = 1254
-const ICON_H = 1254
+const ICON_W = 256
+const ICON_H = 256
 
 export type BrandLockupSize = 'sm' | 'md' | 'lg'
 
@@ -114,21 +93,26 @@ export type BrandLockupSize = 'sm' | 'md' | 'lg'
 const SIZES: Record<BrandLockupSize, { icon: string; name: string; tag: string; gap: string }> = {
   // Marketing navbar, marketing footer, mobile drawer.
   sm: {
-    icon: 'h-[26px] sm:h-[30px]',
+    // 2026-11-28 — the ticket mark fills its box (the old "R" sat in ~70% of it), so these
+    // heights are now the glyph's real height. Raised one step on every size: the homepage mark
+    // was drawn at ~28 px of glyph and read as undersized beside the 20 px wordmark.
+    icon: 'h-[30px] sm:h-[34px]',
     name: 'text-[16px] sm:text-[17px]',
     tag:  'text-[6.5px] sm:text-[7px] tracking-[0.1em]',
     gap:  'gap-2 sm:gap-2.5',
   },
   // Homepage footer.
   md: {
-    icon: 'h-[30px] md:h-[34px]',
+    icon: 'h-[34px] md:h-[40px]',
     name: 'text-[17px] md:text-[19px]',
     tag:  'text-[7px] md:text-[7.5px] tracking-[0.08em]',
     gap:  'gap-2.5',
   },
   // Homepage navbar — the largest the brand is ever drawn.
   lg: {
-    icon: 'h-[32px] md:h-[38px]',
+    // 46 px wherever the header has room. At lg (1024–1279) the centred primary nav squeezes the
+    // left grid column, so the mark stays at 38 px there and never widens the lockup.
+    icon: 'h-[38px] md:h-[46px] lg:h-[38px] xl:h-[46px]',
     name: 'text-[18px] md:text-[20px]',
     tag:  'text-[7px] md:text-[7.5px] tracking-[0.08em]',
     gap:  'gap-2.5 md:gap-3',
@@ -166,29 +150,22 @@ export function BrandLockup({
       )}
     >
       <Image
-        src={tone === 'media' ? MARK_ON_MEDIA_SRC : ICON_SRC}
+        src={ICON_SRC}
         // Decorative: the wordmark beside it already names the brand, and a second name here
         // would be announced twice.
         alt=""
         aria-hidden
-        width={tone === 'media' ? 256 : ICON_W}
-        height={tone === 'media' ? 256 : ICON_H}
-        // The optimizer rejects SVG; see the note on ICON_UNOPTIMIZED. Without this the
-        // element requests /_next/image and renders a broken image.
+        width={ICON_W}
+        height={ICON_H}
+        // See the note on ICON_UNOPTIMIZED: the file is emitted verbatim, never via /_next/image.
         unoptimized={ICON_UNOPTIMIZED}
-        // RD-SEO-8D · SEO-04 — `priority` makes next/image PRELOAD the file at high fetch priority.
-        // That is right for the 52 KB photography mark, but the canonical SVG is still ~2.4 MB (an
-        // autotrace over an embedded PNG), and preloading it at high priority competed with the
-        // page's real LCP element on every route where the header is solid. An above-the-fold
-        // lockup still loads EAGERLY (never lazy). React 19's server renderer still emits its own
-        // preload hint for any non-lazy image, so the SVG is marked fetchPriority="low" — React
-        // carries that onto the hint — and the logo yields to the page's LCP resources.
-        priority={priority && tone === 'media'}
-        loading={priority && tone !== 'media' ? 'eager' : undefined}
-        fetchPriority={tone === 'media' ? undefined : 'low'}
+        // RD-SEO-8D · SEO-04 — `priority` PRELOADS at high fetch priority. The mark is a 57 KB PNG
+        // on every tone now (the ~2.4 MB SVG that once made this tone-dependent is gone), so an
+        // above-the-fold lockup simply preloads it.
+        priority={priority}
         // `w-auto` with the true intrinsic width/height above is what preserves the ratio;
         // only the height is ever set.
-        className={cn('w-auto shrink-0', s.icon, tone === 'media' && 'scale-[0.84]')}
+        className={cn('w-auto shrink-0', s.icon)}
       />
 
       {/* 2026-11-10 (owner's reference artwork): a fine vertical rule between the mark and the

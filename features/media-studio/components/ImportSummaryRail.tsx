@@ -26,8 +26,9 @@ import { STAGE_ORDER, type ProgressStage } from '@/features/media-studio/utils/q
 import { STAGE_LABEL } from '@/features/media-studio/utils/uploadTimings'
 import type { QueueCounts } from '@/features/media-studio/utils/queueMachine'
 
-/** Which face the rail shows. Derived by the caller from the queue it already holds. */
-export type RailState = 'ready' | 'uploading' | 'complete'
+/** Which face the rail shows. Derived by the caller from the queue it already holds (PH-09: `railStateFor`). */
+export type { RailState } from '@/features/media-studio/utils/railState'
+import type { RailState } from '@/features/media-studio/utils/railState'
 
 export interface ImportSummaryRailProps {
   state: RailState
@@ -63,6 +64,8 @@ export interface ImportSummaryRailProps {
   // ── Existing page callbacks, passed straight through ──
   onStart:  () => void
   onPause:  () => void
+  /** PH-09 — the paused face's primary action. */
+  onResume: () => void
   onCancel: () => void
   onUploadMore: () => void
   galleryHref: string | null
@@ -78,8 +81,17 @@ export interface ImportSummaryRailProps {
 export function ImportSummaryRail(props: ImportSummaryRailProps) {
   return (
     <Card variant="elevated">
+      {/* PH-27 — screen readers hear the change of face (started / paused / finished), not every
+          progress tick. */}
+      <p className="sr-only" aria-live="polite">
+        {props.state === 'uploading' ? 'Uploading photos.'
+          : props.state === 'paused' ? 'Upload paused.'
+          : props.state === 'complete' ? 'Upload complete.' : ''}
+      </p>
       {props.state === 'uploading'
         ? <Uploading {...props} />
+        : props.state === 'paused'
+        ? <Paused {...props} />
         : props.state === 'complete'
           ? <Complete {...props} />
           : <Ready {...props} />}
@@ -222,6 +234,48 @@ function Uploading(p: ImportSummaryRailProps) {
       <div className="flex gap-2">
         <Button variant="outline" size="sm" className="flex-1" onClick={p.onPause}>
           <Pause className="size-4" aria-hidden /> Pause
+        </Button>
+        <Button variant="ghost" size="sm" className="flex-1" onClick={p.onCancel}>
+          <X className="size-4" aria-hidden /> Cancel
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+// ─── PAUSED (PH-09) ───────────────────────────────────────────────────────────
+
+function Paused(p: ImportSummaryRailProps) {
+  const inFlight = p.counts.uploading + p.counts.processing
+  return (
+    <div className="space-y-4">
+      <header className="flex items-center gap-2">
+        <Pause className="size-4 shrink-0 text-warning" aria-hidden />
+        <h2 className="text-fs-md font-semibold text-foreground">Paused</h2>
+        <span className="ml-auto text-fs-md font-bold tabular-nums text-foreground">
+          {p.progress}%
+        </span>
+      </header>
+
+      <ProgressBar value={p.progress} label={`${p.progress}% complete`} />
+
+      <dl className="space-y-1.5">
+        <Metric label="Completed" value={p.counts.completed.toLocaleString('en-IN')} emphasis />
+        <Metric label="Waiting" value={p.counts.paused.toLocaleString('en-IN')} />
+        {inFlight > 0 && (
+          <Metric label="Finishing" value={inFlight.toLocaleString('en-IN')} />
+        )}
+        {p.counts.failed > 0 && (
+          <Metric
+            label="Failed"
+            value={<span className="text-destructive">{p.counts.failed}</span>}
+          />
+        )}
+      </dl>
+
+      <div className="flex gap-2">
+        <Button variant="primary" size="sm" className="flex-1" onClick={p.onResume}>
+          <Play className="size-4" aria-hidden /> Resume
         </Button>
         <Button variant="ghost" size="sm" className="flex-1" onClick={p.onCancel}>
           <X className="size-4" aria-hidden /> Cancel

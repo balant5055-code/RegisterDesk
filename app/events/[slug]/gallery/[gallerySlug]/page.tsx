@@ -167,6 +167,9 @@ export default async function PublicGalleryDetailPage({ params, searchParams }: 
         )}
 
         <PublicPhotoGrid
+          // PH-13 — the album tabs only change `?album=`; a new key gives the grid a fresh
+          // photo list and cursor instead of keeping the previous album's.
+          key={albumSlug ?? 'all'}
           eventSlug={slug}
           eventName={ctx.eventName}
           gallerySlug={gallerySlug}

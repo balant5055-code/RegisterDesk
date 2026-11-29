@@ -40,6 +40,21 @@ import { getCommunicationConfig } from '@/lib/communications/resolveCommunicatio
 // single-attempt by design — only TRANSACTIONAL emails get automatic bounded retry.
 const NON_RETRY_TYPES = new Set<NotificationType>([NotificationType.BROADCAST, NotificationType.CUSTOM_EMAIL])
 const MAX_SEND_ATTEMPTS = 3
+
+/**
+ * RD-SRCH-NTF WP2 · CP3 — OPTIONAL per-send deadline (epoch ms). Callers that omit it behave exactly as before.
+ * With a deadline, a provider attempt is STARTED only when its worst case (the provider's own request timeout,
+ * PROVIDER_ATTEMPT_WORST_MS, plus a margin for the hooks) still fits:
+ *   • attempt 1 does not fit  → { success: false, deferred: true } — the provider was NOT called, no hook fires;
+ *   • a retry does not fit    → the previous DEFINITE rejection, flagged retriesDeferred — provably not delivered.
+ * The retry rules are unchanged: only a definite rejection is retried, never an ambiguous result, at most 3 attempts.
+ */
+export interface SendOptions { deadlineAt?: number }
+/** Flags only a deadline can add to a result (never set when no deadline was given). */
+export interface DeadlineResultFlags { deferred?: true; retriesDeferred?: true }
+/** The worst case of ONE provider attempt: the provider's own request timeout (lib/email/ses.ts, lib/email/resend.ts). */
+export const PROVIDER_ATTEMPT_WORST_MS: Record<EmailProviderName, number> = { ses: 20_000, resend: 15_000 }
+export const ATTEMPT_DEADLINE_MARGIN_MS = 2_000
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
 function channelForType(type: NotificationType): NotificationChannel {
@@ -91,6 +106,8 @@ class NotificationEngine {
     // (every non-event caller: OTP, settlements, payouts, team, licensing, admin alerts)
     // ⇒ the PLATFORM provider chosen by the Super Admin (RD-EMAIL-PROVIDER-04; default SES).
     providerName?: EmailProviderName,
+    // RD-SRCH-NTF WP2 · CP3 — see SendOptions. Omitted ⇒ no deadline, exactly the previous behaviour.
+    opts?: SendOptions,
   ): Promise<EmailResult> {
     const channel = channelForType(type)
     const ctx: NotificationContext = {
@@ -145,18 +162,35 @@ class NotificationEngine {
     // dropped connection, 5xx — the provider may already have accepted it) is final: resending it is
     // how a recipient got the same email two or three times. A suppressed recipient is final too.
     const retryable = channel === NotificationChannel.EMAIL && !NON_RETRY_TYPES.has(type)
+    let lastDefinite: EmailResult | null = null
     for (let attempt = 1; ; attempt++) {
+      // RD-SRCH-NTF WP2 · CP3 — never START an attempt whose worst case would overrun the caller's deadline.
+      if (opts?.deadlineAt !== undefined && channel === NotificationChannel.EMAIL) {
+        const worst = (PROVIDER_ATTEMPT_WORST_MS[effectiveProvider as EmailProviderName] ?? PROVIDER_ATTEMPT_WORST_MS.ses) + ATTEMPT_DEADLINE_MARGIN_MS
+        if (Date.now() + worst > opts.deadlineAt) {
+          if (attempt === 1) {
+            const deferred: EmailResult & DeadlineResultFlags = { success: false, error: 'deferred_deadline', deferred: true }
+            return deferred                                  // the provider was not called: nothing to report to hooks
+          }
+          const final: EmailResult & DeadlineResultFlags = { ...(lastDefinite ?? { success: false, error: 'send failed' }), success: false, retriesDeferred: true }
+          await runHook('afterSend', h => h.afterSend?.(ctx, final))
+          return final
+        }
+      }
       try {
         const result = await dispatch(provider, payload)
         if (result.success || !retryable || result.deliveryUnknown || result.suppressed || attempt >= MAX_SEND_ATTEMPTS) {
           await runHook('afterSend', h => h.afterSend?.(ctx, result))
           return result
         }
+        lastDefinite = result
       } catch (err) {
         if (!retryable || attempt >= MAX_SEND_ATTEMPTS) {
           await runHook('onError', h => h.onError?.(ctx, err))
           throw err   // preserve pre-engine propagation semantics
         }
+        // A throw is pre-provider (adapters return a result for everything after a request starts): not delivered.
+        lastDefinite = { success: false, error: err instanceof Error ? err.message : 'send failed' }
       }
       await sleep(200 * 2 ** (attempt - 1))   // 200ms, then 400ms
     }

@@ -19,6 +19,7 @@
 
 import { storage } from '@/features/platform-storage'
 import { resolveRenditionUrl } from '@/features/media-studio/services/uploadService'
+import { isPublicCopyConfirmed } from '@/features/media-studio/utils/publicCopyConfirmation'
 import { findPublicEvent } from '@/lib/events/publicEventAccess'
 // RD-MS-CLOSURE-01 · the SAME resolver the organizer side uses. No parallel config path.
 import { resolveMediaConfig } from '@/lib/config/resolveMediaConfig'
@@ -117,8 +118,11 @@ async function publicUrlFor(asset: MediaAssetDoc, preference: readonly ('origina
   const chosen = pickRendition(asset, preference)
   if (!chosen) return null
   // The asset is PUBLIC — `isPubliclyVisible` has already established that — so the strategy
-  // is public-with-signed-fallback, never a gated signature.
-  return resolveRenditionUrl(chosen.path, 'PUBLIC')
+  // is public-with-signed-fallback, never a gated signature. RD-STORAGE-04 F2 — and "public" only
+  // when THIS rendition's public copy is confirmed for its current source version.
+  return resolveRenditionUrl(chosen.path, 'PUBLIC', {
+    publicCopyConfirmed: isPublicCopyConfirmed(asset, chosen.rendition),
+  })
 }
 
 function downloadHref(eventSlug: string, assetId: string): string {

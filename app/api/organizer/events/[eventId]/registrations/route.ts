@@ -26,6 +26,7 @@
 //              search; partial-name matching stays a client refinement over the page.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { Timestamp }      from 'firebase-admin/firestore'
 import { parseTrendDays, trendRanges } from '@/lib/events/registrationTrend'
 import { adminDb }        from '@/lib/firebase/admin'
@@ -169,6 +170,12 @@ export async function GET(
   // ── 1. Auth ────────────────────────────────────────────────────────────────
   const authz = await authorizeWorkspace(req, 'registrations')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-SRCH-NTF WP1 — a free-text search can scan up to SEARCH_SCAN_CAP rows: throttled per member,
+  // straight after authentication (before any data is read).
+  if ((req.nextUrl.searchParams.get('q') ?? '').trim()) {
+    const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, RATE_POLICY.organizerSearch)
+    if (limited) return limited
+  }
   const uid = authz.workspaceUid
 
   const { eventId } = await context.params

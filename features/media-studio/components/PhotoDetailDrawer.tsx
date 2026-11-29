@@ -16,6 +16,7 @@
 // It fetches NOTHING. The drawer opens on a photo the grid has already loaded, so a second
 // round trip would buy an identical answer.
 
+import { useEffect, useRef } from 'react'
 import { Download, Loader2, X } from 'lucide-react'
 import { Button, StatusChip } from '@/components/ui'
 import { cn } from '@/lib/utils/cn'
@@ -58,6 +59,22 @@ export function PhotoDetailDrawer({
 
   const vis = VISIBILITY_LABEL[asset.visibility]
 
+  // PH-27 — keyboard: focus moves into the drawer when it opens, Escape closes it, and focus
+  // returns to the tile that opened it. Still non-modal: nothing traps focus.
+  const panelRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+  useEffect(() => { onCloseRef.current = onClose }, [onClose])
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    panelRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onCloseRef.current() }
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      opener?.focus()
+    }
+  }, [])
+
   return (
     <>
       {/* Click-away. A plain overlay rather than a modal library: the drawer is informational
@@ -68,12 +85,14 @@ export function PhotoDetailDrawer({
         aria-hidden
       />
       <aside
+        ref={panelRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="false"
         aria-label={`Photo details${asset.originalFilename ? `: ${asset.originalFilename}` : ''}`}
         className={cn(
           'fixed right-0 top-0 z-50 flex h-full w-full max-w-md flex-col',
-          'border-l border-border bg-background shadow-xl',
+          'border-l border-border bg-background shadow-xl outline-none',
           // Respects a reduced-motion preference — the slide is decoration.
           'motion-safe:animate-in motion-safe:slide-in-from-right motion-safe:duration-200',
         )}

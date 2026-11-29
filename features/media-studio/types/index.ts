@@ -96,6 +96,29 @@ export interface RenditionRecord {
   mimeType: string
   width:    number | null
   height:   number | null
+  /**
+   * RD-STORAGE-04 F2 — the private object's version fingerprint (its ETag, unquoted), read from
+   * the bucket by the HEAD the upload completion already performs. A public-copy confirmation is
+   * valid only for THIS version. Absent on records written before RD-STORAGE-04 ⇒ such a rendition
+   * can never be confirmed (fail closed) until a later phase re-reads it.
+   */
+  etag?:    string
+}
+
+/** RD-STORAGE-04 F2 — the renditions that may have a public copy (the public-object allow-list). */
+export type PublicCopyRendition = 'medium' | 'thumbnail'
+
+/**
+ * RD-STORAGE-04 F2 — evidence that ONE rendition's public copy exists and was verified.
+ * Written only after a successful conditional copy pinned to `sourceEtag`. Stored on the
+ * canonical `mediaAssets` record (no second record). Never contains a URL or a secret.
+ */
+export interface PublicCopyConfirmation {
+  /** The object key that was copied — must equal the rendition's current path. */
+  path:        string
+  /** The private source version that was verified and copied — must equal the rendition's `etag`. */
+  sourceEtag:  string
+  confirmedAt: unknown
 }
 
 export type MediaAssetStatus =
@@ -162,6 +185,20 @@ export interface MediaAssetDoc {
   profileId:     string
   status:        MediaAssetStatus
   visibility:    'PUBLIC' | 'PRIVATE' | 'SIGNED_URL'
+  /**
+   * RD-STORAGE-04 F2 — verified public copies, per rendition. A durable public URL is returned
+   * for a rendition ONLY when its entry here is valid (utils/publicCopyConfirmation.ts). Cleared on
+   * delete, on a visibility change away from PUBLIC, on unpublish and on a failed re-verification;
+   * dropped by any re-registration (which rewrites the record).
+   */
+  publicCopies?: Partial<Record<PublicCopyRendition, PublicCopyConfirmation>>
+  /**
+   * RD-STORAGE-04 Phase 2A — public-bucket objects whose removal FAILED after their confirmation was
+   * invalidated. The durable retry record: the media maintenance run retries them
+   * (`retryPendingPublicCleanups`) and clears each path once removed. Keys only — never URLs.
+   */
+  publicCleanupPending?: boolean
+  publicCleanupPaths?:   string[]
 
   uploadedBy:    string
   uploadedAt:    unknown
@@ -304,6 +341,13 @@ export interface MediaAssetView {
 export type MediaBulkAction = 'delete' | 'move' | 'visibility'
 
 export const MEDIA_BULK_ACTIONS: readonly MediaBulkAction[] = ['delete', 'move', 'visibility']
+
+/**
+ * RD-STORAGE-04 Phase 2A — the `kind` of a public-copy REVOCATION job in `MEDIA_JOBS` (one event
+ * became ineligible for public delivery). Bulk jobs carry no `kind`; the maintenance driver
+ * dispatches on it. Not cancellable by an organizer (a takedown must not be undoable by its owner).
+ */
+export const PUBLIC_COPY_REVOKE_KIND = 'public_copy_revoke' as const
 
 export function isMediaBulkAction(v: unknown): v is MediaBulkAction {
   return typeof v === 'string' && (MEDIA_BULK_ACTIONS as readonly string[]).includes(v)

@@ -50,5 +50,26 @@ export {
 } from './utils/validation'
 export { sha256Hex, isSameContent } from './utils/checksum'
 
+// ── RD-STORAGE-04 · private/public bucket routing ───────────────────────────
+// THE public-object allow-list (pure): which keys may ever be public.
+export {
+  PUBLIC_OBJECT_RULES, PUBLIC_OBJECT_TYPES, assertPublicListPrefix, assertPublicObjectKey,
+  classifyPublicObjectKey, isPublicObjectKey, publicListPrefixesForEvent, verifyPublicCopySource,
+} from './utils/publicObjects'
+export type {
+  PublicCopySource, PublicCopyVerdict, PublicKeyVerdict, PublicObjectRule,
+} from './utils/publicObjects'
+// Topology + isolation rules (pure).
+export {
+  evaluatePrivateBucketIsolation, evaluatePublicBucket, resolveDeploymentEnv, validatePublicBaseUrl,
+  validatedPublicMediaHost, validatePublicMediaHostname,
+} from './utils/storageTopology'
+export type {
+  DeploymentEnv, PrivateBucketIsolation, PublicBucketState, PublicBucketStatus,
+} from './utils/storageTopology'
+
 // ── Provider configuration status (for a health check / admin diagnostic) ────
-export { isR2Configured, missingR2Vars } from './providers/cloudflare-r2/config'
+export {
+  isR2Configured, missingR2Vars, deploymentEnv, privateBucketIsolation, publicStorageStatus,
+  r2ConfigStatus, storageDiagnostics,
+} from './providers/cloudflare-r2/config'

@@ -24,8 +24,11 @@ import type {
 import type { ProviderPutInput, StorageProvider } from '@/features/platform-storage/interfaces/StorageProvider'
 import { assertSafeKey } from '@/features/platform-storage/utils/paths'
 import {
-  LIST_MAX_KEYS, R2_REGION, SIGNED_URL_DEFAULT_SECONDS, SIGNED_URL_MAX_SECONDS,
-  isR2Configured, requireR2Config, type R2Config,
+  assertPublicListPrefix, assertPublicObjectKey, isPublicObjectKey, verifyPublicCopySource,
+} from '@/features/platform-storage/utils/publicObjects'
+import {
+  LIST_MAX_KEYS, PUBLIC_BUCKET_CACHE_CONTROL, R2_REGION, SIGNED_URL_DEFAULT_SECONDS, SIGNED_URL_MAX_SECONDS,
+  isR2Configured, publicStorageStatus, requireR2Config, type R2Config,
 } from './config'
 
 /** Vendor error shape we read without importing a class. */
@@ -47,11 +50,19 @@ function translate(err: unknown, context: string): StorageError {
   const code   = e.name ?? e.Code ?? 'UnknownError'
   const status = e.$metadata?.httpStatusCode
 
+  // RD-STORAGE-04 — the bucket check comes FIRST: R2/S3 report a missing bucket as HTTP 404 too, and
+  // reading it as "object not found" would make exists() say false and delete() succeed against a
+  // bucket that does not exist. (A HEAD carries no response body, so a HEAD against a missing bucket
+  // still arrives as a bare `NotFound` — the SDK cannot tell the two apart there.)
+  if (code === 'NoSuchBucket') {
+    return new StorageError('BUCKET_NOT_FOUND', `${context}: the configured bucket does not exist.`, code)
+  }
   if (code === 'NoSuchKey' || code === 'NotFound' || status === 404) {
     return new StorageError('NOT_FOUND', `${context}: object not found.`, code)
   }
-  if (code === 'NoSuchBucket') {
-    return new StorageError('BUCKET_NOT_FOUND', `${context}: the configured bucket does not exist.`, code)
+  // RD-STORAGE-04 F4 — a conditional copy whose source no longer matches the verified ETag.
+  if (code === 'PreconditionFailed' || status === 412) {
+    return new StorageError('CONFLICT', `${context}: the source object changed since it was verified.`, code)
   }
   if (
     code === 'InvalidAccessKeyId' || code === 'SignatureDoesNotMatch' ||
@@ -328,11 +339,32 @@ export class CloudflareR2Provider implements StorageProvider {
 
     const isWrite = options.operation === 'write'
 
+    // P2.2A — opt-in write-once, exact-length PUT (Media Studio photo renditions only). Validated
+    // here, before anything is signed: a write-once URL with no real length would be meaningless.
+    const writeOnce = options.writeOnce
+    if (writeOnce !== undefined) {
+      if (!isWrite) throw new StorageError('INVALID_INPUT', `sign ${options.path}: writeOnce applies to write URLs only.`)
+      if (!Number.isSafeInteger(writeOnce.contentLength) || writeOnce.contentLength <= 0) {
+        throw new StorageError('INVALID_INPUT', `sign ${options.path}: writeOnce needs a positive integer content length.`)
+      }
+      if (!options.mimeType) throw new StorageError('INVALID_INPUT', `sign ${options.path}: writeOnce needs a content type.`)
+    }
+
     // RD-CERT-ARTIFACT-01 — `ResponseContentDisposition` is folded into the SIGNATURE, so a
     // recipient cannot strip or rewrite it to turn an attachment into an inline render.
     // Ignored for `write`, where the header has no meaning.
+    //
+    // P2.2A — with `writeOnce`, the PUT also carries `If-None-Match: *` and the exact
+    // `Content-Length`. The SDK serialises both as request HEADERS (not query parameters), and the
+    // SigV4 presigner signs every header present on the request that is not on its unsignable list —
+    // neither is — so both land in `X-Amz-SignedHeaders` with their values in the canonical request.
+    // tests/unit/mediaWriteOnceSigning.test.ts proves this against the installed SDK with an
+    // independent SigV4 verifier, rather than trusting the option names.
     const command = isWrite
-      ? new PutObjectCommand({ Bucket: config.bucket, Key: options.path, ContentType: options.mimeType })
+      ? new PutObjectCommand({
+          Bucket: config.bucket, Key: options.path, ContentType: options.mimeType,
+          ...(writeOnce ? { IfNoneMatch: '*', ContentLength: writeOnce.contentLength } : {}),
+        })
       : new GetObjectCommand({
           Bucket: config.bucket,
           Key:    options.path,
@@ -351,19 +383,192 @@ export class CloudflareR2Provider implements StorageProvider {
       // Reads keep the original client and the original options: that path is in production
       // today and is deliberately left byte-identical.
       return isWrite
-        ? await getSignedUrl(presigner, command, { expiresIn, signableHeaders: new Set(['content-type']) })
+        ? await getSignedUrl(presigner, command, {
+            expiresIn,
+            signableHeaders: writeOnce
+              ? new Set(['content-type', 'content-length', 'if-none-match'])
+              : new Set(['content-type']),
+          })
         : await getSignedUrl(client, command, { expiresIn })
     } catch (err) {
       throw translate(err, `sign ${options.path}`)
     }
   }
 
-  /** Null when no public domain is attached to the bucket — the stricter, valid setup. */
+  /**
+   * The durable URL of a key in the separate PUBLIC bucket, or null.
+   *
+   * RD-STORAGE-04 — null unless ALL of: R2 is configured; the public bucket is fully enabled for
+   * this deployment (distinct bucket, matching R2_PUBLIC_BUCKET_ENV, valid R2_PUBLIC_URL); and
+   * `key` is an allow-listed public object. It used to return `${R2_PUBLIC_URL}/${key}` for ANY
+   * safe key, which made R2_PUBLIC_URL a domain for the PRIVATE bucket. A null makes every caller
+   * fall back to a signed URL from the private bucket — exactly today's production behaviour.
+   */
   publicUrl(key: string): string | null {
     if (!this.isConfigured()) return null
     const { config } = this.conn()
-    if (!config.publicUrl) return null
+    if (!config.publicUrl || !config.publicBucket) return null
     assertSafeKey(key)
+    if (!isPublicObjectKey(key)) return null
     return `${config.publicUrl}/${key}`
+  }
+
+  // ── RD-STORAGE-04 · the separate PUBLIC bucket ─────────────────────────────
+  // Reached ONLY through these methods. The key is validated against the allow-list BEFORE the
+  // configuration is even read, so a refused key never costs a network call. Every other method
+  // in this class still addresses `config.bucket` (private), byte-for-byte as before.
+
+  /** The public bucket, or NOT_CONFIGURED naming why it is off (never a secret). */
+  private publicBucketOrThrow(context: string): { client: S3Client; config: R2Config; bucket: string } {
+    const { client, config } = this.conn()
+    if (!config.publicBucket) {
+      const why = publicStorageStatus().reasons.join(' ') || 'Public storage is disabled.'
+      throw new StorageError('NOT_CONFIGURED', `${context}: ${why}`)
+    }
+    return { client, config, bucket: config.publicBucket }
+  }
+
+  /**
+   * Copies `key` from the PRIVATE bucket to the SAME key in the PUBLIC bucket. The private object
+   * is never moved, modified or deleted.
+   *
+   *   1. HEAD the private source.
+   *   2. F3 — verify it: an allowed image type for the key's rendition, a type whose extension
+   *      matches the key, a positive size within the rendition's ceiling, and an ETag. Anything
+   *      else is refused and NOTHING reaches the public bucket.
+   *   3. F4 — copy CONDITIONALLY (`CopySourceIfMatch` = the verified ETag): if the source was
+   *      replaced or deleted after step 1, the copy fails (CONFLICT / NOT_FOUND) instead of
+   *      publishing bytes that were never verified.
+   *   4. Belt and braces: if the copy reports an ETag different from the verified one, the public
+   *      copy is removed and CONFLICT is thrown.
+   *
+   * The copy carries the VERIFIED Content-Type and the bounded public-copy Cache-Control.
+   * `MetadataDirective: 'REPLACE'` also drops the source's user metadata (uploader id, original
+   * filename) — none of it belongs on a public object.
+   */
+  async copyToPublic(key: string, options?: { expectedEtag?: string }): Promise<{ sourceEtag: string }> {
+    assertPublicObjectKey(key)
+    const { client, config, bucket } = this.publicBucketOrThrow(`publish ${key}`)
+
+    let head: { ContentType?: string; ContentLength?: number; ETag?: string }
+    try {
+      head = await client.send(new HeadObjectCommand({ Bucket: config.bucket, Key: key }))
+    } catch (err) {
+      throw translate(err, `publish ${key} (read source)`)
+    }
+
+    const verdict = verifyPublicCopySource(key, {
+      contentType: head.ContentType, contentLength: head.ContentLength, etag: head.ETag,
+    })
+    if (!verdict.ok) throw new StorageError(verdict.code, `publish ${key}: refused — ${verdict.reason}`)
+
+    // RD-STORAGE-04 F2 — the caller's RECORDED source version must still be the current one;
+    // otherwise nothing is copied (an old confirmation must never cover a changed source).
+    if (options?.expectedEtag !== undefined && cleanEtag(options.expectedEtag) !== cleanEtag(verdict.etag)) {
+      throw new StorageError('CONFLICT', `publish ${key}: the source is no longer the recorded version.`)
+    }
+
+    let resultEtag: string | null = null
+    try {
+      const res = await client.send(new CopyObjectCommand({
+        Bucket:            bucket,
+        Key:               key,
+        // CopySource is `{bucket}/{key}` and must be URI-encoded — the SOURCE is the private bucket.
+        CopySource:        `${config.bucket}/${encodeURIComponent(key).replace(/%2F/g, '/')}`,
+        CopySourceIfMatch: verdict.etag,
+        MetadataDirective: 'REPLACE',
+        ContentType:       verdict.mimeType,
+        CacheControl:      PUBLIC_BUCKET_CACHE_CONTROL,
+      }))
+      resultEtag = cleanEtag(res?.CopyObjectResult?.ETag)
+    } catch (err) {
+      throw translate(err, `publish ${key}`)
+    }
+
+    if (resultEtag !== null && resultEtag !== cleanEtag(verdict.etag)) {
+      await this.deleteFromPublic(key).catch(() => undefined)   // best effort; the reconciler is authoritative
+      throw new StorageError('CONFLICT', `publish ${key}: the copied object does not match the verified source; the public copy was removed.`)
+    }
+    return { sourceEtag: cleanEtag(verdict.etag) ?? '' }
+  }
+
+  /** Removes `key` from the PUBLIC bucket only. Idempotent. */
+  async deleteFromPublic(key: string): Promise<void> {
+    assertPublicObjectKey(key)
+    const { client, bucket } = this.publicBucketOrThrow(`unpublish ${key}`)
+    try {
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+    } catch (err) {
+      const translated = translate(err, `unpublish ${key}`)
+      if (translated.code === 'NOT_FOUND') return
+      throw translated
+    }
+  }
+
+  /** Phase 2B.1 — HEAD one allow-listed key in the PUBLIC bucket. Read-only. */
+  async getPublicMetadata(key: string): Promise<ObjectMetadata> {
+    assertPublicObjectKey(key)
+    const { client, bucket } = this.publicBucketOrThrow(`public metadata ${key}`)
+    try {
+      const res = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+      return {
+        path: key, size: res.ContentLength ?? 0, mimeType: res.ContentType ?? 'application/octet-stream',
+        updatedAt: isoOrNull(res.LastModified), checksum: cleanEtag(res.ETag),
+      }
+    } catch (err) {
+      throw translate(err, `public metadata ${key}`)
+    }
+  }
+
+  /** Phase 2B.1 — bounded, paginated listing of the PUBLIC bucket (reconciliation only). Read-only. */
+  async scanPublic(options: ListOptions): Promise<ListResult> {
+    if (options.prefix !== '') assertSafeKey(options.prefix)
+    const { client, bucket } = this.publicBucketOrThrow('public scan')
+    const limit = Math.min(Math.max(1, options.limit ?? LIST_MAX_KEYS), LIST_MAX_KEYS)
+    try {
+      const res = await client.send(new ListObjectsV2Command({
+        Bucket: bucket, Prefix: options.prefix || undefined, MaxKeys: limit, ContinuationToken: options.cursor ?? undefined,
+      }))
+      const objects: ObjectMetadata[] = (res.Contents ?? []).map(o => ({
+        path: o.Key ?? '', size: o.Size ?? 0, mimeType: 'application/octet-stream',
+        updatedAt: isoOrNull(o.LastModified), checksum: cleanEtag(o.ETag),
+      })).filter(o => o.path !== '')
+      return { objects, nextCursor: res.IsTruncated ? (res.NextContinuationToken ?? null) : null }
+    } catch (err) {
+      throw translate(err, 'public scan')
+    }
+  }
+
+  /** Lists the PUBLIC bucket under one approved event rendition prefix only. */
+  async listPublic(options: ListOptions): Promise<ListResult> {
+    assertPublicListPrefix(options.prefix)
+    const { client, bucket } = this.publicBucketOrThrow(`public list ${options.prefix}`)
+    const limit = Math.min(Math.max(1, options.limit ?? LIST_MAX_KEYS), LIST_MAX_KEYS)
+    try {
+      const res = await client.send(new ListObjectsV2Command({
+        Bucket: bucket, Prefix: options.prefix, MaxKeys: limit, ContinuationToken: options.cursor ?? undefined,
+      }))
+      const objects: ObjectMetadata[] = (res.Contents ?? []).map(o => ({
+        path: o.Key ?? '', size: o.Size ?? 0, mimeType: 'application/octet-stream',
+        updatedAt: isoOrNull(o.LastModified), checksum: cleanEtag(o.ETag),
+      })).filter(o => o.path !== '')
+      return { objects, nextCursor: res.IsTruncated ? (res.NextContinuationToken ?? null) : null }
+    } catch (err) {
+      throw translate(err, `public list ${options.prefix}`)
+    }
+  }
+
+  /** Whether `key` exists in the PUBLIC bucket. */
+  async existsInPublic(key: string): Promise<boolean> {
+    assertPublicObjectKey(key)
+    const { client, bucket } = this.publicBucketOrThrow(`public exists ${key}`)
+    try {
+      await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+      return true
+    } catch (err) {
+      const translated = translate(err, `public exists ${key}`)
+      if (translated.code === 'NOT_FOUND') return false
+      throw translated
+    }
   }
 }

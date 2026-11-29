@@ -12,7 +12,7 @@
 // Everything goes through @/features/platform-storage. This route never names Cloudflare R2.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { authorizeMedia } from '@/features/media-studio/services/authorize'
+import { authorizeMedia, ownedEventExists } from '@/features/media-studio/services/authorize'
 import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
 import { getOwnedGallery, getOwnedAlbum } from '@/features/media-studio/repositories/galleryRepo'
 import { newAssetId } from '@/features/media-studio/repositories/assetRepo'
@@ -20,11 +20,13 @@ import { checkSize, resolveMediaConfig } from '@/lib/config/resolveMediaConfig'
 // RD-PHOTO-01 — every upload takes one unit of the event's PAID photo capacity, transactionally.
 import { reservePhotoUpload } from '@/features/media-studio/services/photoCapacityGate'
 import {
-  isStorageReady, prepareUploads, type PreparedRendition, type RenditionRequest,
+  isStorageReady, prepareUploads, isMediaStudioRenditionMime, MEDIA_STUDIO_RENDITION_MIME,
+  type PreparedRendition, type RenditionRequest,
 } from '@/features/media-studio/services/uploadService'
 import {
   MEDIA_RENDITIONS, type MediaRendition, type RenditionRecord,
 } from '@/features/media-studio/types'
+import { bindPrepareProfile } from '@/features/media-studio/services/jpegUploadPolicy'
 
 export interface PrepareUploadResponse {
   assetId:    string
@@ -91,7 +93,27 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (!mimeType || !Number.isFinite(size) || size <= 0) {
       return NextResponse.json({ error: 'Each rendition needs a mimeType and a positive size.' }, { status: 400 })
     }
-    requests.push({ rendition: rendition as MediaRendition, mimeType, size })
+    // PO-1 — new Media Studio photos are optimized JPEG only. Refused before any tenant read,
+    // signed URL or capacity reservation, so a refused request consumes nothing.
+    if (!isMediaStudioRenditionMime(mimeType)) {
+      return NextResponse.json(
+        { error: 'Media Studio stores optimized JPEG photos only.', code: 'UPLOAD_FORMAT_REJECTED' },
+        { status: 415 },
+      )
+    }
+    requests.push({ rendition: rendition as MediaRendition, mimeType: MEDIA_STUDIO_RENDITION_MIME, size })
+  }
+
+  // Task 1.1 P2 — bind the compression profile NOW. /complete checks the stored JPEG against the
+  // profile recorded on this reservation and ignores any profile the client sends later. Omitted
+  // ⇒ Balanced (older clients); anything but a writable preset id is refused before any tenant
+  // read, signed URL or capacity reservation.
+  const profile = bindPrepareProfile(raw.profileId)
+  if (!profile.ok) {
+    return NextResponse.json(
+      { error: 'Unknown compression profile. Choose Balanced, Web or Ultra.', code: 'UPLOAD_PROFILE_REJECTED' },
+      { status: 400 },
+    )
   }
 
   // Tenant checks BEFORE minting any capability.
@@ -112,11 +134,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // Event override → licence tier → global default — for upload SIZE and default visibility only.
   // RD-PHOTO-01: the photo COUNT is no longer a resolved limit. `maxPhotosPerEvent` grants nothing;
   // the event's paid photo capacity is decided by reservePhotoUpload below.
-  const limits = await resolveMediaConfig({
-    organizerUid: authz.workspaceUid,
-    eventId:      gallery.eventId,
-    eventSlug:    gallery.eventSlug,
-  })
+  // PH-18 — read alongside the limits (independent), so it adds no round trip to the critical path.
+  const [limits, eventExists] = await Promise.all([
+    resolveMediaConfig({
+      organizerUid: authz.workspaceUid,
+      eventId:      gallery.eventId,
+      eventSlug:    gallery.eventSlug,
+    }),
+    ownedEventExists(authz.workspaceUid, gallery.eventId),
+  ])
+  if (!eventExists) {
+    return NextResponse.json({ error: 'This event no longer exists, so photos cannot be uploaded to it.' }, { status: 404 })
+  }
 
   // Largest stored rendition. The platform-storage policy still applies as an absolute
   // ceiling underneath — this can tighten it, never widen it past what storage accepts.
@@ -168,6 +197,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       // workspace setting.
       visibility:   limits.defaultVisibility,
       uploadedBy:   authz.callerUid,
+      profileId:    profile.profileId,
     })
   } catch (err) {
     // FAIL-CLOSED: no reservation (or no capacity decision) ⇒ no upload URL.

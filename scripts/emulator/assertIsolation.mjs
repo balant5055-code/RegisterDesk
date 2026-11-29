@@ -17,7 +17,7 @@ import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 const { loadEnvConfig } = require('@next/env')
-const { emulatorIsolationProblems } = await import('../../lib/emulatorIsolation.ts')
+const { emulatorIsolationProblems, r2StagingTestVerdict, R2_STAGING_TEST_BUCKET_NAME } = await import('../../lib/emulatorIsolation.ts')
 
 const root = process.cwd()
 const dev = process.argv.includes('--dev')
@@ -46,4 +46,8 @@ if (problems.length) {
   console.error('\nFix .env.emulator (see its RD-STORAGE-02 / PL-A9B blocks). No value was printed.\n')
   process.exit(1)
 }
-console.log(`✓ Emulator isolation verified (${dev ? 'dev' : 'build/start'}): Firebase → emulators, no live payment / email / storage / telemetry / admin credentials, AWS credential chain disabled.`)
+// P2.2B.2 — say so plainly when the one staging-R2 exception is in effect (the bucket name is a constant, not a secret).
+const staging = r2StagingTestVerdict(env)
+console.log(staging.active && staging.ok
+  ? `✓ Emulator isolation verified (${dev ? 'dev' : 'build/start'}): Firebase → emulators, no live payment / email / telemetry / admin credentials, AWS credential chain disabled. STORAGE → the staging R2 bucket ${R2_STAGING_TEST_BUCKET_NAME} ONLY (P2.2B.2 exception).`
+  : `✓ Emulator isolation verified (${dev ? 'dev' : 'build/start'}): Firebase → emulators, no live payment / email / storage / telemetry / admin credentials, AWS credential chain disabled.`)

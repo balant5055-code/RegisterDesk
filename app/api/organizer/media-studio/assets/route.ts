@@ -23,7 +23,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import { getOwnedGallery } from '@/features/media-studio/repositories/galleryRepo'
 import { listAssets, serializeAsset } from '@/features/media-studio/repositories/assetRepo'
-import { resolveRenditionUrl } from '@/features/media-studio/services/uploadService'
+import { resolveAssetRenditionUrl } from '@/features/media-studio/services/uploadService'
 import type { MediaAssetView } from '@/features/media-studio/types'
 
 export interface AssetListResponse {
@@ -84,15 +84,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     : page.assets
 
   const assets = await Promise.all(matched.map(async a => {
-    const thumb    = a.renditions.thumbnail ?? a.renditions.medium ?? a.renditions.original
-    const thumbUrl = thumb ? await resolveRenditionUrl(thumb.path, a.visibility) : null
+    // RD-STORAGE-04 F2 — resolved through the confirmation-aware resolver: a public URL only for a
+    // rendition whose public copy is confirmed for its current version; otherwise signed, as before.
+    const thumbUrl = await resolveAssetRenditionUrl(a, ['thumbnail', 'medium', 'original'])
 
     // Reverse priority: the largest rendition that exists. `thumbnail` is a last resort,
     // reached only when an import produced nothing else.
-    const large = wantPreview
-      ? (a.renditions.medium ?? a.renditions.original ?? a.renditions.thumbnail)
-      : null
-    const largeUrl = large ? await resolveRenditionUrl(large.path, a.visibility) : null
+    const largeUrl = wantPreview ? await resolveAssetRenditionUrl(a, ['medium', 'original', 'thumbnail']) : null
 
     return serializeAsset(a, thumbUrl, largeUrl)
   }))

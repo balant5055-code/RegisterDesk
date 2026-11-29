@@ -51,9 +51,11 @@ vi.mock('@/features/media-studio/services/uploadService', async orig => ({
   }),
   resolveRenditionUrl: async () => null,
 }))
-vi.mock('@/lib/uploads/readObjectHead', () => ({
-  readObjectHead: async () => (h.head === 'null' ? null : h.head === 'text' ? new Uint8Array([0x3c, 0x68, 0x74, 0x6d]) : new Uint8Array([0xff, 0xd8, 0xff, 0xe0])),
-}))
+// Task 1.1 P2 — 'jpeg' is a structurally valid JPEG header: /complete now parses it.
+vi.mock('@/lib/uploads/readObjectHead', async () => {
+  const { VALID_JPEG_HEAD } = await import('@/tests/fixtures/jpeg/validJpegHead')
+  return { readObjectHead: async () => (h.head === 'null' ? null : h.head === 'text' ? new Uint8Array([0x3c, 0x68, 0x74, 0x6d]) : VALID_JPEG_HEAD) }
+})
 vi.mock('@/features/platform-storage', async orig => ({
   ...(await orig<typeof import('@/features/platform-storage')>()),
   storage: {

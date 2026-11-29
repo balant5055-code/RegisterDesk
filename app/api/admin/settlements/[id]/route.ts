@@ -246,7 +246,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
     })
 
     // H.4.3: organizer Notification Center inbox (best-effort).
-    void notifySettlement({ workspaceUid: d.organizerUid, settlementId: id, kind: 'approved', amountPaise: d.amountPaise })
+    // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+    await notifySettlement({ workspaceUid: d.organizerUid, settlementId: id, kind: 'approved', amountPaise: d.amountPaise })
 
     return NextResponse.json({ id, status: 'approved' } satisfies AdminSettlementPatchResponse)
   }
@@ -343,7 +344,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
     scheduleOrganizerNotice(settlementNoticeId(id, 'rejected'))
 
     // H.4.3: organizer Notification Center inbox (best-effort).
-    void notifySettlement({ workspaceUid: captured.organizerUid, settlementId: id, kind: 'rejected', amountPaise: captured.amountPaise, reason: captured.adminNote || undefined })
+    // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+    await notifySettlement({ workspaceUid: captured.organizerUid, settlementId: id, kind: 'rejected', amountPaise: captured.amountPaise, reason: captured.adminNote || undefined })
 
     return NextResponse.json({ id, status: 'rejected' } satisfies AdminSettlementPatchResponse)
   }
@@ -397,7 +399,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
       return NextResponse.json({ error: 'The review could not be resolved. Nothing was changed.' }, { status: 500 })
     }
     // M1.1 — one notice per resolved review (keyed by the review's trigger): a later review's resume is notified too
-    void notifySettlement({ workspaceUid: captured.organizerUid, settlementId: id, kind: 'resumed', amountPaise: captured.amountPaise, eventKey: captured.reviewRef })
+    // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+    await notifySettlement({ workspaceUid: captured.organizerUid, settlementId: id, kind: 'resumed', amountPaise: captured.amountPaise, eventKey: captured.reviewRef })
     return NextResponse.json({ id, status: captured.status } satisfies AdminSettlementPatchResponse)
   }
 
@@ -494,7 +497,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
       })
     }
     scheduleOrganizerNotice(settlementNoticeId(id, 'paid'))   // EMAIL-REL-3 — staged with the transfer record
-    void notifySettlement({ workspaceUid: out.organizerUid, settlementId: id, kind: 'paid', amountPaise: out.amountPaise })
+    // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+    await notifySettlement({ workspaceUid: out.organizerUid, settlementId: id, kind: 'paid', amountPaise: out.amountPaise })
     void enqueueWebhook(out.organizerUid, 'settlement.paid', { settlementId: id, amountPaise: out.amountPaise, utrNumber }).catch(() => {})
     return NextResponse.json({ id, status: 'paid' } satisfies AdminSettlementPatchResponse)
   }
@@ -664,7 +668,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
         })
       }
       scheduleOrganizerNotice(settlementNoticeId(id, 'paid'))   // EMAIL-REL-3 — staged with the recorded transfer
-      void notifySettlement({ workspaceUid: out.organizerUid, settlementId: id, kind: 'paid', amountPaise: out.amountPaise })
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      await notifySettlement({ workspaceUid: out.organizerUid, settlementId: id, kind: 'paid', amountPaise: out.amountPaise })
       void enqueueWebhook(out.organizerUid, 'settlement.paid', { settlementId: id, amountPaise: out.amountPaise, utrNumber: utr }).catch(() => {})
     }
     return NextResponse.json({ id, status: 'paid', duplicate: out.duplicate })
@@ -843,7 +848,8 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
     scheduleOrganizerNotice(settlementNoticeId(id, 'paid'))
 
     // H.4.3: organizer Notification Center inbox (best-effort).
-    void notifySettlement({ workspaceUid: capturedOrganizerUid, settlementId: id, kind: 'paid', amountPaise: capturedAmountPaise })
+    // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+    await notifySettlement({ workspaceUid: capturedOrganizerUid, settlementId: id, kind: 'paid', amountPaise: capturedAmountPaise })
 
     // Organizer webhook (fire-and-forget; no-op when no webhook configured).
     void enqueueWebhook(capturedOrganizerUid, 'settlement.paid', {

@@ -18,6 +18,7 @@
 //   • an unknown / legacy category is invisible to everyone (catalog.canSeeCategory, L-4) and is never touched.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { FieldValue, FieldPath } from 'firebase-admin/firestore'
 import { adminDb }               from '@/lib/firebase/admin'
 import { authorizeAnyWorkspace } from '@/lib/team/workspace'
@@ -30,6 +31,9 @@ const SCAN_CAP = 4_000  // the most unread documents ONE request examines (bound
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeAnyWorkspace(req)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-SRCH-NTF WP1 — one click makes up to 10 continuation calls; 30/min allows three full clicks.
+  const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, RATE_POLICY.organizerNotificationReadAll)
+  if (limited) return limited
   const uid = authz.workspaceUid
 
   // Optional continuation `?after=<id>` (the previous call's `next`). Malformed ⇒ ignored (start from the top). It is a

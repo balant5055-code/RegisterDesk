@@ -9,16 +9,15 @@ import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import {
   getSettings, saveSettings, type SettingsPatch,
 } from '@/features/media-studio/repositories/settingsRepo'
-import { COMPRESSION_PROFILES, CUSTOM_PROFILE_ID } from '@/features/media-studio/utils/compressionProfiles'
+import { WRITABLE_PROFILE_IDS } from '@/features/media-studio/utils/compressionProfiles'
 import type { MediaSettingsDoc } from '@/features/media-studio/types'
 
 export interface SettingsResponse {
   settings: Omit<MediaSettingsDoc, 'updatedAt'> & { updatedAt: string | null }
 }
 
-const VALID_PROFILE_IDS = new Set<string>([
-  ...COMPRESSION_PROFILES.map(p => p.id), CUSTOM_PROFILE_ID,
-])
+// PO-1 · presets only — `custom` (and every withdrawn id) is refused at write time.
+const VALID_PROFILE_IDS = WRITABLE_PROFILE_IDS
 
 function serialize(doc: MediaSettingsDoc): SettingsResponse['settings'] {
   const updatedAt = doc.updatedAt && typeof doc.updatedAt === 'object' && 'toDate' in doc.updatedAt

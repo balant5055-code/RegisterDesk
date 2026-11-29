@@ -824,7 +824,8 @@ export async function settleCapturedRegistration(args: {
       }
 
       // Organizer Notification Center (best-effort; deduped per registration).
-      void notifyPaymentReceived({
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      await notifyPaymentReceived({
         workspaceUid:   intent.organizerUid,
         registrationId,
         eventName:      intent.eventName,

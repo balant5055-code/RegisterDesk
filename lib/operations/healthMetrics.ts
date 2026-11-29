@@ -234,6 +234,12 @@ export interface BroadcastHealth {
    *  confirmed send (suppressed or no definite provider answer). Optional: older fixtures omit it. */
   notificationEmailsFailed?: number
   notificationEmailsUnconfirmed?: number
+  /** RD-SRCH-NTF WP2 · CP5 — service-purchase admin emails whose legacy outcome cannot be proven (purchaseNotifications
+   *  review.state 'needs_review'): never re-sent; visible until a Super Admin resolves each one. */
+  purchaseEmailReviewsOpen?: number
+  /** CP5 — notification replay records that gave up after every attempt ('dead') / found different content ('conflict'). */
+  notificationReplayDead?: number
+  notificationReplayConflict?: number
   /** Phase 5F.3 — event-cancellation notices (outbox counts; optional: absent when they could not be read). */
   cancellationEmailsFailed?: number
   cancellationEmailsUnconfirmed?: number
@@ -480,6 +486,10 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
     // RD-NOTIFY-01 — terminal outbox outcomes (single-field equality: no composite index).
     countOf(col('notificationOutbox').where('status', '==', 'failed')),
     countOf(col('notificationOutbox').where('status', '==', 'unconfirmed')),
+    // RD-SRCH-NTF WP2 · CP5 — single-field equalities (no composite index), one count() each.
+    countOf(col('purchaseNotifications').where('review.state', '==', 'needs_review')),
+    countOf(col('notificationReplay').where('status', '==', 'dead')),
+    countOf(col('notificationReplay').where('status', '==', 'conflict')),
   ])
 
   // ── Cron metrics ──
@@ -627,7 +637,7 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
       settlementsHeldForDispute: disputeHeld, releaseEngine,
     },
     webhook: { pendingDeliveries: wh[0], failedDeliveries: wh[1], exhaustedRetries: wh[1], oldestPendingAt: wh[2] },
-    broadcast: { scheduled: bc[0], sending: bc[1], failed: bc[2], stuckSending: bc[3], notificationEmailsFailed: bc[4], notificationEmailsUnconfirmed: bc[5], ...(cancelSignals ?? {}) },
+    broadcast: { scheduled: bc[0], sending: bc[1], failed: bc[2], stuckSending: bc[3], notificationEmailsFailed: bc[4], notificationEmailsUnconfirmed: bc[5], purchaseEmailReviewsOpen: bc[6], notificationReplayDead: bc[7], notificationReplayConflict: bc[8], ...(cancelSignals ?? {}) },
     dataIntegrity: {
       eventMismatches: integrity.event, passMismatches: integrity.pass,
       campaignMismatches: integrity.campaign, sessionMismatches: integrity.session,
@@ -765,6 +775,10 @@ export function evaluateAlerts(h: OperationsHealth): OperationalAlert[] {
   // RD-NOTIFY-01 — a notification email (Super Admin alert / organizer decision) that never reached
   // its recipient. A warning: the in-app item exists; the outbox doc's lastError names who and why.
   if ((h.broadcast.notificationEmailsFailed ?? 0) > 0) push('notification_emails_failed', 'warning', `${h.broadcast.notificationEmailsFailed} notification email(s) failed after every retry (notificationOutbox status 'failed' — see lastError).`)
+  // RD-SRCH-NTF WP2 · CP5 — stays until each review is RESOLVED (marking the feed item read does not clear it).
+  if ((h.broadcast.purchaseEmailReviewsOpen ?? 0) > 0) push('purchase_email_reviews_open', 'warning', `${h.broadcast.purchaseEmailReviewsOpen} service-purchase admin email(s) from before the outbox could not be proven delivered — never re-sent automatically; a Super Admin records each resolution (purchase email reviews).`)
+  if ((h.broadcast.notificationReplayDead ?? 0) > 0) push('notification_replay_dead', 'warning', `${h.broadcast.notificationReplayDead} notification replay record(s) gave up after every attempt (notificationReplay status 'dead') — kept for 30 days, then removed.`)
+  if ((h.broadcast.notificationReplayConflict ?? 0) > 0) push('notification_replay_conflict', 'warning', `${h.broadcast.notificationReplayConflict} notification replay record(s) found a different item under the same id (notificationReplay status 'conflict') — the existing item was left unchanged.`)
   if ((h.broadcast.notificationEmailsUnconfirmed ?? 0) > 0) push('notification_emails_unconfirmed', 'warning', `${h.broadcast.notificationEmailsUnconfirmed} notification email(s) were suppressed or got no definite answer from the email provider and were not re-sent (notificationOutbox status 'unconfirmed').`)
   // Phase 5F.3 — event-cancellation notices (subsets of the totals above, named so the mandatory email stands out)
   const b = h.broadcast

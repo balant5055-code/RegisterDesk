@@ -44,7 +44,7 @@ describe('RD-NOTIFY-01 · Super Admin alerts are staged with the action', () => 
     const w = read('app/api/webhooks/razorpay/route.ts')
     expect(w.match(/await alertRefundAttention\('review'/g)).toHaveLength(2)
     expect(w).toContain("await alertRefundAttention('failed'")
-    expect(w).toContain("if (await enqueueOutboxMessage(m) === 'queued') scheduleOutboxDelivery(m.id)")
+    expect(w).toContain("if (await enqueueOutboxDurably(m) === 'queued') scheduleOutboxDelivery(m.id)")
     const q = read('lib/payments/registrationReconciliation.ts')
     stagedBefore(q, 'stageOutboxMessage(tx, m)', "if (out === 'needs_review')", 'if (alertId) scheduleOutboxDelivery(alertId)')
   })
@@ -70,7 +70,7 @@ describe('RD-NOTIFY-01 · organizer notices for Super Admin decisions', () => {
 describe('RD-NOTIFY-01 · delivery plumbing', () => {
   it('the ops-alerts cron also drains the outbox, isolated from the ops alert', () => {
     const c = read('app/api/cron/ops-alerts/route.ts')
-    expect(c).toContain('const outbox = await drainOutbox(50, start).catch(')
+    expect(c).toContain('drainOutbox(50, start, deadlineAt).catch(')
   })
   it('Super Admin recipients come from existing config only (support inbox + ADMIN_UIDS accounts)', () => {
     const r = read('lib/notifications/superAdminRecipients.ts')

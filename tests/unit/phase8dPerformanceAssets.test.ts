@@ -34,11 +34,13 @@ describe('SEO-04 · the logo', () => {
     expect(svg).not.toMatch(/sodipodi|inkscape:/)
     expect(statSync('public/logo/RegisterDesk-Logo.svg').size).toBeLessThan(2_500_000)
   })
-  it('is no longer preloaded at high priority (eager instead); the 52 KB photography mark may still be', () => {
+  it('the lockup preloads only the light PNG mark; the retired SVG is drawn nowhere', () => {
+    // 2026-11-28 rebrand: every tone draws the 57 KB PNG ticket mark, so an above-the-fold
+    // lockup simply preloads it. The ~2.4 MB SVG that made this tone-dependent is unreferenced.
     const lockup = code(read('components/marketing/BrandLockup.tsx'))
-    expect(lockup).toContain("priority={priority && tone === 'media'}")
-    expect(lockup).toContain("loading={priority && tone !== 'media' ? 'eager' : undefined}")
-    expect(lockup).toContain("fetchPriority={tone === 'media' ? undefined : 'low'}")
+    expect(lockup).toContain('priority={priority}')
+    expect(lockup).not.toContain('RegisterDesk-Logo.svg')
+    expect(statSync('public/logo/RegisterDesk-Mark.png').size).toBeLessThan(100_000)
     const sidebar = code(read('components/dashboard/Sidebar.tsx'))
     expect(sidebar).toContain('loading="eager"')
     expect(sidebar).toContain('fetchPriority="low"')
@@ -153,21 +155,22 @@ describe('SEO-25 · video embeds load on demand', () => {
 // ═══ SEO-35 / SEO-36 ════════════════════════════════════════════════════════════════════════════════════════════════
 
 describe('SEO-35 · assets', () => {
-  it('the OG image default is the JPEG: same 1731×909 declared, under 300 KB; the PNG is kept', async () => {
+  // 2026-11-29 — the RD ticket OG artwork is 1200×630, and the old R-monogram PNG is retired (owner decision).
+  it('the OG image default is the JPEG: its real 1200×630 declared, under 300 KB; the old PNG is gone', async () => {
     const { SITE } = await import('@/lib/marketing/seo')
-    expect(SITE.ogImage).toEqual({ url: '/og-image.jpg', width: 1731, height: 909 })
+    expect(SITE.ogImage).toEqual({ url: '/og-image.jpg', width: 1200, height: 630 })
     const size = statSync('public/og-image.jpg').size
     expect(size).toBeGreaterThan(50_000)
     expect(size).toBeLessThan(300_000)
     const b = readFileSync('public/og-image.jpg')
     expect([b[0], b[1], b[2]]).toEqual([0xff, 0xd8, 0xff])                      // really a JPEG
-    expect(existsSync('public/og-image.png')).toBe(true)
+    expect(existsSync('public/og-image.png')).toBe(false)
   })
   it('favicon.svg is removed and referenced nowhere; the icons in use are intact', () => {
     expect(existsSync('public/favicon/favicon.svg')).toBe(false)
     const layout = read('app/layout.tsx'), manifest = read('public/favicon/site.webmanifest')
     expect(layout + manifest).not.toContain('favicon.svg')
-    for (const f of ['favicon-96x96.png', 'apple-touch-icon.png', 'web-app-manifest-192x192.png', 'web-app-manifest-512x512.png', 'favicon.ico'])
+    for (const f of ['favicon-16x16.png', 'favicon-32x32.png', 'apple-touch-icon.png', 'android-chrome-192x192.png', 'android-chrome-512x512.png', 'favicon.ico'])
       expect(existsSync(`public/favicon/${f}`), f).toBe(true)
   })
   it('the dead Swiper CSS is gone; the live hero animations remain', () => {

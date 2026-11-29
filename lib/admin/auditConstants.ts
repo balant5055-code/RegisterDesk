@@ -312,6 +312,9 @@ export const AUDIT_ACTIONS = [
   // entitlement change), or re-read from the gateway (read-only reconciliation).
   'gateway_refund.reviewed',
   'gateway_refund.reconciled',
+  // RD-SRCH-NTF WP2 · CP5 — a Super Admin resolved a service-purchase admin email review (acknowledged, or re-sent
+  // manually OUTSIDE RegisterDesk with an operator attestation). Nothing is ever sent by RegisterDesk for it.
+  'purchase_email.review_resolved',
 ] as const
 
 export type AdminAuditAction = typeof AUDIT_ACTIONS[number]
@@ -362,6 +365,8 @@ export const AUDIT_ENTITY_TYPES = [
   'refund_recovery',
   // P2.3 · WS4-A — a paymentDisputes record (a Razorpay chargeback of a registration payment)
   'dispute',
+  // RD-SRCH-NTF WP2 · CP5 — a purchaseNotifications claim (the admin-email record of one order; not financial)
+  'purchase_notification',
 ] as const
 
 export type AdminAuditEntityType = typeof AUDIT_ENTITY_TYPES[number]

@@ -6,7 +6,7 @@ import { organizersQuery } from '@/lib/organizer/identity'
 import { isContentTakenDown } from '@/lib/admin/moderation'
 import { isArchivedEvent } from '@/lib/events/lifecycleStateMachine'
 import type { ModerationStatus } from '@/lib/admin/moderation'
-import { isIndexableLiveEvent } from '@/lib/events/eventIndexability'
+import { isIndexableLiveEvent, lastDayOf, todayInZone } from '@/lib/events/eventIndexability'
 
 // ─── Exported types (safe to `import type` from client components) ────────────
 
@@ -151,8 +151,12 @@ const SCAN_BATCH        = 200
  */
 export const PUBLIC_LIFECYCLE = ['published', 'registration_closed', 'completed'] as const
 
-/** How far back "recently completed" reaches. A section, not an archive. */
-export const RECENT_COMPLETED_WINDOW_DAYS = 90
+// 2026-11-29 (owner) — there is NO age cut-off any more. The rail used to drop every event that ended
+// more than 90 days ago (RECENT_COMPLETED_WINDOW_DAYS), even with free card slots: production's
+// VANATHUKKUL NOYYAL MARATHON (ended 2026-08-22) vanished from the homepage at the 2026-11-21 UTC
+// rollover, leaving one card where there had been two. The rail is now "the most recently completed
+// public events, newest first, at most `take`" — it stays a teaser because `take` caps it, and a newer
+// completed event still displaces an older one. Nothing about WHICH events may appear changed.
 
 /**
  * Ceiling on documents examined by the completed-events scan.
@@ -499,16 +503,14 @@ function toPublicEventCard(
  * cannot appear merely because its date passed.
  */
 export async function listRecentlyCompletedEvents(
-  opts: { take?: number; windowDays?: number; today?: string } = {},
+  opts: { take?: number; today?: string; now?: Date } = {},
 ): Promise<PublicEventCard[]> {
-  const take       = Math.min(Math.max(opts.take ?? 4, 1), 12)
-  const windowDays = Math.max(opts.windowDays ?? RECENT_COMPLETED_WINDOW_DAYS, 1)
-  const today      = opts.today ?? new Date().toISOString().slice(0, 10)
-  const since      = (() => {
-    const d = new Date(`${today}T00:00:00.000Z`)
-    d.setUTCDate(d.getUTCDate() - windowDays)
-    return d.toISOString().slice(0, 10)
-  })()
+  const take = Math.min(Math.max(opts.take ?? 4, 1), 12)
+  // "Today" is the EVENT's own calendar day (Asia/Kolkata when it names no zone) — the same clock the
+  // event page's robots tag, the sitemap and /events read (lib/events/eventIndexability). It used to be
+  // the UTC date, so from 00:00 to 05:30 IST an event that ended YESTERDAY in India still counted as
+  // not-yet-over. `today` (tests) pins one date for every event.
+  const now  = opts.now ?? new Date()
 
   const col  = adminDb.collection('events')
   // `in` over the three public states, ordered by the same canonical key the published
@@ -529,13 +531,11 @@ export async function listRecentlyCompletedEvents(
     for (const doc of batch.docs) {
       const raw = doc.data() as Record<string, unknown>
       if (!isPubliclyDiscoverable(raw)) continue
-      const sched = rec(rec(raw, 'eventDetails'), 'schedule')
-      // The completion boundary: end date, or start date for a single-day event — the same
-      // boundary components/discovery/lib/collection.ts tests for "upcoming", so an event can
-      // never be in both sections. Strictly BEFORE today: an event ending today may still be
-      // running.
-      const done = str(sched, 'endDate') ?? str(sched, 'startDate')
-      if (!done || done >= today || done < since) continue
+      // The completion boundary: the event's last day — end date, or start date for a single-day
+      // event (an end date before the start is ignored) — the shared lastDayOf rule. Strictly BEFORE
+      // today: an event ending today may still be running. An undated event is never "completed".
+      const { lastDay: done, timeZone } = lastDayOf(raw.eventDetails)
+      if (!done || done >= (opts.today ?? todayInZone(timeZone, now))) continue
       matched.push({ doc, done })
     }
 
@@ -548,8 +548,10 @@ export async function listRecentlyCompletedEvents(
 
   // Sort and slice BEFORE reading counters, so the registration-counter fetch costs exactly
   // the number of cards that will actually render.
+  // Ties on the completion day are broken by slug, so two events that ended the same day keep one
+  // order regardless of how Firestore happened to return them.
   const top = matched
-    .sort((a, b) => b.done.localeCompare(a.done))
+    .sort((a, b) => b.done.localeCompare(a.done) || a.doc.id.localeCompare(b.doc.id))
     .slice(0, take)
 
   const counterSnaps = await adminDb.getAll(
@@ -565,7 +567,7 @@ export async function listRecentlyCompletedEvents(
 
 // ─── RD-SEO-EVENTS · the complete public event index (/events) ────────────────
 //
-// The homepage links a curated slice — up to 24 `published` events and the last 90 days of
+// The homepage links a curated slice — up to 24 `published` events and the few most recently
 // completed ones — so an upcoming event whose registration has closed, any event beyond that
 // slice and every older completed event had NO internal link at all: reachable only through
 // the sitemap. /events renders this index so every public event page is one link from a

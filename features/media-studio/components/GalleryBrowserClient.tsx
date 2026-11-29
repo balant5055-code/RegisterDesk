@@ -35,6 +35,7 @@ import type { AssetListResponse } from '@/app/api/organizer/media-studio/assets/
 import type { AlbumListResponse, } from '@/app/api/organizer/media-studio/albums/route'
 import type { GalleryListResponse } from '@/app/api/organizer/media-studio/galleries/route'
 import type { AssetPatchResponse } from '@/app/api/organizer/media-studio/assets/[assetId]/route'
+import type { AssetLinksResponse } from '@/app/api/organizer/media-studio/assets/[assetId]/links/route'
 
 const API = '/api/organizer/media-studio'
 
@@ -101,6 +102,11 @@ export function GalleryBrowserClient({ galleryId }: GalleryBrowserClientProps) {
   // re-read. A bulk delete changes both the grid and the gallery/album totals the panel
   // shows, and refreshing only one of them would leave the page contradicting itself.
   const [reloadKey, setReloadKey] = useState(0)
+  // PH-25 — thumbnail URLs that failed to load (keyed by URL: a re-listed photo gets a fresh one).
+  const [brokenTiles, setBrokenTiles] = useState<ReadonlySet<string>>(() => new Set())
+  const markTileBroken = useCallback((url: string) => {
+    setBrokenTiles(prev => (prev.has(url) ? prev : new Set(prev).add(url)))
+  }, [])
   const reloadAfterBulk = useCallback(() => { setReloadKey(k => k + 1) }, [])
   // RD-PHOTO-04: whether these stored photos carry branding. One badge, no explanation.
   const [branding, setBranding] = useState<BrandingResponse | null>(null)
@@ -237,11 +243,25 @@ export function GalleryBrowserClient({ galleryId }: GalleryBrowserClientProps) {
    * in a new tab, which is the behaviour this refinement removes.
    */
   const download = useCallback(async (asset: MediaAssetView) => {
-    if (!asset.thumbnailUrl || downloading) return
+    if (downloading) return
     setDownloading(asset.assetId)
     try {
+      // PH-14 — the stored MASTER, freshly signed for this click (never the 400px tile thumbnail,
+      // and never a tile URL that may have expired while the page was open).
+      let url: string | null = null
+      try {
+        url = (await call<AssetLinksResponse>(`/assets/${encodeURIComponent(asset.assetId)}/links`)).downloadUrl
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : 'That photo could not be downloaded.', 'error')
+        return
+      }
+      if (!url) {
+        // PH-27 — a PRIVATE photo has no link at all (unchanged rule); say so instead of doing nothing.
+        showToast('This photo is private, so it has no download link. Change its visibility to download it.', 'error')
+        return
+      }
       const outcome = await downloadFile(
-        asset.thumbnailUrl,
+        url,
         asset.originalFilename ?? photoFilename(gallery?.name ?? 'photo', asset.assetId, asset.mimeType),
       )
       if (outcome === 'failed') {
@@ -252,7 +272,22 @@ export function GalleryBrowserClient({ galleryId }: GalleryBrowserClientProps) {
     } finally {
       setDownloading(null)
     }
-  }, [downloading, gallery, showToast])
+  }, [call, downloading, gallery, showToast])
+
+  // PH-15 — the drawer's large preview, resolved for the ONE photo that is open (the list signs
+  // thumbnails only). Re-resolved when its visibility changes, because that changes the URL.
+  const [detailPreview, setDetailPreview] = useState<{ assetId: string; url: string | null } | null>(null)
+  const detailId = detail?.assetId ?? null
+  const detailVisibility = detailId ? assets.find(a => a.assetId === detailId)?.visibility ?? null : null
+  useEffect(() => {
+    // A stale preview is harmless: the drawer uses it only when its assetId matches.
+    if (!detailId) return
+    let cancelled = false
+    call<AssetLinksResponse>(`/assets/${encodeURIComponent(detailId)}/links`)
+      .then(links => { if (!cancelled) setDetailPreview({ assetId: detailId, url: links.previewUrl }) })
+      .catch(() => { if (!cancelled) setDetailPreview(null) })
+    return () => { cancelled = true }
+  }, [call, detailId, detailVisibility])
 
   const removePhoto = useCallback(async (asset: MediaAssetView) => {
     const ok = await confirm({
@@ -438,7 +473,16 @@ export function GalleryBrowserClient({ galleryId }: GalleryBrowserClientProps) {
                       aria-label={`View details for ${asset.originalFilename ?? 'this photo'}`}
                       className="relative block aspect-square w-full bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
-                      {asset.thumbnailUrl ? (
+                      {asset.thumbnailUrl && brokenTiles.has(asset.thumbnailUrl) ? (
+                        // PH-25 — the image failed to load (a signature that expired while the
+                        // page was open, or a missing object): a placeholder, not a broken icon.
+                        <div className="flex size-full flex-col items-center justify-center gap-1 p-2 text-center" aria-hidden>
+                          <VisIcon className="size-5 text-muted-foreground/50" />
+                          <span className="text-fs-2xs text-muted-foreground">
+                            Image unavailable — reload the page
+                          </span>
+                        </div>
+                      ) : asset.thumbnailUrl ? (
                         /* A plain <img>: the source is an object-storage URL already sized by
                            Media Studio, and next/image would re-optimise an optimised file. */
                         /* eslint-disable-next-line @next/next/no-img-element */
@@ -448,6 +492,7 @@ export function GalleryBrowserClient({ galleryId }: GalleryBrowserClientProps) {
                           loading="lazy"
                           decoding="async"
                           className="size-full object-cover"
+                          onError={() => markTileBroken(asset.thumbnailUrl as string)}
                         />
                       ) : (
                         // A PRIVATE photo has no URL by design, and an unconfigured public
@@ -551,7 +596,9 @@ export function GalleryBrowserClient({ galleryId }: GalleryBrowserClientProps) {
         if (!live) return null          // deleted underneath the drawer
         return (
           <PhotoDetailDrawer
-            asset={live}
+            asset={detailPreview?.assetId === live.assetId && detailPreview.url
+              ? { ...live, previewUrl: detailPreview.url }
+              : live}
             downloading={downloading === live.assetId}
             onDownload={a => void download(a)}
             onClose={() => setDetail(null)}

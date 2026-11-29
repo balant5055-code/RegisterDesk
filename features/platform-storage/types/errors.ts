@@ -14,6 +14,7 @@ export type StorageErrorCode =
   | 'FILE_TOO_LARGE'
   | 'UNSUPPORTED_TYPE'    // mime type or extension not allowed for this asset type
   | 'FORBIDDEN'           // the operation is not allowed (e.g. PUBLIC certificate)
+  | 'CONFLICT'            // RD-STORAGE-04 — the source changed or vanished between check and copy
   | 'PROVIDER_ERROR'      // anything else the provider reported
 
 /**
@@ -44,6 +45,7 @@ export function storageErrorStatus(code: StorageErrorCode): number {
   switch (code) {
     case 'NOT_FOUND':           return 404
     case 'ALREADY_EXISTS':      return 409
+    case 'CONFLICT':            return 409
     case 'INVALID_INPUT':       return 400
     case 'FILE_TOO_LARGE':      return 413
     case 'UNSUPPORTED_TYPE':    return 415

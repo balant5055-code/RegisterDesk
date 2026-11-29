@@ -195,30 +195,105 @@ export function useGlobalSearch(query: string): { results: SearchResult[]; loadi
 
 // ─── Local history + pins (localStorage) ────────────────────────────────────
 
-const RECENT_KEY = 'rd_admin_search_recent'
-const PIN_KEY    = 'rd_admin_search_pinned'
+// ═══ RD-SRCH-NTF WP1 · SEC-3 — SCOPED, MINIMAL, CLEARED ON SIGN-OUT ════════════
+// The history used to live under two origin-wide keys, shared by every admin who ever used the
+// browser and kept after sign-out, and a pin stored the whole row — an organizer's e-mail in its
+// subtitle. Now:
+//   • keys are per admin uid  (`rd_admin_search_recent:{uid}`, `rd_admin_search_pinned:{uid}`);
+//     the two legacy unscoped keys are deleted on first load (they cannot be attributed);
+//   • a pin stores only what re-opening it needs — id, group, type, title, href. No subtitle,
+//     status or quick actions (those carried e-mails / names and went stale anyway);
+//   • a query shaped like an e-mail address or a phone number is never written to history;
+//   • every `rd_admin_search_*` key is removed at sign-out (clearAdminSearchHistory).
 
-function readLS<T>(key: string, fallback: T): T {
-  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) as T : fallback } catch { return fallback }
+export const SEARCH_HISTORY_PREFIX = 'rd_admin_search_'
+export const LEGACY_SEARCH_KEYS = ['rd_admin_search_recent', 'rd_admin_search_pinned'] as const
+export const searchHistoryKeys = (uid: string) => ({
+  recent: `${SEARCH_HISTORY_PREFIX}recent:${uid}`,
+  pinned: `${SEARCH_HISTORY_PREFIX}pinned:${uid}`,
+})
+
+const EMAIL_SHAPED = /[^\s@]+@[^\s@]+\.[^\s@]+/
+/** An e-mail address, or 7+ digits once spaces / + / - / . / ( ) are removed. Never stored. */
+export function isContactShapedQuery(q: string): boolean {
+  const t = q.trim()
+  if (EMAIL_SHAPED.test(t)) return true
+  return /^[\d\s+\-().]+$/.test(t) && t.replace(/\D/g, '').length >= 7
 }
-function writeLS(key: string, v: unknown): void { try { localStorage.setItem(key, JSON.stringify(v)) } catch { /* quota */ } }
+
+/** The only fields a pin keeps. Anything else in a stored pin (older builds) is dropped on read. */
+export function toStoredPin(r: Pick<SearchResult, 'id' | 'group' | 'type' | 'title' | 'href'>): SearchResult {
+  return { id: r.id, group: r.group, type: r.type, title: r.title, href: r.href, subtitle: '', status: null, tone: 'neutral', actions: [] }
+}
+export function sanitizeStoredPins(raw: unknown): SearchResult[] {
+  if (!Array.isArray(raw)) return []
+  return raw.filter((p): p is SearchResult => !!p && typeof p === 'object'
+    && typeof (p as SearchResult).id === 'string' && typeof (p as SearchResult).href === 'string'
+    && typeof (p as SearchResult).title === 'string' && typeof (p as SearchResult).type === 'string')
+    .map(toStoredPin).slice(0, 12)
+}
+export function sanitizeStoredRecent(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw.filter((q): q is string => typeof q === 'string' && q.trim().length >= 2 && !isContactShapedQuery(q)).slice(0, 8)
+}
+
+type KeyStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>
+const browserStore = (): KeyStore | null => { try { return typeof localStorage === 'undefined' ? null : localStorage } catch { return null } }
+
+/** Removes EVERY admin search key (all admins' scoped keys + the legacy ones). Never throws. */
+export function clearAdminSearchHistory(store: KeyStore | null = browserStore()): void {
+  if (!store) return
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < store.length; i++) { const k = store.key(i); if (k && k.startsWith(SEARCH_HISTORY_PREFIX)) keys.push(k) }
+    for (const k of keys) store.removeItem(k)
+  } catch { /* storage unavailable */ }
+}
+
+function readLS(store: KeyStore | null, key: string): unknown {
+  try { const v = store?.getItem(key); return v ? JSON.parse(v) as unknown : null } catch { return null }
+}
+function writeLS(store: KeyStore | null, key: string, v: unknown): void { try { store?.setItem(key, JSON.stringify(v)) } catch { /* quota */ } }
 
 export function useSearchHistory() {
   const [recent, setRecent] = useState<string[]>([])
   const [pinned, setPinned] = useState<SearchResult[]>([])
+  // The signed-in admin, read once at hydration (the admin layout renders only when authorised).
+  const uidRef = useRef<string | null>(null)
   // Hydrate from localStorage after mount, deferred off the synchronous effect path.
   useEffect(() => {
-    const t = setTimeout(() => { setRecent(readLS<string[]>(RECENT_KEY, [])); setPinned(readLS<SearchResult[]>(PIN_KEY, [])) }, 0)
+    const t = setTimeout(() => {
+      const store = browserStore()
+      try { for (const k of LEGACY_SEARCH_KEYS) store?.removeItem(k) } catch { /* storage unavailable */ }
+      const uid = auth.currentUser?.uid ?? null
+      uidRef.current = uid
+      if (!uid) return
+      const keys = searchHistoryKeys(uid)
+      const r = sanitizeStoredRecent(readLS(store, keys.recent))
+      const p = sanitizeStoredPins(readLS(store, keys.pinned))
+      writeLS(store, keys.pinned, p)   // migrates a pin stored by an older build to the minimal shape
+      setRecent(r); setPinned(p)
+    }, 0)
     return () => clearTimeout(t)
   }, [])
 
   const pushRecent = useCallback((q: string) => {
-    const t = q.trim(); if (t.length < 2) return
-    setRecent(prev => { const next = [t, ...prev.filter(x => x !== t)].slice(0, 8); writeLS(RECENT_KEY, next); return next })
+    const t = q.trim(); if (t.length < 2 || isContactShapedQuery(t)) return
+    const uid = uidRef.current; if (!uid) return
+    setRecent(prev => { const next = [t, ...prev.filter(x => x !== t)].slice(0, 8); writeLS(browserStore(), searchHistoryKeys(uid).recent, next); return next })
   }, [])
-  const clearRecent = useCallback(() => { setRecent([]); writeLS(RECENT_KEY, []) }, [])
+  const clearRecent = useCallback(() => {
+    setRecent([])
+    const uid = uidRef.current; if (uid) writeLS(browserStore(), searchHistoryKeys(uid).recent, [])
+  }, [])
   const togglePin = useCallback((r: SearchResult) => {
-    setPinned(prev => { const has = prev.some(p => p.id === r.id); const next = has ? prev.filter(p => p.id !== r.id) : [r, ...prev].slice(0, 12); writeLS(PIN_KEY, next); return next })
+    const uid = uidRef.current; if (!uid) return
+    setPinned(prev => {
+      const has = prev.some(p => p.id === r.id)
+      const next = has ? prev.filter(p => p.id !== r.id) : [toStoredPin(r), ...prev].slice(0, 12)
+      writeLS(browserStore(), searchHistoryKeys(uid).pinned, next)
+      return next
+    })
   }, [])
   const isPinned = useCallback((id: string) => pinned.some(p => p.id === id), [pinned])
 
@@ -237,7 +312,7 @@ export function ResultRow({ r, active, onNavigate, onPin, pinned }: {
       <button onClick={() => onNavigate(r.href)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2"><span className="truncate text-[13.5px] font-medium text-foreground">{r.title}</span>{r.status && <StatusPill tone={r.tone}>{r.status}</StatusPill>}</div>
-          <div className="truncate text-[12px] text-muted-foreground">{r.type} · {r.subtitle}</div>
+          <div className="truncate text-[12px] text-muted-foreground">{r.type}{r.subtitle ? ` · ${r.subtitle}` : ''}</div>
         </div>
       </button>
       <div className="flex shrink-0 items-center gap-1">

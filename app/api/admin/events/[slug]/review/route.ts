@@ -26,6 +26,7 @@ import { applyLifecycleTransition } from '@/lib/events/lifecycle'
 import { hasRecordedAcceptance, feePolicyApplies } from '@/lib/legal/organizerAgreement'
 import { ensureCounterExists }  from '@/lib/firebase/firestore/registrationCounters'
 import { sendEventReviewEmail } from '@/lib/events/reviewNotifications'
+import { notifyEventReviewed } from '@/lib/notifications/inbox/notify'
 import type { EventReviewMeta } from '@/types/events'
 
 type Ctx = { params: Promise<{ slug: string }> }
@@ -140,10 +141,16 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
   const occurrenceId = result.reviewEntryId
   if (action === 'approve') {
     try { await ensureCounterExists(slug) } catch { /* idempotent */ }
+    // RD-SRCH-NTF WP2 · CP2 — the in-app item is written (awaited) before the response; email + WhatsApp stay in after().
+    await notifyEventReviewed({ workspaceUid: uid, eventName, kind: 'approved', eventId: draftId, occurrenceId })
     after(() => sendEventReviewEmail({ organizerUid: uid, eventName, kind: 'approved', eventId: draftId, occurrenceId }))
   } else if (action === 'reject') {
+    // RD-SRCH-NTF WP2 · CP2 — the in-app item is written (awaited) before the response; email + WhatsApp stay in after().
+    await notifyEventReviewed({ workspaceUid: uid, eventName, kind: 'rejected', reason: review?.rejectionReason, eventId: draftId, occurrenceId })
     after(() => sendEventReviewEmail({ organizerUid: uid, eventName, kind: 'rejected', reason: review?.rejectionReason, eventId: draftId, occurrenceId }))
   } else {
+    // RD-SRCH-NTF WP2 · CP2 — the in-app item is written (awaited) before the response; email + WhatsApp stay in after().
+    await notifyEventReviewed({ workspaceUid: uid, eventName, kind: 'changes_requested', comment: review?.changesComment, eventId: draftId, occurrenceId })
     after(() => sendEventReviewEmail({ organizerUid: uid, eventName, kind: 'changes_requested', comment: review?.changesComment, eventId: draftId, occurrenceId }))
   }
 

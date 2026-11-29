@@ -200,4 +200,14 @@ export interface SignedUrlOptions {
    * Providers with no gateway to honour it (the local development filesystem) ignore it.
    */
   responseContentDisposition?: string
+  /**
+   * P2.2A — `write` only, OPT-IN (Media Studio photo renditions). Signs `If-None-Match: *` and
+   * this exact `Content-Length` into the URL alongside the content type, so the holder of the URL
+   * can create the object ONCE, at exactly this size, and can never overwrite it. Omitted ⇒ the
+   * URL is signed exactly as before (every other signed-write flow).
+   *
+   * Whether the STORE enforces these signed headers on a presigned PUT is a property of the store
+   * and must be verified there; signing them is what this option guarantees.
+   */
+  writeOnce?: { contentLength: number }
 }

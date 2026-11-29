@@ -32,6 +32,7 @@
 // `transactions` gate applies.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { FieldPath }                 from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeAnyWorkspace }     from '@/lib/team/workspace'
@@ -57,6 +58,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
 
   const term   = normalizeListingSearch(new URL(req.url).searchParams.get('search'))
+  // RD-SRCH-NTF WP1 — a search re-scans up to SCAN_CAP drafts: throttled per member (shared with the list).
+  if (term) {
+    const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, RATE_POLICY.organizerSearch)
+    if (limited) return limited
+  }
   const fields = term ? [...LISTING_TAB_FIELDS, ...LISTING_SEARCH_FIELDS] : [...LISTING_TAB_FIELDS]
 
   const counts  = emptyListingCounts()

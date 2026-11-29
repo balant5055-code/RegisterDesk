@@ -20,6 +20,8 @@
 // and report a green test for a broken gate.
 
 import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 // ── Firestore double ──────────────────────────────────────────────────────────
 
@@ -43,7 +45,9 @@ const h = vi.hoisted(() => {
 
   const docSnap = (e: RawEvent) => ({ id: e.id, exists: true, data: () => e.data })
 
-  const queryStub = (docs: RawEvent[]): Record<string, unknown> => ({
+  // `lim` is applied at get(), after any startAfter — the order Firestore uses — so a cursor
+  // reaches the documents beyond the first page instead of slicing within it.
+  const queryStub = (docs: RawEvent[], lim?: number): Record<string, unknown> => ({
     where: (field: string, op: string, v: unknown) => {
       store.whereCalls.push([field, op, v])
       const kept = docs.filter(d => {
@@ -61,13 +65,13 @@ const h = vi.hoisted(() => {
         return dir === 'desc' ? bv.localeCompare(av) : av.localeCompare(bv)
       }),
     ),
-    limit: (n: number) => { store.limits.push(n); return queryStub(docs.slice(0, n)) },
+    limit: (n: number) => { store.limits.push(n); return queryStub(docs, n) },
     startAfter: (cur: { id: string }) => {
       const i = docs.findIndex(d => d.id === cur.id)
-      return queryStub(i === -1 ? docs : docs.slice(i + 1))
+      return queryStub(i === -1 ? docs : docs.slice(i + 1), lim)
     },
     get: async () => {
-      const snapshot = docs.map(docSnap)
+      const snapshot = (lim === undefined ? docs : docs.slice(0, lim)).map(docSnap)
       store.docsRead += snapshot.length
       return { docs: snapshot, size: snapshot.length, empty: snapshot.length === 0 }
     },
@@ -103,10 +107,9 @@ import {
   listRecentlyCompletedEvents,
   listPublishedEvents,
   PUBLIC_LIFECYCLE,
-  RECENT_COMPLETED_WINDOW_DAYS,
 } from '@/lib/firebase/firestore/publicEvents'
 import {
-  completionDate, isCompleted, daysAgoISO, recentlyCompleted, upcomingSoonest, todayISO,
+  completionDate, isCompleted, daysAgoISO, recentlyCompleted, upcomingSoonest, todayISO, isUpcoming, withoutShown,
 } from '@/components/discovery/lib/collection'
 import type { PublicEventCard } from '@/lib/firebase/firestore/publicEvents'
 
@@ -165,6 +168,7 @@ function eventDoc(over: {
   status?: string
   publishedAt?: string
   name?: string
+  timezone?: string
 }) {
   const start = over.startDate ?? day(-14)
   return {
@@ -180,7 +184,10 @@ function eventDoc(over: {
       totalCapacity: 500,
       eventDetails: {
         info:      { name: over.name ?? 'VANATHUKKUL NOYYAL MARATHON', tagline: 'Run for the river' },
-        schedule:  { startDate: start, endDate: over.endDate === null ? undefined : (over.endDate ?? start), startTime: '06:00' },
+        schedule:  {
+          startDate: start, endDate: over.endDate === null ? undefined : (over.endDate ?? start), startTime: '06:00',
+          ...(over.timezone ? { timezone: over.timezone } : {}),
+        },
         venue:     { type: 'physical', physical: { city: 'Tiruppur', state: 'Tamil Nadu' } },
         media:     { coverBanner: { value: 'https://cdn.example/banner.jpg' }, logo: { value: 'https://cdn.example/logo.png' } },
         organizer: { name: 'UDHAYAM FOUNDATION', logoUrl: 'https://cdn.example/org.png' },
@@ -386,12 +393,15 @@ describe('ordering, size and cost', () => {
     expect(await run({ take: 4 })).toHaveLength(4)
   })
 
-  it('bounds the window: an event completed long ago is not "recent"', async () => {
+  // 2026-11-29 (owner) — REPLACES "bounds the window: an event completed long ago is not recent".
+  // That 90-day cut-off is what emptied a slot on production's homepage (§6 below).
+  it('has NO age cut-off: an event that ended long ago still fills a free slot', async () => {
     store.events = [
-      eventDoc({ slug: 'inside',  startDate: day(-(RECENT_COMPLETED_WINDOW_DAYS - 1)) }),
-      eventDoc({ slug: 'outside', startDate: day(-(RECENT_COMPLETED_WINDOW_DAYS + 1)) }),
+      eventDoc({ slug: 'recent',  startDate: day(-10) }),
+      eventDoc({ slug: 'old',     startDate: day(-91) }),
+      eventDoc({ slug: 'ancient', startDate: day(-400) }),
     ]
-    expect((await run({ take: 10 })).map(e => e.slug)).toEqual(['inside'])
+    expect((await run({ take: 4 })).map(e => e.slug)).toEqual(['recent', 'old', 'ancient'])
   })
 
   it('reads a BOUNDED number of documents, never the whole collection', async () => {
@@ -450,7 +460,7 @@ describe('collection.ts — completionDate / isCompleted / recentlyCompleted', (
     expect(isCompleted(card(), TODAY)).toBe(false)
   })
 
-  it('daysAgoISO reads the same UTC clock as todayISO', () => {
+  it('daysAgoISO reads the same India-time day as todayISO', () => {
     expect(daysAgoISO(0)).toBe(todayISO())
     expect(daysAgoISO(1, new Date('2026-03-01T00:00:00.000Z'))).toBe('2026-02-28')
   })
@@ -462,5 +472,157 @@ describe('collection.ts — completionDate / isCompleted / recentlyCompleted', (
       card({ slug: 'mid', startDate: '2026-08-20' }),
     ], 2, 365, TODAY)
     expect(out.map(e => e.slug)).toEqual(['new', 'mid'])
+  })
+})
+
+// ═══ 6 · RD-LANDING-01 — the second completed event that vanished (2026-11-21) ═══
+//
+// Production's homepage showed TWO completed events — VANATHUKKUL NOYYAL MARATHON (ended 2026-08-22)
+// and Palm Seed Plantation Festival (2026-09-24) — then only the second. Nothing about either event
+// changed: the rail dropped every event that ended more than 90 days ago, and on 2026-11-21 (UTC) the
+// marathon crossed that line although three of the four card slots were empty. These pin the fixed rule
+// — the most recently completed public events, newest first, at most `take`, judged on the event's own
+// (India-time) calendar day — and every gate that must still hold.
+
+describe('RD-LANDING-01 — completed events on the landing page', () => {
+  const PROD_TODAY = '2026-11-27'
+  const noyyal = (over: Partial<Parameters<typeof eventDoc>[0]> = {}) =>
+    eventDoc({ slug: 'noyyal-marathon-2026', name: 'VANATHUKKUL NOYYAL MARATHON', startDate: '2026-08-22', endDate: '2026-08-22', ...over })
+  const palmSeed = (over: Partial<Parameters<typeof eventDoc>[0]> = {}) =>
+    eventDoc({ slug: 'palm-seed-plantation-festival-ADUlJ7', name: 'Palm Seed Plantation Festival', lifecycleStatus: 'completed', startDate: '2026-09-24', endDate: '2026-09-24', ...over })
+
+  it('1 · REPRODUCES production: both completed events appear, most recent first', async () => {
+    store.events = [noyyal(), palmSeed()]
+    const out = await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })
+    // Before the fix this was ['palm-seed-plantation-festival-ADUlJ7'] from 2026-11-21 onwards.
+    expect(out.map(e => e.slug)).toEqual(['palm-seed-plantation-festival-ADUlJ7', 'noyyal-marathon-2026'])
+  })
+
+  it('1b · …and on the exact days either side of the old cut-off', async () => {
+    store.events = [noyyal(), palmSeed()]
+    for (const today of ['2026-11-20', '2026-11-21', '2026-12-31', '2027-06-01']) {
+      expect((await listRecentlyCompletedEvents({ take: 4, today })).map(e => e.slug), today).toHaveLength(2)
+    }
+  })
+
+  it('2 · one completed event never displaces another while a slot is free; newer ones win only when full', async () => {
+    store.events = [noyyal(), palmSeed()]
+    expect(await listRecentlyCompletedEvents({ take: 2, today: PROD_TODAY })).toHaveLength(2)
+
+    // Four NEWER completed events: the rail is full, so the oldest (the marathon) is the one left out.
+    store.events = [noyyal(), palmSeed(), ...[1, 2, 3, 4].map(i => eventDoc({ slug: `new-${i}`, startDate: `2026-11-0${i}` }))]
+    const out = (await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })).map(e => e.slug)
+    expect(out).toEqual(['new-4', 'new-3', 'new-2', 'new-1'])
+  })
+
+  it('3 · an upcoming or still-running event stays out of the completed rail (and in Upcoming)', async () => {
+    store.events = [
+      palmSeed(),
+      eventDoc({ slug: 'tisma-expo', lifecycleStatus: 'published', startDate: '2026-11-27', endDate: '2026-11-29' }),
+      eventDoc({ slug: 'next-month', lifecycleStatus: 'published', startDate: '2026-12-20' }),
+    ]
+    const completed = await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })
+    expect(completed.map(e => e.slug)).toEqual(['palm-seed-plantation-festival-ADUlJ7'])
+    // Upcoming is decided by the same day rule and keeps both.
+    const now = new Date(`${PROD_TODAY}T06:00:00.000Z`)
+    const { events } = await listPublishedEvents({ limit: 24 })
+    expect(events.filter(e => isUpcoming(e, todayISO(now))).map(e => e.slug).sort()).toEqual(['next-month', 'tisma-expo'])
+  })
+
+  it('4 · unpublished, draft and cancelled events stay excluded however old they are', async () => {
+    store.events = [
+      palmSeed(),
+      noyyal({ slug: 'unpub',     lifecycleStatus: 'unpublished' }),
+      noyyal({ slug: 'draft',     lifecycleStatus: 'draft' }),
+      noyyal({ slug: 'cancelled', lifecycleStatus: 'cancelled' }),
+      noyyal({ slug: 'private',   visibility: 'private' }),
+      noyyal({ slug: 'down',      moderationStatus: 'taken_down' }),
+    ]
+    expect((await listRecentlyCompletedEvents({ take: 12, today: PROD_TODAY })).map(e => e.slug))
+      .toEqual(['palm-seed-plantation-festival-ADUlJ7'])
+  })
+
+  it('5 · a deleted event is excluded: archived first (the only state deletion starts from), then gone', async () => {
+    store.events = [palmSeed(), noyyal({ lifecycleStatus: 'archived', archivedAt: { seconds: 1 } })]
+    expect((await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })).map(e => e.slug))
+      .toEqual(['palm-seed-plantation-festival-ADUlJ7'])
+    store.events = [palmSeed()]               // permanently deleted: the document no longer exists
+    expect((await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })).map(e => e.slug))
+      .toEqual(['palm-seed-plantation-festival-ADUlJ7'])
+  })
+
+  it('6 · an event ending on an Indian day is completed from IST midnight — not from 05:30 IST', async () => {
+    store.events = [eventDoc({ slug: 'late-night', startDate: '2026-11-26', endDate: '2026-11-26' })]
+    // 23:30 IST on the 26th — still the event's day.
+    expect(await listRecentlyCompletedEvents({ take: 4, now: new Date('2026-11-26T18:00:00.000Z') })).toEqual([])
+    // 00:30 IST on the 27th. The UTC date is still the 26th, which kept it "not over" until 05:30 IST.
+    expect((await listRecentlyCompletedEvents({ take: 4, now: new Date('2026-11-26T19:00:00.000Z') })).map(e => e.slug))
+      .toEqual(['late-night'])
+  })
+
+  it('7 · UTC/IST boundary: todayISO is the India-time day, and an event in another zone uses its own', async () => {
+    expect(todayISO(new Date('2026-11-26T18:29:59.000Z'))).toBe('2026-11-26')
+    expect(todayISO(new Date('2026-11-26T18:30:00.000Z'))).toBe('2026-11-27')
+    const ended26 = card({ slug: 'x', startDate: '2026-11-26' })
+    expect(isUpcoming(ended26, todayISO(new Date('2026-11-26T19:00:00.000Z')))).toBe(false)
+    expect(isUpcoming(ended26, todayISO(new Date('2026-11-26T18:00:00.000Z')))).toBe(true)
+
+    // 03:00 UTC on the 27th is 22:00 on the 26th in New York: that event's day is not over yet.
+    store.events = [eventDoc({ slug: 'nyc', startDate: '2026-11-26', timezone: 'America/New_York' })]
+    expect(await listRecentlyCompletedEvents({ take: 4, now: new Date('2026-11-27T03:00:00.000Z') })).toEqual([])
+    expect(await listRecentlyCompletedEvents({ take: 4, now: new Date('2026-11-27T06:00:00.000Z') })).toHaveLength(1)
+  })
+
+  it('8 · a multi-day event completes after its LAST day; an end date before the start is ignored', async () => {
+    store.events = [
+      eventDoc({ slug: 'three-day', startDate: '2026-11-24', endDate: '2026-11-26' }),
+      eventDoc({ slug: 'still-on',  startDate: '2026-11-25', endDate: '2026-11-28' }),
+      eventDoc({ slug: 'bad-end',   startDate: '2026-11-20', endDate: '2026-11-01' }),
+    ]
+    const out = await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })
+    expect(out.map(e => e.slug)).toEqual(['three-day', 'bad-end'])
+  })
+
+  it('9 · eligible events beyond the first page of the scan are still found', async () => {
+    // 450 newer-published upcoming events fill the first two 200-document pages; the two completed
+    // events sit on the third. A scan that stopped at one page would silently drop them.
+    store.events = [
+      ...Array.from({ length: 450 }, (_, i) => eventDoc({ slug: `up-${i}`, lifecycleStatus: 'published', startDate: '2027-01-15' })),
+      noyyal(), palmSeed(),
+    ]
+    const out = await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })
+    expect(out.map(e => e.slug)).toEqual(['palm-seed-plantation-festival-ADUlJ7', 'noyyal-marathon-2026'])
+    expect(store.limits.every(n => n <= 200)).toBe(true)
+  })
+
+  it('10 · distinct events with the same title and day are both kept, in a stable order', async () => {
+    store.events = [
+      eventDoc({ slug: 'noyyal-run-b', name: 'Noyyal Marathon', startDate: '2026-11-01' }),
+      eventDoc({ slug: 'noyyal-run-a', name: 'Noyyal Marathon', startDate: '2026-11-01' }),
+    ]
+    const out = await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })
+    expect(out.map(e => e.slug)).toEqual(['noyyal-run-a', 'noyyal-run-b'])   // slug tie-break, not arrival order
+    store.events.reverse()
+    expect((await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })).map(e => e.slug)).toEqual(['noyyal-run-a', 'noyyal-run-b'])
+    // The page-level de-duplication matches by slug only, never by name.
+    expect(withoutShown(out, [card({ slug: 'other', name: 'Noyyal Marathon' })], 4)).toHaveLength(2)
+    expect(withoutShown(out, [card({ slug: 'noyyal-run-a' })], 4).map(e => e.slug)).toEqual(['noyyal-run-b'])
+  })
+
+  it('11 · a lifecycle change shows on the next render: nothing caches the list beyond the page\'s 60s ISR', async () => {
+    store.events = [noyyal(), palmSeed()]
+    expect(await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })).toHaveLength(2)
+    store.events = [noyyal({ lifecycleStatus: 'archived', archivedAt: { seconds: 1 } }), palmSeed()]
+    expect((await listRecentlyCompletedEvents({ take: 4, today: PROD_TODAY })).map(e => e.slug))
+      .toEqual(['palm-seed-plantation-festival-ADUlJ7'])
+
+    const code = (f: string) => readFileSync(join(process.cwd(), f), 'utf8')
+      .split('\n').filter(l => !/^\s*(\/\/|\*)/.test(l)).join('\n')
+    const page = code('app/page.tsx')
+    expect(page).toMatch(/export const revalidate = 60\b/)
+    expect(page).toMatch(/listRecentlyCompletedEvents\(\{ take: COMPLETED_CARDS \}\)/)
+    for (const src of [page, code('lib/firebase/firestore/publicEvents.ts')]) {
+      expect(src).not.toMatch(/unstable_cache|'use cache'|cacheLife|cacheTag/)
+    }
   })
 })

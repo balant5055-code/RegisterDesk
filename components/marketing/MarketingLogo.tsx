@@ -19,10 +19,10 @@
 // The artwork itself is untouched: no recolour, no filter, no gradient, no shadow, no plate.
 //
 // ═══ IT LOADS THE SAME CANONICAL MARK AS BrandLockup ═════════════════════════
-// One asset, one path: /logo/RegisterDesk-Logo.svg. It previously pointed at a derived
-// `-optimized.webp` that is not in public/ — that 404 was the broken image in this bar.
-// `unoptimized` is required because /_next/image rejects SVG; see the full note in
-// BrandLockup.tsx. Only the asset path changed here — the checkout bar's composition, size
+// One asset, one path: /logo/RegisterDesk-Mark.png (the gradient "RD" ticket, 2026-11-28; it
+// replaced the "R" monogram SVG). It once pointed at a derived `-optimized.webp` that is not in
+// public/ — that 404 was the broken image in this bar. `unoptimized` emits the file verbatim;
+// see the note in BrandLockup.tsx. Only the asset path changed here — the checkout bar's composition, size
 // and placement are untouched.
 
 import Link from 'next/link'
@@ -42,16 +42,15 @@ export function MarketingLogo({
       className="inline-flex items-center transition-opacity duration-200 hover:opacity-80"
     >
       <Image
-        src="/logo/RegisterDesk-Logo.svg"
+        src="/logo/RegisterDesk-Mark.png"
         // The link carries the accessible name, so a second one here would be announced twice.
         alt=""
         aria-hidden
-        // The source file's own viewBox. next/image uses these only for the aspect ratio,
+        // The file's own pixel size (256×256). next/image uses these only for the aspect ratio,
         // which `h-7 w-auto` then resolves the width against.
-        width={1254}
-        height={1254}
-        // /_next/image answers 400 for SVG unless the platform-wide `dangerouslyAllowSVG` is
-        // set, which would also admit organiser-uploaded SVGs. Scoped opt-out instead.
+        width={256}
+        height={256}
+        // Emitted verbatim, never via /_next/image — see the note in BrandLockup.tsx.
         unoptimized
         priority={priority}
         className={className}

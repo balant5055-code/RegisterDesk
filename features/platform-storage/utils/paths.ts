@@ -47,6 +47,22 @@ const TYPE_SEGMENT: Readonly<Record<StorageAssetType, string>> = {
   'system':                'system',
 }
 
+/**
+ * RD-STORAGE-04 — the folder segment an asset type is keyed under (e.g. `photos/medium`).
+ * Exposed so the public-object allow-list (utils/publicObjects.ts) derives its patterns from
+ * THIS table instead of restating prefixes that could drift from where keys are written.
+ */
+export function typeSegment(type: StorageAssetType): string {
+  const segment = TYPE_SEGMENT[type]
+  if (!segment) throw new StorageError('INVALID_INPUT', `Unknown asset type: ${type}`)
+  return segment
+}
+
+/** RD-STORAGE-04 — every asset type this module knows, for exhaustive policy tests. */
+export function allStorageAssetTypes(): StorageAssetType[] {
+  return Object.keys(TYPE_SEGMENT) as StorageAssetType[]
+}
+
 /** Asset types that live under `events/{eventSlug}/` and therefore REQUIRE a slug. */
 const EVENT_SCOPED: ReadonlySet<StorageAssetType> = new Set<StorageAssetType>([
   'event-banner', 'event-photo-original', 'event-photo-medium', 'event-photo-thumbnail',

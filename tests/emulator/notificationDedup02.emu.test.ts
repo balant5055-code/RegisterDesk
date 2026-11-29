@@ -32,7 +32,11 @@ vi.mock('@/lib/config/resolveBrandingConfig', async orig => ({
   ...(await orig<typeof import('@/lib/config/resolveBrandingConfig')>()),
   getBrandingConfig: async () => ({ platformName: 'RegisterDesk QA', supportEmail: 'support@rd.test' }),
 }))
-vi.mock('@/lib/notifications/superAdminRecipients', () => ({ superAdminRecipients: async () => [...h.admins] }))
+vi.mock('@/lib/notifications/superAdminRecipients', () => ({
+  superAdminRecipients: async () => [...h.admins],
+  // RD-SRCH-NTF WP2 · CP4 — the same list with source keys (the service-purchase admin email's private recipient mode)
+  superAdminRecipientSources: async () => h.admins.map((email, i) => ({ key: i === 0 ? 'support' : `uid_a${i}`, email })),
+}))
 vi.mock('@/lib/operations/healthMetrics', async orig => ({
   ...(await orig<typeof import('@/lib/operations/healthMetrics')>()),
   getOperationsHealth: async () => ({ generatedAt: '2026-10-28T00:00:00Z' }),
@@ -169,11 +173,12 @@ describeEmu('RD-NOTIFY-DEDUP-02 · duplicate-email fixes (real Firestore)', () =
       ]
       const { notifyServicePurchase } = await import('@/lib/notifications/servicePurchase')
       expect(await notifyServicePurchase(await paidOrder('a'))).toBe('sent')
-      const admin = emails('SERVICE_PURCHASE_ADMIN')
-      expect(admin).toEqual(['support@rd.test', 'Bala.NT5055@gmail.com', 'ops@rd.test', 'finance@rd.test'])
       // EMAIL-REL-3 — the organizer copy is a durable outbox notice (one per order): delivered by the outbox worker
+      // RD-SRCH-NTF WP2 · CP4 — so is the admin copy (svc-purchase-admin_{orderId}): asserted after the drain
       const { drainOutbox } = await import('@/lib/notifications/outbox')
       await drainOutbox(50); await drainOutbox(50)
+      const admin = emails('SERVICE_PURCHASE_ADMIN')
+      expect(admin).toEqual(['support@rd.test', 'Bala.NT5055@gmail.com', 'ops@rd.test', 'finance@rd.test'])
       expect(emails('SERVICE_PURCHASED')).toEqual(['org-a@rd.test'])   // the organizer's own email is unchanged
     }, T)
 
@@ -183,6 +188,8 @@ describeEmu('RD-NOTIFY-DEDUP-02 · duplicate-email fixes (real Firestore)', () =
       const orderId = await paidOrder('b')
       expect(await notifyServicePurchase(orderId)).toBe('sent')
       expect(await notifyServicePurchase(orderId)).toBe('duplicate')
+      const { drainOutbox } = await import('@/lib/notifications/outbox')
+      await drainOutbox(50); await drainOutbox(50)
       expect(emails('SERVICE_PURCHASE_ADMIN')).toEqual(['support@rd.test'])
     }, T)
   })

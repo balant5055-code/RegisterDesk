@@ -313,12 +313,12 @@ describe('purchase notifications', () => {
     expect(r).toContain("process.env.ADMIN_UIDS ?? ''")
     expect(r).not.toMatch(/customClaims|\.admin === true/)
     expect(n).toContain("import { superAdminRecipients } from './superAdminRecipients'")
-    expect(n).toContain('for (const to of adminRecipients)')
+    expect(n).toContain('if (!o.exists) stageOutboxMessage(tx, message)')
     expect(n).not.toMatch(/customClaims|\.admin === true/)
     // after() inside a request; outside a request scope (scripts, direct handler calls) it falls back.
     expect(n).toContain('try { after(() => notifyServicePurchase(orderId)) }')
     expect(n).toContain("if (!order || order.status !== 'paid') return { kind: 'not_paid' }")   // EMAIL-REL-3: shared context
-    expect(n).toContain('await claim.create(')
+    expect(n).toContain('tx.create(claim, {')
     expect(n).toContain("dedupeId: `purchase-${orderId}`")
     // The activation email is no longer sent twice (the old LICENSE_PURCHASED email was replaced).
     expect(code('app/api/licensing/checkout/confirm/route.ts')).not.toContain('notificationEngine.send(NotificationType.LICENSE_PURCHASED')

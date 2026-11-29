@@ -31,7 +31,7 @@ import { useRouter } from 'next/navigation'
 import { Bell, CheckCheck, Loader2, RefreshCw, Search } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import {
-  fetchNotifications, markNotificationRead, markAllNotificationsRead,
+  fetchNotifications, markNotificationRead, markAllNotificationsReadOutcome, isThrottledFeed, throttledMarkAllMessage,
 } from '@/lib/hooks/useNotifications'
 import { categoryMeta } from '@/lib/notifications/inbox/catalog'
 import { iconForKey, SEVERITY_ICON, SEVERITY_DOT, relativeTime } from './notifications/presentation'
@@ -89,6 +89,14 @@ export function NotificationCenter() {
     })
     if (ticket !== seqRef.current) return                         // a newer request superseded this one
     if (reset) resetKeyRef.current = null
+    // RD-SRCH-NTF WP1 — a 429 while a list for THESE filters is already shown keeps it (with a notice) instead of
+    // replacing it with the error state. With nothing loaded for these filters, the error state below is the truth.
+    if (isThrottledFeed(r) && listRef.current?.key === key) {
+      setActionError('Too many requests — showing the notifications already loaded. Try again in a minute.')
+      setLoading(false)
+      setLoadingMore(false)
+      return
+    }
     if (!r.ok) {
       setFailed(true)
       setLoading(false)
@@ -163,8 +171,14 @@ export function NotificationCenter() {
     headingRef.current?.focus()                                // L-7 — the button disappears: keep focus on the page
     editItems(prev => prev.map(x => ({ ...x, read: true })))
     setUnreadCount(0)
-    const ok = await markAllNotificationsRead()
-    if (!ok) {
+    const o = await markAllNotificationsReadOutcome()
+    if (o.status === 'throttled') {                            // RD-SRCH-NTF WP1 — a 429
+      editItems(() => prevItems); setUnreadCount(prevCount)
+      setActionError(throttledMarkAllMessage(o.partial))
+      if (o.partial) void load(true)                           // earlier passes committed: show what is now true
+      return
+    }
+    if (o.status !== 'done') {
       editItems(() => prevItems); setUnreadCount(prevCount)
       setActionError('Couldn’t mark notifications as read. Nothing was changed — try again.')
       return

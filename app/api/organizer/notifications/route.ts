@@ -18,6 +18,7 @@
 //     throwing (HTTP 500) or silently restarting from the top (duplicates on the client).
 
 import { NextRequest, NextResponse } from 'next/server'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
 import { adminDb }              from '@/lib/firebase/admin'
 import { authorizeAnyWorkspace } from '@/lib/team/workspace'
 import { toISO }                from '@/lib/reports/format'
@@ -51,6 +52,9 @@ function toView(id: string, d: NotificationDoc & { createdAt?: unknown }, permis
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeAnyWorkspace(req)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  // RD-SRCH-NTF WP1 — per-member feed throttle (focus refetch + snapshot-triggered bursts stay well inside it).
+  const limited = rateLimitedResponse(`${authz.workspaceUid}:${authz.callerUid}`, RATE_POLICY.notificationFeed)
+  if (limited) return limited
   const uid = authz.workspaceUid
 
   const url        = new URL(req.url)

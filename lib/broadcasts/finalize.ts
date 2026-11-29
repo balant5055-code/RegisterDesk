@@ -65,7 +65,8 @@ export async function finalizeBroadcast(
   if (!moved) return
 
   // H.4.3: record broadcast completion in the organizer Notification Center inbox.
-  void notifyBroadcastComplete({ workspaceUid: uid, broadcastId: campaignId, status: finalStatus, sent: successCount, failed: failCount })
+  // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+  await notifyBroadcastComplete({ workspaceUid: uid, broadcastId: campaignId, status: finalStatus, sent: successCount, failed: failCount })
 
   // ── Usage tracking — reconciles with the ledger (costPaise = charged amount) ──
   // RD-CLOSE — a WhatsApp campaign's usage record is written by its billing settlement, atomically

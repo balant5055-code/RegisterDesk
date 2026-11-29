@@ -227,7 +227,8 @@ export function registrationImportStrategy(): JobStrategy<RegistrationImportJob,
       // EA-4 S3: one grouped notification into the existing Notification Center.
       const j = job as unknown as { organizerUid?: string; eventId?: string | null; eventSlug?: string | null }
       if (j.organizerUid) {
-        void notifyImportComplete({
+        // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+        await notifyImportComplete({
           workspaceUid: j.organizerUid, jobId: job.jobId, eventId: j.eventId ?? j.eventSlug ?? null,
           imported: job.counts.succeeded, failed: job.counts.failed,
         })

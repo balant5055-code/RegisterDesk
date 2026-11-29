@@ -12,13 +12,15 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { VALID_JPEG_HEAD } from '@/tests/fixtures/jpeg/validJpegHead'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
 const T = 180_000
 const P = `upc${process.pid}`
 
-const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10])
+// Task 1.1 P2 — a structurally valid JPEG header (Media Studio /complete now parses it).
+const JPEG = VALID_JPEG_HEAD
 const h = vi.hoisted(() => ({
   who: '', admin: '', seq: 0, deleted: [] as string[], uploads: 0,
   head: null as Uint8Array | null, attendee: null as null | { sessionId: string; email: string; normalizedEmail: string },

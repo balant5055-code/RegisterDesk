@@ -43,7 +43,12 @@ export interface NotificationQuery {
 /** NC-1 — the feed, or an explicit failure (never a fabricated empty feed). */
 export type NotificationFeedResult =
   | { ok: true; feed: NotificationFeedResponse }
-  | { ok: false }
+  // RD-SRCH-NTF WP1 — `throttled`: the server answered 429 (per-member feed limit). Not a failure of the
+  // feed itself, so the bell keeps what it shows instead of switching to "couldn't load".
+  | { ok: false; throttled?: true }
+
+/** RD-SRCH-NTF WP1 — true for a 429 answer only. */
+export const isThrottledFeed = (r: NotificationFeedResult): boolean => !r.ok && r.throttled === true
 
 export async function fetchNotifications(
   params: NotificationQuery = {},
@@ -62,6 +67,7 @@ export async function fetchNotifications(
 
   try {
     const res = await fetch(`/api/organizer/notifications?${sp.toString()}`, { headers })
+    if (res.status === 429) return { ok: false, throttled: true }
     if (!res.ok) return { ok: false }
     return { ok: true, feed: (await res.json()) as NotificationFeedResponse }
   } catch (error) {
@@ -88,28 +94,49 @@ export async function markNotificationRead(id: string): Promise<boolean> {
 export const MARK_ALL_MAX_CALLS = 10
 
 /**
+ * RD-SRCH-NTF WP1 — what one "Mark all read" achieved.
+ *   done       the server confirmed the WHOLE set was processed
+ *   throttled  a pass was answered 429 (the per-member read-all limit). `partial`: earlier passes had already
+ *              been committed, so SOME items may be marked read — the caller must not say "nothing was changed"
+ *   failed     any other failure — reported exactly as before (WP3 owns the partial-failure wording)
+ */
+export type MarkAllOutcome = { status: 'done' } | { status: 'throttled'; partial: boolean } | { status: 'failed' }
+
+/**
  * Marks every unread notification the caller may see as read. The server works in bounded passes and answers
  * `complete: false` with a `next` position when more remain; this follows it (at most MARK_ALL_MAX_CALLS passes).
- * true only when the server confirmed the WHOLE set was processed.
  */
-export async function markAllNotificationsRead(): Promise<boolean> {
+export async function markAllNotificationsReadOutcome(): Promise<MarkAllOutcome> {
   const headers = await authHeaders()
-  if (!headers) return false
+  if (!headers) return { status: 'failed' }
   try {
     let after: string | null = null
     for (let call = 0; call < MARK_ALL_MAX_CALLS; call++) {
       const url = after ? `/api/organizer/notifications/read-all?after=${encodeURIComponent(after)}` : '/api/organizer/notifications/read-all'
       const res = await fetch(url, { method: 'POST', headers })
-      if (!res.ok) return false
+      if (res.status === 429) return { status: 'throttled', partial: call > 0 }
+      if (!res.ok) return { status: 'failed' }
       const body = await res.json().catch(() => null) as { complete?: unknown; next?: unknown } | null
-      if (body?.complete !== false) return true             // older servers omit `complete`: one pass did it all
-      if (typeof body.next !== 'string' || !body.next) return false
+      if (body?.complete !== false) return { status: 'done' }   // older servers omit `complete`: one pass did it all
+      if (typeof body.next !== 'string' || !body.next) return { status: 'failed' }
       after = body.next
     }
-    return false                                           // still more after the bounded number of passes
+    return { status: 'failed' }                            // still more after the bounded number of passes
   } catch {
-    return false
+    return { status: 'failed' }
   }
+}
+
+/** NC-1 — true only when the server confirmed the WHOLE set was processed (unchanged contract). */
+export async function markAllNotificationsRead(): Promise<boolean> {
+  return (await markAllNotificationsReadOutcome()).status === 'done'
+}
+
+/** RD-SRCH-NTF WP1 — the message for a throttled "Mark all read" (truthful about earlier, committed passes). */
+export function throttledMarkAllMessage(partial: boolean): string {
+  return partial
+    ? 'Too many requests. Some notifications may already be marked read — try again in a minute.'
+    : 'Too many requests. Nothing was changed — try again in a minute.'
 }
 
 // ─── Bell hook (recent + unread badge, live for the owner) ────────────────────
@@ -125,6 +152,8 @@ export interface UseNotifications {
   error: boolean
   markRead: (id: string) => Promise<boolean>
   markAllRead: () => Promise<boolean>
+  /** RD-SRCH-NTF WP1 — the same action, reporting a throttled (429) result separately. */
+  markAllReadOutcome: () => Promise<MarkAllOutcome>
   refresh: () => void
 }
 
@@ -143,6 +172,7 @@ export function useNotifications(): UseNotifications {
     try {
       const r = await fetchNotifications({ limit: BELL_LIMIT })
       if (!mounted.current || mine !== seq.current) return
+      if (isThrottledFeed(r)) return          // throttled: keep the items, count and error state as they are
       if (r.ok) {
         setRecent(r.feed.notifications)
         setUnreadCount(r.feed.unreadCount)
@@ -225,16 +255,19 @@ export function useNotifications(): UseNotifications {
     [recent, refresh],
   )
 
-  const markAllRead = useCallback(async () => {
+  const markAllReadOutcome = useCallback(async (): Promise<MarkAllOutcome> => {
     const prevRecent = recent, prevCount = unreadCount
     setRecent(prev => prev.map(n => ({ ...n, read: true })))
     setUnreadCount(c => (c === null ? c : 0))
 
-    const ok = await markAllNotificationsRead()
+    const outcome = await markAllNotificationsReadOutcome()
+    const ok = outcome.status === 'done'
     if (!ok && mounted.current) { setRecent(prevRecent); setUnreadCount(prevCount) }
-    void refresh()
-    return ok
+    void refresh()                                         // always: after a partial pass this shows what committed
+    return outcome
   }, [recent, unreadCount, refresh])
+
+  const markAllRead = useCallback(async () => (await markAllReadOutcome()).status === 'done', [markAllReadOutcome])
 
   return {
     recent,
@@ -243,6 +276,7 @@ export function useNotifications(): UseNotifications {
     error,
     markRead,
     markAllRead,
+    markAllReadOutcome,
     refresh: () => {
       void refresh()
     },

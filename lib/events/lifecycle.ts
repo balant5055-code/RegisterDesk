@@ -18,6 +18,7 @@ import { AGREEMENT_ACCEPTANCES_COLLECTION, type buildAgreementRecord } from '@/l
 import { REVIEW_HISTORY, buildReviewHistoryEntry, isReviewHistoryAction, reviewActorRole, revisedSections } from './reviewHistory'
 import { deletionGateRef, restoreGateDecision } from './eventDeletionGate'
 import { REFUND_WINDOW_CLOSURE_FIELD, closureRecordToWrite, refundWindowFactsOf } from '@/lib/events/refundRequestWindow'
+import { canExposePublicEvent } from '@/lib/events/publicVisibility'
 
 /**
  * RD-RRW — the transitions that record the event's FIRST manual closure for the Event Wallet service-refund window
@@ -602,6 +603,21 @@ export async function applyLifecycleTransition(
       metadata:     { slug: slug ?? null, lifecycleStatus: newStatus },
       createdAt:    FieldValue.serverTimestamp(),
     }).catch(() => { /* best-effort audit */ })
+  }
+
+  // ── 8. RD-STORAGE-04 Phase 2A · public photo copies ───────────────────────
+  // Leaving the publicly-exposable set (the authoritative canExposePublicEvent allow-list) makes the
+  // event's photos ineligible: public gallery delivery stops at once through the existing gate, and an
+  // event-wide revocation job is enqueued to invalidate confirmations and remove public objects.
+  // Loaded lazily and only when a public bucket is configured at all, so this costs nothing today;
+  // awaited (not fire-and-forget) but never fails the transition.
+  if (!canExposePublicEvent(newStatus) && (process.env.R2_PUBLIC_BUCKET ?? '').trim()) {
+    try {
+      const { enqueueEventPublicCopyRevocation } = await import('@/features/media-studio/jobs/publicCopyRevokeJob')
+      await enqueueEventPublicCopyRevocation({ organizerUid: uid, eventId, eventSlug: slug ?? null, reason: 'lifecycle', createdBy: actorUid ?? uid })
+    } catch (err) {
+      console.error('[lifecycle] public-copy revocation could not be enqueued:', { eventId, err: err instanceof Error ? err.message : String(err) })
+    }
   }
 
   return { success: true, lifecycleStatus: newStatus, statusCode: 200, reviewEntryId, reviewCycleId: staged.cycleAfter }

@@ -41,6 +41,13 @@ Four things the audit found, each of which would have been a silent defect:
    source `File` is pushed through verbatim. Branding it requires a canvas, so that
    passthrough had to be conditional — otherwise the "Original" profile would store the one
    unbranded photo in the event.
+   > **Superseded by PO-1 (photo optimization, 2026-11):** the passthrough no longer exists.
+   > Every new Media Studio rendition — master, medium and thumbnail — is a fresh canvas
+   > encode to JPEG (master per profile — Balanced 4000 px / q85, Web 2560 px / q78, Ultra 1920 px /
+   > q68; medium 1600 px at the profile quality capped at q82; thumbnail 400 px / q72;
+   > transparent pixels flattened onto white), and `/uploads/prepare` + `/uploads/complete`
+   > refuse non-JPEG renditions server-side. The custom profile was removed with it. Photos
+   > stored earlier are untouched.
 2. **The overlay would have been decoded once per photo.** `processImage` is called per
    file. Passing a Blob or URL would decode a 2 MB PNG 4,000 times for a 4,000-photo import.
 3. **Cross-origin canvas reads.** RD-PHOTO-02 fetched the artwork straight from object

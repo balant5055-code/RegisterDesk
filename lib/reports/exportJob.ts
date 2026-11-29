@@ -169,7 +169,8 @@ export function reportExportStrategy(): JobStrategy<ReportExportJob, ExportCtx, 
     // EA-4 S3: notify the organizer their export is ready (grouped — one per job).
     async onComplete(job) {
       const out = (job as unknown as { output?: { rowCount?: number } }).output
-      void notifyExportReady({ workspaceUid: job.organizerUid, jobId: job.jobId, rowCount: out?.rowCount ?? job.counts.succeeded })
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      await notifyExportReady({ workspaceUid: job.organizerUid, jobId: job.jobId, rowCount: out?.rowCount ?? job.counts.succeeded })
     },
   }
 }

@@ -14,6 +14,7 @@
 // policy instead of hand-rolling magic numbers, so quotas stay consistent and
 // auditable in one file.
 
+import { NextResponse } from 'next/server'
 import { checkRateLimit } from '@/lib/rateLimit'
 
 export interface RatePolicy {
@@ -70,6 +71,26 @@ export const RATE_POLICY = {
   // a dozen. Paired with a uniform no-result response; rate limiting alone cannot stop
   // enumeration if the answers differ.
   ticketLookup:    { route: 'ticket-lookup',    limit: 10, windowMs: MIN },
+
+  // ─── Search & notification surfaces (RD-SRCH-NTF WP1) ──────────────────────
+  // Keyed by the VERIFIED uid (never the IP), and applied only after authentication, so an
+  // unauthenticated flood never spends a real user's budget. Per-instance like every policy
+  // here: they bound runaway clients and read cost, they are not an authorization boundary.
+  // Admin search — the ⌘K palette sends 3 requests per query; list-page search boxes share it.
+  adminSearch:                  { route: 'admin-search',             limit: 180, windowMs: MIN },
+  // Organizer search, keyed `${workspaceUid}:${callerUid}` — one operator cannot exhaust a workspace.
+  organizerSearch:              { route: 'organizer-search',         limit: 120, windowMs: MIN },
+  // Check-in TICKET-CODE lookups (every gate QR scan and typed ticket code), same key. A separate,
+  // higher bucket so a busy gate — or several gate phones signed in as one staff member — is never
+  // refused mid-entry, and never spends the free-text search budget. A ticket lookup is ONE exact
+  // read, and codes are RD- + 8 random chars (29^8 ≈ 5×10^11), so even 600/min cannot enumerate them.
+  checkinTicketLookup:          { route: 'checkin-ticket-lookup',    limit: 600, windowMs: MIN },
+  // Notification feed GET (admin + organizer): polling, focus refetch and snapshot-triggered bursts.
+  notificationFeed:             { route: 'notification-feed',        limit: 120, windowMs: MIN },
+  // Super Admin mark-read POST (single-item clicks and "Mark all read").
+  adminNotificationMarkRead:    { route: 'admin-notification-read',  limit: 60,  windowMs: MIN },
+  // Organizer read-all — one click can make up to 10 continuation calls.
+  organizerNotificationReadAll: { route: 'org-notification-readall', limit: 30,  windowMs: MIN },
 } as const satisfies Record<string, RatePolicy>
 
 export interface PolicyCheck {
@@ -91,4 +112,21 @@ export interface PolicyCheck {
 export function checkPolicy(identifier: string, policy: RatePolicy): PolicyCheck {
   const r = checkRateLimit(identifier, policy.route, policy.limit, policy.windowMs)
   return { limited: r.limited, retryAfter: Math.max(1, Math.ceil((r.resetAt - Date.now()) / 1000)) }
+}
+
+/** The one sentence every RD-SRCH-NTF throttle answers with (clients may show it verbatim). */
+export const RATE_LIMITED_MESSAGE = 'Too many requests. Please wait a moment and try again.'
+
+/**
+ * RD-SRCH-NTF WP1 — applies `policy` to an authenticated identity and returns the 429 to send
+ * (`{ error, code: 'RATE_LIMITED' }` + Retry-After, merged with the route's own headers), or null
+ * when the request may proceed. The body keeps the `{ error }` shape every caller already reads.
+ */
+export function rateLimitedResponse(identifier: string, policy: RatePolicy, headers: Record<string, string> = {}): NextResponse<{ error: string; code: 'RATE_LIMITED' }> | null {
+  const rl = checkPolicy(identifier, policy)
+  if (!rl.limited) return null
+  return NextResponse.json(
+    { error: RATE_LIMITED_MESSAGE, code: 'RATE_LIMITED' },
+    { status: 429, headers: { ...headers, 'Retry-After': String(rl.retryAfter) } },
+  )
 }

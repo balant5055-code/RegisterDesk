@@ -15,6 +15,12 @@ import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
 import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { emailShell, escHtml } from '@/lib/email/templates/base'
 import { OPS_ALERT_WEBHOOK_URL } from '@/lib/env'
+import type { DeadlineResultFlags } from '@/lib/notifications/engine'
+
+/** RD-SRCH-NTF WP2 · CP3 — the ops webhook can no longer hang a cron run: it is aborted after this long. */
+export const ALERT_WEBHOOK_TIMEOUT_MS = 5_000
+/** Time a run must still have to START the channels: the webhook (5 s) + one email's worst case (25 s). */
+export const ALERT_CHANNELS_RESERVE_MS = 30_000
 
 const STATE_DOC = 'operationsMetrics/_alertState'
 const REMIND_MS = 6 * 60 * 60 * 1000   // re-email an unresolved critical set every 6h
@@ -39,7 +45,7 @@ export interface AlertDeliveryResult {
   delivered: boolean
   email:     boolean
   webhook:   boolean
-  reason:    'sent' | 'deduped' | 'in_flight' | 'no_critical' | 'email_unavailable' | 'no_recipient'
+  reason:    'sent' | 'deduped' | 'in_flight' | 'no_critical' | 'email_unavailable' | 'no_recipient' | 'email_failed' | 'deferred'
 }
 
 /**
@@ -78,6 +84,7 @@ async function postAlertWebhook(alerts: OperationalAlert[], platformName: string
   const text = `[${platformName}] Critical operations alert(s):\n` + alerts.map(a => `• ${a.message}`).join('\n')
   try {
     const res = await fetch(url, {
+      signal:  AbortSignal.timeout(ALERT_WEBHOOK_TIMEOUT_MS),   // RD-SRCH-NTF WP2 · CP3 — bounded
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({ text, platformName, generatedAt, alerts }),   // `text` = Slack-native
@@ -91,7 +98,7 @@ async function postAlertWebhook(alerts: OperationalAlert[], platformName: string
  * Idempotent per condition: the same critical set is re-sent only after REMIND_MS.
  * Never throws.
  */
-export async function deliverCriticalAlerts(now: number): Promise<AlertDeliveryResult> {
+export async function deliverCriticalAlerts(now: number, deadlineAt?: number): Promise<AlertDeliveryResult> {
   const health = await getOperationsHealth()
   const critical = evaluateAlerts(health).filter(a => a.severity === 'critical')
   const stateRef = adminDb.doc(STATE_DOC)
@@ -132,6 +139,17 @@ export async function deliverCriticalAlerts(now: number): Promise<AlertDeliveryR
   if (plan.action === 'in_flight') return { critical: critical.length, delivered: false, email: false, webhook: false, reason: 'in_flight' }
   if (plan.action === 'deduped')   return { critical: critical.length, delivered: false, email: false, webhook: false, reason: 'deduped' }
 
+  // RD-SRCH-NTF WP2 · CP3 — not enough time left to run the channels: release the claim BEFORE any channel is called
+  // (phase is still 'claimed', nothing was sent) so the next run delivers both. No duplicate, no loss.
+  if (deadlineAt !== undefined && Date.now() + ALERT_CHANNELS_RESERVE_MS > deadlineAt) {
+    await adminDb.runTransaction(async txn => {
+      const cur = (await txn.get(stateRef)).data() as AlertState | undefined
+      if (cur?.claim?.id !== claimId) return
+      txn.set(stateRef, { claim: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    }).catch(err => console.error('[ops-alerts] claim release failed', err))
+    return { critical: critical.length, delivered: false, email: false, webhook: false, reason: 'deferred' }
+  }
+
   // Still ours? Mark the claim 'sending' immediately before the first channel is called.
   const stillOurs = await adminDb.runTransaction(async txn => {
     const cur = (await txn.get(stateRef)).data() as AlertState | undefined
@@ -156,8 +174,14 @@ export async function deliverCriticalAlerts(now: number): Promise<AlertDeliveryR
       `<ul>${critical.map(a => `<li>${escHtml(a.message)}</li>`).join('')}</ul>` +
       `<p>Open the Operations dashboard for detail. Generated ${escHtml(health.generatedAt)}.</p>`
     try {
-      await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to, subject, html: emailShell(subject, body) })
-      emailSent = true
+      const res = await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to, subject, html: emailShell(subject, body) },
+        undefined, deadlineAt !== undefined ? { deadlineAt } : undefined)
+      // A deadline deferral means the provider was never called: not sent.
+      // RD-SRCH-NTF WP2 — a DEFINITE rejection (incl. a suppressed recipient) is not a delivery either: the alert stays
+      // un-sent so the next tick retries it (when no webhook delivered it). An UNCERTAIN outcome (deliveryUnknown — the
+      // email may have gone out) still counts as delivered: never re-sent, so an alert is never duplicated.
+      const r = res as ({ success?: boolean; deliveryUnknown?: boolean } & DeadlineResultFlags) | undefined
+      emailSent = !r || (!r.deferred && (r.success !== false || r.deliveryUnknown === true))
     } catch { emailSent = false }
   }
 
@@ -174,7 +198,8 @@ export async function deliverCriticalAlerts(now: number): Promise<AlertDeliveryR
   }).catch(err => console.error('[ops-alerts] settle failed', err))
 
   if (!delivered) {
-    const reason = !notificationEngine.isAvailable(NotificationChannel.EMAIL) || !to ? 'email_unavailable' : 'no_recipient'
+    // RD-SRCH-NTF WP2 — 'email_failed': the email was attempted and definitely not delivered (retried next tick).
+    const reason = !notificationEngine.isAvailable(NotificationChannel.EMAIL) || !to ? 'email_unavailable' : 'email_failed'
     return { critical: critical.length, delivered: false, email: false, webhook: false, reason }
   }
   return { critical: critical.length, delivered: true, email: emailSent, webhook: webhookSent, reason: 'sent' }

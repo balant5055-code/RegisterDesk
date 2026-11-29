@@ -17,10 +17,11 @@ export const SITE = {
   name:    BRAND.platformName,
   baseUrl: BRAND.baseUrl,
   tagline: BRAND.platformTagline,
-  // RD-SEO-G — the dimensions of the file that is actually served, public/og-image.jpg
-  // (1731×909, ≈1.91:1; RD-SEO-8D — the JPEG of the same artwork as the old og-image.png). They were declared 1200×630, which is the RECOMMENDED size, not this
-  // image's size. If a Super Admin points ogImageUrl at a different image, set these to match.
-  ogImage: { url: BRAND.ogImageUrl, width: 1731, height: 909 },
+  // RD-SEO-G — the dimensions of the file that is actually served, public/og-image.jpg. Since the
+  // 2026-11-29 RD ticket rebrand that file is 1200×630 (1.91:1); the retired R-monogram artwork it
+  // replaced was 1731×909, and declaring those numbers for the new file told crawlers the wrong size.
+  // If a Super Admin points ogImageUrl at a different image, set these to match.
+  ogImage: { url: BRAND.ogImageUrl, width: 1200, height: 630 },
 } as const
 
 /**

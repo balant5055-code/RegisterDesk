@@ -1,4 +1,5 @@
-// PL-A9B · P1-2 — the emulator-profile ISOLATION rules. PURE: no imports, no I/O, never returns a value — only the NAME
+// PL-A9B · P1-2 — the emulator-profile ISOLATION rules. PURE: no imports (scripts/emulator/assertIsolation.mjs loads this
+// file through plain Node type-stripping, where `@/` aliases do not resolve), no I/O, never returns a value — only the NAME
 // of a variable and why it is unsafe. Used twice:
 //   • scripts/emulator/assertIsolation.mjs — before `emu:dev` / `emu:build` / `emu:serve` start, on the env resolved
 //     exactly as Next.js resolves it (.env.emulator via dotenv-cli, then .env.local for every key still unset);
@@ -18,6 +19,44 @@ const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[?::1\]?)(:\d+)?$/i
 export const EMULATOR_AWS_KEY_PREFIX = 'AKIAEMULATOR'
 
 const blank = (v: string | undefined) => v === undefined || v.trim() === ''
+
+// ─── P2.2B.2 · the ONE staging-R2 exception ──────────────────────────────────────────────────────────────────────────
+//
+// Real R2 credentials are refused in the emulator profile (below). The single exception is the dedicated write-once
+// verification bucket, so the real upload flow can be exercised against Cloudflare R2 while Firebase stays emulated.
+//
+// The bucket name is HARD-CODED. The marker variable only switches the exception on; it cannot name a bucket: any
+// marker value other than this exact name is a refusal, not a different bucket. The same rule is enforced again,
+// independently, by `requireR2Config` (features/platform-storage/providers/cloudflare-r2/config.ts), so a server that
+// somehow skipped this guard still cannot reach another bucket while the marker is set.
+//
+// The exception NEVER applies on a Vercel deployment (VERCEL_ENV / VERCEL set) or a production Node build.
+export const R2_STAGING_TEST_BUCKET_NAME = 'registerdesk-staging-writeonce'
+
+export type R2StagingTestVerdict =
+  | { active: false }
+  | { active: true; ok: true }
+  | { active: true; ok: false; problems: IsolationProblem[] }
+
+/**
+ * Pure. Absent (unset or blank) marker ⇒ `{ active: false }`: behaviour is exactly as before. A marker that is present
+ * makes the exception ACTIVE, and every condition must then hold — otherwise the problems name each failed condition.
+ */
+export function r2StagingTestVerdict(env: Env): R2StagingTestVerdict {
+  if (blank(env.R2_STAGING_TEST_BUCKET)) return { active: false }
+  const problems: IsolationProblem[] = []
+  const bad = (name: string, reason: string) => problems.push({ name, reason })
+  if (env.R2_STAGING_TEST_BUCKET !== R2_STAGING_TEST_BUCKET_NAME) bad('R2_STAGING_TEST_BUCKET', `must be exactly the staging bucket name (${R2_STAGING_TEST_BUCKET_NAME}) — no other bucket can be enabled`)
+  if (env.R2_BUCKET !== R2_STAGING_TEST_BUCKET_NAME) bad('R2_BUCKET', `must be exactly ${R2_STAGING_TEST_BUCKET_NAME} while the staging marker is set`)
+  if (env.R2_BUCKET_ENV !== 'development') bad('R2_BUCKET_ENV', 'must be exactly "development" while the staging marker is set')
+  for (const k of ['R2_PUBLIC_URL', 'R2_PUBLIC_BUCKET', 'R2_PUBLIC_BUCKET_ENV']) {
+    if (!blank(env[k])) bad(k, 'must be empty while the staging marker is set (no public bucket in a staging test)')
+  }
+  if (!blank(env.VERCEL_ENV)) bad('VERCEL_ENV', 'must be empty — the staging exception never applies to a Production or Preview deployment')
+  if (!blank(env.VERCEL)) bad('VERCEL', 'must be empty — the staging exception never applies on Vercel')
+  if (env.NODE_ENV === 'production') bad('NODE_ENV', 'must not be "production" — the staging exception is for local development and tests only')
+  return problems.length ? { active: true, ok: false, problems } : { active: true, ok: true }
+}
 
 export function emulatorIsolationProblems(env: Env, opts: { productionAdminUids?: readonly string[] } = {}): IsolationProblem[] {
   const out: IsolationProblem[] = []
@@ -42,8 +81,19 @@ export function emulatorIsolationProblems(env: Env, opts: { productionAdminUids?
 
   // ── other external services ──
   for (const k of ['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN', 'VERCEL_OIDC_TOKEN', 'RESEND_API_KEY', 'SES_FROM_EMAIL',
-    'R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'SENTRY_DSN', 'NEXT_PUBLIC_SENTRY_DSN', 'SENTRY_AUTH_TOKEN']) {
+    'SENTRY_DSN', 'NEXT_PUBLIC_SENTRY_DSN', 'SENTRY_AUTH_TOKEN']) {
     if (!blank(env[k])) bad(k, 'must be empty (no real dispatch / storage / telemetry from the emulator profile)')
+  }
+
+  // ── object storage: no real R2 — except the hard-coded staging bucket (P2.2B.2) ──
+  // Marker absent: exactly the previous rule. Marker present: every staging condition must hold, otherwise each failed
+  // condition is reported AND the credentials stay forbidden.
+  const staging = r2StagingTestVerdict(env)
+  if (staging.active && !staging.ok) out.push(...staging.problems)
+  if (!(staging.active && staging.ok)) {
+    for (const k of ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY']) {
+      if (!blank(env[k])) bad(k, 'must be empty (no real dispatch / storage / telemetry from the emulator profile)')
+    }
   }
   for (const k of Object.keys(env)) {
     if (/^(META_|WHATSAPP_|WABA_)/.test(k) && !blank(env[k]) && k !== 'META_WEBHOOK_VERIFY_TOKEN') bad(k, 'must be empty (no WhatsApp / Meta dispatch)')

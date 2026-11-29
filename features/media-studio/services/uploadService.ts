@@ -14,13 +14,16 @@
 // Everything goes through `@/features/platform-storage`. This module never names Cloudflare
 // R2 and never imports an S3 SDK.
 
+import { sniffUploadedImage } from '@/lib/uploads/contentCheck'
 import {
   StorageError, storage,
   assertMimeAllowed, assertSizeAllowed, buildObjectKey, generateObjectId,
-  isDegradedPublicUrl, resolveUrlStrategy, maxBytesFor,
+  isDegradedPublicUrl, resolveUrlStrategy, maxBytesFor, isPublicObjectKey, publicStorageStatus,
+  normalizeMimeType,
   type StorageAssetType,
 } from '@/features/platform-storage'
-import { UPLOAD_URL_TTL_SECONDS, type MediaRendition } from '@/features/media-studio/types'
+import { UPLOAD_URL_TTL_SECONDS, type MediaAssetDoc, type MediaRendition } from '@/features/media-studio/types'
+import { isPublicCopyConfirmed } from '@/features/media-studio/utils/publicCopyConfirmation'
 
 /**
  * RD-MEDIA-SIZE-01 — the verdict on what ACTUALLY landed in the bucket for one rendition.
@@ -48,6 +51,36 @@ export function storedRenditionSizeError(
   return null
 }
 
+/**
+ * PO-1 — NEW Media Studio renditions are optimized JPEG only. The browser always re-encodes
+ * every rendition to JPEG (utils/browserImage.ts), but the browser is not a security boundary:
+ * these checks stop a direct API caller from storing PNG / WebP / AVIF (or an untouched
+ * original in any of those formats) as a Media Studio photo.
+ *
+ * Deliberately enforced HERE (Media Studio upload boundary) and NOT by narrowing the
+ * platform-storage policy for `event-photo-*`: photos stored before PO-1 may be PNG/WebP/AVIF,
+ * and the public-copy, reconciliation and backfill paths still validate them against that
+ * policy. Existing photos are untouched.
+ */
+export const MEDIA_STUDIO_RENDITION_MIME = 'image/jpeg' as const
+
+/** /prepare: the declared type of a new rendition must be exactly JPEG. */
+export function isMediaStudioRenditionMime(declared: string): boolean {
+  return typeof declared === 'string' && normalizeMimeType(declared) === MEDIA_STUDIO_RENDITION_MIME
+}
+
+/**
+ * /complete: the object actually stored must be JPEG — by its stored Content-Type AND by its
+ * leading bytes. A PNG/WebP/AVIF with a perfectly valid signature is still refused.
+ * Pure. Returns a user-safe message, or null when acceptable. (Whether the bytes match the
+ * stored type at all is the separate `contentMatchesDeclared` check.)
+ */
+export function mediaStudioStoredFormatError(storedMime: string, head: Uint8Array | null): string | null {
+  if (!isMediaStudioRenditionMime(storedMime ?? '')) return 'Media Studio stores optimized JPEG photos only.'
+  if (!head || sniffUploadedImage(head) !== MEDIA_STUDIO_RENDITION_MIME) return 'Media Studio stores optimized JPEG photos only.'
+  return null
+}
+
 /** Which storage asset type backs each rendition. */
 const RENDITION_ASSET_TYPE: Readonly<Record<MediaRendition, StorageAssetType>> = {
   original:  'event-photo-original',
@@ -72,6 +105,26 @@ export interface PreparedRendition {
   path:      string
   uploadUrl: string
   mimeType:  string
+  /**
+   * P2.2A — true when `uploadUrl` is signed write-once: the PUT must carry `If-None-Match: *`, and
+   * its body must be exactly the declared size (the browser derives `Content-Length` from the body;
+   * scripts cannot set it). Absent/false ⇒ the URL is signed exactly as before.
+   */
+  writeOnce?: boolean
+}
+
+/**
+ * P2.2A — whether Media Studio rendition upload URLs are signed write-once + exact-length.
+ *
+ * OFF unless `MEDIA_UPLOAD_WRITE_ONCE` is exactly `on`. Deliberately not on by default: two things
+ * this code cannot verify decide whether it works against the real bucket —
+ *   1. that Cloudflare R2 ENFORCES a signed `If-None-Match` / `Content-Length` on a PRESIGNED PUT, and
+ *   2. that the bucket's CORS policy allows the `If-None-Match` request header (it is not
+ *      CORS-safelisted; if it is not allowed, every browser upload fails its preflight).
+ * Enable it per deployment only after both are verified on a non-production bucket.
+ */
+export function mediaUploadWriteOnceEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.MEDIA_UPLOAD_WRITE_ONCE ?? '').trim().toLowerCase() === 'on'
 }
 
 export type PrepareOutcome =
@@ -96,6 +149,7 @@ export async function prepareUploads(params: {
   }
 
   const prepared: PreparedRendition[] = []
+  const writeOnce = mediaUploadWriteOnceEnabled()
 
   try {
     for (const req of renditions) {
@@ -104,6 +158,11 @@ export async function prepareUploads(params: {
         return { ok: false, status: 400, error: `Unknown rendition: ${req.rendition}` }
       }
 
+      // PO-1 — new Media Studio renditions are JPEG only (the route checks this first; repeated
+      // here so no other caller of this service can mint a non-JPEG upload capability).
+      if (!isMediaStudioRenditionMime(req.mimeType)) {
+        return { ok: false, status: 415, error: 'Media Studio stores optimized JPEG photos only.' }
+      }
       // Type + size are enforced by the platform layer's per-asset-type policy.
       const mimeType = assertMimeAllowed(assetType, req.mimeType)
       assertSizeAllowed(assetType, req.size)
@@ -113,11 +172,14 @@ export async function prepareUploads(params: {
       const objectId = generateObjectId(mimeType)
       const path = buildObjectKey({ type: assetType, eventSlug, objectId })
 
+      // P2.2A — when enabled, the URL can create this key ONCE, at exactly the declared size: a
+      // later PUT (an overwrite after /complete) or a different-sized body fails at the store.
       const uploadUrl = await storage.generateSignedUrl({
         path, operation: 'write', mimeType, expiresIn: UPLOAD_URL_TTL_SECONDS,
+        ...(writeOnce ? { writeOnce: { contentLength: req.size } } : {}),
       })
 
-      prepared.push({ rendition: req.rendition, path, uploadUrl, mimeType })
+      prepared.push({ rendition: req.rendition, path, uploadUrl, mimeType, ...(writeOnce ? { writeOnce: true } : {}) })
     }
   } catch (err) {
     if (err instanceof StorageError) {
@@ -143,6 +205,7 @@ export async function prepareUploads(params: {
 export async function removeObjects(paths: readonly string[]): Promise<{ removed: number; failed: number }> {
   let removed = 0
   let failed  = 0
+  const publicWrites = publicWritesEnabled()
 
   for (const path of paths) {
     try {
@@ -151,9 +214,35 @@ export async function removeObjects(paths: readonly string[]): Promise<{ removed
     } catch {
       failed++
     }
+    // RD-STORAGE-04 Phase 2A — the public COPY of an allow-listed rendition goes too. Its
+    // confirmation was already cleared with the record (markAssetDeleted). A failure is counted,
+    // so the record is NOT purged and the existing reclamation sweep retries it (it only purges a
+    // record once every object is gone). Skipped entirely while public storage is off.
+    if (publicWrites && isPublicObjectKey(path)) {
+      try {
+        await storage.unpublish(path)
+      } catch (err) {
+        failed++
+        console.error('[media-studio] public copy removal failed (will be retried):', { path, code: (err as { code?: unknown })?.code })
+      }
+    }
   }
 
   return { removed, failed }
+}
+
+/**
+ * RD-STORAGE-04 Phase 2A — may this deployment WRITE to the separate public bucket? False whenever
+ * public storage is not configured, not declared for this deployment, or its topology is invalid —
+ * in which case every public-copy integration is a no-op and behaviour is exactly as before.
+ * Never throws.
+ */
+export function publicWritesEnabled(): boolean {
+  try {
+    return publicStorageStatus().writable
+  } catch {
+    return false
+  }
 }
 
 /** How long a fallback signature lasts. Long enough to browse a gallery, short enough that
@@ -183,10 +272,18 @@ let warnedAboutMissingPublicUrl = false
 export async function resolveRenditionUrl(
   path: string,
   visibility: 'PUBLIC' | 'PRIVATE' | 'SIGNED_URL',
+  /**
+   * RD-STORAGE-04 F2 — `publicCopyConfirmed` must be TRUE (a valid confirmation for this rendition's
+   * current source version, utils/publicCopyConfirmation.ts) for a durable public URL. Absent ⇒
+   * false ⇒ the private signed URL, whatever the key and the deployment allow. Prefer
+   * `resolveAssetRenditionUrl`, which derives it from the canonical record.
+   */
+  options?: { publicCopyConfirmed?: boolean },
 ): Promise<string | null> {
   try {
     const hasPublicBaseUrl = storage.publicUrl(path) !== null
-    const strategy = resolveUrlStrategy(visibility, hasPublicBaseUrl)
+    const confirmed = options?.publicCopyConfirmed === true
+    const strategy = resolveUrlStrategy(visibility, hasPublicBaseUrl && confirmed)
 
     if (strategy === 'none') return null
 
@@ -199,7 +296,11 @@ export async function resolveRenditionUrl(
       )
     }
 
-    if (strategy === 'public') return storage.publicUrl(path)
+    if (strategy === 'public') {
+      // Re-read, never reuse: a null here (config changed mid-call) falls through to signing.
+      const url = storage.publicUrl(path)
+      if (url) return url
+    }
 
     return await storage.generateSignedUrl({
       path, operation: 'read', expiresIn: FALLBACK_SIGNED_URL_TTL_SECONDS,
@@ -211,6 +312,25 @@ export async function resolveRenditionUrl(
     console.error('[media-studio] could not resolve a rendition URL:', { path, visibility, err })
     return null
   }
+}
+
+/**
+ * RD-STORAGE-04 F2 — THE resolver for an asset's rendition: picks the first rendition in `order`
+ * that exists, and asks for a public URL only when that rendition's public copy is CONFIRMED for its
+ * current source version. Otherwise — no confirmation, a stale or malformed one, an original, a
+ * non-allow-listed key, or public storage off — the private signed URL (existing behaviour).
+ */
+export async function resolveAssetRenditionUrl(
+  asset: MediaAssetDoc,
+  order: readonly MediaRendition[],
+  visibility: 'PUBLIC' | 'PRIVATE' | 'SIGNED_URL' = asset.visibility,
+): Promise<string | null> {
+  for (const rendition of order) {
+    const record = asset.renditions?.[rendition]
+    if (!record?.path) continue
+    return resolveRenditionUrl(record.path, visibility, { publicCopyConfirmed: isPublicCopyConfirmed(asset, rendition) })
+  }
+  return null
 }
 
 /** Whether storage is usable at all — surfaced so the UI can explain a cold failure. */

@@ -178,7 +178,7 @@ describe('A-F · the notification is downstream of the commit', () => {
     // delivered with the EXISTING template, its fields read at delivery (EMAIL-REL-3: through the organizer-notice
     // resolver, which also refuses a suspended / banned / never-activated account)
     expect(readFileSync(resolve(process.cwd(), 'lib/notifications/outbox.ts'), 'utf8'))
-      .toContain('await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never)')
+      .toContain('await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never, undefined, sendOpts)')
     expect(readFileSync(resolve(process.cwd(), 'lib/notifications/organizerNoticeDelivery.ts'), 'utf8'))
       .toContain("return { kind: 'send', type: NotificationType.ACCOUNT_WELCOME, payload: { name: who.name, orgName: who.orgName, ...appOrigin() } }")   // EMAIL-REL-5: + canonical origin
   })

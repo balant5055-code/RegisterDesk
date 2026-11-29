@@ -1,7 +1,7 @@
 // ─── /events — the complete public event index (RD-SEO-EVENTS) ───────────────
 //
 // This route used to be a 307 to `/`. The homepage links only a curated slice of events (up to
-// 24 `published` ones and 90 days of completed ones), so an upcoming event whose registration
+// 24 `published` ones and the four most recently completed ones), so an upcoming event whose registration
 // had closed, any event beyond that slice and every older completed event had NO internal
 // link — reachable only through the sitemap. /events now lists every public event, so each
 // event page is one link from a crawlable page that every public page links to (the header's

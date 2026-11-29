@@ -112,6 +112,10 @@ export function buildOrganizerDeletionManifest(uid: string): OrganizerDeletionSt
     // left under a deleted parent is unreachable for ever.
     { kind: 'subcollection', label: 'eventDrafts',    parentPath: userPath, name: 'eventDrafts' },
     { kind: 'subcollection', label: 'campaignDrafts', parentPath: userPath, name: 'campaignDrafts' },
+    // RD-SRCH-NTF WP2 — pending notification REPLAY records hold a copy of an inbox item (lib/notifications/replay.ts,
+    // `notificationReplay`, keyed by organizerUid). Removed BEFORE the inbox itself, for privacy parity. Correctness does
+    // not depend on the order: a replay re-checks this deletion's job document in the transaction that would write.
+    byOrganizer('notificationReplay'),
     { kind: 'subcollection', label: 'notifications',  parentPath: userPath, name: 'notifications' },
     { kind: 'subcollection', label: 'emailTemplates', parentPath: userPath, name: 'emailTemplates' },
 

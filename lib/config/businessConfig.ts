@@ -889,11 +889,10 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     // the deployment's own origin (a preview or localhost), which made canonicals disagree when NEXT_PUBLIC_BASE_URL was unset.
     // A stored runtime override of this field is no longer read by any canonical / sitemap / robots / JSON-LD path.
     baseUrl:         PUBLIC_BASE_URL,
-    logoUrl:         '/logo/RegisterDesk-Logo.svg',
-    // RD-SEO-8D · SEO-35 — the same 1731×909 artwork as a quality-90 JPEG (4:4:4 chroma): 285 KB
-    // instead of the 1.45 MB PNG. WhatsApp drops link-preview images above roughly 300 KB, so the
-    // PNG never previewed there. public/og-image.png is kept: already-shared links and any stored
-    // override may still point at it.
+    logoUrl:         '/logo/RegisterDesk-Mark.png',   // 2026-11-28 rebrand: the gradient RD ticket (was the R monogram SVG)
+    // RD-SEO-8D · SEO-35 — a JPEG under 300 KB: WhatsApp drops link-preview images above roughly
+    // 300 KB. 2026-11-29 — the RD ticket artwork, 1200×630 (SITE.ogImage). The old R-monogram
+    // public/og-image.png is retired (owner decision) and no longer served.
     ogImageUrl:      '/og-image.jpg',
     defaultFromName: 'RegisterDesk',
     defaultReplyTo:  '',

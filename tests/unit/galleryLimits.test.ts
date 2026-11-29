@@ -37,10 +37,21 @@ describe('RD-GALLERY-01 · limits and counting', () => {
     expect(galleryOrigin({ source: 'url', value: FB(9), origin: 'url' })).toBe('upload')
     expect(galleryOrigin({ source: 'url', value: 'https://storage.googleapis.com/demo/x.jpg' })).toBe('upload')
   })
-  it('the R2 public host (server R2_PUBLIC_URL or browser NEXT_PUBLIC_R2_PUBLIC_HOST) is platform storage', () => {
+  it('the R2 public host (validated server public storage, or browser NEXT_PUBLIC_R2_PUBLIC_HOST) is platform storage', () => {
+    // RD-STORAGE-04 F6 — the server trusts the host only with a distinct public bucket declared for
+    // this deployment; a bare R2_PUBLIC_URL is no longer enough (tests/unit/publicStorageHosts.test.ts).
+    vi.stubEnv('R2_BUCKET', 'registerdesk-assets')
+    vi.stubEnv('R2_PUBLIC_BUCKET', 'registerdesk-public')
+    vi.stubEnv('R2_PUBLIC_BUCKET_ENV', 'production')
+    vi.stubEnv('VERCEL_ENV', 'production')
     vi.stubEnv('R2_PUBLIC_URL', 'https://assets.registerdesk.in')
     expect(isPlatformStorageUrl('https://assets.registerdesk.in/event-gallery/a.webp')).toBe(true)
     vi.unstubAllEnvs()
+    vi.stubEnv('R2_BUCKET', '')
+    vi.stubEnv('R2_PUBLIC_URL', 'https://assets.registerdesk.in')
+    expect(isPlatformStorageUrl('https://assets.registerdesk.in/event-gallery/a.webp')).toBe(false)
+    vi.unstubAllEnvs()
+    vi.stubEnv('R2_BUCKET', '')
     vi.stubEnv('NEXT_PUBLIC_R2_PUBLIC_HOST', 'cdn.example.r2.dev')
     expect(platformStorageHosts()).toContain('cdn.example.r2.dev')
     expect(isPlatformStorageUrl('https://other.example.com/a.webp')).toBe(false)

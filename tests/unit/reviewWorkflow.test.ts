@@ -142,7 +142,7 @@ describe('organizer review notification', () => {
     expect(type).toBe('EVENT_CHANGES_REQUESTED')
     expect(params).toMatchObject({ to: 'owner@org.test', comment: 'Add map' })
     expect(params.eventUrl).toMatch(/\/dashboard\/events\/new\/visibility\?draftId=d1$/)   // RD-REVIEW-03 — the editor
-    expect(inbox).toHaveBeenCalledWith(expect.objectContaining({ workspaceUid: 'ws-1', eventId: 'd1', kind: 'changes_requested', occurrenceId: 'h-9' }))
+    expect(inbox).not.toHaveBeenCalled()   // RD-SRCH-NTF WP2 · CP2 — the in-app item is written (awaited) by the review routes, not inside after()
     expect(logs).toHaveBeenCalledWith(expect.objectContaining({ status: 'sent', recipientEmail: 'owner@org.test' }))
   })
 

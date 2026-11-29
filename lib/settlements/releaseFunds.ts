@@ -317,7 +317,8 @@ export async function releaseEligibleFunds(options?: { limit?: number; budgetMs?
         })
       }
       // H.4.3: organizer Notification Center inbox (best-effort; deduped per txn).
-      void notifySettlement({ workspaceUid: txData.organizerUid, settlementId: txDoc.id, kind: 'released', amountPaise: amount })
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      await notifySettlement({ workspaceUid: txData.organizerUid, settlementId: txDoc.id, kind: 'released', amountPaise: amount })
       // Phase 3.10A — an open release-attempt record for this row is marked resolved (never throws)
       await resolveReleaseAttempt({ ptxId: txDoc.id, releaseId: releaseRef.id })
     } catch (err) {

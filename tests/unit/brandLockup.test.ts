@@ -44,10 +44,18 @@ const render = (props: Parameters<typeof BrandLockup>[0] = {}) =>
   renderToStaticMarkup(createElement(BrandLockup, props))
 
 /**
- * The ONE asset the browser fetches. The source SVG in public/ is the canonical brand mark and
- * is what every surface loads directly.
+ * The ONE asset the browser fetches. 2026-11-28 (owner-approved rebrand): the gradient "RD"
+ * ticket with its sparks, a transparent 256×256 PNG. It replaced the "R" monogram SVG
+ * (/logo/RegisterDesk-Logo.svg), which no brand component may reference any more.
  */
-const CANONICAL_MARK = '/logo/RegisterDesk-Logo.svg'
+const CANONICAL_MARK = '/logo/RegisterDesk-Mark.png'
+const RETIRED_MARK = '/logo/RegisterDesk-Logo.svg'
+
+/** Pixel size and colour type straight from the PNG's IHDR chunk. */
+const pngInfo = (p: string) => {
+  const b = readFileSync(resolve(process.cwd(), p))
+  return { sig: b.subarray(0, 8).toString('hex'), w: b.readUInt32BE(16), h: b.readUInt32BE(20), colourType: b[25] }
+}
 
 /**
  * A raster derivative that the brand components used to point at. It is NOT in public/, so the
@@ -101,27 +109,25 @@ describe('the brand strings are exact, and written in exactly one place', () => 
 // ═══ 2 · The spatial relationship ════════════════════════════════════════════
 
 describe('mark left, name above tagline', () => {
-  it('the mark is the canonical SVG, before the text, served without the optimizer', () => {
+  it('the mark is the canonical PNG, before the text, served without the optimizer', () => {
     const html = render()
-    // Emitted verbatim. `unoptimized` keeps the element off /_next/image, which is the whole
-    // point: that endpoint answers 400 for SVG unless images.dangerouslyAllowSVG is set, and
-    // a 400 here is a broken-image icon in the navbar.
+    // Emitted verbatim: `unoptimized` keeps the element off /_next/image.
     expect(html).toContain(`src="${CANONICAL_MARK}"`)
     expect(html).not.toContain('/_next/image')
     expect(html).not.toContain(LEGACY_MARK)
+    expect(html).not.toContain(RETIRED_MARK)
+    // The same mark on photography: one transparent asset serves every tone.
+    expect(render({ tone: 'media' })).toContain(`src="${CANONICAL_MARK}"`)
     // Icon first in DOM order — it is drawn to the LEFT of the text.
     expect(html.indexOf(CANONICAL_MARK)).toBeLessThan(html.indexOf('Register<'))
   })
 
-  it('the declared box IS the source viewBox, read from the file rather than retyped', () => {
+  it('the declared box IS the file\'s pixel size, read from the file rather than retyped', () => {
     // The declared box reserves space before the image loads, so the lockup does not jump
-    // mid-load, and it is what `w-auto` resolves the drawn width against. Parsing the real
-    // viewBox instead of hardcoding numbers is what makes this survive an artwork swap: change
+    // mid-load, and it is what `w-auto` resolves the drawn width against. Reading the real
+    // size instead of hardcoding numbers is what makes this survive an artwork swap: change
     // the file and this test tells you the component still claims the old geometry.
-    const head = read('public/logo/RegisterDesk-Logo.svg').slice(0, 1200)
-    const vb = head.match(/viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"/)
-    expect(vb, 'source SVG must declare a viewBox').not.toBeNull()
-    const [, w, h] = vb!
+    const { w, h } = pngInfo(`public${CANONICAL_MARK}`)
 
     const src = code('components/marketing/BrandLockup.tsx')
     expect(src).toContain(`const ICON_W = ${w}`)
@@ -290,18 +296,20 @@ describe('every public surface uses the lockup; protected surfaces are untouched
 
   it('MarketingLogo declares the asset\'s real intrinsic box', () => {
     const src = code('components/marketing/MarketingLogo.tsx')
-    expect(src).toContain('width={1254}')
-    expect(src).toContain('height={1254}')
+    const { w, h } = pngInfo(`public${CANONICAL_MARK}`)
+    expect(src).toContain(`width={${w}}`)
+    expect(src).toContain(`height={${h}}`)
     expect(src).toContain(CANONICAL_MARK)
     expect(src).not.toContain('658')
   })
 
-  it('EVERY surface that draws the mark points at the canonical SVG and nothing else', () => {
+  it('EVERY surface that draws the mark points at the canonical mark and nothing else', () => {
     // One asset, one path. The dashboard sidebar is included because it drew the same broken
     // reference as the public chrome — the bug was never confined to marketing.
     for (const f of [...BRAND_COMPONENTS, 'components/dashboard/Sidebar.tsx']) {
       expect(code(f), f).toContain(CANONICAL_MARK)
       expect(code(f), f).not.toContain(LEGACY_MARK)
+      expect(code(f), f).not.toContain(RETIRED_MARK)
     }
   })
 
@@ -310,40 +318,27 @@ describe('every public surface uses the lockup; protected surfaces are untouched
     // named by the components except the one asset that is actually on disk.
     for (const f of [...BRAND_COMPONENTS, 'components/dashboard/Sidebar.tsx']) {
       const refs = [...code(f).matchAll(/['"](\/logo\/[^'"]+)['"]/g)].map(m => m[1])
-      // 2026-09-25 (owner): ONE derivative is allowed — the canonical mark with its white
-      // ground removed and trimmed (RegisterDesk-Mark.png), used only on photography
-      // (tone='media'), where the white square read as a tile. Same pixels, no redraw.
-      for (const r of refs) expect([CANONICAL_MARK, '/logo/RegisterDesk-Mark.png'], `${f} references ${r}`).toContain(r)
+      for (const r of refs) expect([CANONICAL_MARK], `${f} references ${r}`).toContain(r)
     }
   })
 
-  it('the canonical asset is on disk and is a real SVG', () => {
+  it('the canonical asset is on disk and is a real, transparent PNG', () => {
     const p = resolve(process.cwd(), `public${CANONICAL_MARK}`)
     expect(statSync(p).isFile()).toBe(true)
-    const head = read(`public${CANONICAL_MARK}`).slice(0, 1200)
-    expect(head).toContain('<svg')
-    expect(head).toMatch(/viewBox="0 0 [\d.]+ [\d.]+"/)
-    // An active document served from our own origin: it must carry no script and no external
-    // reference. The embedded raster is a data: URI and is fine; a remote href is not.
-    const full = read(`public${CANONICAL_MARK}`)
-    expect(full).not.toContain('<script')
-    expect(full).not.toMatch(/href="(?!data:|#)[a-z]+:/i)
-    expect(full).not.toMatch(/file:\/\//)
+    const { sig, w, h, colourType } = pngInfo(`public${CANONICAL_MARK}`)
+    expect(sig).toBe('89504e470d0a1a0a')
+    // RGBA: the mark sits directly on white AND on the homepage photograph, so it must carry
+    // its own transparency rather than a plate.
+    expect(colourType).toBe(6)
+    // Big enough to stay sharp at the largest drawn size (46 px) on a 3× display, and square.
+    expect(w).toBeGreaterThanOrEqual(138)
+    expect(w).toBe(h)
   })
 
-  it('the mark does not grow past its already-large payload', () => {
-    // A ratchet, not a ceiling. The canonical SVG is an Inkscape autotrace over an embedded
-    // PNG. That cost is accepted deliberately — the SVG is the brand source of truth — but it
-    // must not silently get worse. A re-export that tightens it will fail here too, which is the
-    // prompt to lower this number.
-    //
-    // RD-SEO-8D · SEO-04 — lowered from 4,000,000 after the visually lossless optimisation:
-    // 3.94 MB → 2.42 MB on disk (~1.48 MB → ~0.83 MB brotli). Both layers kept (the 254 traced
-    // paths, coordinates rounded to 0.1 of a 1254 viewBox, and the embedded PNG re-encoded
-    // pixel-identically); Inkscape editor metadata dropped. Measured against the original render:
-    // at the 38 px display size no pixel differs by more than 5/255. It is no longer `priority`.
+  it('the mark stays a light payload', () => {
+    // It is preloaded above the fold on landing routes, so it must stay small. 57 KB today.
     const bytes = statSync(resolve(process.cwd(), `public${CANONICAL_MARK}`)).size
-    expect(bytes).toBeLessThanOrEqual(2_500_000)
+    expect(bytes).toBeLessThanOrEqual(100_000)
     expect(bytes).toBeGreaterThan(1_000)   // a truncated or empty file must fail too
   })
 
@@ -354,14 +349,14 @@ describe('every public surface uses the lockup; protected surfaces are untouched
     expect(layout).toContain('/favicon/apple-touch-icon.png')
     expect(layout).toContain('/favicon/site.webmanifest')
     expect(layout).not.toContain('RegisterDesk-Logo.svg')
+    expect(layout).not.toContain('RegisterDesk-Mark.png')
   })
 
   it('the asset is the mark, not the old wordmark lockup', () => {
     // The original file drew the wordmark INTO the artwork at 658×127, a 5.18:1 letterbox.
     // Anything near that ratio means the wordmark is back in the image and is now being drawn
     // twice — once as pixels, once as the text beside it.
-    const head = read(`public${CANONICAL_MARK}`).slice(0, 1200)
-    const [, w, h] = head.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)!
-    expect(Number(w) / Number(h)).toBeLessThan(2)
+    const { w, h } = pngInfo(`public${CANONICAL_MARK}`)
+    expect(w / h).toBeLessThan(2)
   })
 })

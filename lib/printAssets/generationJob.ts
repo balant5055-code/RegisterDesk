@@ -936,7 +936,8 @@ export function printGenerationStrategy(): JobStrategy<PrintGenerationJob, Print
           console.error('[print] badge round settlement deferred to the sweep', { jobId: job.jobId, type: err instanceof Error ? err.name : typeof err }))
       }
       const j = job as unknown as { organizerUid?: string; eventSlug?: string | null; eventName?: string | null }
-      if (j.organizerUid) void notifyPrintJobComplete({
+      // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+      if (j.organizerUid) await notifyPrintJobComplete({
         workspaceUid: j.organizerUid, jobId: job.jobId, kind: 'generation',
         eventId: j.eventSlug ?? null, eventName: j.eventName ?? null,
         succeeded: job.counts.succeeded, failed: job.counts.failed,

@@ -56,7 +56,8 @@ import { notificationEngine, NotificationType, NotificationChannel } from '@/lib
 import { emailShell, escHtml } from '@/lib/email/templates/base'
 import { emailUrl } from '@/lib/email/appUrl'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
-import { superAdminRecipients } from './superAdminRecipients'
+import { superAdminRecipients, superAdminRecipientSources } from './superAdminRecipients'
+import { SERVICE_PURCHASE_ADMIN_TEMPLATE, resolveServicePurchaseAdmin, type ServicePurchaseAdminTemplate, type ServicePurchaseAdminPlan } from './servicePurchaseAdminNotice'
 import { uniqueMailboxes, canonicalMailbox } from './mailbox'
 import { ADMIN_NOTIFICATIONS, type AdminNotificationKind } from './adminInbox'
 import { prepareNotification } from './inbox/write'
@@ -64,6 +65,9 @@ import type { NotificationCategory, NotificationSeverity } from './inbox/types'
 import { ATTENDEE_RECIPIENT_KEY, readAttendeeAudience, scrubPersonalData, type AttendeeAudience } from './attendeeOutbox'
 import type { AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
 import { isOrganizerNoticeTemplate, type OrganizerNoticeTemplate, type NoticeRef } from './organizerNotice'
+import { canonicalJson, deferOutboxReplay } from './replay'
+import type { DeadlineResultFlags } from './engine'
+import { captureError } from '@/lib/monitoring/sentry'
 
 export const NOTIFICATION_OUTBOX = 'notificationOutbox'
 export const OUTBOX_MAX_ATTEMPTS = 8
@@ -115,11 +119,23 @@ export interface OutboxMessageInput {
   template?: OutboxTemplate
   /** EMAIL-REL-3 — references the template's record is read by at delivery (ids / versions only). */
   templateRef?: NoticeRef
+  /**
+   * RD-SRCH-NTF WP2 · CP4 — PRIVATE recipient mode (super_admins only): delivery records are keyed by the recipient's
+   * SOURCE (`support`, `uid_<adminUid>` — superAdminRecipientSources) instead of the address-derived mailbox key, and
+   * lastError / logs carry those keys and scrubbed reason codes only. Default (absent): the mailbox keys, unchanged.
+   */
+  recipientKeying?: 'source'
+  /** RD-SRCH-NTF WP2 · CP4 — `false` (super_admins only): no admin feed item is staged with the message (its own exists). */
+  feedMirror?: false
 }
 
 /** EMAIL-REL-1 — the existing templates an organizer outbox message may be delivered with (EMAIL-REL-3: the organizer
- *  notice templates, lib/notifications/organizerNotice; resolved at delivery by organizerNoticeDelivery). */
-export type OutboxTemplate = OrganizerNoticeTemplate
+ *  notice templates, lib/notifications/organizerNotice; resolved at delivery by organizerNoticeDelivery).
+ *  RD-SRCH-NTF WP2 · CP4 — plus the service-purchase admin email (super_admins; servicePurchaseAdminNotice). */
+export type OutboxTemplate = OrganizerNoticeTemplate | ServicePurchaseAdminTemplate
+
+/** RD-SRCH-NTF WP2 · CP4 — the one Super Admin template: the service-purchase admin email. */
+const isAdminPurchaseTemplate = (a: OutboxAudience, t: unknown) => a.kind === 'super_admins' && t === SERVICE_PURCHASE_ADMIN_TEMPLATE
 
 const ref = (id: string) => adminDb.collection(NOTIFICATION_OUTBOX).doc(id)
 /** EMAIL-REL-1 — the message document, for a caller's read-then-stage (a repeat of a one-time message stages nothing). */
@@ -131,9 +147,42 @@ function outboxDoc(m: OutboxMessageInput): Record<string, unknown> {
     facts: m.facts.slice(0, 12).map(f => ({ label: f.label.slice(0, 80), value: f.value.slice(0, 300) })),
     path: m.path, ctaLabel: m.ctaLabel.slice(0, 60),
     ...(m.template && m.audience.kind === 'organizer' ? { template: m.template, templateRef: m.templateRef ?? {} } : {}),
+    ...(isAdminPurchaseTemplate(m.audience, m.template) ? { template: m.template, templateRef: m.templateRef ?? {} } : {}),
+    ...(m.recipientKeying === 'source' ? { recipientKeying: 'source' } : {}),
+    ...(m.feedMirror === false ? { feedMirror: false } : {}),
     status: 'pending', attempts: 0, delivered: {}, skipped: {}, lastError: null,
     nextAttemptAt: Timestamp.now(), createdAt: FieldValue.serverTimestamp(),
   }
+}
+
+/**
+ * RD-SRCH-NTF WP2 — the IMMUTABLE fields of a message (what it says and to whom). Delivery state (status, attempts,
+ * delivered / skipped / inflight, lease, timestamps) is deliberately excluded: conflict checks compare only these.
+ */
+const IMMUTABLE_OUTBOX_FIELDS = ['audience', 'subject', 'heading', 'intro', 'facts', 'path', 'ctaLabel', 'template', 'templateRef', 'recipientKeying', 'feedMirror'] as const
+export function storedOutboxImmutable(d: Record<string, unknown> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const k of IMMUTABLE_OUTBOX_FIELDS) if (d && d[k] !== undefined) out[k] = d[k]
+  return out
+}
+/** The immutable fields the message `m` would be stored with (same truncation as the stored document). */
+export function outboxImmutable(m: OutboxMessageInput): Record<string, unknown> {
+  return storedOutboxImmutable(outboxDoc(m))
+}
+
+/**
+ * RD-SRCH-NTF WP2 — a create that found the id taken: equal immutable content is the expected repeat; anything else is
+ * reported (ids only) and the existing message is left exactly as it is. Never throws.
+ */
+async function reportEnqueueConflict(m: OutboxMessageInput): Promise<void> {
+  try {
+    const s = await ref(m.id).get()
+    if (s.exists && canonicalJson(storedOutboxImmutable(s.data())) === canonicalJson(outboxImmutable(m))) return
+    captureError(new Error('outbox id already used by different content'), {
+      scope: 'notifications.durability.id_conflict', kind: 'outbox', outboxId: m.id,
+      reason: s.exists ? 'content_mismatch' : 'feed_item_without_message',
+    })
+  } catch { /* reporting must never fail the caller */ }
 }
 
 function inAppBody(m: OutboxMessageInput): string {
@@ -150,8 +199,10 @@ export function stageOutboxMessage(w: Transaction | WriteBatch, m: OutboxMessage
   if (m.audience.kind === 'attendee') throw new Error('attendee messages are staged through attendeeOutbox')
   // Phase 5D — a support message must name its enquiry (a reference, validated like an id).
   if (m.audience.kind === 'support' && !ID.test(m.audience.enquiryId)) throw new Error('support message without a valid enquiry id')
+  // RD-SRCH-NTF WP2 · CP4 — the private recipient mode and the feed-mirror opt-out exist for Super Admin messages only.
+  if ((m.recipientKeying === 'source' || m.feedMirror === false) && m.audience.kind !== 'super_admins') throw new Error('private recipient mode is for super_admins messages only')
   ;(w as WriteBatch).create(ref(m.id), outboxDoc(m))
-  if (m.audience.kind === 'super_admins') {
+  if (m.audience.kind === 'super_admins' && m.feedMirror !== false) {
     ;(w as WriteBatch).create(adminDb.collection(ADMIN_NOTIFICATIONS).doc(m.id), {
       kind: m.adminKind ?? 'service_purchase', title: m.subject.slice(0, 200), body: inAppBody(m), href: m.path,
       metadata: m.metadata ?? {}, createdAt: FieldValue.serverTimestamp(), readBy: {},
@@ -177,9 +228,36 @@ export async function enqueueOutboxMessage(m: OutboxMessageInput): Promise<'queu
     await batch.commit()
     return 'queued'
   } catch (err) {
-    if ((err as { code?: number }).code === 6) return 'duplicate'      // ALREADY_EXISTS
+    if ((err as { code?: number }).code === 6) {                      // ALREADY_EXISTS
+      await reportEnqueueConflict(m)
+      return 'duplicate'
+    }
     console.error('[notification-outbox] enqueue failed', { id: m.id, err })
     return 'failed'
+  }
+}
+
+/**
+ * RD-SRCH-NTF WP2 · CP3 — enqueueOutboxMessage with bounded retry and a durable fallback: up to 3 attempts
+ * (0 / 150 / 450 ms; a create is idempotent, so a retry after an ambiguous commit returns 'duplicate'), then the
+ * message is handed to the replay queue. Only when even that fails is the loss logged and reported (ids only).
+ * Never throws.
+ */
+export async function enqueueOutboxDurably(m: OutboxMessageInput): Promise<'queued' | 'duplicate' | 'deferred' | 'lost'> {
+  try {
+    for (const delay of [0, 150, 450]) {
+      if (delay > 0) await new Promise<void>(res => setTimeout(res, delay))
+      const r = await enqueueOutboxMessage(m)
+      if (r !== 'failed') return r
+    }
+    if (await deferOutboxReplay(m, 'enqueue_failed')) return 'deferred'
+    console.error('[notify-durability] LOST', { kind: 'admin_outbox', outboxId: m.id })
+    captureError(new Error('outbox enqueue and its replay record both failed'), {
+      scope: 'notifications.durability.lost', kind: 'admin_outbox', outboxId: m.id,
+    })
+    return 'lost'
+  } catch {
+    return 'lost'
   }
 }
 
@@ -236,22 +314,33 @@ function absolute(path: string): string {
   try { return emailUrl(path) } catch { return path }
 }
 
-export type DeliveryOutcome = 'sent' | 'unconfirmed' | 'retry' | 'failed' | 'busy' | 'done' | 'missing' | 'skipped'
+export type DeliveryOutcome = 'sent' | 'unconfirmed' | 'retry' | 'failed' | 'busy' | 'done' | 'missing' | 'skipped' | 'deferred'
+
+/**
+ * RD-SRCH-NTF WP2 · CP3 — with a deadline, a recipient (and a message) is only STARTED when this much time remains:
+ * the engine's setup reads (≤ 3 s) + the slowest provider attempt (SES, 20 s) + 2 s margin. A message stopped by the
+ * deadline is released UNCHANGED for the next run ('deferred'): no attempt counted, its original due time restored.
+ * Attendee / support messages (their own delivery modules) are only gated at the message level — documented exception.
+ */
+export const OUTBOX_SEND_RESERVE_MS = 25_000
 type SkipReason = 'suppressed' | 'unconfirmed'
 
 /** Delivers one message (claim → send to each not-yet-reached recipient → record). Never throws. */
-export async function deliverOutboxMessage(id: string, now = Date.now()): Promise<DeliveryOutcome> {
+export async function deliverOutboxMessage(id: string, now = Date.now(), deadlineAt?: number): Promise<DeliveryOutcome> {
   try {
     const r = ref(id)
     const leaseId = randomUUID()
+    // RD-SRCH-NTF WP2 · CP3 — the message's due time BEFORE this claim, restored if the run defers it.
+    let dueBefore: Timestamp | null = null
     // 1. Claim with a lease, so two drivers (after() + cron) never send concurrently. The lease
     //    carries a token: every later step checks it, so a driver that lost the lease (it ran past
     //    LEASE_MS and someone else took over) stops instead of sending the same emails again.
     const claimed = await adminDb.runTransaction(async txn => {
       const s = await txn.get(r)
       if (!s.exists) return 'missing' as const
-      const d = s.data() as { status?: string; leaseUntil?: Timestamp; leaseId?: string; inflight?: Record<string, string> }
+      const d = s.data() as { status?: string; leaseUntil?: Timestamp; leaseId?: string; inflight?: Record<string, string>; nextAttemptAt?: Timestamp }
       if (d.status === 'sent' || d.status === 'unconfirmed' || d.status === 'failed' || d.status === 'skipped') return 'done' as const
+      dueBefore = d.nextAttemptAt instanceof Timestamp ? d.nextAttemptAt : null
       if (d.status === 'sending' && d.leaseUntil && d.leaseUntil.toMillis() > now) return 'busy' as const
       const lease = Timestamp.fromMillis(now + LEASE_MS)
       // A recipient still marked in flight belongs to a driver that died or lost its lease mid-send:
@@ -270,6 +359,7 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
       audience: OutboxAudience; subject: string; heading: string; intro: string; facts: OutboxFact[]
       path: string; ctaLabel: string; attempts?: number; delivered?: Record<string, boolean>
       skipped?: Record<string, SkipReason>; leaseId?: string; template?: OutboxTemplate; templateRef?: NoticeRef
+      recipientKeying?: string
     }
     const d = (await r.get()).data() as Doc
     // PL-A8B — an attendee message: one pseudo-recipient, personal data read at delivery (never stored here)
@@ -278,11 +368,28 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
     if (d.audience?.kind === 'support') return await deliverSupportMessage(r, d.audience, leaseId, now)
     const errors: string[] = []
     let to: string[] = []
+    // RD-SRCH-NTF WP2 · CP4 — PRIVATE recipient mode (super_admins only): each recipient is keyed by its SOURCE
+    // (`support` / `uid_<adminUid>`), never by its address; lastError and logs carry those keys and scrubbed reasons only.
+    let sourceKeys: Map<string, string> | null = null
     if (!notificationEngine.isAvailable(NotificationChannel.EMAIL)) errors.push('email channel disabled')
-    else {
+    else if (d.recipientKeying === 'source' && d.audience.kind === 'super_admins') {
+      // one recipient per MAILBOX, first source wins — the same rule recipientsFor applies to the mailbox mode
+      const seen = new Set<string>()
+      const sources = (await superAdminRecipientSources().catch(() => []))
+        .filter(s => { const m = canonicalMailbox(s.email); if (seen.has(m)) return false; seen.add(m); return true })
+      to = sources.map(s => s.email)
+      sourceKeys = new Map(sources.map(s => [s.email, s.key]))
+      if (to.length === 0) errors.push('no recipient email address')
+    } else {
       to = await recipientsFor(d.audience).catch(() => [])
       if (to.length === 0) errors.push('no recipient email address')
     }
+    const keyFor = (email: string): string => (sourceKeys ? sourceKeys.get(email) ?? 'unknown' : mailboxKey(email))
+    const settledOf = (s: Doc, email: string) => (sourceKeys
+      ? { delivered: s.delivered?.[keyFor(email)] === true, skipped: s.skipped?.[keyFor(email)] as unknown }
+      : settledFor(s, email))
+    const who = (email: string) => (sourceKeys ? keyFor(email) : email)
+    const scrubbed = (msg: string) => (sourceKeys ? scrubPersonalData(msg) : msg)
     const html = renderOutboxEmail({ ...d, url: absolute(d.path) })
     // EMAIL-REL-1/3 — a template message renders the EXISTING template from the authoritative record as it is NOW
     // (lib/notifications/organizerNoticeDelivery); a notice whose premise no longer holds settles 'skipped'.
@@ -318,14 +425,44 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
           if (to.length === 0 && i < 0) errors.push('no recipient email address')
         }
       }
+    } else if (isAdminPurchaseTemplate(d.audience, d.template)) {
+      // RD-SRCH-NTF WP2 · CP4 — the service-purchase admin email, rendered from the order as it is NOW; an order that
+      // is no longer paid (or has nothing to announce) settles the message 'skipped'. A read failure is retried.
+      let a: ServicePurchaseAdminPlan | null
+      try {
+        a = await resolveServicePurchaseAdmin(d.templateRef)
+      } catch {
+        errors.push('template: record read failed'); to = []
+        a = null
+      }
+      if (a && a.kind === 'skip') {
+        const skipReason = a.reason
+        return await adminDb.runTransaction(async txn => {
+          const s = (await txn.get(r)).data() as Doc
+          if (s.leaseId !== leaseId) return 'busy' as const
+          txn.update(r, {
+            status: 'skipped', skipReason, lastError: null, settledAt: FieldValue.serverTimestamp(),
+            leaseUntil: FieldValue.delete(), leaseId: FieldValue.delete(), nextAttemptAt: FieldValue.delete(),
+          })
+          return 'skipped' as const
+        })
+      }
+      if (a && a.kind === 'send') plan = { type: NotificationType.SERVICE_PURCHASE_ADMIN, payload: a.payload }
     }
+    let deferredStop = false
     for (const email of to) {
-      const key = mailboxKey(email)
+      const key = keyFor(email)
+      // RD-SRCH-NTF WP2 · CP4 — a recipient already settled when this run read the message needs no time and no claim
+      // (the per-recipient transaction below re-checks anyway), so a later run reaches the unsent ones first.
+      const already = settledOf(d, email)
+      if (already.delivered || already.skipped !== undefined) continue
+      // RD-SRCH-NTF WP2 · CP3 — not enough time left for this recipient's worst case: stop BEFORE marking it in flight.
+      if (deadlineAt !== undefined && Date.now() + OUTBOX_SEND_RESERVE_MS > deadlineAt) { deferredStop = true; break }
       // 2. Per-recipient claim: still our lease, not already settled → mark in flight, extend lease.
       const go = await adminDb.runTransaction(async txn => {
         const s = (await txn.get(r)).data() as Doc
         if (s.leaseId !== leaseId) return 'lost' as const
-        const done = settledFor(s, email)
+        const done = settledOf(s, email)
         if (done.delivered || done.skipped !== undefined) return 'settled' as const
         txn.update(r, { [`inflight.${key}`]: leaseId, leaseUntil: Timestamp.fromMillis(Math.max(now, Date.now()) + LEASE_MS) })
         return 'send' as const
@@ -335,32 +472,48 @@ export async function deliverOutboxMessage(id: string, now = Date.now()): Promis
       // 3. Send OUTSIDE any transaction; record the outcome and clear the in-flight mark together.
       let outcome: Record<string, unknown>
       try {
+        const sendOpts = deadlineAt !== undefined ? { deadlineAt } : undefined
         const res = plan
-          ? await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never)
-          : await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: email, subject: d.subject, html })
-        if (res && res.success === false) {
+          ? await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never, undefined, sendOpts)
+          : await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: email, subject: d.subject, html }, undefined, sendOpts)
+        if (res && (res as DeadlineResultFlags).deferred) {
+          // The engine did NOT call the provider (the deadline left too little time): not attempted — clear the
+          // in-flight mark and stop; the recipient stays due for the next run.
+          outcome = {}
+          deferredStop = true
+        } else if (res && res.success === false) {
           const reason: SkipReason | null = res.suppressed ? 'suppressed' : res.deliveryUnknown ? 'unconfirmed' : null
           if (reason) outcome = { [`skipped.${key}`]: reason }
-          else { errors.push(`${email}: ${res.error ?? 'not sent'}`); outcome = {} }          // definite rejection: retry later
+          else { errors.push(`${who(email)}: ${scrubbed(res.error ?? 'not sent')}`); outcome = {} }          // definite rejection: retry later
         } else outcome = { [`delivered.${key}`]: true }
       } catch (e) {
-        errors.push(`${email}: ${e instanceof Error ? e.message : 'send failed'}`); outcome = {}
+        errors.push(`${who(email)}: ${scrubbed(e instanceof Error ? e.message : 'send failed')}`); outcome = {}
       }
       await r.update({ ...outcome, [`inflight.${key}`]: FieldValue.delete() })
+      if (deferredStop) break
     }
 
     // 4. Settle — only while we still hold the lease (a takeover driver settles otherwise).
     return await adminDb.runTransaction(async txn => {
       const s = (await txn.get(r)).data() as Doc
       if (s.leaseId !== leaseId) return 'busy' as const
+      // RD-SRCH-NTF WP2 · CP3 — stopped by the deadline with no definite failure: release the message unchanged for
+      // the next run — status back to pending, attempts NOT incremented, its original due time restored.
+      if (deferredStop && errors.length === 0) {
+        txn.update(r, {
+          status: 'pending', leaseUntil: FieldValue.delete(), leaseId: FieldValue.delete(),
+          nextAttemptAt: dueBefore ?? Timestamp.fromMillis(now),
+        })
+        return 'deferred' as const
+      }
       if (errors.length === 0) {
         // Only an all-accepted message is 'sent'; a suppressed / no-definite-answer recipient makes it
         // 'unconfirmed' (terminal — never re-sent, never reported as delivered).
-        const unsettled = to.filter(e => { const st = settledFor(s, e); return !st.delivered && st.skipped !== undefined })
+        const unsettled = to.filter(e => { const st = settledOf(s, e); return !st.delivered && st.skipped !== undefined })
         if (unsettled.length > 0) {
           txn.update(r, {
             status: 'unconfirmed', settledAt: FieldValue.serverTimestamp(), leaseUntil: FieldValue.delete(), leaseId: FieldValue.delete(), nextAttemptAt: FieldValue.delete(),
-            lastError: unsettled.map(e => `${e}: ${settledFor(s, e).skipped === 'suppressed' ? 'suppressed by the email provider (not sent)' : 'no definite answer from the email provider (not re-sent)'}`).join(' | ').slice(0, 1000),
+            lastError: unsettled.map(e => `${who(e)}: ${settledOf(s, e).skipped === 'suppressed' ? 'suppressed by the email provider (not sent)' : 'no definite answer from the email provider (not re-sent)'}`).join(' | ').slice(0, 1000),
           })
           console.warn('[notification-outbox] not confirmed', { id, recipients: unsettled.length })
           return 'unconfirmed' as const
@@ -522,12 +675,15 @@ async function deliverSupportMessage(r: FirebaseFirestore.DocumentReference, aud
 }
 
 /** Cron: delivers every message that is due (pending, or a lapsed lease). Bounded per run. */
-export async function drainOutbox(limit = 50, now = Date.now()): Promise<{ due: number; sent: number; unconfirmed: number; retry: number; failed: number }> {
+export async function drainOutbox(limit = 50, now = Date.now(), deadlineAt?: number): Promise<{ due: number; sent: number; unconfirmed: number; retry: number; failed: number; deferred: number; stoppedAtDeadline: boolean }> {
   const snap = await adminDb.collection(NOTIFICATION_OUTBOX)
     .where('nextAttemptAt', '<=', Timestamp.fromMillis(now)).limit(limit).get()
-  const out = { due: snap.size, sent: 0, unconfirmed: 0, retry: 0, failed: 0 }
+  const out = { due: snap.size, sent: 0, unconfirmed: 0, retry: 0, failed: 0, deferred: 0, stoppedAtDeadline: false }
   for (const doc of snap.docs) {
-    const o = await deliverOutboxMessage(doc.id, now)
+    // RD-SRCH-NTF WP2 · CP3 — no message is started without time for at least one recipient's worst case.
+    if (deadlineAt !== undefined && Date.now() + OUTBOX_SEND_RESERVE_MS > deadlineAt) { out.stoppedAtDeadline = true; break }
+    const o = await deliverOutboxMessage(doc.id, now, deadlineAt)
+    if (o === 'deferred') out.deferred++
     if (o === 'sent') out.sent++
     else if (o === 'unconfirmed') out.unconfirmed++
     else if (o === 'failed') out.failed++

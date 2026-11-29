@@ -286,26 +286,23 @@ export function Sidebar({ open, onClose, displayName, email, initial }: SidebarP
       className="flex items-center gap-2 rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       aria-label="RegisterDesk — workspace overview"
     >
-      {/* The canonical mark: /logo/RegisterDesk-Logo.svg. This pointed at a derived
-          `-optimized.webp` that is not in public/, so every dashboard load rendered a broken
-          image here.
+      {/* The canonical mark: /logo/RegisterDesk-Mark.png — the gradient "RD" ticket
+          (2026-11-28 rebrand; it replaced the "R" monogram SVG). Same file as BrandLockup.
 
           The 26×26 box and `object-contain` are unchanged. `size-[26px]` sets both CSS
           dimensions explicitly, so width/height here only carry the artwork's intrinsic ratio
-          (now square, so it fills the box rather than letterboxing) and never the rendered
-          size. `unoptimized` is required: /_next/image rejects SVG unless the platform-wide
-          `dangerouslyAllowSVG` is enabled, which would also admit organiser-uploaded SVGs —
-          see the full note in components/marketing/BrandLockup.tsx. */}
+          (square) and never the rendered size. `unoptimized` emits the file verbatim — see the
+          note in components/marketing/BrandLockup.tsx. */}
       <Image
-        src="/logo/RegisterDesk-Logo.svg"
+        src="/logo/RegisterDesk-Mark.png"
         alt=""
-        width={1254}
-        height={1254}
+        width={256}
+        height={256}
         unoptimized
         className="size-[26px] shrink-0 object-contain"
-        // RD-SEO-8D · SEO-04 — eager, not `priority`: the mark is above the fold, but a preload at
-        // high fetch priority for a ~2.4 MB SVG competed with the dashboard's own first paint.
-        // fetchPriority="low": React 19's own preload hint for a non-lazy image carries it.
+        // RD-SEO-8D · SEO-04 — eager, not `priority`: above the fold, but it must not compete with
+        // the dashboard's own first paint. fetchPriority="low": React 19's own preload hint for a
+        // non-lazy image carries it.
         loading="eager"
         fetchPriority="low"
       />

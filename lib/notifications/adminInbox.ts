@@ -10,6 +10,8 @@
 
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
+import { captureError } from '@/lib/monitoring/sentry'
+import { canonicalJson } from './replay'
 
 export const ADMIN_NOTIFICATIONS = 'adminNotifications'
 const col = () => adminDb.collection(ADMIN_NOTIFICATIONS)
@@ -36,24 +38,53 @@ export interface AdminNotificationInput {
   metadata: Record<string, string | number | null>
 }
 
+// RD-SRCH-NTF WP1 (SEC-5) — the view sent to the browser carries NO `metadata`. The stored item keeps
+// it (ids, organizer uid, payment id, amount) for server-side use; the bell never read it, so it is
+// no longer shipped to every Super Admin browser.
 export interface AdminNotificationView {
   id: string; kind: AdminNotificationKind; title: string; body: string; href: string | null
-  metadata: Record<string, string | number | null>; createdAt: string | null; read: boolean
+  createdAt: string | null; read: boolean
+}
+
+/**
+ * RD-SRCH-NTF WP2 · CP5 — the same item writeAdminNotification creates, staged into the CALLER'S transaction (the
+ * purchase repair creates it only after reading it as absent in that transaction). Throws on an invalid id.
+ */
+export function stageAdminNotification(tx: FirebaseFirestore.Transaction, n: AdminNotificationInput): void {
+  if (!ID.test(n.dedupeId)) throw new Error('invalid dedupeId')
+  const content = { kind: n.kind, title: n.title.slice(0, 200), body: n.body.slice(0, 1000), href: n.href, metadata: n.metadata }
+  tx.create(col().doc(n.dedupeId), { ...content, createdAt: FieldValue.serverTimestamp(), readBy: {} })
 }
 
 /** Writes once per dedupeId. Returns false when it already existed. */
 export async function writeAdminNotification(n: AdminNotificationInput): Promise<boolean> {
   if (!ID.test(n.dedupeId)) throw new Error('invalid dedupeId')
+  const content = { kind: n.kind, title: n.title.slice(0, 200), body: n.body.slice(0, 1000), href: n.href, metadata: n.metadata }
   try {
-    await col().doc(n.dedupeId).create({
-      kind: n.kind, title: n.title.slice(0, 200), body: n.body.slice(0, 1000), href: n.href, metadata: n.metadata,
-      createdAt: FieldValue.serverTimestamp(), readBy: {},
-    })
+    await col().doc(n.dedupeId).create({ ...content, createdAt: FieldValue.serverTimestamp(), readBy: {} })
     return true
   } catch (err) {
-    if ((err as { code?: number }).code === 6) return false          // ALREADY_EXISTS
+    if ((err as { code?: number }).code === 6) {                      // ALREADY_EXISTS
+      await reportFeedConflict(n.dedupeId, content)
+      return false
+    }
     throw err
   }
+}
+
+/**
+ * RD-SRCH-NTF WP2 — the id was already taken. Equal IMMUTABLE content (kind/title/body/href/metadata) is the expected
+ * repeat; anything else is reported (ids only). The existing item — and its per-admin readBy — is never modified.
+ */
+async function reportFeedConflict(id: string, content: Record<string, unknown>): Promise<void> {
+  try {
+    const s = await col().doc(id).get()
+    const pick = (d: Record<string, unknown> | undefined) => ({ kind: d?.kind, title: d?.title, body: d?.body, href: d?.href ?? null, metadata: d?.metadata ?? {} })
+    if (s.exists && canonicalJson(pick(s.data())) === canonicalJson(pick(content))) return
+    captureError(new Error('admin feed id already used by different content'), {
+      scope: 'notifications.durability.id_conflict', kind: 'admin_feed', notificationId: id,
+    })
+  } catch { /* reporting must never fail the caller */ }
 }
 
 const iso = (v: unknown) => (v && typeof (v as { toDate?: () => Date }).toDate === 'function' ? (v as { toDate: () => Date }).toDate().toISOString() : null)
@@ -64,7 +95,7 @@ export async function listAdminNotifications(adminUid: string, limit = 30): Prom
     const x = d.data() as Record<string, unknown>
     return {
       id: d.id, kind: x.kind as AdminNotificationKind, title: String(x.title ?? ''), body: String(x.body ?? ''),
-      href: typeof x.href === 'string' ? x.href : null, metadata: (x.metadata ?? {}) as Record<string, string | number | null>,
+      href: typeof x.href === 'string' ? x.href : null,
       createdAt: iso(x.createdAt), read: !!(x.readBy as Record<string, boolean> | undefined)?.[adminUid],
     }
   })

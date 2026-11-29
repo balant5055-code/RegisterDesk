@@ -15,7 +15,8 @@ import {
   type ProgressStage, type QueueAction, type UploadItemState,
 } from '@/features/media-studio/utils/queueMachine'
 import { UploadTimings, reportTimings } from '@/features/media-studio/utils/uploadTimings'
-import { hashBytes, processImage, putToSignedUrl, type PreparedOverlay } from '@/features/media-studio/utils/browserImage'
+import { hashBytes, processImage, type PreparedOverlay } from '@/features/media-studio/utils/browserImage'
+import { putRendition } from '@/features/media-studio/utils/renditionPut'
 import { prepareOverlay } from '@/features/photo-branding/utils/prepareOverlay'
 import type { BrandingStyle } from '@/features/photo-branding/utils/artworkSpec'
 import type { CompressionProfile } from '@/features/media-studio/utils/compressionProfiles'
@@ -27,12 +28,12 @@ import {
 import { assignSlots, newUploadSessionId } from '@/features/media-studio/utils/uploadSession'
 import { createSerialRunner } from '@/features/media-studio/utils/serialRunner'
 import type { DuplicateMatch, DuplicateScan } from '@/features/media-studio/utils/duplicates'
+import { scanDuplicatesInChunks } from '@/features/media-studio/utils/duplicateScanClient'
+import { REQUEST_TIMEOUT_MS, throwIfAborted, withTimeout } from '@/features/media-studio/utils/requestSignals'
 import type { PrepareUploadResponse } from '@/app/api/organizer/media-studio/uploads/prepare/route'
 import type { CompleteUploadResponse } from '@/app/api/organizer/media-studio/uploads/complete/route'
 
 const API = '/api/organizer/media-studio'
-/** MC-10.6 · the credits module's own base — a different route tree to the media one. */
-const API_CREDITS = '/api/organizer/media-credits'
 
 /**
  * MC-10.5 · Turns a non-OK response into an error that still knows what the server said.
@@ -92,6 +93,10 @@ export interface QueueItem {
    * `duplicate` state — the existing state, driven for the first time here.
    */
   duplicateOf: DuplicateMatch['existing'] | null
+  /** PH-08 — the organizer chose "Upload them anyway": never flagged as a duplicate again. */
+  duplicateAllowed: boolean
+  /** PH-07 — bumped by Retry, so a running driver dispatches the retried photo again. */
+  attempt: number
 }
 
 /**
@@ -129,12 +134,15 @@ export interface UploadQueue {
   /** Every distinct failure cause in the queue, most common first. */
   failures: ReturnType<typeof summariseFailures>
   /**
-   * MC-10.6 · True while cancelled sessions are being closed server-side, so the credits
-   * they held come back now rather than in six hours.
+   * True from Cancel until the upload driver has finished cleaning up the cancelled photos: each
+   * aborted photo releases its own still-pending reservation, which returns its paid photo-capacity
+   * unit at once (a photo the server had already stored is kept and shown as completed).
    */
   releasing: boolean
   /** MS-FINAL-01 · True while the pre-flight duplicate scan is hashing and asking. */
   scanning:  boolean
+  /** PH-11 — the last duplicate scan could not be completed; photos were not checked for duplicates. */
+  duplicateScanFailed: boolean
   add:      (files: File[]) => void
   /**
    * Applies the organizer's decision to EVERY item currently in the `duplicate` state.
@@ -161,12 +169,61 @@ export function useUploadQueue(): UploadQueue {
   const [paused,  setPaused]  = useState(false)
   const [releasing, setReleasing] = useState(false)
   const [scanning,  setScanning]  = useState(false)
+  const [duplicateScanFailed, setDuplicateScanFailed] = useState(false)
 
   // Refs mirror state for the async driver: reading `items` from a closure would see a
   // stale snapshot mid-run.
   const itemsRef  = useRef<QueueItem[]>([])
   const pausedRef = useRef(false)
   const abortRef  = useRef(false)
+  /** PH-04 — the running driver's cancellation; aborting it aborts every request in flight. */
+  const runAbortRef = useRef<AbortController | null>(null)
+
+  // PH-19 — leaving the page mid-upload abandons photos in flight; the browser asks first.
+  useEffect(() => {
+    if (!running) return
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [running])
+
+  /**
+   * PH-01 / PH-10 — every API call asks for the ID token AT CALL TIME (the SDK refreshes an expiring
+   * token), and carries the run's cancellation plus a timeout.
+   */
+  const authedFetch = useCallback(async (url: string, init: RequestInit, cancel: AbortSignal | null) => {
+    const token = await getToken()
+    if (!token) {
+      throw new UploadRequestError('Your session has expired. Sign in again to continue uploading.', 401, 'AUTH_REQUIRED', null)
+    }
+    const timed = withTimeout(cancel, REQUEST_TIMEOUT_MS)
+    try {
+      return await fetch(url, {
+        ...init,
+        headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${token}` },
+        signal: timed.signal,
+      })
+    } finally {
+      timed.done()
+    }
+  }, [getToken])
+
+  /**
+   * PH-05 — give an unfinished reservation's capacity unit back. `pendingOnly` makes the server
+   * refuse when the photo is already READY (its completion committed but the response was lost),
+   * and that answer is the truth this queue needs: the photo is stored.
+   * Never cancellable: it runs exactly when a cancellation has happened.
+   */
+  const releaseReservation = useCallback(async (assetId: string): Promise<'released' | 'ready' | 'unknown'> => {
+    try {
+      const res = await authedFetch(`${API}/assets/${encodeURIComponent(assetId)}?pendingOnly=1`, { method: 'DELETE' }, null)
+      if (res.ok) return 'released'
+      const body = await res.json().catch(() => null) as { code?: unknown; status?: unknown } | null
+      return res.status === 409 && body?.code === 'ASSET_NOT_PENDING' && body.status === 'ready' ? 'ready' : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }, [authedFetch])
 
   // ── MC-10.4 · restarting the driver ────────────────────────────────────────
   // The upload target of the current run. Resume needs it, and asking the caller to hand it
@@ -209,15 +266,15 @@ export function useUploadQueue(): UploadQueue {
         id: nextId(), file, state: 'queued' as UploadItemState,
         error: null, failure: null, storedBytes: 0, checksum: null, stage: null,
         sessionId: null, slotIndex: null, sessionSlots: null,
-        checksumPrecomputed: null, duplicateOf: null,
+        checksumPrecomputed: null, duplicateOf: null, duplicateAllowed: false, attempt: 0,
       })),
     ])
   }, [])
 
   /** One photo, end to end. */
   const runItem = useCallback(async (
-    item: QueueItem, target: UploadTarget, token: string, overlay: PreparedOverlay | null,
-    timings: UploadTimings,
+    item: QueueItem, target: UploadTarget, overlay: PreparedOverlay | null,
+    timings: UploadTimings, signal: AbortSignal,
   ) => {
     setItemState(item.id, 'start')
 
@@ -245,18 +302,23 @@ export function useUploadQueue(): UploadQueue {
     )
     timings.record({ stage: 'encode', start: mark, end: performance.now() })
     setItemStage(item.id, 'encode')
+    // PH-04 — cancelled while compressing: stop before any reservation exists.
+    throwIfAborted(signal)
 
     // 2. Ask the server for one signed PUT URL per rendition. The server validates type and
     //    size and chooses the key — the browser never picks a path.
-    const prepareRes = await timings.measure('prepare', () => fetch(`${API}/uploads/prepare`, {
+    const prepareRes = await timings.measure('prepare', () => authedFetch(`${API}/uploads/prepare`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         galleryId: target.galleryId,
         albumId:   target.albumId,
         renditions: processed.renditions.map(r => ({
           rendition: r.rendition, mimeType: r.mimeType, size: r.blob.size,
         })),
+        // Task 1.1 P2 · the profile these renditions were encoded with. The server binds it to the
+        // reservation and checks the stored JPEGs against it at /complete.
+        profileId: target.profile.id,
         // MC-10.2 · The credit slot. Required by the server whenever `creditsEnabled` is on,
         // and ignored by it when off — so these are sent unconditionally rather than gated on
         // a flag the client would have to fetch and could read staler than the server's own.
@@ -268,7 +330,10 @@ export function useUploadQueue(): UploadQueue {
         slotIndex:    item.slotIndex,
         sessionSlots: item.sessionSlots,
       }),
-    }))
+      // PH-04 — NOT cancellable (timeout only): an aborted prepare whose reservation the server had
+      // already committed would leave a paid unit held with no assetId to release. Cancel waits for
+      // this short call, then `putAndComplete` stops at once and the reservation is released below.
+    }, null))
     if (!prepareRes.ok) {
       // MC-10.5 · the WHOLE refusal, not just its sentence. A 402 carries the credits
       // required and available, and flattening it to a string threw those away — which is
@@ -284,13 +349,22 @@ export function useUploadQueue(): UploadQueue {
     try {
       await putAndComplete(prepared)
     } catch (e) {
-      await fetch(`${API}/assets/${encodeURIComponent(prepared.assetId)}`, {
-        method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => null)
+      // PH-05 — release ONLY a still-pending reservation. A READY answer means the completion
+      // committed (its response was lost, or the request was cancelled after the server finished):
+      // the photo is stored, so it is shown as completed rather than failed or re-uploaded.
+      if (await releaseReservation(prepared.assetId) === 'ready') {
+        const storedBytes = processed.renditions.reduce((n, r) => n + r.blob.size, 0)
+        setItems(prev => prev.map(it => it.id === item.id
+          ? { ...it, state: 'completed' as UploadItemState, storedBytes, checksum: processed.checksum, error: null, failure: null, stage: 'complete' }
+          : it))
+        return
+      }
       throw e
     }
 
     async function putAndComplete(prepared: PrepareUploadResponse) {
+    // PH-04 — cancelled while prepare was answering: the catch below releases the reservation just made.
+    throwIfAborted(signal)
 
     // 3. PUT each rendition straight to object storage.
     const byRendition = new Map<MediaRendition, typeof processed.renditions[number]>(
@@ -303,16 +377,20 @@ export function useUploadQueue(): UploadQueue {
     await timings.measure('put', () => Promise.all(
       prepared.renditions.map(r => {
         const blob = byRendition.get(r.rendition)
-        return blob ? putToSignedUrl(r.uploadUrl, blob.blob, r.mimeType) : Promise.resolve()
+        // P2.2A — the Media Studio-only PUT: sends `If-None-Match: *` when the URL is write-once,
+        // and fails with a STRUCTURED 412 / 403. Any failure falls to the catch above, which
+        // releases this reservation; a retry prepares new keys — never a second PUT to this URL.
+        return blob ? putRendition(r, blob.blob, blob.blob.size, signal) : Promise.resolve()
       }),
     ))
     setItemStage(item.id, 'put')
 
     // 4. Register the metadata. The server HEADs every key, so a claim it cannot verify
     //    is rejected.
-    const completeRes = await timings.measure('complete', () => fetch(`${API}/uploads/complete`, {
+    throwIfAborted(signal)
+    const completeRes = await timings.measure('complete', () => authedFetch(`${API}/uploads/complete`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         assetId:   prepared.assetId,
         galleryId: target.galleryId,
@@ -326,27 +404,40 @@ export function useUploadQueue(): UploadQueue {
           return { rendition: r.rendition, path: r.path, width: b?.width ?? null, height: b?.height ?? null }
         }),
       }),
-    }))
+    }, signal))
     if (!completeRes.ok) {
       throw await requestError(completeRes, 'The upload could not be recorded.')
     }
     const done = await completeRes.json() as CompleteUploadResponse
 
     timings.photoCompleted()
-    setItemState(item.id, 'succeed', {
+    const stored = {
       storedBytes: done.asset.bytesStored, checksum: processed.checksum,
-      error: null, failure: null, stage: 'complete',
-    })
+      error: null, failure: null, stage: 'complete' as ProgressStage,
     }
-  }, [setItemState, setItemStage])
+    // PH-04 — Cancel pressed after the server had already stored this photo: it IS in the
+    // gallery, so the row says so instead of "cancelled".
+    if (signal.aborted) {
+      setItems(prev => prev.map(it => it.id === item.id ? { ...it, ...stored, state: 'completed' as UploadItemState } : it))
+    } else {
+      setItemState(item.id, 'succeed', stored)
+    }
+    }
+  }, [setItemState, setItemStage, authedFetch, releaseReservation])
 
   /** The driver: keeps MAX_CONCURRENT_UPLOADS in flight until nothing is queued. */
   const drive = useCallback(async (target: UploadTarget) => {
+    // PH-07 — a restart with nothing to do (Retry or "Upload them anyway" chained behind a run that
+    // already took the photos) exits before fetching the branding overlay.
+    if (!itemsRef.current.some(i => i.state === 'queued')) return
+    // Used only for the overlay below; every API request fetches its own token (PH-01).
     const token = await getToken()
     if (!token) return
 
     setRunning(true)
     abortRef.current = false
+    const controller = new AbortController()
+    runAbortRef.current = controller
 
     // ── The overlay, ONCE for the whole run ──
     // Fetched and decoded before the first photo, reused by every one of them, released at
@@ -366,6 +457,7 @@ export function useUploadQueue(): UploadQueue {
           ? { ...it, state: 'failed' as UploadItemState, error: formatUploadFailure(failure), failure }
           : it))
         setRunning(false)
+        if (runAbortRef.current === controller) runAbortRef.current = null
         return
       }
     }
@@ -386,12 +478,16 @@ export function useUploadQueue(): UploadQueue {
     const dispatched = new Set<string>()
     const inFlight   = new Set<Promise<void>>()
 
+    // PH-07 — keyed by attempt, so a photo retried while this driver runs is dispatched again.
+    const key = (item: QueueItem) => `${item.id}#${item.attempt}`
     const launch = (item: QueueItem) => {
-      dispatched.add(item.id)
+      dispatched.add(key(item))
       const work = (async () => {
         try {
-          await runItem(item, target, token, handle?.overlay ?? null, timings)
+          await runItem(item, target, handle?.overlay ?? null, timings, controller.signal)
         } catch (e) {
+          // PH-04 — a cancelled photo is already `cancelled`; its abort is not a failure.
+          if (controller.signal.aborted) return
           // Classified once, here, so the queue carries a cause rather than a string the
           // UI has to guess at.
           const failure = classifyUploadError(e)
@@ -408,7 +504,7 @@ export function useUploadQueue(): UploadQueue {
 
         // Refill every free slot before waiting on anything.
         let pending = itemsRef.current.filter(
-          i => i.state === 'queued' && !dispatched.has(i.id))
+          i => i.state === 'queued' && !dispatched.has(key(i)))
         while (inFlight.size < MAX_CONCURRENT_UPLOADS && pending.length > 0) {
           launch(pending[0])
           pending = pending.slice(1)
@@ -423,6 +519,7 @@ export function useUploadQueue(): UploadQueue {
     } finally {
       handle?.release()
       setRunning(false)
+      if (runAbortRef.current === controller) runAbortRef.current = null
       reportTimings(timings)
     }
   }, [getToken, runItem, setItemState])
@@ -446,12 +543,15 @@ export function useUploadQueue(): UploadQueue {
    * duplicated photo; a scan failure that blocked the whole import would cost the organizer
    * their entire batch, and the scan is an assist, not a gate.
    */
-  const scanDuplicates = useCallback(async (target: UploadTarget, token: string) => {
+  const scanDuplicates = useCallback(async (target: UploadTarget) => {
+    // PH-08 — a photo the organizer chose to upload anyway is never re-scanned (and re-flagged);
+    // PH-07 — nor is a retried one: it was checked before its first attempt.
     const pending = itemsRef.current.filter(
-      i => i.state === 'queued' && i.duplicateOf === null)
+      i => i.state === 'queued' && i.duplicateOf === null && !i.duplicateAllowed && i.attempt === 0)
     if (pending.length === 0) return
 
     setScanning(true)
+    setDuplicateScanFailed(false)
     try {
       // ── one hash pass ──
       const candidates: { itemId: string; checksum: string }[] = []
@@ -469,14 +569,21 @@ export function useUploadQueue(): UploadQueue {
       }
       if (candidates.length === 0) return
 
-      // ── one request for the whole batch ──
-      const res = await fetch(`${API}/uploads/duplicates`, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body:    JSON.stringify({ eventId: target.eventId, candidates }),
+      // ── PH-11: in chunks the server's batch limit accepts ──
+      const scan = await scanDuplicatesInChunks(candidates, async chunk => {
+        try {
+          const res = await authedFetch(`${API}/uploads/duplicates`, {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify({ eventId: target.eventId, candidates: chunk }),
+          }, null)
+          return res.ok ? { ok: true, scan: await res.json() as DuplicateScan } : { ok: false, status: res.status }
+        } catch {
+          return { ok: false, status: 0 }
+        }
       })
-      if (!res.ok) return                       // see the note above: an assist, not a gate
-      const scan = await res.json() as DuplicateScan
+      // Still an assist, not a gate — but the organizer is told their photos were not checked.
+      if (!scan) { setDuplicateScanFailed(true); return }
 
       // An intra-batch repeat is a duplicate too — the organizer picked the same file twice,
       // or the folder holds a copy. The scanner already keeps the first occurrence fresh.
@@ -499,7 +606,7 @@ export function useUploadQueue(): UploadQueue {
     } finally {
       setScanning(false)
     }
-  }, [])
+  }, [authedFetch])
 
   /**
    * MC-10.2 · Gives every un-slotted queued photo a credit slot, under ONE new session.
@@ -548,12 +655,11 @@ export function useUploadQueue(): UploadQueue {
     // All three run inside ONE serial step, so a second Start cannot interleave its scan
     // with another run's slot assignment.
     void runSerially(async () => {
-      const token = await getToken()
-      if (token) await scanDuplicates(target, token)
+      await scanDuplicates(target)
       ensureSlots()
       await drive(target)
     })
-  }, [drive, runSerially, ensureSlots, scanDuplicates, getToken])
+  }, [drive, runSerially, ensureSlots, scanDuplicates])
 
   const pause = useCallback(() => {
     pausedRef.current = true
@@ -599,12 +705,27 @@ export function useUploadQueue(): UploadQueue {
     if (target) void runSerially(() => drive(target))
   }, [drive, runSerially, ensureSlots])
 
+  /**
+   * PH-07 / PH-08 — photos re-queued WHILE A RUN IS GOING belong to that run: its driver dispatches
+   * them (by attempt), and this chained restart only covers a driver that was just finishing. An
+   * IDLE queue is never restarted here — that would reuse the previous run's destination; the page
+   * starts it through its own Start path (current gallery, branding and capacity gate).
+   */
+  const restartDriver = useCallback(() => {
+    const target = targetRef.current
+    if (target && runAbortRef.current) void runSerially(() => drive(target))
+  }, [drive, runSerially])
+
   const retryFailed = useCallback(() => {
-    setItems(prev => prev.map(it =>
+    const apply = (list: QueueItem[]) => list.map(it =>
       it.state === 'failed'
-        ? { ...it, state: nextState('failed', 'retry') ?? it.state, error: null, failure: null }
-        : it))
-  }, [])
+        ? { ...it, state: nextState('failed', 'retry') ?? it.state, error: null, failure: null, stage: null, attempt: it.attempt + 1 }
+        : it)
+    // Written synchronously as well as through state: a running driver reads `itemsRef`.
+    itemsRef.current = apply(itemsRef.current)
+    setItems(apply)
+    restartDriver()
+  }, [restartDriver])
 
   /**
    * MS-FINAL-01 · Applies one decision to every item currently in the `duplicate` state.
@@ -625,53 +746,43 @@ export function useUploadQueue(): UploadQueue {
       // On 'upload' the match is cleared so the item is not re-flagged; on 'skip' it is
       // kept, because a cancelled row still has to explain itself in the queue.
       return next
-        ? { ...it, state: next, duplicateOf: decision === 'upload' ? null : it.duplicateOf }
+        ? {
+            ...it, state: next,
+            duplicateOf: decision === 'upload' ? null : it.duplicateOf,
+            duplicateAllowed: decision === 'upload' ? true : it.duplicateAllowed,
+          }
         : it
     })
     itemsRef.current = apply(itemsRef.current)
     setItems(apply)
-  }, [])
+    // PH-08 — "Upload them anyway" uploads them now, not on a Start that would re-scan them.
+    if (decision === 'upload') restartDriver()
+  }, [restartDriver])
 
+  /**
+   * PH-04 — Cancel aborts every request in flight (prepare, the PUTs, complete). Each aborted photo
+   * then releases its own pending reservation inside `runItem`, which gives its paid capacity unit
+   * back at once; a photo the server had already stored is shown as completed. `releasing` stays
+   * true until the driver has finished that clean-up. (The retired Media Credits session release is
+   * gone: the server no longer issues sessions.)
+   */
   const cancelAll = useCallback(() => {
     abortRef.current = true
+    runAbortRef.current?.abort()
+    // Review P3-2 — a cancelled queue is no longer paused; otherwise a later Retry would re-queue
+    // into a driver that exits at once on the stale pause flag.
+    pausedRef.current = false
+    setPaused(false)
     setItems(prev => prev.map(it =>
       nextState(it.state, 'cancel') ? { ...it, state: 'cancelled' as UploadItemState } : it))
-
-    // ── MC-10.6 · give the held credits back now ──────────────────────────────
-    // Every session this queue touched. Usually one; two if a retry batch was mixed with new
-    // photos. Sealing a session whose photos all completed is harmless — it settles for
-    // exactly what was consumed, which is what the sweep would have done anyway.
-    const sessionIds = [...new Set(
-      itemsRef.current.map(i => i.sessionId).filter((id): id is string => Boolean(id)),
-    )]
-    if (sessionIds.length === 0) return
-
-    // QUEUED BEHIND THE DRIVER, not fired immediately. Sealing is a barrier: a completion
-    // that read the session inside its transaction is aborted by a seal, so sealing while
-    // photos are still in flight would fail uploads that were about to succeed and leave
-    // their bytes orphaned in storage. `cancelAll` sets `abortRef`, which stops the driver
-    // dispatching, but it still awaits whatever is already running — chaining onto the same
-    // runner means the seal lands exactly when that has finished (MC-10.4).
     setReleasing(true)
-    void runSerially(async () => {
-      try {
-        const token = await getToken()
-        if (!token) return
-        // Independent: one failing session must not strand the others. A failure here is not
-        // reported to the organizer either — the sweep is still the safety net, and the
-        // credits return regardless, just later.
-        await Promise.allSettled(sessionIds.map(id =>
-          fetch(`${API_CREDITS}/sessions/${encodeURIComponent(id)}/release`, {
-            method: 'POST', headers: { Authorization: `Bearer ${token}` },
-          })))
-      } finally {
-        setReleasing(false)
-      }
-    })
-  }, [getToken, runSerially])
+    void runSerially(async () => { setReleasing(false) })
+  }, [runSerially])
 
   const clear = useCallback(() => {
     abortRef.current = true
+    // PH-27 — clearing never leaves uploads running unseen: they are cancelled (and released) too.
+    runAbortRef.current?.abort()
     setItems([])
   }, [])
 
@@ -697,7 +808,7 @@ export function useUploadQueue(): UploadQueue {
   }, [items])
 
   return {
-    items, running, paused, releasing, scanning,
+    items, running, paused, releasing, scanning, duplicateScanFailed,
     resolveDuplicates,
     progress: derived.progress,
     counts:   derived.counts,

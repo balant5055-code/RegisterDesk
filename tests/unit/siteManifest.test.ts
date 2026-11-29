@@ -21,14 +21,25 @@ describe('site.webmanifest', () => {
     expect((manifest.description ?? '').length).toBeGreaterThan(10)
   })
 
-  it('has an `any` AND a `maskable` icon at 192 and 512, each pointing at a real file', () => {
+  // 2026-11-29 (RD ticket rebrand) — supersedes "an `any` AND a `maskable` icon": the approved
+  // android-chrome icons fill their canvas edge to edge, so declared `maskable` they would have their
+  // corners cropped. Each size is `any`, and every src must be a real file — the generator's output
+  // pointed at /android-chrome-*.png at the site ROOT, which 404'd.
+  it('has an `any` icon at 192 and 512, each pointing at a real file of that size', () => {
     for (const size of ['192x192', '512x512']) {
-      for (const purpose of ['any', 'maskable']) {
-        const icon = manifest.icons.find(i => i.sizes === size && (i.purpose ?? 'any').split(' ').includes(purpose))
-        expect(icon, `${size} ${purpose}`).toBeTruthy()
-        expect(existsSync(`public${icon!.src}`), icon!.src).toBe(true)
-      }
+      const icon = manifest.icons.find(i => i.sizes === size && (i.purpose ?? 'any').split(' ').includes('any'))
+      expect(icon, size).toBeTruthy()
+      expect(icon!.src.startsWith('/favicon/'), icon!.src).toBe(true)
+      expect(existsSync(`public${icon!.src}`), icon!.src).toBe(true)
+      const png = readFileSync(`public${icon!.src}`)
+      expect(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`).toBe(size)
     }
+    for (const icon of manifest.icons) expect(existsSync(`public${icon.src}`), icon.src).toBe(true)
+  })
+
+  it('names the app (the generator left name and short_name empty)', () => {
+    expect(manifest.name).toBe('RegisterDesk')
+    expect((manifest as { short_name?: string }).short_name).toBe('RegisterDesk')
   })
 
   // RD-SEO-8E · SEO-34 — supersedes "keeps the current theme": theme_color is now the brand action colour, the SAME

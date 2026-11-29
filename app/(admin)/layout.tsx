@@ -13,7 +13,7 @@ import type { AdminNavItem, AdminNavGroup } from '@/config/navigation'
 import { cn }                             from '@/lib/utils/cn'
 import { ToastProvider }                  from '@/components/ui/Toast'
 import { ConfirmProvider }                from '@/components/ui/ConfirmDialog'
-import { CommandPaletteRoot }             from '@/components/admin/commandPalette'
+import { CommandPaletteRoot, clearAdminSearchHistory } from '@/components/admin/commandPalette'
 import { AdminNotificationsBell }         from '@/components/admin/AdminNotificationsBell'
 import {
   ChevronDown, LayoutDashboard, LogOut, Menu, ShieldAlert, ShieldCheck, X,
@@ -434,6 +434,7 @@ function AdminShell({ children }: { children: React.ReactNode }) {
   const initial     = (displayName[0] ?? 'A').toUpperCase()
 
   async function handleSignOut() {
+    clearAdminSearchHistory()   // RD-SRCH-NTF WP1 · SEC-3 — no search history or pins survive sign-out
     await signOut(auth).catch(() => null)
     window.location.replace(ROUTES.ADMIN_LOGIN)
   }

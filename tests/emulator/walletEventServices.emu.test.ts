@@ -307,6 +307,15 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
         await new Promise(r => setTimeout(r, 100))
       }
       expect(status).toBe('sent')
+      // RD-SRCH-NTF WP2 · CP4 — the admin copy is an outbox message too (svc-purchase-admin_{orderId}): same wait
+      const adminMsg = `svc-purchase-admin_${P}_notify`
+      for (let i = 0; i < 50; i++) {
+        status = (await adminDb.collection(NOTIFICATION_OUTBOX).doc(adminMsg).get()).get('status')
+        if (status === 'sent') break
+        if (status === 'pending') await deliverOutboxMessage(adminMsg)
+        await new Promise(r => setTimeout(r, 100))
+      }
+      expect(status).toBe('sent')
       expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASED').map(s => s.to)).toEqual([`${P}@example.test`])
       expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASE_ADMIN').map(s => s.to.toLowerCase()).sort())
         .toEqual([support.toLowerCase(), `${P}-sa1@example.test`, `${P}-sa2@example.test`].sort())
@@ -316,7 +325,7 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
     }
     const { notifyServicePurchase } = await import('@/lib/notifications/servicePurchase')
     expect((await adminDb.doc(`adminNotifications/purchase-${P}_notify`).get()).exists).toBe(true)
-    expect((await adminDb.doc(`purchaseNotifications/${P}_notify`).get()).get('status')).toBe('sent')
+    expect((await adminDb.doc(`purchaseNotifications/${P}_notify`).get()).get('status')).toBe('queued_outbox')
     // A replay later (webhook redelivery, refresh) sends nothing.
     h.sends = []
     expect(await notifyServicePurchase(`${P}_notify`)).toBe('duplicate')

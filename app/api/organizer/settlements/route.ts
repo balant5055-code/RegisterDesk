@@ -275,7 +275,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }).catch(() => {})
 
   // H.4.3: organizer Notification Center inbox (best-effort).
-  void notifySettlement({ workspaceUid: uid, settlementId: newRef.id, kind: 'requested', amountPaise })
+  // RD-SRCH-NTF WP2 · CP2 — awaited, not detached: writeNotification never throws, and a void write is lost if the instance freezes.
+  await notifySettlement({ workspaceUid: uid, settlementId: newRef.id, kind: 'requested', amountPaise })
   scheduleOutboxDelivery(payoutAlert.id)
   scheduleOrganizerNotice(settlementNoticeId(newRef.id, 'requested'))
 
