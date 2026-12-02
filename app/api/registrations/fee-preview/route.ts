@@ -33,6 +33,8 @@ import { builderFeeModelToEngine, SUPPORTED_FEE_MODEL } from '@/lib/events/build
 import { explicitFeeModel } from '@/lib/fees/explicitFeeModel'
 import type { FeeConfig, FeeBreakdownRecord } from '@/lib/fees/types'
 import { getClientIp }               from '@/lib/rateLimit'
+import { bookingPrice, previewTeamSize } from '@/lib/registrations/teamPricing'
+import { isTeamMembersV2Enabled }    from '@/lib/registrations/teamMembers'
 import { checkDistributedRateLimit } from '@/lib/rateLimit/redis'
 
 export interface FeePreviewResponse {
@@ -40,6 +42,9 @@ export interface FeePreviewResponse {
   amountPaise: number
   /** The ticket price before any coupon (paise). */
   originalAmountPaise: number
+  /** Team Registration 2.0 · Phase 9 — the per-participant breakdown; present only for a team priced per participant. */
+  unitPaise?:     number
+  quantity?:      number
   /** Present only when a valid coupon was supplied. */
   discountPaise?: number
   couponCode?:    string
@@ -57,7 +62,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<FeePreviewRes
     return NextResponse.json({ amountPaise: 0, originalAmountPaise: 0, error: 'Too many requests.' }, { status: 429 })
   }
 
-  let body: { slug?: string; passId?: string; couponCode?: string }
+  let body: { slug?: string; passId?: string; couponCode?: string; teamSize?: unknown }
   try {
     body = (await req.json()) as typeof body
   } catch {
@@ -78,8 +83,14 @@ export async function POST(req: NextRequest): Promise<NextResponse<FeePreviewRes
   const pass   = passes.find(p => p.id === passId)
   if (!pass) return NextResponse.json({ amountPaise: 0, originalAmountPaise: 0, error: 'Pass not found' }, { status: 404 })
 
-  // Same canonical base amount create-order charges (early bird while active, else regular).
-  const originalAmountPaise = resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event))
+  // Same canonical base amount create-order charges (early bird while active, else regular) — Phase 9: × the team's
+  // participants (flag on). The size is the client's, clamped to the event's bounds: a preview, never the charge.
+  const teamsOn = await isTeamMembersV2Enabled()
+  const regRules = (event.registrationForm as { registrationRules?: Record<string, unknown> } | null | undefined)?.registrationRules ?? null
+  const size = previewTeamSize(body.teamSize, regRules as Parameters<typeof previewTeamSize>[1], teamsOn)
+  const price = bookingPrice(resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event)), size > 1 ? { size } : null, teamsOn)
+  const originalAmountPaise = price.subtotalPaise
+  const breakdown = price.quantity > 1 ? { unitPaise: price.unitPaise, quantity: price.quantity } : {}
 
   let finalAmountPaise = originalAmountPaise
   let discountPaise: number | undefined
@@ -99,7 +110,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<FeePreviewRes
   // Free (or fully discounted) → nothing to itemise, and no fee resolution is needed.
   if (finalAmountPaise <= 0) {
     return NextResponse.json({
-      amountPaise: 0, originalAmountPaise,
+      amountPaise: 0, originalAmountPaise, ...breakdown,
       ...(discountPaise !== undefined ? { discountPaise } : {}),
       ...(appliedCode ? { couponCode: appliedCode } : {}),
     })
@@ -135,6 +146,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<FeePreviewRes
   return NextResponse.json({
     amountPaise:         charge.amountPaise,
     originalAmountPaise,
+    ...breakdown,
     ...(discountPaise !== undefined ? { discountPaise } : {}),
     ...(appliedCode ? { couponCode: appliedCode } : {}),
     ...(charge.financials ? { financials: charge.financials } : {}),

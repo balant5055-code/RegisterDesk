@@ -124,6 +124,22 @@ export interface CheckinHistoryEntry {
   handoverId?: string | null
   /** Gap B — the owner / manager who approved that handover. */
   handoverApprovedBy?: string | null
+  /**
+   * Team Registration 2.0 · Phase 5 — present on an INDIVIDUAL team-member admission (scope 'member'): who,
+   * of the booking's members, was admitted. Absent on every booking-level entry.
+   */
+  scope?:            'member'
+  memberId?:         string
+  memberName?:       string
+  memberIndex?:      number
+  memberTicketCode?: string
+  /**
+   * Team Registration 2.0 · Phase 6 — an offline replay's own identity: the device's per-scan idempotency key,
+   * the device and the gate session it was scanned on. Evidence only; absent on every online action.
+   */
+  idempotencyKey?:   string
+  deviceId?:         string
+  gateSessionId?:    string
 }
 
 export interface AppendCheckinHistoryInput {
@@ -144,6 +160,17 @@ export interface AppendCheckinHistoryInput {
   syncedByUid?: string | null
   handoverId?: string | null
   handoverApprovedBy?: string | null
+  /** Team Registration 2.0 · Phase 6 — an offline replay's identity. Written only when present. */
+  idempotencyKey?: string
+  deviceId?: string
+  gateSessionId?: string
+  /** Team Registration 2.0 · Phase 8 — one team member's admission (an on-site team). Written only when present. */
+  scope?: 'member'
+  memberId?: string
+  memberName?: string
+  memberIndex?: number
+  memberTicketCode?: string
+  bookingCompleted?: boolean
 }
 
 /** The stored fields of one entry — shared by the post-commit append and the in-transaction stage. */
@@ -162,6 +189,14 @@ function historyFields(input: AppendCheckinHistoryInput): Record<string, unknown
     ...(input.syncedByUid        ? { syncedByUid:        input.syncedByUid }        : {}),
     ...(input.handoverId         ? { handoverId:         input.handoverId }         : {}),
     ...(input.handoverApprovedBy ? { handoverApprovedBy: input.handoverApprovedBy } : {}),
+    ...(input.idempotencyKey     ? { idempotencyKey:     input.idempotencyKey }     : {}),
+    ...(input.deviceId           ? { deviceId:           input.deviceId }           : {}),
+    ...(input.gateSessionId      ? { gateSessionId:      input.gateSessionId }      : {}),
+    ...(input.scope === 'member' && input.memberId ? {
+      scope: 'member', memberId: input.memberId, memberName: input.memberName ?? null,
+      memberIndex: input.memberIndex ?? null, memberTicketCode: input.memberTicketCode ?? null,
+      ...(input.bookingCompleted ? { bookingCompleted: true } : {}),
+    } : {}),
     ...(input.operatorUnknown && !input.operatorUid ? { operatorUnknown: true } : {}),
     occurredAt:      FieldValue.serverTimestamp(),
   }

@@ -33,6 +33,7 @@ import type { AnalyticsDateRange } from '@/lib/analytics/dateRange'
 import type { AnalyticsComparison, ComparedMetric, Delta } from '@/lib/analytics/comparison'
 import type { AttentionSeverity } from '@/lib/dashboard/insights'
 import type { AnalyticsModuleKey, AnalyticsPanelKey } from '@/lib/analytics/modules'
+import type { TeamAnalytics } from '@/lib/analytics/teamAnalytics'
 
 /** A count that may not have been measured. The single most important type here. */
 export type Count = number | null
@@ -580,6 +581,11 @@ export interface AnalyticsResponse {
   revenue?:       RevenueAnalytics
   /** ABSENT when the event has no typed participant fields. */
   participants?:  ParticipantAnalytics
+  /**
+   * Team Registration 2.0 · Phase 10 — team bookings and their MEMBERS (people), from aggregates only. ABSENT while
+   * teamMembersV2 is off, and when the event has no confirmed team booking with individual members.
+   */
+  teams?:         TeamAnalytics
 }
 
 // ═══ MAPPING BOUNDARY — deliberately NOT crossed in RD-ANALYTICS-04 ═══════════

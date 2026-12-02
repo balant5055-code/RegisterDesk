@@ -5,6 +5,7 @@ import type { Transaction, DocumentReference } from 'firebase-admin/firestore'
 import { adminDb }     from '@/lib/firebase/admin'
 import { ATTENDEE_FEE_FIELD } from '@/lib/registrations/revenueBasis'
 import { EVENT_STATS_VERSION, type RegistrationCounter } from '@/lib/registrations/types'
+import { teamExtraOf } from '@/lib/registrations/capacityUnit'
 
 const col = () => adminDb.collection('registrationCounters')
 
@@ -269,7 +270,7 @@ export async function aggregateRegistrationStatusCounts(
 export function buildCounterIncrement(
   eventSlug: string,
   passId:    string,
-  opts?:     { amountPaise?: number; checkedIn?: boolean },
+  opts?:     { amountPaise?: number; checkedIn?: boolean; teamExtra?: number },
 ): Record<string, unknown> {
   // RD-PAY-P0-3 · DOTTED KEYS ARE NOT FIELD PATHS UNDER set(). Every caller applies this
   // with `txn.set(ref, …, { merge: true })` (see the usage note above), and `set()` — unlike
@@ -299,7 +300,31 @@ export function buildCounterIncrement(
     update.checkedInCount = FieldValue.increment(1)
     update.passCheckedInCounts = { [passId]: FieldValue.increment(1) }   // nested, not dotted
   }
+  // Team Registration 2.0 · Phase 9 — the team's people beyond one booking, in the same write (people-based capacity).
+  Object.assign(update, teamExtraDelta(passId, opts?.teamExtra ?? 0, 1))
   return update
+}
+
+/**
+ * Team Registration 2.0 · Phase 9 — the people BEYOND one per booking (a team of N adds N − 1), moved in lockstep with
+ * the booking's own seat by every path that moves it. Nested-map form, for `set({ merge: true })`. Empty for an
+ * individual (`extra` 0), so every existing write is unchanged.
+ */
+export function teamExtraDelta(passId: string, extra: number, dir: 1 | -1, kind: 'confirmed' | 'reserved' = 'confirmed'): Record<string, unknown> {
+  const x = Number.isInteger(extra) && extra > 0 ? extra : 0
+  if (x === 0) return {}
+  return kind === 'confirmed'
+    ? { teamExtraCount: FieldValue.increment(dir * x), passTeamExtraCounts: { [passId]: FieldValue.increment(dir * x) } }
+    : { reservedTeamExtraCount: FieldValue.increment(dir * x), reservedPassTeamExtraCounts: { [passId]: FieldValue.increment(dir * x) } }
+}
+
+/** Phase 9 — the same delta as dotted FIELD PATHS, for `txn.update()`. */
+export function teamExtraDeltaForUpdate(passId: string, extra: number, dir: 1 | -1, kind: 'confirmed' | 'reserved' = 'confirmed'): Record<string, unknown> {
+  const x = Number.isInteger(extra) && extra > 0 ? extra : 0
+  if (x === 0) return {}
+  return kind === 'confirmed'
+    ? { teamExtraCount: FieldValue.increment(dir * x), [`passTeamExtraCounts.${passId}`]: FieldValue.increment(dir * x) }
+    : { reservedTeamExtraCount: FieldValue.increment(dir * x), [`reservedPassTeamExtraCounts.${passId}`]: FieldValue.increment(dir * x) }
 }
 
 /**
@@ -307,11 +332,12 @@ export function buildCounterIncrement(
  * lib/registrations/capacityReservation). `dir` +1 reserves, −1 releases. Nested map form, for
  * `txn.set(…, { merge: true })` — the same dotted-key rule as buildCounterIncrement above.
  */
-export function buildReservationDelta(passId: string, dir: 1 | -1): Record<string, unknown> {
+export function buildReservationDelta(passId: string, dir: 1 | -1, teamExtra = 0): Record<string, unknown> {
   return {
     reservedCount:      FieldValue.increment(dir),
     reservedPassCounts: { [passId]: FieldValue.increment(dir) },
     updatedAt:          FieldValue.serverTimestamp(),
+    ...teamExtraDelta(passId, teamExtra, dir, 'reserved'),   // Phase 9 — a team's reserved people
   }
 }
 
@@ -326,12 +352,12 @@ export function buildReservationDelta(passId: string, dir: 1 | -1): Record<strin
 export function stageRefundedReservationRelease(
   tx:     Transaction,
   regRef: DocumentReference,
-  reg:    { status?: unknown; capacityReserved?: unknown; passId?: unknown; eventSlug?: unknown } | undefined,
+  reg:    { status?: unknown; capacityReserved?: unknown; passId?: unknown; eventSlug?: unknown; registrationType?: unknown; team?: { size?: unknown } | null; headcount?: unknown } | undefined,
 ): boolean {
   if (!reg || reg.status !== 'pending' || reg.capacityReserved !== true) return false
   if (typeof reg.passId !== 'string' || typeof reg.eventSlug !== 'string') return false
   tx.update(regRef, { capacityReserved: false, capacityReleasedAt: FieldValue.serverTimestamp() })
-  tx.set(col().doc(reg.eventSlug), buildReservationDelta(reg.passId, -1), { merge: true })
+  tx.set(col().doc(reg.eventSlug), buildReservationDelta(reg.passId, -1, teamExtraOf(reg)), { merge: true })
   return true
 }
 
@@ -347,10 +373,11 @@ export async function releaseRefundedReservation(registrationId: string): Promis
 }
 
 /** The same delta as dotted FIELD PATHS, for `txn.update()` (where dots ARE paths). */
-export function buildReservationDeltaForUpdate(passId: string, dir: 1 | -1): Record<string, unknown> {
+export function buildReservationDeltaForUpdate(passId: string, dir: 1 | -1, teamExtra = 0): Record<string, unknown> {
   return {
     reservedCount:                    FieldValue.increment(dir),
     [`reservedPassCounts.${passId}`]: FieldValue.increment(dir),
+    ...teamExtraDeltaForUpdate(passId, teamExtra, dir, 'reserved'),   // Phase 9
   }
 }
 

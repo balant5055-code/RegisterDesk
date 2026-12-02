@@ -58,7 +58,10 @@ const SCAN    = code(read('app/api/checkin/scan/route.ts'))
 
 describe('1 — QR resolves the attendee before any write', () => {
   it('the scanner hands its code to the resolver, not to the check-in call', () => {
-    expect(WORK).toContain('onCode={resolveAttendee}')
+    // Team Registration 2.0 · Phase 6 — one entry point: ONLINE it resolves first (resolveAttendee); OFFLINE there is
+    // nothing to look up and the code goes to the device's own offline path (submitCode's `!online` branch).
+    expect(WORK).toContain('onCode={enterCode}')
+    expect(WORK).toContain('if (online) return resolveAttendee(rawCode)')
     expect(WORK).not.toContain('onCode={submitCode}')
   })
 
@@ -71,7 +74,7 @@ describe('1 — QR resolves the attendee before any write', () => {
 
 describe('2 — manual entry takes the same two steps', () => {
   it('the ticket-code form resolves first', () => {
-    expect(WORK).toContain('void resolveAttendee(manualCode)')
+    expect(WORK).toContain('void enterCode(manualCode)')   // → resolveAttendee whenever online (Phase 6)
   })
 })
 
@@ -223,7 +226,8 @@ describe('10 — the privacy boundary and the registration record', () => {
     // actually matched, not the one that was planned — a free-text query plans an
     // identifier probe first and a name probe second.
     expect(SEARCH.match(/results\[0\]\.detail = \{/g)).toHaveLength(1)
-    expect(SEARCH).toContain("if (results.length === 1 && resolvedBy !== null && resolvedBy !== 'name') {")
+    // Team Registration 2.0 · Phase 5 — and never on a team member's card (the answers are the lead's).
+    expect(SEARCH).toContain("if (results.length === 1 && resolvedBy !== null && resolvedBy !== 'name' && !results[0].member) {")
   })
 
   it('answers are resolved server-side — no form definition is shipped to the gate', () => {
@@ -329,7 +333,8 @@ describe('13 — an already-checked-in attendee is never re-admitted', () => {
   // (RD-CHECKIN-07 Defect 2). Being checked in is still necessary — it is simply no
   // longer sufficient, so permission is asserted alongside it.
   it('undo is offered only when the attendee is checked in AND the caller may undo', () => {
-    expect(WORK).toContain('onUndo={canUndo && confirm.checkedIn ?')
+    // Phase 5 — a team member's card never offers booking-level undo.
+    expect(WORK).toContain('onUndo={canUndo && confirm.checkedIn && !confirm.member ?')
   })
 
   it('undo goes to the restricted correction endpoint, not the broad route', () => {
@@ -421,7 +426,7 @@ describe('14 — an ineligible attendee is refused BEFORE the operator commits',
   })
 
   it('the identifier block is hidden too — it promises a next step that does not exist', () => {
-    expect(CONFIRM).toContain('{!blocked && (')
+    expect(CONFIRM).toContain('{!blocked && !attendee.member && (')   // Phase 5: and for a team member
   })
 
   it('the dismiss button says Close, and takes the focus', () => {

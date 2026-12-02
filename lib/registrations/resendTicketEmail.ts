@@ -17,6 +17,7 @@ import type { RegistrationDocument } from '@/lib/registrations/types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { meetingAccessForRegistration } from './meetingAccess'
 import { confirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from './confirmationEligibility'
+import { bookingTicketPageUrl } from '@/lib/tickets/bookingAccess'
 
 export type ResendResult = { ok: true } | { ok: false; error: string; status: number }
 
@@ -116,7 +117,7 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
       ticketCode:     reg.ticketCode,
       passName:       reg.passName,
       registrationId,
-      ticketPageUrl:  `${baseUrl}/tickets/${registrationId}`,
+      ticketPageUrl:  bookingTicketPageUrl(baseUrl, registrationId, reg as { memberModel?: unknown }),   // final-audit B2
       pdfDownloadUrl: pdfUrl,
       meetingAccess:  meetingAccess ?? undefined,
     }, emailProviderName)

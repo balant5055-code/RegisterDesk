@@ -48,6 +48,8 @@ import type { EventLifecycleStatus } from '@/types/events'
 import { resolveOwnedEvents } from '@/lib/events/liveEventRef'
 import { resolveEventCapacitySummary } from '@/lib/registrations/capacity'
 import { feePolicyApplies } from '@/lib/legal/organizerAgreement'
+import { effectiveCapacityUnit } from '@/lib/registrations/capacityUnit'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 
 // ─── Shared types ─────────────────────────────────────────────────────────────
 
@@ -316,7 +318,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // source-of-truth ledger sum (sumConfirmedRevenueFromLedger). The former
   // Σ(pass.price × pass.sold) estimate is gone, so Events, Event Details, Dashboard
   // and Finance report one revenue truth.
-  const counterMap = new Map<string, { totalCount: number; passCounts: Record<string, number> }>()
+  const counterMap = new Map<string, { totalCount: number; passCounts: Record<string, number>; passTeamExtraCounts: Record<string, number> }>()
+  const teamsOn = await isTeamMembersV2Enabled()   // Phase 9 — whether an event's capacity method is in effect
   const revBySlug  = new Map<string, number>()
   // RD-EVENT-02 (H1/H2) · which slugs could NOT be read. A slug in one of these sets
   // has no trustworthy number, which is a different fact from "its number is zero".
@@ -348,7 +351,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       }
       const st = res.value
       const c  = st.counter
-      counterMap.set(slug, { totalCount: c?.totalCount ?? 0, passCounts: c?.passCounts ?? {} })
+      counterMap.set(slug, { totalCount: c?.totalCount ?? 0, passCounts: c?.passCounts ?? {}, passTeamExtraCounts: (c as { passTeamExtraCounts?: Record<string, number> } | null | undefined)?.passTeamExtraCounts ?? {} })
       if (st.complete) revBySlug.set(slug, c?.revenuePaise ?? 0)
       else             incompleteSlugs.push(slug)
     })
@@ -423,6 +426,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const counter   = slug ? counterMap.get(slug) : undefined
     const isFree    = (d.pricing as Record<string, unknown>)?.eventType === 'free'
     const rawPasses = ((d.pricing as Record<string, unknown>)?.passes as unknown[]) ?? []
+    // Phase 9 — on a people-based event a pass's sold count is its participants (team members included).
+    const peopleBased = effectiveCapacityUnit((ownedEvents.get(doc.id)?.data ?? d) as { capacityUnit?: unknown }, teamsOn) === 'person'
 
     const passes: EventPassSummary[] = rawPasses.map((p: unknown) => {
       const pass = p as Record<string, unknown>
@@ -432,7 +437,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         name:     typeof pass.name     === 'string'  ? pass.name     : 'Pass',
         price:    typeof pass.price    === 'number'  ? pass.price    : 0,
         capacity: pass.unlimited ? null : (typeof pass.quantity === 'number' ? pass.quantity : null),
-        sold:     counter?.passCounts?.[id] ?? 0,
+        sold:     (counter?.passCounts?.[id] ?? 0) + (peopleBased ? (counter?.passTeamExtraCounts?.[id] ?? 0) : 0),
       }
     })
 

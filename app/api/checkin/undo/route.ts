@@ -11,7 +11,7 @@
 
 import { NextRequest, NextResponse }  from 'next/server'
 import { adminDb }                     from '@/lib/firebase/admin'
-import { uncheckInRegistration }       from '@/lib/firebase/firestore/registrations'
+import { uncheckInRegistration, MemberLevelCheckinError }       from '@/lib/firebase/firestore/registrations'
 import { authorizeWorkspace }          from '@/lib/team/workspace'
 import { isEventOpenForCheckin }       from '@/lib/checkin/readiness'
 import { isEventSlugInScope }          from '@/lib/team/eventScope'
@@ -110,7 +110,16 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInUndoRe
   }
 
   // ── Atomically revert check-in — canonical helper (transaction + counter + audit) ──
-  await uncheckInRegistration(regDoc.id, uid, { byUid: callerUid, workspaceUid: uid })
+  // Team Registration 2.0 · Phase 5 — a team whose attendance is kept per member is never undone at booking
+  // level (lib/firebase/firestore/registrations MemberLevelCheckinError): a clear 409, never a 500.
+  try {
+    await uncheckInRegistration(regDoc.id, uid, { byUid: callerUid, workspaceUid: uid })
+  } catch (err) {
+    if (err instanceof MemberLevelCheckinError) {
+      return NextResponse.json({ success: false, error: 'MEMBER_LEVEL_CHECKIN' }, { status: 409 })
+    }
+    throw err
+  }
 
   return NextResponse.json({
     success:  true,

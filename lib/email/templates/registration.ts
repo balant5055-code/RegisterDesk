@@ -1,6 +1,7 @@
 import { emailShell, btn, metaRow } from './base'
 import type { RegistrationEmailParams } from '../provider'
 import { meetingAccessBlock } from './meetingAccess'
+import { teamTicketsBlock } from './teamTickets'
 
 export function registrationTemplate(p: RegistrationEmailParams): { subject: string; html: string } {
   const subject = `You're registered: ${p.eventName}`
@@ -29,6 +30,8 @@ export function registrationTemplate(p: RegistrationEmailParams): { subject: str
     </div>
 
     ${meetingAccessBlock(p.meetingAccess)}
+
+    ${teamTicketsBlock(p.teamTickets)}
 
     ${feeBreakdownBlock(p)}
 

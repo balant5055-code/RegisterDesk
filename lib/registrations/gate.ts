@@ -15,6 +15,8 @@ import type {
 } from './types'
 import type { EventDetailsDraft, EventSchedule } from '@/components/wizard/eventDetailsConfig'
 import { seatsTaken } from '@/lib/registrations/capacityReservation'
+import { effectiveCapacityUnit, capacityUnitsFor, exceedsCapacity } from '@/lib/registrations/capacityUnit'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 
 // V1 kill switch: the waitlist is disabled platform-wide until auto-promotion is
 // implemented. While false, full events never report WAITLIST_AVAILABLE and the
@@ -99,6 +101,11 @@ function toTzUtc(dateStr: string, timeStr: string, tz: string): Date {
 export async function checkRegistrationGate(
   slug:   string,
   passId: string,
+  /**
+   * Team Registration 2.0 · Phase 9 — how many PEOPLE the booking is (a team's size). Only matters on a people-based
+   * event; default 1 = exactly the historical check. The registration transaction re-decides with the validated team.
+   */
+  opts:   { headcount?: number } = {},
 ): Promise<RegistrationGateResult> {
   // ── 1. Load event ───────────────────────────────────────────────────────
   const event = await getEventBySlug(slug)
@@ -194,7 +201,10 @@ export async function checkRegistrationGate(
     : resolveTotalCapacity((event.capacityPlan ?? 'free') as CapacityPlan)
   const counter       = await getRegistrationCounter(slug)
   // RD-B11 R1 — seats held by paid registrations awaiting approval are not available.
-  const { event: eventCount, pass: passCount } = seatsTaken(counter, passId)
+  // Phase 9 — the event's capacity method: people-based counts people, booking-based counts bookings (as before).
+  const capUnit = effectiveCapacityUnit(event as { capacityUnit?: unknown }, await isTeamMembersV2Enabled())
+  const units   = capacityUnitsFor(capUnit, opts.headcount ?? 1)
+  const { event: eventCount, pass: passCount } = seatsTaken(counter, passId, capUnit)
 
   // V1: the waitlist is disabled platform-wide because auto-promotion (promoting
   // the next entry when a spot frees) is not yet implemented — exposing a
@@ -210,14 +220,14 @@ export async function checkRegistrationGate(
   const waitlistEnabled = WAITLIST_ENABLED &&
     resolveWaitlistSettings(event as unknown as WaitlistSettingSource).enabled
 
-  if (eventCapacity !== null && eventCount >= eventCapacity) {
+  if (exceedsCapacity(eventCount, units, eventCapacity)) {
     return waitlistEnabled
       ? { allowed: false, reason: 'WAITLIST_AVAILABLE', waitlistEnabled: true }
       : { allowed: false, reason: 'EVENT_CAPACITY_FULL' }
   }
 
   const passCapacity = pass.unlimited || pass.quantity == null ? null : pass.quantity
-  if (passCapacity !== null && passCount >= passCapacity) {
+  if (exceedsCapacity(passCount, units, passCapacity)) {
     return waitlistEnabled
       ? { allowed: false, reason: 'WAITLIST_AVAILABLE', waitlistEnabled: true }
       : { allowed: false, reason: 'PASS_CAPACITY_FULL' }

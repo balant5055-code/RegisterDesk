@@ -13,7 +13,7 @@
 import { FieldValue, FieldPath } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { captureError } from '@/lib/monitoring/sentry'
-import { mismatch, RECON_PAGE_DEFAULT, RECON_BUDGET_MS, RECON_CURSOR_FLUSH, type CounterMismatch, type ReconcileOptions, type ReconcileResult } from '@/lib/reconciliation/types'
+import { mismatch, unverifiable, RECON_PAGE_DEFAULT, RECON_BUDGET_MS, RECON_CURSOR_FLUSH, type CounterMismatch, type ReconcileOptions, type ReconcileResult, type ReconcileUnverifiable } from '@/lib/reconciliation/types'
 import { readCursor, writeCursor } from '@/lib/reconciliation/cursor'
 import { EVENT_STATS_VERSION } from '@/lib/registrations/types'
 import { getAttendanceShardSums, attendanceReconShardRef, sumConfirmedRevenueFromLedgerChecked, ATTENDANCE_COUNTER_SHARDS } from '@/lib/firebase/firestore/registrationCounters'
@@ -34,6 +34,9 @@ interface CounterData {
   passCheckedInCounts?: Record<string, number>
   // RD-B11 R1 — seats reserved by paid registrations awaiting approval (separate from confirmed)
   reservedCount?: number; reservedPassCounts?: Record<string, number>
+  // Team Registration 2.0 · Phase 9 — people beyond one per team booking
+  teamExtraCount?: number; reservedTeamExtraCount?: number
+  passTeamExtraCounts?: Record<string, number>; reservedPassTeamExtraCounts?: Record<string, number>
 }
 
 // ─── F-06 · the guarded write ───────────────────────────────────────────────────────────────────
@@ -48,23 +51,13 @@ interface CounterData {
 // nothing is written (no partial repair) and the mismatches are reported 'concurrent_change'; the next quiet run
 // repairs. The transaction reads the counter, so it conflicts with — and serializes against — every live counter write.
 
-/** Fields the repair writes as ABSOLUTE values, recomputed from the registrations. */
-export const PROTECTED_COUNTER_FIELDS = ['totalCount', 'pendingCount', 'cancelledCount', 'rejectedCount', 'reservedCount', 'revenuePaise'] as const
-export const PROTECTED_COUNTER_MAPS = ['passCounts', 'reservedPassCounts'] as const
+// The guard lives in ./counterGuard (shared with the Team Registration 2.0 people-count backfill); re-exported here
+// unchanged so every existing importer keeps working.
+import { PROTECTED_COUNTER_FIELDS, PROTECTED_COUNTER_MAPS, countMapsEqual, protectedCounterFieldsUnchanged } from './counterGuard'
+import { computeTeamExtraCounts } from '@/lib/registrations/teamExtraCounts'
+export { PROTECTED_COUNTER_FIELDS, PROTECTED_COUNTER_MAPS, countMapsEqual, protectedCounterFieldsUnchanged }
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 const asMap = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? v as Record<string, unknown> : {})
-/** Two count maps are equal when every pass id has the same count (a missing key counts as 0). */
-export function countMapsEqual(a: unknown, b: unknown): boolean {
-  const x = asMap(a), y = asMap(b)
-  for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) if (num(x[k]) !== num(y[k])) return false
-  return true
-}
-/** PURE — every protected counter field still holds its snapshot value (missing ⇒ 0; nested pass maps per key). */
-export function protectedCounterFieldsUnchanged(before: Record<string, unknown> | undefined, now: Record<string, unknown> | undefined): boolean {
-  if (!before || !now) return false
-  return PROTECTED_COUNTER_FIELDS.every(f => num(before[f]) === num(now[f]))
-    && PROTECTED_COUNTER_MAPS.every(f => countMapsEqual(before[f], now[f]))
-}
 /** The EFFECTIVE check-in values (base counter + every attendance shard), for the attendance guard. */
 function effectiveAttendance(base: Record<string, unknown> | undefined, shards: Array<Record<string, unknown> | undefined>) {
   let checkedIn = num(base?.checkedInCount)
@@ -78,7 +71,11 @@ function effectiveAttendance(base: Record<string, unknown> | undefined, shards: 
 }
 
 /** Exported for tests (RD-FIN-02). */
-export async function reconcileOneEvent(slug: string, scope: { events: boolean; passes: boolean }, repair: boolean): Promise<CounterMismatch[]> {
+export async function reconcileOneEvent(
+  slug: string, scope: { events: boolean; passes: boolean }, repair: boolean,
+  /** Final-audit B1 — checks that could not complete are appended here (report-only; absent ⇒ not collected). */
+  incomplete?: ReconcileUnverifiable[],
+): Promise<CounterMismatch[]> {
   const counterSnap = await adminDb.collection(COUNTERS).doc(slug).get()
   if (!counterSnap.exists) return []
   const c = counterSnap.data() as CounterData
@@ -129,7 +126,7 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
   // RD-B11 R1 — a reservation is held exactly while a registration is PENDING with capacityReserved
   // (settlement sets it; approval converts it; a completed refund, rejection or cancellation clears it).
   const reservedQ = regsCol.where('status', '==', 'pending').where('capacityReserved', '==', true)
-  const [total, pending, cancelled, rejected, checkedIn, revenuePaise, perPass, reserved] = await Promise.all([
+  const [total, pending, cancelled, rejected, checkedIn, revenuePaise, perPass, reserved, extras] = await Promise.all([
     countQ(regsCol.where('status', '==', 'confirmed')),
     countQ(regsCol.where('status', '==', 'pending')),
     countQ(regsCol.where('status', '==', 'cancelled')),
@@ -148,6 +145,16 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
       return [pid, pc, pci, pr] as const
     })),
     countQ(reservedQ),
+    // Team Registration 2.0 · Phase 9 — people beyond one per team booking, recounted the same way.
+    // Final-audit B1 — ISOLATED: a failure of these aggregates (e.g. a composite index not yet deployed) must not stop
+    // the event's other counters being verified and repaired. It resolves to null instead: the four team fields are
+    // then neither compared nor written (their stored values are kept) and the run reports them as unverifiable.
+    computeTeamExtraCounts(slug, passIds).catch((err: unknown) => {
+      captureError(err, { scope: 'global_reconciliation', entityType: 'event', eventSlug: slug, check: 'teamExtraCounts' })
+      incomplete?.push(unverifiable('event', slug, 'teamExtraCounts',
+        `aggregate_failed:${err instanceof Error ? err.message : 'unknown'}`))
+      return null
+    }),
   ])
   const passCounts: Record<string, number> = {}
   const passCheckedIn: Record<string, number> = {}
@@ -167,6 +174,9 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
     if ((c.rejectedCount ?? 0) !== rejected) { out.push(mismatch('event', slug, 'rejectedCount', rejected, c.rejectedCount ?? 0, repair)); if (repair) repairs.rejectedCount = rejected }
     // RD-B11 R1 — reserved seats, reconciled on their own (never folded into totalCount / revenue).
     if ((c.reservedCount ?? 0) !== reserved) { out.push(mismatch('event', slug, 'reservedCount', reserved, c.reservedCount ?? 0, repair)); if (repair) repairs.reservedCount = reserved }
+    // Phase 9 — the team-extra people, confirmed and reserved (skipped — values kept — when they could not be recounted).
+    if (extras && num(c.teamExtraCount) !== extras.teamExtraCount) { out.push(mismatch('event', slug, 'teamExtraCount', extras.teamExtraCount, num(c.teamExtraCount), repair)); if (repair) repairs.teamExtraCount = extras.teamExtraCount }
+    if (extras && num(c.reservedTeamExtraCount) !== extras.reservedTeamExtraCount) { out.push(mismatch('event', slug, 'reservedTeamExtraCount', extras.reservedTeamExtraCount, num(c.reservedTeamExtraCount), repair)); if (repair) repairs.reservedTeamExtraCount = extras.reservedTeamExtraCount }
     // EA-2 S2: per-pass checked-in — repaired alongside the event stats (not gated
     // on scope.passes) so statsVersion completeness always implies it is correct.
     const storedPassCI = c.passCheckedInCounts ?? {}
@@ -201,6 +211,21 @@ export async function reconcileOneEvent(slug: string, scope: { events: boolean; 
           const m = (repairs.passCounts ?? {}) as Record<string, unknown>
           m[pid] = exp
           repairs.passCounts = m
+        }
+      }
+    }
+    // Phase 9 — per-pass team-extra people (confirmed / reserved); nested maps, merged per key.
+    for (const [field, expMap] of (extras ? [['passTeamExtraCounts', extras.passTeamExtraCounts], ['reservedPassTeamExtraCounts', extras.reservedPassTeamExtraCounts]] as const : [])) {
+      const storedMap = (c[field] ?? {}) as Record<string, number>
+      for (const pid of new Set([...Object.keys(storedMap), ...Object.keys(expMap)])) {
+        const exp = expMap[pid] ?? 0, act = num(storedMap[pid])
+        if (exp !== act) {
+          out.push(mismatch('pass', `${slug}:${pid}`, field, exp, act, repair))
+          if (repair) {
+            const m = (repairs[field] ?? {}) as Record<string, unknown>
+            m[pid] = exp
+            repairs[field] = m
+          }
         }
       }
     }
@@ -268,6 +293,7 @@ async function run(scope: { events: boolean; passes: boolean }, opts?: Reconcile
   const counters = await q.select().get()
 
   const all: CounterMismatch[] = []
+  const incomplete: ReconcileUnverifiable[] = []
   let scanned = 0
   let lastCompletedId: string | null = null
   let budgetHit = false
@@ -277,7 +303,7 @@ async function run(scope: { events: boolean; passes: boolean }, opts?: Reconcile
     // same page forever and starved later events).
     if (Date.now() - start > budgetMs) { budgetHit = true; break }
     scanned++
-    try { all.push(...await reconcileOneEvent(doc.id, scope, repair)) }
+    try { all.push(...await reconcileOneEvent(doc.id, scope, repair, incomplete)) }
     catch (err) { captureError(err, { scope: 'global_reconciliation', entityType: 'event', eventSlug: doc.id }) }
     lastCompletedId = doc.id
     // Incremental cursor persistence — even an unexpected kill still advances.
@@ -310,7 +336,7 @@ async function run(scope: { events: boolean; passes: boolean }, opts?: Reconcile
     }
   }
 
-  return { entityType, scanned, mismatches: all, repaired: all.filter(m => m.repaired).length }
+  return { entityType, scanned, mismatches: all, repaired: all.filter(m => m.repaired).length, ...(incomplete.length ? { unverifiable: incomplete } : {}) }
 }
 
 export const reconcileEvents          = (opts?: ReconcileOptions) => run({ events: true,  passes: false }, opts)

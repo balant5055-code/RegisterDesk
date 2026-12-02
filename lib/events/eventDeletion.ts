@@ -109,6 +109,8 @@ export function buildDeletionManifest(t: DeletionTarget): DeletionStep[] {
   return [
     // ── Bulk operational child data (scoped by the globally-unique slug) ──────
     bySlug('registrations'),
+    // Team Registration 2.0 — the per-person documents of team bookings (carry eventSlug, like the booking).
+    bySlug('registrationMembers'),
     bySlug('registrationAuditLogs'),
     bySlug('waitlists'),
     bySlug('speakerApplications'),

@@ -75,9 +75,15 @@ export function certificateClaimId(
   eventId: string,
   registrationId: string,
   certificateType: string,
+  /**
+   * Team Registration 2.0 · Phase 7 — set ONLY for one team member's own certificate: the tuple becomes
+   * (event, registration, type, member). Absent ⇒ the hash input is byte-identical to before, so every existing
+   * claim (and every individual certificate) keeps its id.
+   */
+  memberId?: string | null,
 ): string {
   return crypto
     .createHash('sha256')
-    .update(`${eventId}|${registrationId}|${certificateType}`)
+    .update(memberId ? `${eventId}|${registrationId}|${certificateType}|${memberId}` : `${eventId}|${registrationId}|${certificateType}`)
     .digest('hex')
 }

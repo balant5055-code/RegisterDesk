@@ -15,6 +15,8 @@ import { defaultCertificateSettings } from './types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import type { Certificate } from './types'
 import type { PlaceholderContext } from './placeholders'
+import { memberEmailDelivery, type MemberContactFields } from '@/lib/registrations/memberContact'
+import type { RegistrationMemberDoc } from '@/lib/registrations/teamMembers'
 
 export interface EmailCertificateResult {
   success: boolean
@@ -31,6 +33,33 @@ export interface EmailCertificateResult {
    */
   /** Phase 5E — `suppressed`: the organizer turned certificate emails off (recorded as 'skipped'; nothing sent). */
   reason?: 'already_sent' | 'busy' | 'needs_review' | 'not_failed' | 'not_found' | 'suppressed'
+    /** Team Registration 2.0 · Phase 7 — a member's certificate whose contact is not verified + consented. */
+    | 'member_contact_unverified'
+}
+
+/**
+ * Team Registration 2.0 · Phase 7 — a team MEMBER's certificate is emailed only to that member's VERIFIED address,
+ * with their consent (lib/registrations/memberContact) — never on an address the leader typed. Null = may send.
+ * Read fresh from the member record, before any claim, so a withheld send leaves the certificate untouched.
+ */
+async function memberCertificateWithheld(certificate: Certificate): Promise<EmailCertificateResult | null> {
+  if (!certificate.memberId) return null
+  // Loaded only for a member's certificate: the individual path is exactly as before (no new dependency).
+  const { adminDb } = await import('@/lib/firebase/admin')
+  const snap = await adminDb.collection('registrationMembers').doc(certificate.memberId).get().catch(() => null)
+  const m = snap?.exists ? snap.data() as RegistrationMemberDoc & MemberContactFields : null
+  const d = m ? memberEmailDelivery(m) : null
+  if (d?.ok && d.to === certificate.attendeeEmail) return null
+  // Final-audit H3 — member 1 IS the booking holder: their own certificate goes to the booking's own contact, exactly as
+  // every certificate did before members existed — but only when it is that same address (never one typed by anyone
+  // for another member). Every other member still needs their own verified contact and consent.
+  if (m && certificate.memberId === `${certificate.registrationId}_m1` && m.registrationId === certificate.registrationId) {
+    const reg = await adminDb.collection('registrations').doc(certificate.registrationId).get().catch(() => null)
+    const holder = String((reg?.data()?.attendee as { email?: unknown } | undefined)?.email ?? '').trim().toLowerCase()
+    if (holder && holder === String(certificate.attendeeEmail ?? '').trim().toLowerCase()) return null
+  }
+  return { success: true, skipped: true, reason: 'member_contact_unverified',
+    error: 'This team member has not verified their email or asked to receive it. Their certificate is available in their attendee portal.' }
 }
 
 const DEFAULT_SUBJECT = 'Your Certificate - {{eventName}}'
@@ -69,6 +98,8 @@ export async function emailCertificate(
 
   const to = certificate.attendeeEmail
   if (!to) return { success: false, skipped: false, error: 'No recipient email' }
+  const withheld = await memberCertificateWithheld(certificate)
+  if (withheld) return withheld
 
   // ── RD-CERT-EMAIL-IDEMPOTENCY · claim BEFORE the provider is called ─────────
   //

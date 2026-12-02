@@ -15,6 +15,7 @@ import { readServiceAllowances, decideReserve, ledgerLine, availableUnits, unava
 import { increaseLimitHref, certificatesTabHrefFor } from '@/lib/wallet/purchaseIntent'
 import { COLLECTIONS } from './constants'
 import type { CertificateJob, CertificateType } from './types'
+import { teamAwareCertificateTargets } from './memberCertificates'
 
 /**
  * The event's prepaid certificate capacity (License & Services → `eventServiceAllowances`).
@@ -85,6 +86,16 @@ export async function newCertificatesAtLeast(args: {
       return !!r && r.organizerUid === args.organizerUid && r.eventSlug === args.eventSlug
         && r.status === 'confirmed' && r.paymentStatus !== 'refunded' && !issued.has(s.id)
     }).length
+  }
+
+  // Final-audit H1 — team-aware targets (one per eligible member, refunded bookings' targets removed). Still a LOWER
+  // bound (minus every existing certificate). Unreadable / flag off ⇒ the booking count below, as before.
+  if (args.scope === 'checked_in' || args.scope === 'all') {
+    const [team, existingCerts] = await Promise.all([
+      teamAwareCertificateTargets(args.organizerUid, args.eventSlug, args.scope),
+      certs.count().get().then(s => s.data().count).catch(() => null),
+    ])
+    if (team && existingCerts !== null) return Math.max(0, team.targets - team.refundedTargets - existingCerts)
   }
 
   let roster = adminDb.collection('registrations')

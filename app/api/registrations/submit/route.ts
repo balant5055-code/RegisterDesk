@@ -38,6 +38,8 @@ import { resolveSubmittedDocuments, DocumentAttachError } from '@/lib/registrati
 import { resolveServerEligibility }  from '@/lib/registrations/ageEligibility'
 import { resolveAttendeeIdentity }   from '@/lib/registrations/attendeeIdentity'
 import { validateTeamSubmission } from '@/lib/registrations/teamRegistration'
+import { bookingPrice } from '@/lib/registrations/teamPricing'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 import type { IdentityField }        from '@/lib/registrations/attendeeIdentity'
 import type { RegistrationRules } from '@/components/wizard/registrationFormConfig'
 
@@ -393,7 +395,16 @@ export async function POST(
   // Effective base amount (integer paise) via the ONE canonical resolver — early-bird
   // while active, else regular. Mirrors create-order so a paid-pass-discounted-to-zero
   // coupon re-validates against the identical base.
-  const originalPaise = resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event))
+  // Team Registration 2.0 · Phase 9 — the booking's total from the ONE rule (pass price × participants for a validated
+  // team with the flag on; the pass price otherwise), so a coupon is re-validated against the same base create-order used.
+  const price = bookingPrice(resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event)), teamCheck.team, await isTeamMembersV2Enabled())
+  const originalPaise = price.subtotalPaise
+  if (price.quantity > 1) {
+    const teamGate = await checkRegistrationGate(slug, passId, { headcount: price.quantity })
+    if (!teamGate.allowed) {
+      return NextResponse.json({ success: false, reason: teamGate.reason, error: 'Registration is not available' }, { status: 403 })
+    }
+  }
 
   let couponInfo: {
     couponDocId:    string
@@ -470,6 +481,7 @@ export async function POST(
       waiverAcceptance,
       // RD-B3 Task 5 · a team entry (one registration, one seat) and a Warn Only match.
       ...(teamCheck.team ? { team: teamCheck.team } : {}),
+      ...(price.quantity > 1 ? { teamPricing: price } : {}),   // Phase 9
       ...(duplicateWarning ? { duplicateWarning } : {}),
       // PL-A8C — the confirmation is staged durably in the registration transaction (confirmed registrations only)
       stageConfirmationEmail: true,

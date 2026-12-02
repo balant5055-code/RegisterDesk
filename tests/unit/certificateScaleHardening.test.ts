@@ -107,7 +107,8 @@ describe('D1 · certificate issuance continues without a human', () => {
   it('cursor, fencing and idempotency are untouched', () => {
     expect(JOBS).toContain('runJobChunk(jobId, certificateJobStrategy(ctx)')
     const gen = read('lib/certificates/generate.ts')
-    expect(gen).toContain('const existing = await findCertificate(eventId, registrationId, certificateType)')
+    // Team Registration 2.0 · Phase 7 — the tuple gained an optional member (null for every individual certificate).
+    expect(gen).toContain('const existing = await findCertificate(eventId, registrationId, certificateType, memberId)')
     expect(gen).toContain('if (existing) return { certificate: existing, created: false }')
     expect(gen).toContain('CertificateInProgressError')
   })

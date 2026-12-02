@@ -17,6 +17,28 @@
 // server has them or an operator has seen the conflict. Signing out clears the attendee cache the same way
 // and keeps the unsynced admissions for that operator's next session (clearDeviceCacheOnSignOut).
 
+/**
+ * Team Registration 2.0 · Phase 6 — a team member's OWN ticket in the offline cache. Present only when the cache
+ * was built with teamMembersV2 on, and only on an entry whose ticket code belongs to a member (the leader's
+ * booking code is member 1's). Everything the device needs to admit that one person offline and to say who they
+ * are — never a field that would let it admit anyone else.
+ */
+export interface CachedMemberTicket {
+  memberId:     string
+  memberIndex:  number
+  teamSize:     number
+  teamName:     string
+  role:         'leader' | 'member'
+  /** The parent booking's reference (its ticket code). */
+  bookingRef:   string | null
+  /** The workspace the booking belongs to. */
+  organizerUid: string
+  /** The member's own status ('active' unless removed from the team). */
+  memberStatus: string
+  /** The member's own attendance when the cache was built. */
+  state:        'not_checked_in' | 'checked_in' | 'legacy_group'
+}
+
 export interface CachedAttendee {
   registrationId: string
   ticketCode:     string
@@ -37,6 +59,8 @@ export interface CachedAttendee {
    * no identifier or minting a duplicate that only surfaces at sync.
    */
   hasIdentifier?: boolean
+  /** Team Registration 2.0 · Phase 6 — set when this ticket is one team member's own (see CachedMemberTicket). */
+  member?: CachedMemberTicket
 }
 
 /**
@@ -72,6 +96,24 @@ export interface QueueItem {
    * says who scanned it, and the server attributes the admission to that operator.
    */
   handover?:      QueueHandover
+  // ── Team Registration 2.0 · Phase 6 ───────────────────────────────────────────
+  /** Per-scan key, minted on the device when it was scanned. Sent on every replay: the server recognises a
+   *  retry of THIS scan (its first answer lost) and the history records it. Absent on items from older builds. */
+  idempotencyKey?: string
+  /** This device's id for the scanning account (offlineDb.getDeviceId) and the gate session (one gate page load). */
+  deviceId?:      string
+  gateSessionId?: string
+  /** Set when the scan was ONE TEAM MEMBER's ticket: who, within which team and booking. Sent as a consistency
+   *  check only — the server resolves the member from the ticket code, never from this. */
+  memberId?:      string
+  memberIndex?:   number
+  teamSize?:      number
+  teamName?:      string
+  bookingRef?:    string | null
+  organizerUid?:  string
+  /** How a synced item was settled: admitted by this replay; already admitted by someone else (duplicate); or
+   *  this same scan, whose first answer was lost (same_scan). */
+  syncResult?:    'admitted' | 'duplicate' | 'same_scan'
 }
 
 export interface QueueHandover {
@@ -100,6 +142,12 @@ const META      = 'meta'
 const META_EVENT_KEY = 'currentEvent'
 /** RD-CHECKIN-RELEASE C — the account the ATTENDEE cache on this device belongs to. */
 const META_DEVICE_UID = 'deviceUid'
+/**
+ * Team Registration 2.0 · Phase 6 — this device's id for the CURRENT account: stable across page loads and browser
+ * restarts, and cleared with the rest of the meta store on sign-out or account change (a shared gate device is not
+ * a way to link one operator's session to the next). Each queued scan keeps the id it was recorded with.
+ */
+const META_DEVICE_ID = 'deviceId'
 
 function hasIDB(): boolean {
   return typeof indexedDB !== 'undefined'
@@ -255,6 +303,29 @@ export async function clearDeviceCacheOnSignOut(): Promise<void> {
   } finally { db.close() }
 }
 
+/** A random id, from the platform's CSPRNG where available. */
+export function newScanId(): string {
+  const c = (globalThis as { crypto?: Crypto }).crypto
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID()
+  const b = new Uint8Array(16)
+  if (c && typeof c.getRandomValues === 'function') c.getRandomValues(b)
+  else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256)
+  return Array.from(b, x => x.toString(16).padStart(2, '0')).join('').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-')
+}
+
+/** Team Registration 2.0 · Phase 6 — this device's id for the current account (see META_DEVICE_ID). */
+export async function getDeviceId(): Promise<string | null> {
+  if (!hasIDB()) return null
+  const db = await openDb()
+  try {
+    const rec = await tx<{ key: string; value: string } | undefined>(db, META, 'readonly', s => s.get(META_DEVICE_ID))
+    if (rec?.value) return rec.value
+    const id = newScanId()
+    await tx(db, META, 'readwrite', s => s.put({ key: META_DEVICE_ID, value: id }))
+    return id
+  } finally { db.close() }
+}
+
 // ─── Attendee cache ──────────────────────────────────────────────────────────
 
 export async function replaceAttendees(eventSlug: string, attendees: CachedAttendee[]): Promise<void> {
@@ -286,7 +357,10 @@ export async function markLocalCheckedIn(ticketCode: string, atISO: string): Pro
   const db = await openDb()
   try {
     const rec = await tx<CachedAttendee | undefined>(db, ATTENDEES, 'readonly', s => s.get(ticketCode))
-    if (rec) await tx(db, ATTENDEES, 'readwrite', s => s.put({ ...rec, checkedIn: true, checkedInAt: atISO }))
+    // Phase 6 — a member's own entry records THAT member as in; nobody else's entry is touched.
+    if (rec) await tx(db, ATTENDEES, 'readwrite', s => s.put({
+      ...rec, checkedIn: true, checkedInAt: atISO, ...(rec.member ? { member: { ...rec.member, state: 'checked_in' as const } } : {}),
+    }))
   } finally { db.close() }
 }
 

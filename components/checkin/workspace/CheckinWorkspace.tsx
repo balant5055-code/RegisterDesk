@@ -34,6 +34,7 @@ import {
 import { useAuth } from '@/components/auth/AuthProvider'
 import { ticketCodeFromQr } from '@/lib/checkin/qr'
 import { useOfflineCheckin } from '@/lib/checkin/useOfflineCheckin'
+import { scanSyncState, type ScanSyncState } from '@/lib/checkin/offlineSync'
 import OfflineRecoveryPanel from '@/components/checkin/workspace/OfflineRecoveryPanel'
 import { cn } from '@/lib/utils/cn'
 import QrScanner from '@/components/checkin/QrScanner'
@@ -74,6 +75,14 @@ function useOnlineStatus(): boolean {
 }
 
 /** Server error codes in gate language. Unmapped codes show the server's own text. */
+/** Team Registration 2.0 · Phase 6 — one offline scan's state, in words (never colour alone). */
+const SCAN_STATE_CHIP: Record<ScanSyncState, { label: string; cls: string }> = {
+  pending:   { label: 'Pending sync',      cls: 'bg-warning/15 text-foreground' },
+  synced:    { label: 'Synced',            cls: 'bg-success/15 text-foreground' },
+  duplicate: { label: 'Already checked in', cls: 'bg-muted text-foreground' },
+  conflict:  { label: 'Conflict',          cls: 'bg-destructive/15 text-foreground' },
+}
+
 const ERROR_COPY: Record<string, string> = {
   TICKET_NOT_FOUND:              'Ticket not found.',
   WRONG_EVENT:                   'This ticket is for a different event.',
@@ -90,6 +99,12 @@ const ERROR_COPY: Record<string, string> = {
   HANDOVER_EXPIRED:              'The handover approval expired. Retry to approve it again.',
   HANDOVER_INVALID:              'The handover approval is not valid for this scan. Retry to approve it again.',
   HANDOVER_NOT_PERMITTED:        'This account can no longer sync another operator’s scans.',
+  // Team Registration 2.0 · Phase 5
+  MEMBER_INACTIVE:               'This team member is no longer active on the booking.',
+  MEMBER_LEVEL_CHECKIN:          'This team checks in member by member. Scan each person\u2019s own ticket.',
+  // Team Registration 2.0 · Phase 6 — offline member scans refused at sync.
+  MEMBER_MISMATCH:               'This ticket no longer matches the team member it was scanned as. Check the person\u2019s ticket.',
+  MEMBER_CHECKIN_UNAVAILABLE:    'Individual team check-in is not available for this ticket now. Check the team with an organizer.',
 }
 
 const IDENTIFIER_ERROR_COPY: Record<string, string> = {
@@ -291,10 +306,31 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
         const res = await offline.scanOffline(ticketCode)
         setPrompt(null)
         setConfirm(null)
+        // Team Registration 2.0 · Phase 6 — a team member's own ticket, checked on this device.
+        const om = res.success ? res.member : undefined
+        const offlineTeamLine = om
+          ? `${om.teamName || 'Team'} · Member ${om.memberIndex} of ${om.teamSize}${om.bookingRef ? ` · Booking ${om.bookingRef}` : ''}`
+          : null
         if (!res.success) {
           setOutcome({ kind: 'error', title: ERROR_COPY[res.error ?? ''] ?? res.error ?? 'Not checked in.' })
         } else if (res.alreadyCheckedIn) {
-          setOutcome({ kind: 'already', title: res.attendee?.name ?? 'Attendee', at: res.checkedInAt ?? null })
+          setOutcome({
+            kind: 'already', title: res.attendee?.name ?? 'Attendee', at: res.checkedInAt ?? null,
+            ...(om ? {
+              subtitle: offlineTeamLine ?? undefined,
+              detail: om.checkin.state === 'legacy_group'
+                ? 'Admitted with the team before individual check-in existed. Not checked in again.'
+                : 'This team member is already checked in on this device. Nothing was recorded again.',
+            } : {}),
+          })
+        } else if (om) {
+          setOutcome({
+            kind:     'queued',
+            title:    res.attendee?.name ?? 'Team member',
+            subtitle: offlineTeamLine ?? undefined,
+            at:       res.checkedInAt ?? null,
+            detail:   'Offline individual check-in — only this team member, recorded on this device. It will be confirmed with the server when the connection returns.',
+          })
         } else {
           setOutcome({
             kind:     'queued',
@@ -351,13 +387,34 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
         return
       }
 
+      // Team Registration 2.0 · Phase 5 — a team member's own ticket: say who, within which team and booking.
+      const m = data.member
+      const teamLine = m ? `${m.teamName || 'Team'} · Member ${m.memberIndex} of ${m.teamSize}${m.bookingRef ? ` · Booking ${m.bookingRef}` : ''}` : null
+
       if (data.alreadyCheckedIn) {
         setOutcome({
           kind:  'already',
           title: data.attendee?.name ?? 'Attendee',
-          subtitle: data.attendee?.passName,
+          subtitle: teamLine ?? data.attendee?.passName,
           at:    data.checkedInAt ?? null,
+          ...(m ? { detail: m.checkin.state === 'legacy_group'
+            ? 'Admitted with the team before individual check-in existed. Not checked in again.'
+            : 'This member is already checked in. Nothing was recorded again.' } : {}),
         })
+        return
+      }
+
+      if (m) {
+        setOutcome({
+          kind:     'success',
+          title:    data.attendee?.name ?? 'Team member',
+          subtitle: teamLine ?? undefined,
+          at:       data.checkedInAt ?? null,
+          by:       user?.displayName ?? null,
+          detail:   'Individual check-in — only this team member was admitted.',
+        })
+        setLastCheckIn(null)   // member-level undo is not offered at the gate
+        void load({ quiet: true })
         return
       }
 
@@ -383,6 +440,16 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
       manualRef.current?.focus()
     }
   }, [ctx, getToken, mode, online, offline, identifierLabel, user, load])
+
+  // Team Registration 2.0 · Phase 6 — the entry point for a scanned or typed code. Online it is looked up and
+  // confirmed (resolveAttendee). OFFLINE there is no lookup to make: the code goes straight to the offline path,
+  // which checks it against this device's cached list and queues it. (Before this, both entry points always did
+  // the online lookup — the scanner was switched off offline and a typed code failed as a network error — so the
+  // offline path the banner describes could not be reached from the gate.)
+  const enterCode = useCallback((rawCode: string) => {
+    if (online) return resolveAttendee(rawCode)
+    return submitCode(rawCode)
+  }, [online, resolveAttendee, submitCode])
 
   // ── Corrections ───────────────────────────────────────────────────────────
   const correct = useCallback(async (
@@ -595,6 +662,39 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
         </section>
       )}
 
+      {/* Team Registration 2.0 · Phase 6 — this operator's offline scans at this event, each with its OWN result:
+          waiting, confirmed, already admitted elsewhere (duplicate) or refused. A team member's scan names the
+          member, the team position and the ticket — never only the booking. */}
+      {offline.scans.length > 0 && (
+        <section aria-label="Offline scans on this device" data-testid="offline-scans" className="rounded-xl border border-border bg-card px-4 py-3 text-fs-sm">
+          <p className="font-semibold text-foreground">Offline scans on this device</p>
+          <ul className="mt-2 flex flex-col gap-2">
+            {offline.scans.map(s => {
+              const state = scanSyncState(s)
+              return (
+                <li key={s.id} data-testid="offline-scan" data-state={state} className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                  <span className="min-w-0">
+                    <span className="font-medium text-foreground">{s.attendeeName}</span>
+                    <span className="text-muted-foreground"> · {s.ticketCode}</span>
+                    {s.memberId && (
+                      <span className="block text-fs-2xs text-muted-foreground">
+                        {s.teamName || 'Team'} · Member {s.memberIndex} of {s.teamSize}{s.bookingRef ? ` · Booking ${s.bookingRef}` : ''}
+                      </span>
+                    )}
+                    {state === 'conflict' && (
+                      <span className="block text-fs-2xs text-muted-foreground">{ERROR_COPY[s.message ?? ''] ?? s.message ?? 'Refused by the server.'}</span>
+                    )}
+                  </span>
+                  <span className={cn('shrink-0 rounded-full px-2 py-0.5 text-fs-2xs font-semibold', SCAN_STATE_CHIP[state].cls)}>
+                    {SCAN_STATE_CHIP[state].label}
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      )}
+
       {/* RD-CHECKIN-AUDIT Gap B — other operators' scans, per operator and event: kept for their next session,
           or — when the server confirms that operator was removed — offered for an owner / manager handover. */}
       <OfflineRecoveryPanel
@@ -704,7 +804,7 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
               // as the route. Without it a gate operator was shown "Undo check-in" and
               // got a 403 on press: the button was real, the permission was not
               // (RD-CHECKIN-07 Defect 2). Both undo sites below read the same flag.
-              onUndo={canUndo && confirm.checkedIn ? () => void undo(confirm.ticketCode, true) : undefined}
+              onUndo={canUndo && confirm.checkedIn && !confirm.member ? () => void undo(confirm.ticketCode, true) : undefined}
             />
           ) : outcome ? (
             <OutcomeCard
@@ -719,12 +819,12 @@ export default function CheckinWorkspace({ eventId, embedded = false }: CheckinW
           ) : (
             <>
               {mode === 'scan' && (
-                <QrScanner active={!busy && !staged && online} onCode={resolveAttendee} />
+                <QrScanner active={!busy && !staged && (online || offline.cachedCount > 0)} onCode={enterCode} />
               )}
 
               {mode === 'manual' && (
                 <form
-                  onSubmit={e => { e.preventDefault(); void resolveAttendee(manualCode) }}
+                  onSubmit={e => { e.preventDefault(); void enterCode(manualCode) }}
                   className="flex flex-col gap-3"
                 >
                   <label htmlFor="ci-ticket" className="text-fs-sm font-medium">Ticket code</label>

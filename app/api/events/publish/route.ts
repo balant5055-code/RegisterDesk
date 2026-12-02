@@ -60,6 +60,7 @@ import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifi
 import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
 import { schedulePrivatePassLinkSync } from '@/lib/notifications/privatePassLink'
+import { CAPACITY_UNITS } from '@/lib/registrations/capacityUnit'
 
 
 /** RD-HIGH-1 — shown when a draft's paid capacity was already applied to its event. */
@@ -600,6 +601,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
       // builder or the Waitlist tab writes the canonical field and deletes this pair, so
       // the branch stops applying to that event permanently. Zero extra reads — the
       // snapshot was already read above — and an absent value stays absent.
+      // Team Registration 2.0 · Phase 9 — the capacity counting method. The set() below is a FULL overwrite, so the
+      // method is carried: the draft's value (Settings writes draft and live together; new drafts store it), else the
+      // live event's own, else absent — and absent stays the legacy booking-based method. Never invented.
+      const draftCapUnit = (CAPACITY_UNITS as readonly unknown[]).includes(draft.capacityUnit) ? draft.capacityUnit as string : undefined
+      const liveCapUnitRaw = (existingSnap.data() as { capacityUnit?: unknown } | undefined)?.capacityUnit
+      const keepCapacityUnit = draftCapUnit ?? ((CAPACITY_UNITS as readonly unknown[]).includes(liveCapUnitRaw) ? liveCapUnitRaw as string : undefined)
+
       const existingWl = existingSnap.data() as { waitlistEnabled?: unknown; waitlistLimit?: unknown } | undefined
       const keepWaitlistEnabled = existingWl?.waitlistEnabled === true
       const keepWaitlistLimit =
@@ -792,6 +800,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
         // RD-EVENT-15 — PRESERVED across republish, for the same reason.
         ...(keepWaitlistEnabled ? { waitlistEnabled: true } : {}),
         ...(keepWaitlistLimit !== undefined ? { waitlistLimit: keepWaitlistLimit } : {}),
+        ...(keepCapacityUnit ? { capacityUnit: keepCapacityUnit } : {}),   // Phase 9
         // RD-EVENT-COMMERCE-05F — the consent this submission was made under.
         publishAgreement:   { ...publishAgreementRecord, acceptedAt: FieldValue.serverTimestamp() },
         publishedAt:        FieldValue.serverTimestamp(),

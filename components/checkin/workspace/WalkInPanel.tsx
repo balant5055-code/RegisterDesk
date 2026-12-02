@@ -22,7 +22,7 @@
 // existing walk-in route already accepts; nothing touches a gateway.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertCircle, CheckCircle2, Loader2, UserPlus } from 'lucide-react'
+import { AlertCircle, CheckCircle2, Loader2, UserPlus, Users, X } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import {
   allowedWalkinModes, resolveWalkinMode, COMP_REASON_MIN, COMP_REASON_MAX, type WalkinPaymentMode,
@@ -43,6 +43,14 @@ const MODE_LABEL: Record<PaymentMode, string> = {
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/** Team Registration 2.0 · Phase 8 — on-site teams, as the server allows them for this event (GET /api/checkin/walkin). */
+type TeamWalkinConfig =
+  | { enabled: false }
+  | { enabled: true; mode: 'team' | 'both'; min: number; max: number; teamNameRequired: boolean; captainRequired: boolean }
+
+interface RosterRow { name: string; email: string; phone: string; present: boolean }
+interface DoneMember { memberIndex: number; name: string; role: string; ticketCode: string; checkedIn: boolean }
 
 interface Props {
   slug:  string
@@ -76,7 +84,15 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
 
   const [submitting, setSubmitting] = useState(false)
   const [error,      setError]      = useState<string | null>(null)
-  const [done,       setDone]       = useState<{ name: string; ticketCode: string } | null>(null)
+  const [done,       setDone]       = useState<{ name: string; ticketCode: string; members?: DoneMember[]; teamName?: string } | null>(null)
+
+  // ── Team Registration 2.0 · Phase 8 — an ON-SITE TEAM (shown only when the server allows it) ───────────
+  const [teamCfg,  setTeamCfg]  = useState<TeamWalkinConfig>({ enabled: false })
+  const [kind,     setKind]     = useState<'individual' | 'team'>('individual')
+  const [teamName, setTeamName] = useState('')
+  const [leaderPresent, setLeaderPresent] = useState(true)
+  const [roster,   setRoster]   = useState<RosterRow[]>([{ name: '', email: '', phone: '', present: true }])
+  const isTeam = teamCfg.enabled && kind === 'team'
   /**
    * RD-CHECKIN-AUDIT Gap A — one idempotency key per SUBMISSION. Re-sending the identical form after a lost
    * response or a network error reuses it, so the server returns the registration the first attempt created
@@ -96,9 +112,13 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         // A permission refusal is stated plainly rather than shown as an empty form.
         throw new Error(body?.error ?? 'Could not load the pass list.')
       }
-      const data = await res.json() as { passes: WalkInPass[]; canComplimentary?: boolean }
+      const data = await res.json() as { passes: WalkInPass[]; canComplimentary?: boolean; teamWalkin?: TeamWalkinConfig }
       setPasses(data.passes)
       setCanComp(data.canComplimentary === true)
+      const tc = data.teamWalkin?.enabled ? data.teamWalkin : { enabled: false as const }
+      setTeamCfg(tc)
+      // A team-only event starts in Team; otherwise Individual, exactly as before.
+      if (tc.enabled && tc.mode === 'team') setKind('team')
       setPassId(prev => prev || data.passes[0]?.id || '')
     } catch (e) {
       setLoadErr(e instanceof Error ? e.message : 'Could not load the pass list.')
@@ -117,6 +137,12 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
     if (!name.trim())            { setError('Enter the attendee’s name.'); return }
     if (!EMAIL_RE.test(email.trim())) { setError('Enter a valid email address.'); return }
     if (!passId)                 { setError('Choose a category.'); return }
+    if (isTeam && teamCfg.enabled) {
+      if (teamCfg.teamNameRequired && !teamName.trim()) { setError('Enter the team’s name.'); return }
+      if (roster.some(r => !r.name.trim())) { setError('Enter a name for every team member.'); return }
+      const size = roster.length + 1
+      if (size < teamCfg.min || size > teamCfg.max) { setError(`Teams must have ${teamCfg.min}–${teamCfg.max} members, including the leader.`); return }
+    }
     // Re-resolved from state here (not the render-time value) so the request always matches the pass.
     const payMode = resolveWalkinMode(mode, Math.round((passes.find(p => p.id === passId)?.price ?? 0) * 100), canComp)
     if (payMode === 'complimentary' && reason.trim().length < COMP_REASON_MIN) {
@@ -129,6 +155,14 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
       slug, passId, name: name.trim(), email: email.trim(), phone: phone.trim(),
       paymentMode: payMode, referenceNumber: refNo.trim(),
       ...(payMode === 'complimentary' ? { reason: reason.trim() } : {}),
+      // Phase 8 — the team (the leader is the name / email / mobile above, member 1) and who is present now.
+      ...(isTeam ? {
+        team: {
+          name: teamName.trim(),
+          members: roster.map(r => ({ name: r.name.trim(), ...(r.email.trim() ? { email: r.email.trim() } : {}), ...(r.phone.trim() ? { phone: r.phone.trim() } : {}) })),
+        },
+        presentMembers: [leaderPresent, ...roster.map(r => r.present)].flatMap((p, i) => p ? [i + 1] : []),
+      } : {}),
     }
     const fingerprint = JSON.stringify(payload)
     if (submissionKey.current?.fingerprint !== fingerprint) {
@@ -141,25 +175,26 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         body:    JSON.stringify({ ...payload, idempotencyKey: submissionKey.current.key }),
       })
       const data = await res.json().catch(() => null) as
-        { registrationId?: string; ticketCode?: string; error?: string } | null
+        { registrationId?: string; ticketCode?: string; error?: string; members?: DoneMember[] } | null
 
       if (!res.ok || !data?.registrationId) {
         setError(data?.error ?? 'Registration failed. Please try again.')
         return
       }
       submissionKey.current = null   // this submission is finished; the next one is new
-      setDone({ name: name.trim(), ticketCode: data.ticketCode ?? '' })
+      setDone({ name: name.trim(), ticketCode: data.ticketCode ?? '', ...(data.members ? { members: data.members, teamName: teamName.trim() } : {}) })
       onRegistered()
     } catch {
       setError('Network error. Check your connection and try again.')
     } finally {
       setSubmitting(false)
     }
-  }, [name, email, phone, passId, passes, mode, canComp, refNo, reason, slug, token, onRegistered])
+  }, [name, email, phone, passId, passes, mode, canComp, refNo, reason, slug, token, onRegistered, isTeam, teamCfg, teamName, roster, leaderPresent])
 
   const reset = useCallback(() => {
     setDone(null); setError(null)
     setName(''); setEmail(''); setPhone(''); setRefNo(''); setReason(''); setMode('cash')
+    setTeamName(''); setLeaderPresent(true); setRoster([{ name: '', email: '', phone: '', present: true }])
     void loadPasses()   // remaining capacity has changed
   }, [loadPasses])
 
@@ -204,13 +239,31 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         <div className="flex items-start gap-3">
           <CheckCircle2 className="mt-0.5 size-7 shrink-0 text-success" aria-hidden />
           <div className="min-w-0">
-            <p className="text-fs-2xs font-bold uppercase tracking-wider text-success">Registered and checked in</p>
+            <p className="text-fs-2xs font-bold uppercase tracking-wider text-success">{done.members ? 'Team registered' : 'Registered and checked in'}</p>
             <p className="mt-1 break-words text-fs-xl font-bold leading-tight text-foreground">{done.name}</p>
-            {done.ticketCode && (
+            {done.ticketCode && !done.members && (
               <p className="mt-0.5 font-mono text-fs-sm text-muted-foreground">{done.ticketCode}</p>
+            )}
+            {done.members && (
+              <p className="mt-0.5 text-fs-sm text-muted-foreground">{done.teamName || 'Team'} · {done.members.length} members · each has their own ticket</p>
             )}
           </div>
         </div>
+        {done.members && (
+          <ul data-testid="walkin-team-members" className="divide-y divide-border rounded-xl border border-border bg-card">
+            {done.members.map(m => (
+              <li key={m.memberIndex} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-fs-sm">
+                <span className="min-w-0">
+                  <span className="block break-words font-medium text-foreground">{m.name}</span>
+                  <span className="text-fs-2xs text-muted-foreground">Member {m.memberIndex} of {done.members!.length}{m.role === 'leader' ? ' · leader' : ''} · <span className="font-mono">{m.ticketCode}</span></span>
+                </span>
+                <span className={cn('shrink-0 rounded-full px-2 py-0.5 text-fs-2xs font-semibold', m.checkedIn ? 'bg-success/15 text-foreground' : 'bg-muted text-muted-foreground')}>
+                  {m.checkedIn ? 'Checked in' : 'Checks in later'}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
         <button type="button" onClick={reset} autoFocus className="rounded-xl bg-primary px-4 py-3 text-fs-md font-semibold text-primary-foreground">
           Register another
         </button>
@@ -227,10 +280,39 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         </p>
       )}
 
+      {teamCfg.enabled && (
+        <div role="group" aria-label="Registration type" className="grid grid-cols-2 gap-2">
+          {(teamCfg.mode === 'both' ? ['individual', 'team'] as const : ['team'] as const).map(k => (
+            <button key={k} type="button" onClick={() => { setKind(k); if (error) setError(null) }} aria-pressed={kind === k}
+              data-testid={`walkin-kind-${k}`}
+              className={cn('inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-fs-sm font-semibold transition-colors',
+                kind === k ? 'border-primary bg-primary/10 text-primary' : 'border-border bg-card text-muted-foreground hover:text-foreground')}>
+              {k === 'team' ? <Users className="size-4" aria-hidden /> : <UserPlus className="size-4" aria-hidden />}
+              {k === 'team' ? 'Team' : 'Individual'}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {isTeam && (
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="wi-team" className="text-fs-sm font-medium">
+            Team name {teamCfg.enabled && !teamCfg.teamNameRequired && <span className="text-muted-foreground">(optional)</span>}
+          </label>
+          <input id="wi-team" value={teamName} onChange={e => edit(setTeamName)(e.target.value)} maxLength={80} autoComplete="off" className={field} />
+        </div>
+      )}
+
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="flex flex-col gap-1.5 sm:col-span-2">
-          <label htmlFor="wi-name" className="text-fs-sm font-medium">Full name</label>
+          <label htmlFor="wi-name" className="text-fs-sm font-medium">{isTeam ? 'Team leader’s full name' : 'Full name'}</label>
           <input id="wi-name" value={name} onChange={e => edit(setName)(e.target.value)} autoComplete="off" className={field} />
+          {isTeam && (
+            <label className="flex items-center gap-2 text-fs-sm text-muted-foreground">
+              <input type="checkbox" checked={leaderPresent} onChange={e => setLeaderPresent(e.target.checked)} data-testid="walkin-leader-present" />
+              Leader is here now — check in
+            </label>
+          )}
         </div>
 
         <div className="flex flex-col gap-1.5">
@@ -244,6 +326,39 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
           </label>
           <input id="wi-phone" value={phone} onChange={e => edit(setPhone)(e.target.value)} autoComplete="off" inputMode="tel" className={field} />
         </div>
+
+        {isTeam && teamCfg.enabled && (
+          <fieldset className="flex flex-col gap-2 sm:col-span-2" data-testid="walkin-roster">
+            <legend className="mb-1 text-fs-sm font-medium">Team members <span className="text-muted-foreground">(besides the leader — email and mobile optional)</span></legend>
+            {roster.map((r, i) => (
+              <div key={i} className="grid gap-2 rounded-xl border border-border p-2.5 sm:grid-cols-[minmax(0,2fr)_minmax(0,2fr)_minmax(0,1.5fr)_auto]">
+                <input aria-label={`Member ${i + 2} name`} placeholder={`Member ${i + 2} name`} value={r.name} maxLength={100}
+                  onChange={e => { const v = e.target.value; setRoster(rs => rs.map((x, j) => j === i ? { ...x, name: v } : x)); if (error) setError(null) }} className={field} />
+                <input aria-label={`Member ${i + 2} email`} placeholder="Email (optional)" type="email" value={r.email}
+                  onChange={e => { const v = e.target.value; setRoster(rs => rs.map((x, j) => j === i ? { ...x, email: v } : x)) }} className={field} />
+                <input aria-label={`Member ${i + 2} mobile`} placeholder="Mobile (optional)" inputMode="tel" value={r.phone}
+                  onChange={e => { const v = e.target.value; setRoster(rs => rs.map((x, j) => j === i ? { ...x, phone: v } : x)) }} className={field} />
+                <div className="flex items-center justify-between gap-2 sm:justify-end">
+                  <label className="flex items-center gap-1.5 text-fs-2xs text-muted-foreground">
+                    <input type="checkbox" checked={r.present} onChange={e => { const v = e.target.checked; setRoster(rs => rs.map((x, j) => j === i ? { ...x, present: v } : x)) }} />
+                    Here now
+                  </label>
+                  {roster.length + 1 > teamCfg.min && (
+                    <button type="button" aria-label={`Remove member ${i + 2}`} onClick={() => setRoster(rs => rs.filter((_, j) => j !== i))}
+                      className="rounded-lg p-1 text-muted-foreground hover:text-foreground"><X className="size-4" aria-hidden /></button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {roster.length + 1 < teamCfg.max && (
+              <button type="button" data-testid="walkin-add-member" onClick={() => setRoster(rs => [...rs, { name: '', email: '', phone: '', present: true }])}
+                className="self-start rounded-lg border border-border bg-card px-3 py-1.5 text-fs-sm font-semibold">
+                Add member
+              </button>
+            )}
+            <p className="text-fs-2xs text-muted-foreground">{roster.length + 1} people · {teamCfg.min === teamCfg.max ? `exactly ${teamCfg.min}` : `${teamCfg.min}–${teamCfg.max}`} allowed. Contacts are recorded as typed and are not verified.</p>
+          </fieldset>
+        )}
 
         <div className="flex flex-col gap-1.5 sm:col-span-2">
           <label htmlFor="wi-pass" className="text-fs-sm font-medium">Category</label>
@@ -307,7 +422,7 @@ export default function WalkInPanel({ slug, token, onRegistered }: Props) {
         className="inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 text-fs-md font-semibold text-primary-foreground disabled:opacity-50"
       >
         {submitting ? <Loader2 className="size-5 animate-spin" aria-hidden /> : <UserPlus className="size-5" aria-hidden />}
-        {submitting ? 'Registering…' : 'Register and check in'}
+        {submitting ? 'Registering…' : isTeam ? 'Register team' : 'Register and check in'}
       </button>
     </form>
   )

@@ -30,6 +30,7 @@ import { useAnalyticsScope, type AnalyticsScopeState } from '../useAnalyticsScop
 import { ModuleHeader, ModuleStates, fmtDay } from '../ModuleChrome'
 import { Section, RailMetric, EmptyNote, UnavailableNote, DeltaChip, UNAVAILABLE_MARK, nf } from '../overview/Primitives'
 import { TrendPanel } from '../overview/TrendPanel'
+import { TeamMembersPanel } from './TeamMembersPanel'
 
 /** Tone token → the class that paints a segment and its legend swatch. ONE mapping. */
 const TONE: Record<BreakdownRow['tone'], string> = {
@@ -206,6 +207,9 @@ function Body({ data, scope }: { data: AnalyticsResponse; scope: AnalyticsScopeS
           />
         </Section>
       )}
+
+      {/* Team Registration 2.0 · Phase 10 — present only when the payload carries the team section. */}
+      {data.teams && <TeamMembersPanel teams={data.teams} />}
 
       <CoverageNotice data={data} />
     </>

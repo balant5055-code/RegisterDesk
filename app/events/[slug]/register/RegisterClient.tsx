@@ -177,6 +177,11 @@ export interface RegisterClientProps {
    */
   registrationMode?: RegistrationMode
   teamSettings?:     TeamSettingsInput | null
+  /**
+   * Team Registration 2.0 · Phase 9 — a team booking costs the pass price × its participants (teamMembersV2 on).
+   * Display only: the server prices every booking itself (lib/registrations/teamPricing). Absent ⇒ false.
+   */
+  teamPricedPerParticipant?: boolean
 }
 
 type FieldState = { visible: boolean; required: boolean; disabled: boolean }
@@ -626,6 +631,8 @@ interface CouponState {
   discountPaise: number
   finalPaise:    number
   description:   string
+  /** Phase 9 — the team size the discount was computed for (1 = individual). */
+  teamSize:      number
 }
 
 /**
@@ -676,6 +683,7 @@ export function RegisterClient({
   waiver = null,
   registrationMode = 'individual',
   teamSettings = null,
+  teamPricedPerParticipant = false,
 }: RegisterClientProps) {
   const router = useRouter()
 
@@ -955,6 +963,30 @@ export function RegisterClient({
   const [couponApplied,  setCouponApplied]  = useState<CouponState | null>(null)
   const [couponRevalidating, setCouponRevalidating] = useState(false)   // H-7: while re-checking a coupon after a pass switch
 
+  // Team Registration 2.0 · Phase 9 — participants priced: the team's size (the registrant + the member rows) when
+  // teams are priced per participant, else 1. The server re-prices from the validated team; this only displays.
+  const pricedTeamSize = teamPricedPerParticipant && registrationMode !== 'individual' && teamDraft.kind === 'team'
+    ? 1 + teamDraft.members.length : 1
+  // A coupon's discount depends on the total, so a team-size change re-checks it against the new total (kept when
+  // still valid, cleared otherwise) — never a stale discount shown against a different team.
+  useEffect(() => {
+    const applied = couponApplied
+    if (!applied || applied.teamSize === pricedTeamSize) return
+    let cancelled = false
+    fetch('/api/registrations/validate-coupon', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: eventSlug, passId: selectedPassId, couponCode: applied.code, teamSize: pricedTeamSize }),
+    })
+      .then(r => r.json() as Promise<{ valid: boolean; discountPaise?: number; finalPaise?: number; description?: string }>)
+      .then(json => {
+        if (cancelled) return
+        if (json.valid) setCouponApplied({ code: applied.code, discountPaise: json.discountPaise!, finalPaise: json.finalPaise!, description: json.description ?? '', teamSize: pricedTeamSize })
+        else { setCouponApplied(null); setCouponError(`Coupon ${applied.code} isn't valid for this team.`) }
+      })
+      .catch(() => { if (!cancelled) setCouponApplied(null) })
+    return () => { cancelled = true }
+  }, [pricedTeamSize, couponApplied, eventSlug, selectedPassId])
+
   // H-7: switch the selected pass in-form. Entered `values` are preserved; the coupon is
   // re-validated against the new pass (kept if still valid, cleared otherwise); pricing and
   // the summary recompute from the derived `pass`. No navigation, no checkout-API change.
@@ -977,11 +1009,11 @@ export function RegisterClient({
     try {
       const res  = await fetch('/api/registrations/validate-coupon', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug: eventSlug, passId: newId, couponCode: applied.code }),
+        body: JSON.stringify({ slug: eventSlug, passId: newId, couponCode: applied.code, teamSize: pricedTeamSize }),
       })
       const json = await res.json() as { valid: boolean; discountPaise?: number; finalPaise?: number; description?: string; error?: string }
       if (json.valid) {
-        setCouponApplied({ code: applied.code, discountPaise: json.discountPaise!, finalPaise: json.finalPaise!, description: json.description ?? '' })
+        setCouponApplied({ code: applied.code, discountPaise: json.discountPaise!, finalPaise: json.finalPaise!, description: json.description ?? '', teamSize: pricedTeamSize })
       } else {
         setCouponApplied(null)
         setCouponError(`Coupon ${applied.code} isn't valid for this pass.`)
@@ -1002,7 +1034,7 @@ export function RegisterClient({
       const res  = await fetch('/api/registrations/validate-coupon', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ slug: eventSlug, passId: pass.id, couponCode: code }),
+        body:    JSON.stringify({ slug: eventSlug, passId: pass.id, couponCode: code, teamSize: pricedTeamSize }),
       })
       const json = await res.json() as {
         valid: boolean; discountPaise?: number; finalPaise?: number
@@ -1014,6 +1046,7 @@ export function RegisterClient({
           discountPaise: json.discountPaise!,
           finalPaise:    json.finalPaise!,
           description:   json.description ?? '',
+          teamSize:      pricedTeamSize,
         })
         setCouponInput('')
       } else {
@@ -1676,7 +1709,7 @@ export function RegisterClient({
     }
     setSubmitError(null)
 
-    const localPaise = couponApplied ? couponApplied.finalPaise : Math.round((pass.price ?? 0) * 100)
+    const localPaise = couponApplied ? couponApplied.finalPaise : Math.round((pass.price ?? 0) * 100) * pricedTeamSize
     // Free / fully discounted → no fees to itemise and no quote to fetch.
     if (pass.isFree || localPaise <= 0) {
       setReviewQuote({ amountPaise: 0 })
@@ -1688,7 +1721,7 @@ export function RegisterClient({
     try {
       const res  = await fetch('/api/registrations/fee-preview', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug: eventSlug, passId: pass.id, ...(couponApplied ? { couponCode: couponApplied.code } : {}) }),
+        body: JSON.stringify({ slug: eventSlug, passId: pass.id, teamSize: pricedTeamSize, ...(couponApplied ? { couponCode: couponApplied.code } : {}) }),
       })
       const json = await res.json() as {
         amountPaise?: number; discountPaise?: number; couponCode?: string
@@ -1793,7 +1826,7 @@ export function RegisterClient({
 
     const effectivePricePaise = couponApplied
       ? couponApplied.finalPaise
-      : Math.round((pass.price ?? 0) * 100)
+      : Math.round((pass.price ?? 0) * 100) * pricedTeamSize   // Phase 9 — the team's total
 
     const requestBody = {
       slug:          eventSlug,
@@ -2055,7 +2088,7 @@ export function RegisterClient({
       ? couponApplied.finalPaise === 0
         ? 'Free'
         : `₹${(couponApplied.finalPaise / 100).toLocaleString('en-IN')}`
-      : `₹${pass.price.toLocaleString('en-IN')}`
+      : `₹${(pass.price * pricedTeamSize).toLocaleString('en-IN')}`
 
   // RD-RT1.0 — presentation-only derivations. Every value below is formatting over
   // state that already existed; no new source, no new request, no pricing maths.
@@ -2065,7 +2098,10 @@ export function RegisterClient({
   // RD-RT3.1: mirrors the EXISTING branch in finaliseRegistration verbatim
   // (`!pass.isFree && effectivePricePaise > 0`). Read only — the decision itself is
   // still made inside finaliseRegistration and was not touched.
-  const effectivePaiseNow = couponApplied ? couponApplied.finalPaise : Math.round((pass.price ?? 0) * 100)
+  // Phase 9 — the team's undiscounted subtotal (pass price × participants); the individual price when not a team.
+  const unitPaiseNow      = Math.round((pass.price ?? 0) * 100)
+  const subtotalPaiseNow  = unitPaiseNow * pricedTeamSize
+  const effectivePaiseNow = couponApplied ? couponApplied.finalPaise : subtotalPaiseNow
   const paymentRequired   = !pass.isFree && effectivePaiseNow > 0
 
   // RD-RT5.0 — THE amount on the button. Server-canonical once create-order has returned
@@ -2122,8 +2158,8 @@ export function RegisterClient({
     isPaid,
     priceLabel,
     strikeLabel: isPaid && couponApplied
-      ? `₹${pass.price.toLocaleString('en-IN')}`
-      : isEarlyBird ? `₹${pass.regularPrice.toLocaleString('en-IN')}` : null,
+      ? `₹${(pass.price * pricedTeamSize).toLocaleString('en-IN')}`
+      : isEarlyBird ? `₹${(pass.regularPrice * pricedTeamSize).toLocaleString('en-IN')}` : null,
     discountLabel: couponApplied
       ? `−₹${(couponApplied.discountPaise / 100).toLocaleString('en-IN')}`
       : null,
@@ -2278,7 +2314,8 @@ export function RegisterClient({
               }))}
               selectedId={selectedPassId}
               onSelect={switchPass}
-              switching={couponRevalidating}
+              // Phase 9 — a coupon priced for a different team size is being re-checked (derived, not stored).
+              switching={couponRevalidating || (couponApplied !== null && couponApplied.teamSize !== pricedTeamSize)}
             />
           )}
 
@@ -2324,6 +2361,22 @@ export function RegisterClient({
                   error={teamError}
                   index={passSections.length + 1}
                 />
+              )}
+              {/* Team Registration 2.0 · Phase 9 — what a team pays: the pass price per participant × the team. */}
+              {isPaid && pricedTeamSize > 1 && (
+                <div data-testid="team-price-summary" aria-live="polite" className={cn(PANEL, 'p-4 sm:p-5')}>
+                  <p className="text-[14px] font-semibold text-foreground">Team price</p>
+                  <dl className="mt-2 space-y-1.5 text-[14px]">
+                    <div className="flex justify-between gap-3"><dt className="min-w-0 text-muted-foreground">{pass.name}</dt><dd data-testid="team-price-unit" className="shrink-0 font-medium text-foreground">{formatPaise(unitPaiseNow)}/person</dd></div>
+                    <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Team size</dt><dd data-testid="team-price-size" className="font-medium text-foreground">{pricedTeamSize}</dd></div>
+                    <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Subtotal</dt><dd data-testid="team-price-subtotal" className="font-medium text-foreground">{formatPaise(subtotalPaiseNow)}</dd></div>
+                    {couponApplied && couponApplied.discountPaise > 0 && (
+                      <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Coupon discount</dt><dd data-testid="team-price-discount" className="font-medium text-emerald-700">−{formatPaise(couponApplied.discountPaise)}</dd></div>
+                    )}
+                    <div className="flex justify-between gap-3 border-t border-border pt-1.5"><dt className="font-semibold text-foreground">Total payable</dt><dd data-testid="team-price-total" className="font-semibold text-foreground">{formatPaise(effectivePaiseNow)}</dd></div>
+                  </dl>
+                  {attendeePaysFees && <p className="mt-2 text-[12px] text-muted-foreground">Any fees are shown before payment.</p>}
+                </div>
               )}
             </div>
             </DocumentUploadContext.Provider>

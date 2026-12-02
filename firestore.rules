@@ -88,6 +88,11 @@ service cloud.firestore {
     match /ticketCodeClaims/{docId} {
       allow read, write: if false;
     }
+    // Team Registration 2.0 — one person of a team booking. Server-only, like every registration collection:
+    // all access goes through server routes (lib/registrations/teamMembers.ts).
+    match /registrationMembers/{docId} {
+      allow read, write: if false;
+    }
 
     // RD-FINANCE-CLOSURE-02 — append-only payout-profile change history. Written
     // ONLY by the payout-profile PUT (in the same batch as the change) and read

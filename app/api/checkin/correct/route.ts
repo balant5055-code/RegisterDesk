@@ -38,7 +38,7 @@ import { authorizeWorkspace }         from '@/lib/team/workspace'
 import { isEventSlugInScope }         from '@/lib/team/eventScope'
 import { isEventOpenForCheckin }      from '@/lib/checkin/readiness'
 import { checkRateLimit }             from '@/lib/rateLimit'
-import { uncheckInRegistration }      from '@/lib/firebase/firestore/registrations'
+import { uncheckInRegistration, MemberLevelCheckinError }      from '@/lib/firebase/firestore/registrations'
 import { swapIdentifier }             from '@/lib/identifiers/engine'
 import { IdentifierError }            from '@/lib/identifiers/types'
 import type { RegistrationDocument }  from '@/lib/registrations/types'
@@ -181,7 +181,16 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInCorrec
   // The SAME canonical primitive /api/checkin/undo uses: one transaction, the
   // shard-matched counter reversal, idempotency, and the `check_in_undone` audit
   // entry attributing it to this operator.
-  await uncheckInRegistration(regDoc.id, uid, { byUid: callerUid, workspaceUid: uid })
+  // Team Registration 2.0 · Phase 5 — a team whose attendance is kept per member is never undone at booking
+  // level (lib/firebase/firestore/registrations MemberLevelCheckinError): a clear 409, never a 500.
+  try {
+    await uncheckInRegistration(regDoc.id, uid, { byUid: callerUid, workspaceUid: uid })
+  } catch (err) {
+    if (err instanceof MemberLevelCheckinError) {
+      return NextResponse.json({ success: false, error: 'MEMBER_LEVEL_CHECKIN' }, { status: 409 })
+    }
+    throw err
+  }
 
   return NextResponse.json({ success: true, attendee })
 }

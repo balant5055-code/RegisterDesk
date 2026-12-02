@@ -21,6 +21,8 @@ import { deriveStoredEventCapacity, resolveEventCapacitySummary } from '@/lib/re
 import type { EventLifecycleStatus } from '@/types/events'
 import { feePolicyApplies } from '@/lib/legal/organizerAgreement'
 import { passInviteConfigured } from '@/lib/passes/passAccess'
+import { effectiveCapacityUnit, storedCapacityUnit, type CapacityUnit } from '@/lib/registrations/capacityUnit'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 import { resolveEventPeople, resolveSponsors, type SponsorSource } from '@/lib/events/eventPeople'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -211,6 +213,13 @@ export interface EventDetailResponse {
   /** `confirmedRevenuePaise` could not be resolved. Absent/false ⇒ the figure is real. */
   revenueUnavailable?: boolean
 
+  /**
+   * Team Registration 2.0 · Phase 9 — present only while teamMembersV2 is on. `capacityUnit` is the event's stored
+   * capacity method (absent ⇒ the legacy booking-based method). On a PEOPLE-based event `passes[].sold` counts the
+   * participants holding the pass (a team of five is five), because that is what the pass's capacity limits.
+   */
+  capacityUnit?:       CapacityUnit
+
   /** Admin review outcome, same field and semantics as the events LIST payload.
    *  Lets the overview say "Changes requested" instead of rendering the event as a Draft. */
   reviewStatus?:    'rejected' | 'changes_requested' | null
@@ -360,6 +369,7 @@ export async function GET(
   // let a caller tell "nobody registered" from "we could not read it".
   interface EventCounterView {
     totalCount: number; passCounts: Record<string, number>; checkedInCount: number
+    passTeamExtraCounts: Record<string, number>   // Phase 9
   }
   interface StatsResult {
     counter: EventCounterView | null
@@ -388,6 +398,7 @@ export async function GET(
           totalCount:     cd.totalCount     ?? 0,
           passCounts:     cd.passCounts     ?? {},
           checkedInCount: cd.checkedInCount ?? 0,
+          passTeamExtraCounts: ((cd as { passTeamExtraCounts?: Record<string, number> }).passTeamExtraCounts) ?? {},
         }
       : null
 
@@ -452,6 +463,11 @@ export async function GET(
   const donationTotalPaise = donations.totalRaisedPaise
   const donorCount         = donations.donorCount
 
+  // Phase 9 — the capacity method (the live event's, else the draft's) and whether it is in effect.
+  const teamsOn      = await isTeamMembersV2Enabled()
+  const capSource    = (live?.ok ? live.snap.data() : null) ?? d
+  const peopleBased  = effectiveCapacityUnit(capSource as { capacityUnit?: unknown }, teamsOn) === 'person'
+
   // ── Build passes ───────────────────────────────────────────────────────────
   const rawPasses = (pricing?.passes as unknown[]) ?? []
   const passes: PassDetail[] = rawPasses.map((p: unknown) => {
@@ -466,7 +482,8 @@ export async function GET(
       capacity:      pass.unlimited ? null : (typeof pass.quantity === 'number' ? pass.quantity : null),
       // 0 for wire compatibility ONLY. `statsUnavailable` above says whether to believe
       // it; every consumer must check that flag before treating this as a measurement.
-      sold:          counter?.passCounts?.[id] ?? 0,
+      // Phase 9 — people-based: the participants holding the pass (bookings + their extra team members).
+      sold:          (counter?.passCounts?.[id] ?? 0) + (peopleBased ? (counter?.passTeamExtraCounts?.[id] ?? 0) : 0),
       status:        str(pass.status) ?? 'active',
       salesStartDate: str(pass.salesStartDate),
       salesEndDate:   str(pass.salesEndDate),
@@ -666,6 +683,7 @@ export async function GET(
     passes,
     publishedAt:      toIso(d.publishedAt),
     statsUnavailable,
+    ...(teamsOn ? { capacityUnit: storedCapacityUnit(capSource as { capacityUnit?: unknown }) } : {}),   // Phase 9
     // `revenueUnavailable` is emitted by the spread above, from the same state as the figure.
     // It is deliberately NOT repeated here: a later key would silently win over the
     // serializer and reopen the drift this consolidation exists to close.

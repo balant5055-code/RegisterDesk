@@ -4,7 +4,6 @@ import { Suspense, useState, useEffect, useMemo, useRef } from 'react'
 import { useSearchParams, useRouter }   from 'next/navigation'
 import { auth }                         from '@/lib/firebase/auth'
 import { useAuth }                       from '@/components/auth/AuthProvider'
-import Link                             from 'next/link'
 import {
   Search, X, Users, CheckCircle2, XCircle,
   Clock, Loader2, Ticket, ChevronDown,
@@ -71,6 +70,20 @@ function StatCard({
 
 // ─── Row ──────────────────────────────────────────────────────────────────────
 
+/** Final-audit B2 — open a booking's ticket page through the organizer's authenticated ticket-link endpoint. */
+async function openTicketPage(registrationId: string): Promise<void> {
+  const tab = window.open('', '_blank')
+  try {
+    const token = await auth.currentUser?.getIdToken()
+    const r = await fetch(`/api/organizer/registrations/${encodeURIComponent(registrationId)}/ticket-link`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {}, cache: 'no-store',
+    })
+    const body = await r.json().catch(() => null) as { url?: string } | null
+    if (!r.ok || !body?.url) { tab?.close(); return }
+    if (tab) { tab.opener = null; tab.location.href = body.url } else window.location.assign(body.url)
+  } catch { tab?.close() }
+}
+
 function RegistrationRow({ reg }: { reg: SerializedRegistration }) {
   return (
     <tr className="hover:bg-muted/20">
@@ -89,15 +102,16 @@ function RegistrationRow({ reg }: { reg: SerializedRegistration }) {
         {fmtDate(reg.registeredAt)}
       </td>
       <td className="px-4 py-3 text-right">
-        <Link
-          href={`/tickets/${reg.id}`}
-          target="_blank"
-          rel="noopener noreferrer"
+        {/* Final-audit B2 — the link comes from the server (a team booking's page needs its signed token, which only the
+            server can mint for the organizer); the tab is opened first so the browser does not block it. */}
+        <button
+          type="button"
+          onClick={() => { void openTicketPage(reg.id) }}
           className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-[13px] font-medium text-foreground transition-colors hover:bg-muted/60"
         >
           <Ticket className="size-3" />
           Ticket
-        </Link>
+        </button>
       </td>
     </tr>
   )

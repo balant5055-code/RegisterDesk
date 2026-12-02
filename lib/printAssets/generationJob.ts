@@ -65,6 +65,14 @@ import {
 import { readPrintBadgePilot } from '@/lib/licensing/printBadgePilotServer'
 import { isPilotOrganizer } from '@/lib/licensing/printBadgePilot'
 import { extractSponsors } from '@/lib/events/eventPeople'
+import {
+  memberPrintItemKey, parsePrintItemKey, bookingIdsOfPrintItemKeys, memberPositionLabel,
+} from '@/lib/printAssets/memberItems'
+import {
+  isTeamMembersV2Enabled, REGISTRATION_MEMBERS_COLLECTION, MEMBER_MODEL_V2, type RegistrationMemberDoc,
+} from '@/lib/registrations/teamMembers'
+import { memberBelongs } from '@/lib/tickets/memberTickets'
+import { memberEmailDelivery } from '@/lib/registrations/memberContact'
 
 export const PRINT_GENERATION_JOBS = 'printGenerationJobs'
 
@@ -154,9 +162,17 @@ export interface PrintJobItem {
   billedRound?:   number
   /** LEGACY (pre RD-PRINT-P0) — present only on old items; never written, never served. */
   output?:        LegacyPrintItemOutput
+  /**
+   * Team Registration 2.0 · Phase 8 — ONE TEAM MEMBER's card. `registrationId` then holds the ITEM KEY
+   * (`{registrationId}__{memberId}`, lib/printAssets/memberItems) so every reader that lists / selects / downloads
+   * items works unchanged; the booking is `bookingId`. Absent on every individual registration's item.
+   */
+  bookingId?:     string
+  memberId?:      string
+  memberIndex?:   number
 }
 
-type PrintItemSeed = Pick<PrintJobItem, 'registrationId' | 'passId' | 'passName' | 'category'>
+type PrintItemSeed = Pick<PrintJobItem, 'registrationId' | 'passId' | 'passName' | 'category' | 'bookingId' | 'memberId' | 'memberIndex'>
 
 /**
  * The values a card is rendered from — built IN MEMORY from the live registration each
@@ -176,6 +192,12 @@ export interface PrintCardFields {
   passId:         string
   passName:       string
   formResponses:  Record<string, string>
+  /** Team Registration 2.0 · Phase 8 — a member's card: team name, size, position and role ('' for an individual). */
+  teamName?:      string
+  teamSize?:      string
+  memberIndex?:   string
+  memberRole?:    string
+  memberPosition?: string
 }
 
 /**
@@ -334,11 +356,37 @@ async function seedPrintItems(
     if (printCredentialBlockReason(r))    return null
     if (!matchesPrintFilters(r, filters)) return null
     if (!eventName) eventName = str(r.eventName)
+    pageRegs.set(id, r)
     return buildPrintItemSeed(id, r)
   }
 
+  // Team Registration 2.0 · Phase 8 — a member-model booking (flag on) is printed as ONE CARD PER ACTIVE MEMBER, each
+  // with that member's own ticket code and QR. Read once per page; flag off or an individual registration: unchanged.
+  const teamsOn = await isTeamMembersV2Enabled()
+  const pageRegs = new Map<string, RegistrationDocument>()
+  const expandMembers = async (seeds: PrintItemSeed[]): Promise<PrintItemSeed[]> => {
+    if (!teamsOn) return seeds
+    const out: PrintItemSeed[] = []
+    for (const s of seeds) {
+      const r = pageRegs.get(s.registrationId) as (RegistrationDocument & { memberModel?: string; memberIds?: unknown }) | undefined
+      const ids = r && r.memberModel === MEMBER_MODEL_V2 && Array.isArray(r.memberIds)
+        ? (r.memberIds as unknown[]).filter((x): x is string => typeof x === 'string') : null
+      if (!r || !ids || ids.length === 0) { out.push(s); continue }
+      const snaps = await adminDb.getAll(...ids.map(id => adminDb.collection(REGISTRATION_MEMBERS_COLLECTION).doc(id)))
+      const members = snaps.filter(x => x.exists).map(x => x.data() as RegistrationMemberDoc)
+        .filter(m => m.status === 'active' && memberBelongs(m, s.registrationId, r))
+        .sort((a, b) => a.memberIndex - b.memberIndex)
+      for (const m of members) {
+        out.push({ ...s, registrationId: memberPrintItemKey(s.registrationId, m.memberId), bookingId: s.registrationId, memberId: m.memberId, memberIndex: m.memberIndex })
+      }
+    }
+    return out
+  }
+
   /** One page in ⇒ one batch out. Never more than SEED_PAGE_SIZE docs are held. */
-  const flush = async (seeds: PrintItemSeed[]): Promise<void> => {
+  const flush = async (bookingSeeds: PrintItemSeed[]): Promise<void> => {
+    const seeds = await expandMembers(bookingSeeds)
+    pageRegs.clear()
     if (!seeds.length) return
     if (!opts.dryRun) {
       const batch = adminDb.batch()
@@ -348,7 +396,8 @@ async function seedPrintItems(
       }
       await batch.commit()
     }
-    if (opts.onPage) await opts.onPage(seeds.map(s => s.registrationId))
+    // Billing counts BOOKINGS (one claim per booking — blueprint decision 7 stays as today), cards count items.
+    if (opts.onPage) await opts.onPage(bookingIdsOfPrintItemKeys(seeds.map(s => s.registrationId)))
     total += seeds.length
   }
 
@@ -765,6 +814,9 @@ function variablesFor(item: PrintCardFields, ctx: PrintJobContext): PrintVariabl
       ticket: item.ticketCode, id: item.registrationId,
       company: item.company, designation: item.designation, category: item.category,
       bibNumber: item.bibNumber,
+      // Phase 8 — team tokens ('' on an individual card, so every existing template renders exactly as before)
+      teamName: item.teamName ?? '', teamSize: item.teamSize ?? '', memberIndex: item.memberIndex ?? '',
+      memberRole: item.memberRole ?? '', memberPosition: item.memberPosition ?? '',
     },
     event:  { name: ctx.eventName, date: ctx.eventDate, location: ctx.eventLocation },
     pass:   { label: item.passName, type: item.passName },
@@ -777,10 +829,79 @@ function variablesFor(item: PrintCardFields, ctx: PrintJobContext): PrintVariabl
   return mergePreviewImageSources(base, ctx.eventAssets)
 }
 
-/** One unit of work: the item (metadata) + its LIVE registration, read with the page. */
+/** One unit of work: the item (metadata) + its LIVE registration (and member), read with the page. */
 interface PrintJobUnit {
   item: PrintJobItem
-  reg:  RegistrationDocument | null
+  subj: CardSubject
+}
+
+/**
+ * Team Registration 2.0 · Phase 8 — what a card is printed for: the LIVE booking, and — for a member's card — the
+ * LIVE member. `memberKey` marks an item key that names a member: such a card needs that member, still on the team,
+ * with the feature on; otherwise it is refused (never printed as the booking's card).
+ */
+interface CardSubject {
+  registrationId: string
+  reg:            RegistrationDocument | null
+  member:         RegistrationMemberDoc | null
+  memberKey:      boolean
+}
+
+/** Reads the subjects of item keys: bookings once each, members by id. Missing ⇒ null. */
+async function readCardSubjects(keys: string[]): Promise<Map<string, CardSubject>> {
+  const parsed = keys.map(k => ({ key: k, ...parsePrintItemKey(k) }))
+  const regs = await readRegistrations([...new Set(parsed.map(p => p.registrationId))])
+  const memberIds = [...new Set(parsed.map(p => p.memberId).filter((x): x is string => !!x))]
+  const members = new Map<string, RegistrationMemberDoc>()
+  if (memberIds.length && await isTeamMembersV2Enabled()) {
+    for (let i = 0; i < memberIds.length; i += GETALL_CHUNK) {
+      const snaps = await adminDb.getAll(...memberIds.slice(i, i + GETALL_CHUNK).map(id => adminDb.collection(REGISTRATION_MEMBERS_COLLECTION).doc(id)))
+      for (const s of snaps) if (s.exists) members.set(s.id, s.data() as RegistrationMemberDoc)
+    }
+  }
+  const out = new Map<string, CardSubject>()
+  for (const p of parsed) {
+    out.set(p.key, { registrationId: p.registrationId, reg: regs.get(p.registrationId) ?? null, member: p.memberId ? members.get(p.memberId) ?? null : null, memberKey: !!p.memberId })
+  }
+  return out
+}
+
+/** The booking's own rule, then — for a member's card — the member: on this booking, still on the team. */
+function printableSubject(job: Pick<PrintGenerationJob, 'organizerUid' | 'eventSlug'>, s: CardSubject): string | null {
+  const refusal = printableRegistration(job, s.reg)
+  if (refusal) return refusal
+  if (!s.memberKey) return null
+  const m = s.member
+  if (!m || m.status !== 'active' || !memberBelongs(m, s.registrationId, s.reg!)) return 'Registration is no longer eligible for a credential'
+  return null
+}
+
+/**
+ * PURE — a card's values for its subject. An individual card: exactly printCardFieldsFor. A member's card: THAT
+ * member's name, own ticket code and own QR (the gate admits that person only — Phase 5), the team line, and the
+ * member's OWN contact fields only — never the leader's email / phone / form answers / company on another person.
+ */
+export function cardFieldsForSubject(eventSlug: string, s: { registrationId: string; reg: RegistrationDocument; member: RegistrationMemberDoc | null }): PrintCardFields {
+  const base = printCardFieldsFor(s.registrationId, s.reg, eventSlug)
+  const m = s.member
+  if (!m) return base
+  // Final-audit · ID-card contact privacy — a card prints only contact details that are THIS person's own and verified:
+  //   • member 1 (the lead, the booking holder): the booking's own contact, exactly as their card always printed;
+  //   • any other member: the email only once the member verified it and consented (memberEmailDelivery — the same
+  //     rule as every member email); never a phone — no flow verifies a member's phone. Details the lead typed for a
+  //     teammate are never printed, and the lead's own details never appear on a teammate's card.
+  const isLead = m.memberIndex === 1 && m.role === 'leader'
+  const verifiedEmail = memberEmailDelivery(m as Parameters<typeof memberEmailDelivery>[0])
+  return {
+    ...base,
+    name: str(m.name),
+    email: isLead ? base.email : (verifiedEmail.ok ? verifiedEmail.to : ''),
+    phone: isLead ? base.phone : '',
+    ticketCode: str(m.ticketCode), qrValue: str(m.qrValue) || buildQrValue(eventSlug, s.registrationId, str(m.ticketCode)),
+    company: '', designation: '', bibNumber: '', formResponses: {},
+    teamName: str(m.teamName), teamSize: String(m.teamSize ?? ''), memberIndex: String(m.memberIndex ?? ''),
+    memberRole: m.role === 'leader' ? 'Team leader' : 'Team member', memberPosition: memberPositionLabel(m),
+  }
 }
 
 /**
@@ -834,9 +955,9 @@ function cardFilename(job: Pick<PrintGenerationJob, 'assetType'>, fields: PrintC
 
 /** Render ONE card to PDF bytes, in memory. Never uploads, never persists. */
 async function renderCard(
-  job: PrintGenerationJob, ctx: PrintJobContext, registrationId: string, reg: RegistrationDocument,
+  job: PrintGenerationJob, ctx: PrintJobContext, subj: CardSubject,
 ): Promise<{ bytes: Uint8Array; filename: string }> {
-  const fields    = printCardFieldsFor(registrationId, reg, job.eventSlug)
+  const fields    = cardFieldsForSubject(job.eventSlug, { registrationId: subj.registrationId, reg: subj.reg!, member: subj.member })
   const variables = variablesFor(fields, ctx)
   // Prefetch this card's images into the shared cache (download-once), then render —
   // the renderer reads bytes ONLY from the map, never fetches.
@@ -889,9 +1010,9 @@ export function printGenerationStrategy(): JobStrategy<PrintGenerationJob, Print
       if (cursor) q = q.startAfter(cursor)
       const snap  = await q.limit(limit).get()
       const items = snap.docs.map(d => d.data() as PrintJobItem)
-      const regs  = await readRegistrations(items.map(i => i.registrationId))
+      const subjects = await readCardSubjects(items.map(i => i.registrationId))
       return {
-        items:      items.map(item => ({ item, reg: regs.get(item.registrationId) ?? null })),
+        items:      items.map(item => ({ item, subj: subjects.get(item.registrationId)! })),
         nextCursor: snap.docs.length ? snap.docs[snap.docs.length - 1].id : cursor,
         hasMore:    snap.size === limit,
       }
@@ -904,16 +1025,16 @@ export function printGenerationStrategy(): JobStrategy<PrintGenerationJob, Print
     // RD-PRINT-BILL-P5 — a paid / complimentary job does not write `rendered` itself: after the card
     // renders, claimBadgeForItem marks it rendered in the SAME transaction that bills the attendee
     // (or finds them already billed). A card that failed to render is never billed.
-    async processItem({ item, reg }, job, ctx) {
+    async processItem({ item, subj }, job, ctx) {
       if (item.rendered === true) return { ok: true }
       const ref = itemsCol(job.jobId).doc(item.registrationId)
       const billed = billingOf(job) !== null
       // Fix 4 — a paid partial regenerate runs only the registrations it was accepted (and quoted) for.
       if (billed && Array.isArray(job.runScope) && !job.runScope.includes(item.registrationId)) return { ok: true, skipped: true }
       try {
-        const refusal = printableRegistration(job, reg)
+        const refusal = printableSubject(job, subj)
         if (refusal) throw new Error(refusal)
-        await renderCard(job, ctx, item.registrationId, reg!)
+        await renderCard(job, ctx, subj)
         if (billed) {
           const claim = await claimBadgeForItem(job, item.registrationId)
           return claim.ok ? { ok: true } : { ok: false, error: claim.error }
@@ -970,11 +1091,11 @@ export async function renderPrintCard(job: PrintGenerationJob, registrationId: s
   if (!isPrintItemReady(item)) return { ok: false, status: 409, error: 'Asset is not ready yet' }
   const loaded = await loadPrintRenderContext(job)
   if (!loaded.ok) return { ok: false, status: 422, error: loaded.error }
-  const reg = (await readRegistrations([registrationId])).get(registrationId) ?? null
-  const refusal = printableRegistration(job, reg)
+  const subj = (await readCardSubjects([registrationId])).get(registrationId)!
+  const refusal = printableSubject(job, subj)
   if (refusal) return { ok: false, status: 410, error: refusal }
   try {
-    const card = await renderCard(job, loaded.ctx, registrationId, reg!)
+    const card = await renderCard(job, loaded.ctx, subj)
     return { ok: true, ...card }
   } catch (err) {
     return { ok: false, status: 422, error: safeCardError(err, 'card download') }
@@ -999,13 +1120,13 @@ export async function renderPrintCards(
   let total = 0
   for (let i = 0; i < registrationIds.length; i += GETALL_CHUNK) {
     const ids  = registrationIds.slice(i, i + GETALL_CHUNK)
-    const regs = await readRegistrations(ids)
+    const subjects = await readCardSubjects(ids)
     for (const id of ids) {
-      const reg = regs.get(id) ?? null
-      const refusal = printableRegistration(job, reg)
+      const subj = subjects.get(id)!
+      const refusal = printableSubject(job, subj)
       if (refusal) { skipped.push({ registrationId: id, reason: refusal }); continue }
       try {
-        const card = await renderCard(job, loaded.ctx, id, reg!)
+        const card = await renderCard(job, loaded.ctx, subj)
         total += card.bytes.length
         if (total > maxBytes) return { ok: false, status: 413, error: 'TOO_LARGE' }
         cards.push({ registrationId: id, ...card })
@@ -1080,11 +1201,11 @@ async function renderCardsOnSheets(
   const refused: string[] = []
   for (let i = 0; i < ids.length; i += GETALL_CHUNK) {
     const chunk = ids.slice(i, i + GETALL_CHUNK)
-    const regs  = await readRegistrations(chunk)
+    const subjects = await readCardSubjects(chunk)
     for (const id of chunk) {
-      const reg = regs.get(id) ?? null
-      if (printableRegistration(job, reg)) { refused.push(id); continue }
-      const variables = variablesFor(printCardFieldsFor(id, reg!, job.eventSlug), ctx)
+      const subj = subjects.get(id)!
+      if (printableSubject(job, subj)) { refused.push(id); continue }
+      const variables = variablesFor(cardFieldsForSubject(job.eventSlug, { registrationId: subj.registrationId, reg: subj.reg!, member: subj.member }), ctx)
       await ensurePrintAssets(collectImageSources(ctx.renderDoc, buildVariableMap(variables)), ctx.assetCache, job.organizerUid)
       cards.push(variables)
     }
@@ -1176,13 +1297,13 @@ export async function analyzePrintRunCards(
   const overflow: { registrationId: string; elementId: string; kind: 'width' | 'height' }[] = []
   for (let i = 0; i < ids.length; i += GETALL_CHUNK) {
     const chunk = ids.slice(i, i + GETALL_CHUNK)
-    const regs  = await readRegistrations(chunk)
+    const subjects = await readCardSubjects(chunk)
     for (const id of chunk) {
-      const reg = regs.get(id) ?? null
-      const refusal = printableRegistration(job, reg)
+      const subj = subjects.get(id)!
+      const refusal = printableSubject(job, subj)
       if (refusal) { skipped.push({ registrationId: id, reason: refusal }); continue }
       eligible.push(id)
-      const variables = variablesFor(printCardFieldsFor(id, reg!, job.eventSlug), sheet.ctx)
+      const variables = variablesFor(cardFieldsForSubject(job.eventSlug, { registrationId: subj.registrationId, reg: subj.reg!, member: subj.member }), sheet.ctx)
       for (const o of analyzeTextOverflow(sheet.ctx.renderDoc, variables, measure)) overflow.push({ registrationId: id, ...o })
     }
   }
@@ -1318,8 +1439,10 @@ async function reopenPaidPrintJob(
     return { ok: false, status: 409, code: 'PILOT_REMOVED', error: 'This job used paid ID badges, which are no longer enabled for this organizer. Create a new print job instead — it will run free.' }
   }
   const { targets, resets } = await reopenTargets(job.jobId, opts)
-  const billedIds = await claimedRegistrationIds(job.eventId, targets)
-  const unbilled = targets.length - billedIds.size
+  // Phase 8 — claims are per BOOKING: a team's member cards share one (blueprint decision 7 stays as today).
+  const targetBookings = bookingIdsOfPrintItemKeys(targets)
+  const billedIds = await claimedRegistrationIds(job.eventId, targetBookings)
+  const unbilled = targetBookings.length - billedIds.size
   const roundSnap = await roundRef(job.jobId, billing.round).get()
   const settled = !roundSnap.exists || roundSnap.get('status') === 'settled'
   const chargeable = settled ? unbilled : 0
@@ -1448,12 +1571,13 @@ function jobBillingView(job: PrintGenerationJob): PrintGenerationJobView['billin
  * from the item (a legacy item may still hold a stale copy — it is not read). The
  * legacy `output` (path + token URL) is never part of the view.
  */
-export function toPrintItemView(item: PrintJobItem, reg: RegistrationDocument | null = null): PrintJobItemView {
+export function toPrintItemView(item: PrintJobItem, reg: RegistrationDocument | null = null, member: RegistrationMemberDoc | null = null): PrintJobItemView {
   const ready = isPrintItemReady(item)
-  const ticketCode = str(reg?.ticketCode)
+  // Phase 8 — a member's card shows THAT member (name, own code); an individual card exactly as before.
+  const ticketCode = member ? str(member.ticketCode) : str(reg?.ticketCode)
   return {
     registrationId: item.registrationId,
-    name:       str(reg?.attendee?.name),
+    name:       member ? str(member.name) : str(reg?.attendee?.name),
     ticketCode,
     filename:   ready ? `${item.registrationId}.pdf` : null,
     ready,
@@ -1466,6 +1590,6 @@ export function toPrintItemView(item: PrintJobItem, reg: RegistrationDocument | 
 /** Item views for a job, joined to the live registrations (display only). */
 export async function listPrintJobItemViews(jobId: string): Promise<PrintJobItemView[]> {
   const items = await listPrintJobItems(jobId)
-  const regs  = await readRegistrations(items.map(i => i.registrationId))
-  return items.map(i => toPrintItemView(i, regs.get(i.registrationId) ?? null))
+  const subjects = await readCardSubjects(items.map(i => i.registrationId))
+  return items.map(i => { const s = subjects.get(i.registrationId); return toPrintItemView(i, s?.reg ?? null, s?.member ?? null) })
 }

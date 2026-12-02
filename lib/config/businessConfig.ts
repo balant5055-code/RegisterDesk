@@ -436,13 +436,22 @@ export interface FeatureFlagsConfig {
    * if the account still qualifies.
    */
   organizerOnboardingReminders: boolean
+  /**
+   * Team Registration 2.0 — Phase 1 (member data foundation). Default FALSE, like whatsappInbox: new
+   * behaviour, not current. When ON, a NEW team booking also writes one `registrationMembers` document
+   * and one ticket-code claim per person, in the same transaction as the booking (lib/registrations/
+   * teamMembers.ts). Nothing reads members yet, so turning it on changes nothing an organizer or attendee
+   * sees; turning it off again leaves any members already written inert. Individual registrations are never
+   * affected. Deliberately NOT on the Business Configuration screen until a phase makes it useful.
+   */
+  teamMembersV2:     boolean
 }
 
 export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
   'earlyBird', 'coupons', 'donations', 'certificates', 'crm', 'broadcast',
   'customDomains', 'whiteLabel', 'publicApi', 'sms', 'whatsapp',
   'pushNotifications', 'analytics', 'marketing', 'betaFeatures', 'aiAssistant',
-  'whatsappInbox', 'organizerOnboardingReminders',
+  'whatsappInbox', 'organizerOnboardingReminders', 'teamMembersV2',
 ]
 
 /** Non-secret integration OPERATIONAL policy (RD-CONF-12). Secrets/tokens/keys
@@ -915,6 +924,7 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     analytics: true, marketing: true, betaFeatures: true, aiAssistant: true,
     whatsappInbox: false,
     organizerOnboardingReminders: false,
+    teamMembersV2: false,
   },
   integrations: {
     paymentGateway:   'razorpay',

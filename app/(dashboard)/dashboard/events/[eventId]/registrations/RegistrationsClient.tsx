@@ -48,6 +48,7 @@ import type { CreateBulkJobResponse, SerializedBulkJob } from '@/app/api/organiz
 import type { ProcessBulkJobResponse } from '@/app/api/organizer/events/[eventId]/registrations/bulk-jobs/[jobId]/process/route'
 import { ImportParticipantsDrawer }  from './ImportParticipantsDrawer'
 import ParticipantWorkspace360       from './ParticipantWorkspace360'
+import { TeamRosterPanel, TeamMembersButton } from './TeamMembers'
 import type { BulkApproveResponse }  from '@/app/api/organizer/registrations/bulk-approve/route'
 import type { BulkRejectResponse }   from '@/app/api/organizer/registrations/bulk-reject/route'
 import type { ApproveRegistrationResponse } from '@/app/api/organizer/registrations/[registrationId]/approve/route'
@@ -1007,6 +1008,10 @@ function RegistrationDrawer({
 
             {/* RD-REG-DOCS-01 — participant documents (secure, audited download). Nothing renders without any. */}
             <RegistrationDocumentsPanel registrationId={reg.id} documents={reg.documents} token={token} />
+
+            {/* Team Registration 2.0 · Phase 4 — the booking's individual members. Renders nothing for an individual
+                booking, a team booking not yet migrated, or while the feature is off. */}
+            <TeamRosterPanel eventId={eventId} registrationId={reg.id} memberModel={(reg as { memberModel?: unknown }).memberModel} token={token} />
 
             {/* ── Participant 360° — cross-domain orchestration (Phase H.4.4) ── */}
             <ParticipantWorkspace360
@@ -2131,6 +2136,8 @@ export function RegistrationsClient({ eventId }: { eventId: string }) {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {/* Team Registration 2.0 · Phase 4 — appears only when the server serves team members for this event. */}
+          <TeamMembersButton eventId={eventId} getToken={getToken} onOpenRegistration={id => setSearch(id)} />
           <button
             type="button"
             onClick={() => setImportOpen(true)}

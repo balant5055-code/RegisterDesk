@@ -789,15 +789,33 @@ export async function findCertificate(
   eventId: string,
   registrationId: string,
   certificateType: CertificateType,
+  /** Team Registration 2.0 · Phase 7 — one team member's own certificate. */
+  memberId?: string | null,
 ): Promise<Certificate | null> {
+  if (memberId) {
+    const snap = await certificatesCol()
+      .where('eventId',         '==', eventId)
+      .where('registrationId',  '==', registrationId)
+      .where('certificateType', '==', certificateType)
+      .where('memberId',        '==', memberId)
+      .limit(1)
+      .get()
+    return snap.empty ? null : (snap.docs[0].data() as Certificate)
+  }
+  // The booking-level certificate: never a member's. (A member-model booking can hold one certificate per member
+  // under the same registrationId; those carry `memberId` and are skipped here. Individual registrations have none.)
   const snap = await certificatesCol()
     .where('eventId',         '==', eventId)
     .where('registrationId',  '==', registrationId)
     .where('certificateType', '==', certificateType)
-    .limit(1)
+    .limit(MEMBER_TUPLE_SCAN)
     .get()
-  return snap.empty ? null : (snap.docs[0].data() as Certificate)
+  const own = snap.docs.find(d => !(d.data() as { memberId?: unknown }).memberId)
+  return own ? (own.data() as Certificate) : null
 }
+
+/** Phase 7 — how many records of one (event, registration, type) are read to separate members (a team is ≤ 101). */
+const MEMBER_TUPLE_SCAN = 120
 
 /**
  * Atomically reserves the certificateId for a (eventId, registrationId,
@@ -818,11 +836,11 @@ export async function reserveCertificateId(
    * claim (with `state: 'issuing'`) so the stale-claim sweep can find — and verify — the unit of an
    * interrupted issuance. Optional: existing callers are unchanged.
    */
-  opts: { allowanceDraftId?: string | null } = {},
+  opts: { allowanceDraftId?: string | null; memberId?: string | null } = {},
 ): Promise<{ certificateId: string; owned: boolean }> {
   const claimRef = adminDb
     .collection(COLLECTIONS.CLAIMS)
-    .doc(certificateClaimId(eventId, registrationId, certificateType))
+    .doc(certificateClaimId(eventId, registrationId, certificateType, opts.memberId))
 
   return adminDb.runTransaction(async tx => {
     const snap = await tx.get(claimRef)
@@ -835,6 +853,7 @@ export async function reserveCertificateId(
       registrationId,
       certificateType,
       certificateId,
+      ...(opts.memberId ? { memberId: opts.memberId } : {}),
       state:            'issuing',
       allowanceDraftId: opts.allowanceDraftId ?? null,
       createdAt: FieldValue.serverTimestamp(),
@@ -848,10 +867,11 @@ export async function releaseCertificateClaim(
   eventId: string,
   registrationId: string,
   certificateType: CertificateType,
+  memberId?: string | null,
 ): Promise<void> {
   await adminDb
     .collection(COLLECTIONS.CLAIMS)
-    .doc(certificateClaimId(eventId, registrationId, certificateType))
+    .doc(certificateClaimId(eventId, registrationId, certificateType, memberId))
     .delete()
     .catch(() => { /* non-fatal */ })
 }
@@ -967,6 +987,8 @@ export const CERTIFICATE_UNIT_REVIEWS  = 'certificateUnitReviews'
 
 interface ClaimDoc {
   eventId: string; registrationId: string; certificateType: CertificateType; certificateId: string
+  /** Team Registration 2.0 · Phase 7 — a team member's own certificate claim. */
+  memberId?: string
   state?: 'issuing' | 'issued'; allowanceDraftId?: string | null
   createdAt?: Timestamp; reviewRequired?: boolean
 }
@@ -990,14 +1012,16 @@ async function txnReadIssuance(tx: FirebaseFirestore.Transaction, c: ClaimDoc): 
   const unitKey = certificateUnitKey(c.certificateId)
   const [rec, tuple] = await Promise.all([
     tx.get(certificatesCol().doc(c.certificateId)),
-    tx.get(certificatesCol().where('eventId', '==', c.eventId).where('registrationId', '==', c.registrationId).where('certificateType', '==', c.certificateType).limit(2)),
+    tx.get(certificatesCol().where('eventId', '==', c.eventId).where('registrationId', '==', c.registrationId).where('certificateType', '==', c.certificateType).limit(MEMBER_TUPLE_SCAN)),
   ])
-  const r = rec.exists ? rec.data() as { eventId?: unknown; registrationId?: unknown; certificateType?: unknown } : null
-  const sameTuple = !!r && r.eventId === c.eventId && r.registrationId === c.registrationId && r.certificateType === c.certificateType
+  // Phase 7 — the tuple includes the member: another member's certificate under the same booking is NOT this tuple.
+  const sameMember = (x: { memberId?: unknown }) => (x.memberId ?? null) === (c.memberId ?? null)
+  const r = rec.exists ? rec.data() as { eventId?: unknown; registrationId?: unknown; certificateType?: unknown; memberId?: unknown } : null
+  const sameTuple = !!r && r.eventId === c.eventId && r.registrationId === c.registrationId && r.certificateType === c.certificateType && sameMember(r)
   const usage = draftId ? await txnReadUsage(tx, draftId, unitKey) : { exists: false, quantity: 0 }
   return {
     draftId, unitKey, recordSameTuple: sameTuple, recordOtherTuple: !!r && !sameTuple,
-    tupleHasOtherCertificate: tuple.docs.some(d => d.id !== c.certificateId), usage,
+    tupleHasOtherCertificate: tuple.docs.some(d => d.id !== c.certificateId && sameMember(d.data() as { memberId?: unknown })), usage,
   }
 }
 
@@ -1053,9 +1077,9 @@ export type FailedIssuanceOutcome = 'issued' | 'released' | 'nothing' | 'not_own
  * and the stale-claim sweep decides later, with the same rules.
  */
 export async function settleFailedIssuance(args: {
-  eventId: string; registrationId: string; certificateType: CertificateType; certificateId: string
+  eventId: string; registrationId: string; certificateType: CertificateType; certificateId: string; memberId?: string | null
 }): Promise<FailedIssuanceOutcome> {
-  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(args.eventId, args.registrationId, args.certificateType))
+  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(args.eventId, args.registrationId, args.certificateType, args.memberId))
   return adminDb.runTransaction<FailedIssuanceOutcome>(async tx => {
     const snap = await tx.get(claimRef)
     const c = snap.exists ? snap.data() as ClaimDoc : null
@@ -1121,7 +1145,7 @@ function newCertificateDoc(input: CertificateInput): Record<string, unknown> {
  */
 export async function issueCertificateUnderClaim(input: CertificateInput, certificateType: CertificateType): Promise<Certificate> {
   const ref = certificatesCol().doc(input.certificateId)
-  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(input.eventId, input.registrationId, certificateType))
+  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(input.eventId, input.registrationId, certificateType, input.memberId))
   await adminDb.runTransaction(async tx => {
     const snap = await tx.get(claimRef)
     const c = snap.exists ? snap.data() as ClaimDoc : null

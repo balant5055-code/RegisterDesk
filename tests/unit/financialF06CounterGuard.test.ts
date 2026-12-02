@@ -10,12 +10,14 @@ import { protectedCounterFieldsUnchanged, countMapsEqual, PROTECTED_COUNTER_FIEL
 const base = {
   totalCount: 2, pendingCount: 1, cancelledCount: 0, rejectedCount: 0, reservedCount: 1, revenuePaise: 100_000,
   passCounts: { p1: 2 }, reservedPassCounts: { p1: 1 },
+  // Team Registration 2.0 · Phase 9 — the people beyond one per team booking are protected the same way.
+  teamExtraCount: 3, reservedTeamExtraCount: 1, passTeamExtraCounts: { p1: 3 }, reservedPassTeamExtraCounts: { p1: 1 },
 }
 
 describe('F-06 · the counter repair guard', () => {
   it('protects exactly the fields the repair writes as absolute values', () => {
-    expect([...PROTECTED_COUNTER_FIELDS].sort()).toEqual(['cancelledCount', 'pendingCount', 'rejectedCount', 'reservedCount', 'revenuePaise', 'totalCount'])
-    expect([...PROTECTED_COUNTER_MAPS].sort()).toEqual(['passCounts', 'reservedPassCounts'])
+    expect([...PROTECTED_COUNTER_FIELDS].sort()).toEqual(['cancelledCount', 'pendingCount', 'rejectedCount', 'reservedCount', 'reservedTeamExtraCount', 'revenuePaise', 'teamExtraCount', 'totalCount'])
+    expect([...PROTECTED_COUNTER_MAPS].sort()).toEqual(['passCounts', 'passTeamExtraCounts', 'reservedPassCounts', 'reservedPassTeamExtraCounts'])
   })
 
   it('unchanged ⇒ true; any protected scalar changed ⇒ false', () => {

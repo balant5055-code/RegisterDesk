@@ -17,19 +17,24 @@
 // appears only when the server sent ticketPageUrl (null when voided or the code is unusable)
 // and only on the already-gated "available" branch.
 
+//
+// Team Registration 2.0 · Phase 7: a team MEMBER's own ticket names who, within which team; the leader's booking
+// card carries the team's tickets. Both extras are passed in as `children` (rendered at the foot of the card), so
+// every safeguard above applies to member tickets unchanged.
+import type { ReactNode } from 'react'
 import Link from 'next/link'
-import { Ticket, Download, Calendar, AlertCircle, QrCode } from 'lucide-react'
+import { Ticket, Download, Calendar, AlertCircle, QrCode, Users } from 'lucide-react'
 import { TimingBadge, fmtDate } from '@/components/attendee/ui'
 import type { AttendeeTicket } from '@/lib/attendee/data'
 
 const FOCUS_RING = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40'
 
-export function AttendeeTicketCard({ ticket: t }: { ticket: AttendeeTicket }) {
+export function AttendeeTicketCard({ ticket: t, children }: { ticket: AttendeeTicket; children?: ReactNode }) {
   const voided    = t.voided === true
   const available = !voided && t.ticketCodeAvailable !== false && !!t.ticketCode && !!t.downloadUrl
 
   return (
-    <div className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-4">
+    <div className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-4" data-testid={t.kind === 'member' ? 'attendee-member-ticket' : 'attendee-ticket'}>
       <div className="flex items-start gap-3">
         <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/[0.08] text-primary"><Ticket className="size-4.5 size-[18px]" aria-hidden /></div>
         <div className="min-w-0">
@@ -44,6 +49,12 @@ export function AttendeeTicketCard({ ticket: t }: { ticket: AttendeeTicket }) {
               <TimingBadge timing={t.eventTiming} />
             </div>
           )}
+          {/* Team Registration 2.0 · Phase 7 — a team member's OWN ticket: who, within which team */}
+          {t.member && (
+            <p className="mt-0.5 flex items-center gap-1 text-[12.5px] text-muted-foreground">
+              <Users className="size-3.5" aria-hidden /> {t.member.name} · {t.member.teamName || 'Team'} · Member {t.member.memberIndex} of {t.member.teamSize}
+            </p>
+          )}
         </div>
       </div>
       {voided ? (
@@ -54,7 +65,7 @@ export function AttendeeTicketCard({ ticket: t }: { ticket: AttendeeTicket }) {
       ) : available ? (
         <>
           <div className="rounded-lg bg-muted/40 px-3 py-2 text-center">
-            <p className="text-[10.5px] font-semibold uppercase tracking-widest text-muted-foreground">Ticket Code</p>
+            <p className="text-[10.5px] font-semibold uppercase tracking-widest text-muted-foreground">{t.member ? 'Your Ticket Code' : 'Ticket Code'}</p>
             <p className="mt-0.5 font-mono text-[16px] font-bold tracking-[0.12em] text-foreground">{t.ticketCode}</p>
           </div>
           <div className="flex flex-col gap-2">
@@ -79,6 +90,7 @@ export function AttendeeTicketCard({ ticket: t }: { ticket: AttendeeTicket }) {
           Ticket code unavailable — contact the organizer.
         </p>
       )}
+      {children}
     </div>
   )
 }

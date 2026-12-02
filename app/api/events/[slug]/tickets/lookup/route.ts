@@ -58,6 +58,8 @@ import { clientKeyOf, consumeClientLookupLimits, consumeTargetLookupLimits, reso
 import { phoneLookupVariants, samePhone } from '@/lib/tickets/phoneIdentity'
 import { signTicketToken }           from '@/lib/tickets/generate'
 import { ticketValidity }            from '@/lib/registrations/ticketValidity'
+import { memberClaimFor }            from '@/lib/checkin/memberCheckin'
+import { loadMemberTicket, signMemberTicketToken, memberTicketLinks } from '@/lib/tickets/memberTickets'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 
 export const dynamic = 'force-dynamic'
@@ -166,6 +168,12 @@ async function findByPhone(
  * than a single one — every ticket returned, however many, is built here.
  */
 function toResult(id: string, d: RegistrationDocument, slug: string): TicketLookupResult {
+  // Final-audit B2 — the booking token now opens a member-model booking's FULL team set (lead's QR, every member's
+  // ticket, the receipt). A public lookup — by the lead's code, or by a phone number — must never hand it out: it
+  // returns member 1's own ticket, under member 1's own capability, exactly as a member's code returns that member's.
+  const lead = (d as { memberModel?: unknown }).memberModel === 'v2'
+    ? memberTicketLinks(id, `${id}_m1`, signMemberTicketToken(`${id}_m1`)).pdfUrl
+    : null
   return {
     attendeeName: d.attendee?.name ?? '',
     ticketCode:   d.ticketCode ?? '',
@@ -175,7 +183,7 @@ function toResult(id: string, d: RegistrationDocument, slug: string): TicketLook
     // Reuses the EXISTING ticket PDF route and its HMAC capability — no second ticket
     // renderer, and no new authorization path to get wrong. Each ticket gets its OWN
     // capability, scoped to its own registration id.
-    downloadUrl:  `/api/tickets/${encodeURIComponent(id)}/pdf?token=${signTicketToken(id)}`,
+    downloadUrl:  lead ?? `/api/tickets/${encodeURIComponent(id)}/pdf?token=${signTicketToken(id)}`,
   }
 }
 
@@ -270,6 +278,31 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   if (!target.allowed) return refused(target)
 
   let candidates: Array<{ id: string; data: RegistrationDocument }> = []
+
+  // ── Team Registration 2.0 · Phase 7 — a team MEMBER's own ticket code ────────
+  // Possession of the member's own code is the same proof any ticket code is. It returns THAT member's ticket only —
+  // never the team, never the booking. A mobile number is NEVER enough on its own for a member (a contact number is
+  // not unique to a person, and the leader typed it); supplied alongside the code it must match the member's own.
+  // Flag off, or a code that is not a member's: this block does nothing and the lookup below runs as before.
+  if (idRaw) {
+    const claim = await memberClaimFor(idRaw.toUpperCase())
+    const t = claim ? await loadMemberTicket(claim.registrationId, claim.memberId) : null
+    // The LEADER's code is the booking's own code (member 1): it keeps resolving to the booking's ticket, as before.
+    if (claim && t && !(t.ok && t.member.role === 'leader')) {
+      const phoneOk = !mobileRaw || phoneMatches(t.ok ? t.member.phoneNormalized : undefined, mobileRaw)
+      if (!t.ok || t.reg.eventSlug !== slug || !phoneOk) {
+        return NextResponse.json({ success: false, found: false, reason: NO_MATCH }, { status: 404 })
+      }
+      if (t.reg.status !== 'confirmed' || !t.view.validity.valid) {
+        return NextResponse.json({ success: false, found: true,
+          reason: `This ticket is ${t.view.validity.label.toLowerCase()}, so there is no ticket to download. Please contact the organizer.` }, { status: 409 })
+      }
+      return NextResponse.json({ success: true, tickets: [{
+        attendeeName: t.view.name, ticketCode: t.view.ticketCode, passName: t.view.passName, eventName: t.view.eventName, eventSlug: slug,
+        downloadUrl: memberTicketLinks(claim.registrationId, claim.memberId, signMemberTicketToken(claim.memberId)).pdfUrl,
+      }] })
+    }
+  }
 
   if (idRaw) {
     // The identifier is the strong factor, so it decides WHICH registration — at most one.

@@ -384,6 +384,8 @@ const INVENTORY: Record<string, Klass> = {
   'app/api/donations/receipt/[receiptId]/route.ts':                 'resource-owner match (uid === organizerUid / owner uid): grants nothing by principal kind',
   'app/api/receipts/[registrationId]/route.ts':                     'resource-owner match (uid === organizerUid / owner uid): grants nothing by principal kind',
   'app/api/tickets/[registrationId]/pdf/route.ts':                  'resource-owner match (uid === organizerUid / owner uid): grants nothing by principal kind',
+  // Team Registration 2.0 · Phase 7 — a member's ticket PDF: the member token, or the event organizer's ID token.
+  'app/api/tickets/[registrationId]/members/[memberId]/pdf/route.ts': 'resource-owner match (uid === organizerUid / owner uid): grants nothing by principal kind',
   'app/api/donations/create-order/route.ts':                        'optional guest identity: uid/email recorded, never organizer access',
   'app/api/registrations/check-duplicate/route.ts':                 'optional guest identity: uid/email recorded, never organizer access',
   'app/api/registrations/create-order/route.ts':                    'optional guest identity: uid/email recorded, never organizer access',
@@ -411,9 +413,9 @@ describe('10 · verifyIdToken inventory', () => {
     .map(f => relative(root, f).replace(/\\/g, '/'))
     .sort()
 
-  it('exactly the inventoried files call (or mention) verifyIdToken: 17 routes + 4 libraries (Batch C: +passwordSession)', () => {
+  it('exactly the inventoried files call (or mention) verifyIdToken: 18 routes + 4 libraries (Batch C: +passwordSession; Team 2.0: +member PDF)', () => {
     expect(callers).toEqual(Object.keys(INVENTORY).sort())
-    expect(callers.filter(f => f.startsWith('app/'))).toHaveLength(17)
+    expect(callers.filter(f => f.startsWith('app/'))).toHaveLength(18)
     expect(callers.filter(f => f.startsWith('lib/'))).toHaveLength(4)
   })
 

@@ -23,8 +23,12 @@ import type { Query, QueryDocumentSnapshot, DocumentData } from 'firebase-admin/
 import { adminDb }          from '@/lib/firebase/admin'
 import { APP_URL }          from '@/lib/env'
 import { signTicketToken }  from '@/lib/tickets/generate'
+import { bookingRequiresToken } from '@/lib/tickets/bookingAccess'
 import { decodeCursor, encodeCursor, isValidDocId, type AttendeeListKind, type CursorPosition } from '@/lib/attendee/listCursor'
 import { classifyEventTiming, type EventTiming, type EventScheduleInput } from '@/lib/attendee/eventTiming'
+import { isTeamMembersV2Enabled, REGISTRATION_MEMBERS_COLLECTION, type RegistrationMemberDoc } from '@/lib/registrations/teamMembers'
+import { loadTeamTickets, signMemberTicketToken, memberTicketLinks, memberBelongs, toMemberTicketView } from '@/lib/tickets/memberTickets'
+import { memberEmailDelivery, type MemberContactFields } from '@/lib/registrations/memberContact'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 import { ticketValidity }  from '@/lib/registrations/ticketValidity'
 import { refundLabel, totalRefundedPaise } from '@/lib/registrations/paymentDisplay'
@@ -181,8 +185,12 @@ export interface AttendeeRegistration {
 }
 
 /** M1-5: the ticket page link for a registration — only when it holds a valid (M0) ticket with a usable code. */
-export function attendeeTicketUrl(registrationId: string, reg: { status?: unknown; paymentStatus?: unknown; ticketCode?: unknown }): string | null {
-  return isAttendeeTicket(reg) && usableTicketCode(reg.ticketCode) !== null ? `/tickets/${encodeURIComponent(registrationId)}` : null
+export function attendeeTicketUrl(registrationId: string, reg: { status?: unknown; paymentStatus?: unknown; ticketCode?: unknown; memberModel?: unknown }): string | null {
+  if (!isAttendeeTicket(reg) || usableTicketCode(reg.ticketCode) === null) return null
+  // Team Registration 2.0 · final-audit B2 — a member-model booking's page requires the signed booking token; this is
+  // the booking holder's own (verified-session) link, so it carries it. Every other booking keeps the plain link.
+  const path = `/tickets/${encodeURIComponent(registrationId)}`
+  return bookingRequiresToken(reg) ? `${path}?token=${encodeURIComponent(signTicketToken(registrationId))}` : path
 }
 
 export async function listAttendeeRegistrations(
@@ -356,6 +364,28 @@ export interface AttendeeTicket {
   ticketPageUrl:  string | null
   /** P-1 (additive): classified in the event's timezone at request time. */
   eventTiming:    EventTiming
+  /** Team Registration 2.0 · Phase 7 — 'member' = a team member's OWN ticket (this attendee is that member). */
+  kind?:          'booking' | 'member'
+  /** Phase 7 — the team leader's booking: every member's own ticket (names and codes only — no contacts). */
+  team?:          AttendeeTeamTicket[]
+  /** Phase 7 — on a member ticket: who, within which team. */
+  member?:        { memberId: string; name: string; memberIndex: number; teamSize: number; teamName: string; role: 'leader' | 'member'
+                    ticketPageUrl: string
+                    /** Email-me-my-ticket: already given (and sent / queued), or available to ask for. */
+                    emailTicket: 'opted_in' | 'available' }
+}
+
+/** Phase 7 — one member's ticket in the leader's team list. */
+export interface AttendeeTeamTicket {
+  memberId:      string
+  name:          string
+  memberIndex:   number
+  teamSize:      number
+  role:          'leader' | 'member'
+  ticketCode:    string
+  valid:         boolean
+  ticketPageUrl: string
+  downloadUrl:   string
 }
 
 export async function listAttendeeTickets(
@@ -383,26 +413,93 @@ export async function listAttendeeTickets(
 
   const schedules = await loadSchedules(page.items.map(t => t.eventSlug))
   const now = new Date()
-  return {
-    items: page.items.map(t => {
-      const schedule = schedules.get(t.eventSlug) ?? null
-      return {
-        registrationId:      t.registrationId,
-        ticketCode:          t.ticketCode ?? '',
-        eventName:           t.eventName,
-        eventDate:           startDateOf(schedule),
-        // No usable code, or a voided ticket ⇒ no signed PDF link at all (the token is not even minted).
-        downloadUrl:         t.ticketCode && !t.voided
-          ? `${APP_URL}/api/tickets/${t.registrationId}/pdf?token=${encodeURIComponent(signTicketToken(t.registrationId))}`
-          : null,
-        ticketCodeAvailable: t.ticketCode !== null,
-        voided:              t.voided,
-        ticketPageUrl:       t.voided ? null : t.ticketPageUrl,
-        eventTiming:         classifyEventTiming(schedule, now),
-      }
-    }),
-    nextCursor: page.nextCursor,
+  const items: AttendeeTicket[] = page.items.map(t => {
+    const schedule = schedules.get(t.eventSlug) ?? null
+    return {
+      registrationId:      t.registrationId,
+      ticketCode:          t.ticketCode ?? '',
+      eventName:           t.eventName,
+      eventDate:           startDateOf(schedule),
+      // No usable code, or a voided ticket ⇒ no signed PDF link at all (the token is not even minted).
+      downloadUrl:         t.ticketCode && !t.voided
+        ? `${APP_URL}/api/tickets/${t.registrationId}/pdf?token=${encodeURIComponent(signTicketToken(t.registrationId))}`
+        : null,
+      ticketCodeAvailable: t.ticketCode !== null,
+      voided:              t.voided,
+      ticketPageUrl:       t.voided ? null : t.ticketPageUrl,
+      eventTiming:         classifyEventTiming(schedule, now),
+    }
+  })
+
+  // ── Team Registration 2.0 · Phase 7 ─────────────────────────────────────────
+  if (await isTeamMembersV2Enabled()) {
+    // The LEADER holds the booking, and with it every member's own ticket (a voided booking lists no team).
+    for (const item of items) {
+      if (item.voided) continue
+      const team = await loadTeamTickets(item.registrationId)
+      if (!team || team.length === 0) continue
+      item.kind = 'booking'
+      item.team = team.map(m => {
+        const links = memberTicketLinks(m.registrationId, m.memberId, signMemberTicketToken(m.memberId))
+        return {
+          memberId: m.memberId, name: m.name, memberIndex: m.memberIndex, teamSize: m.teamSize, role: m.role,
+          ticketCode: m.ticketCode, valid: m.validity.valid,
+          ticketPageUrl: `${APP_URL}${links.pageUrl}`, downloadUrl: `${APP_URL}${links.pdfUrl}`,
+        }
+      })
+    }
+    // A MEMBER sees their OWN ticket — found by the email this session PROVED (OTP), never by phone or name — and
+    // nobody else's. Listed with the first page only (a person is on a handful of teams, not hundreds).
+    if (!opts.cursor) items.push(...await listOwnMemberTickets(normalizedEmail, new Set(items.map(i => i.registrationId)), now))
   }
+  // nextCursor advances over the raw scan so paging continues despite filtering.
+  return { items, nextCursor: page.nextCursor }
+}
+
+/**
+ * Team Registration 2.0 · Phase 7 — the member tickets whose own email is this session's verified email, on bookings
+ * that would admit someone, where the member is still on the team. Bookings this attendee already holds (as leader)
+ * are skipped: their tickets are listed there, as the team.
+ */
+async function listOwnMemberTickets(normalizedEmail: string, heldBookings: Set<string>, now: Date): Promise<AttendeeTicket[]> {
+  if (!normalizedEmail) return []
+  const snap = await adminDb.collection(REGISTRATION_MEMBERS_COLLECTION).where('email', '==', normalizedEmail).limit(50).get()
+  const found: Array<{ m: RegistrationMemberDoc & MemberContactFields; reg: RegistrationDocument }> = []
+  for (const d of snap.docs) {
+    const m = d.data() as RegistrationMemberDoc & MemberContactFields
+    if (heldBookings.has(m.registrationId)) continue
+    const rSnap = await adminDb.collection('registrations').doc(m.registrationId).get()
+    if (!rSnap.exists) continue
+    const reg = rSnap.data() as RegistrationDocument
+    if (!memberBelongs(m, m.registrationId, reg) || reg.status !== 'confirmed') continue
+    found.push({ m, reg })
+  }
+  // The same event date / timing the booking's own card shows (P-1), from the event's schedule.
+  const schedules = await loadSchedules(found.map(f => f.reg.eventSlug ?? ''))
+  const out: AttendeeTicket[] = []
+  for (const { m, reg } of found) {
+    const v = toMemberTicketView(m, reg)
+    if (!v.validity.valid) continue
+    const links = memberTicketLinks(m.registrationId, m.memberId, signMemberTicketToken(m.memberId))
+    const schedule = schedules.get(reg.eventSlug ?? '') ?? null
+    const code = usableTicketCode(v.ticketCode)
+    out.push({
+      registrationId: m.registrationId, ticketCode: code ?? '', eventName: v.eventName, eventDate: startDateOf(schedule),
+      // A member ticket is listed only while valid (above): never voided; links only with a usable code.
+      downloadUrl: code ? `${APP_URL}${links.pdfUrl}` : null,
+      ticketCodeAvailable: code !== null,
+      voided: false,
+      ticketPageUrl: code ? `${APP_URL}${links.pageUrl}` : null,
+      eventTiming: classifyEventTiming(schedule, now),
+      kind: 'member',
+      member: {
+        memberId: m.memberId, name: v.name, memberIndex: v.memberIndex, teamSize: v.teamSize, teamName: v.teamName, role: v.role,
+        ticketPageUrl: `${APP_URL}${links.pageUrl}`,
+        emailTicket: memberEmailDelivery(m).ok ? 'opted_in' : 'available',
+      },
+    })
+  }
+  return out
 }
 
 // ─── Donations ────────────────────────────────────────────────────────────────

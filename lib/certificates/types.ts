@@ -437,6 +437,11 @@ export interface Certificate {
    *  for auto-generated and pre-attribution historical records. */
   issuedBy?:         string | null
   registrationId:    string
+  /**
+   * Team Registration 2.0 · Phase 7 — set ONLY on one team member's own certificate (registrationMembers/{memberId});
+   * `registrationId` is then the parent booking. Absent on every individual / booking-level certificate.
+   */
+  memberId?:         string
   attendeeName:      string
   attendeeEmail:     string
   eventName:         string
@@ -492,7 +497,7 @@ export type CertificateInput = Pick<Certificate,
   | 'certificateId' | 'verificationToken' | 'eventId' | 'eventSlug'
   | 'organizerUid' | 'issuedBy' | 'registrationId' | 'attendeeName' | 'attendeeEmail'
   | 'eventName' | 'eventDate' | 'certificateType' | 'templateId'
-  | 'fileUrl' | 'fileKey' | 'fileSize' | 'source' | 'data' | 'jobId'
+  | 'fileUrl' | 'fileKey' | 'fileSize' | 'source' | 'data' | 'jobId' | 'memberId'
 >
 
 /** Serialized for API responses (Timestamps → ISO strings). */

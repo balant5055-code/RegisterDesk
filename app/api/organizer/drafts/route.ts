@@ -12,6 +12,8 @@ import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { sanitizeDraftPayload }      from '@/lib/events/draftWrite'
 import { getEventTypeAvailability }  from '@/lib/events/eventTypeAvailabilityServer'
 import { isEventTypeAvailable, EVENT_TYPE_UNAVAILABLE_CODE, EVENT_TYPE_UNAVAILABLE_MESSAGE } from '@/lib/events/eventTypeAvailability'
+import { NEW_EVENT_CAPACITY_UNIT } from '@/lib/registrations/capacityUnit'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 
 const MAX_STEPS = 9
 
@@ -66,6 +68,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     eventDetails:       {},
     communicationBilling: null,
     publishedAt:        null,
+    // Team Registration 2.0 · Phase 9 — a NEW event counts people (a team of five uses five places), stored
+    // explicitly. Only while teamMembersV2 is on: with it off the field is left absent, the legacy method.
+    ...(await isTeamMembersV2Enabled() ? { capacityUnit: NEW_EVENT_CAPACITY_UNIT } : {}),
     ...check.fields,
     createdBy:          authz.callerUid,
     createdAt:          FieldValue.serverTimestamp(),

@@ -21,7 +21,8 @@ import type { QueueItem } from '@/lib/checkin/offlineDb'
 import type { CheckInResult } from '@/app/api/checkin/scan/route'
 
 export type ReplayVerdict =
-  | { kind: 'synced' }
+  /** `sameScan` (Phase 6): the server already holds THIS scan — a retry whose first answer was lost. */
+  | { kind: 'synced'; sameScan?: boolean }
   | { kind: 'duplicate' }
   | { kind: 'retry';    reason: string }
   | { kind: 'auth';     reason: string }
@@ -43,7 +44,9 @@ export function classifyReplay(r: { networkError: true } | { status: number; bod
   if (status >= 200 && status < 300) {
     // A 2xx we cannot read is not proof of anything: retry — the server is idempotent.
     if (!body) return { kind: 'retry', reason: 'UNREADABLE_RESPONSE' }
-    if (body.success && body.alreadyCheckedIn) return { kind: 'duplicate' }
+    // Phase 6 — "already checked in" is this very scan when the server says so (idempotency key), otherwise a
+    // genuine duplicate: someone — another device, another operator — admitted that person first.
+    if (body.success && body.alreadyCheckedIn) return body.sameScan ? { kind: 'synced', sameScan: true } : { kind: 'duplicate' }
     if (body.success) return { kind: 'synced' }
     return { kind: 'conflict', reason: body.error ?? 'REJECTED' }
   }
@@ -177,7 +180,29 @@ export function replayBody(item: QueueItem): Record<string, unknown> {
     // Gap B — the approval and the ORIGINAL operator it covers. The server verifies both against its record.
     // A legacy item names no operator — the approval itself says "unknown".
     ...(item.handover ? { handoverId: item.handover.id, ...(item.operatorUid ? { originalOperatorUid: item.operatorUid } : {}) } : {}),
+    // Team Registration 2.0 · Phase 6 — which scan this is, from which device and gate session; and, for a team
+    // member's ticket, which member the device believed it admitted (a consistency check on the server).
+    ...(item.idempotencyKey ? { idempotencyKey: item.idempotencyKey } : {}),
+    ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+    ...(item.gateSessionId ? { gateSessionId: item.gateSessionId } : {}),
+    ...(item.memberId ? { memberId: item.memberId } : {}),
   }
+}
+
+/**
+ * Team Registration 2.0 · Phase 6 — PURE. One queued scan's state as the gate shows it in the per-scan list:
+ * waiting for the server, admitted by this replay, already admitted by someone else, or refused (conflict).
+ */
+export type ScanSyncState = 'pending' | 'synced' | 'duplicate' | 'conflict'
+export function scanSyncState(item: QueueItem): ScanSyncState {
+  if (item.status === 'conflict') return 'conflict'
+  if (item.status === 'synced') {
+    if (item.syncResult === 'duplicate') return 'duplicate'
+    // An item synced by an older build recorded the duplicate only in its message.
+    if (!item.syncResult && item.message === 'Already checked in on the server') return 'duplicate'
+    return 'synced'
+  }
+  return 'pending'
 }
 
 /**
@@ -214,11 +239,14 @@ export async function runOfflineSync(deps: SyncDeps): Promise<SyncOutcome> {
     const stamp = { attempts: (item.attempts ?? 0) + 1, lastAttemptAt: deps.now() }
     switch (verdict.kind) {
       case 'synced':
-        await deps.store.update(item.id!, { ...stamp, status: 'synced', message: undefined, resolvedAt: deps.now() })
+        await deps.store.update(item.id!, {
+          ...stamp, status: 'synced', message: undefined, resolvedAt: deps.now(),
+          syncResult: verdict.sameScan ? 'same_scan' : 'admitted',
+        })
         out.synced++
         break
       case 'duplicate':
-        await deps.store.update(item.id!, { ...stamp, status: 'synced', message: 'Already checked in on the server', resolvedAt: deps.now() })
+        await deps.store.update(item.id!, { ...stamp, status: 'synced', message: 'Already checked in on the server', resolvedAt: deps.now(), syncResult: 'duplicate' })
         out.duplicates++
         break
       case 'conflict':

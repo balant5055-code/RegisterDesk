@@ -37,11 +37,16 @@ import crypto           from 'crypto'
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb }      from '@/lib/firebase/admin'
 import { generateTicketCode, TicketCodeCollisionError } from '@/lib/registrations/ticketCode'
+import {
+  isTeamMembersV2Enabled, planTeamMembers, assertMemberCodesUnclaimed, stageTeamMembers,
+  memberModelBookingFields, leaderClaimFields, type TeamMemberPlan,
+} from '@/lib/registrations/teamMembers'
 import { buildCounterIncrement, buildReservationDelta } from '@/lib/firebase/firestore/registrationCounters'
 import { seatsTaken, type CapacityCounter } from '@/lib/registrations/capacityReservation'
 import { stageDailyStatsIncrement }  from '@/lib/dashboard/dailyStatsAdmin'
 import { settlementRevenueBasisPaise } from '@/lib/registrations/revenueBasis'
 import { deriveStoredEventCapacity } from '@/lib/registrations/capacity'
+import { effectiveCapacityUnit, capacityUnitsFor, bookingHeadcount, exceedsCapacity } from '@/lib/registrations/capacityUnit'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock, LICENCE_INACTIVE } from '@/lib/licensing/licenceRegistrationBlock'
 import { deletionGateRef, settlementRefusedByDeletionGate, EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
@@ -494,9 +499,24 @@ export async function settleCapturedRegistration(args: {
   // F1: retry loop — a ticket-code collision regenerates and retries.
   // S-02b — the gateway's refund list is consulted at most once per call, and only for a pending pre-settlement refund
   let pendingRefundReconciled = false
+  // Team Registration 2.0 · Phase 1 — the intent's validated team gets one member document per person,
+  // behind the teamMembersV2 flag (read once per settlement; fail-closed). Same helper as createRegistration,
+  // so the free and paid paths cannot drift. Every settlement path (verify, webhook, sweep, orphaned-capture
+  // recovery, reconciliation) comes through this function; a replayed one never reaches the writes (intent gate).
+  // Phase 9 — the flag also decides whether the event's capacity method is in effect.
+  const teamsOn = await isTeamMembersV2Enabled()
+  const withMembers = !!intent.team && teamsOn
+  // Phase 9 — the booking's people, from the intent's VALIDATED team (never recomputed from the client).
+  const bookingPeople = bookingHeadcount({ registrationType: intent.team ? 'team' : undefined, team: intent.team ?? null })
+  const bookingTeamExtra = bookingPeople - 1
   for (let attempt = 0; attempt < 5; attempt++) {
     const ticketCode         = generateTicketCode()
     const ticketCodeClaimRef = adminDb.collection('ticketCodeClaims').doc(ticketCode)
+    const memberPlan: TeamMemberPlan | null = withMembers && intent.team ? planTeamMembers({
+      registrationId, eventSlug: intent.eventSlug, organizerUid: intent.organizerUid,
+      passId: intent.passId, passName: intent.passName, leaderTicketCode: ticketCode,
+      attendee: intent.attendee, team: intent.team, generateCode: generateTicketCode,
+    }) : null
 
     let alreadySettled = false
     let settledId      = ''
@@ -591,6 +611,8 @@ export async function settleCapturedRegistration(args: {
         const regRules = regForm?.registrationRules as { limitPerEmail?: boolean; limitPerMobile?: boolean } | undefined
 
         if (ticketClaimSnap.exists) throw new TicketCodeCollisionError()
+        // Team Registration 2.0 — every member code is checked the same way, in this read phase.
+        if (memberPlan) await assertMemberCodesUnclaimed(txn, memberPlan)
 
         if (regRules?.limitPerEmail && emailClaimSnap.exists) throw new DuplicateRegistrationError('DUPLICATE_EMAIL')
         if (regRules?.limitPerMobile && phoneClaimSnap?.exists) throw new DuplicateRegistrationError('DUPLICATE_MOBILE')
@@ -610,17 +632,20 @@ export async function settleCapturedRegistration(args: {
           : typeof livePass.quantity === 'number' ? livePass.quantity : null
         const eventCapacity = deriveStoredEventCapacity(eventData)
 
+        // Team Registration 2.0 · Phase 9 — the event's capacity method, and this booking's units under it.
+        const capUnit = effectiveCapacityUnit(eventData as { capacityUnit?: unknown } | null, teamsOn)
+        const units   = capacityUnitsFor(capUnit, bookingPeople)
         let totalCount = 0, passCount = 0
         if (eventCapacity !== null || livePassCapacity !== null) {
           const counterSnap = await txn.get(counterRef)
           // RD-B11 R1 — confirmed AND reserved seats (paid registrations awaiting approval) are
           // taken: a pending registration settled below reserves one, so this check bounds both.
-          const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, intent.passId)
+          const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, intent.passId, capUnit)
           totalCount = taken.event
           passCount  = taken.pass
         }
-        if (eventCapacity !== null && totalCount >= eventCapacity) throw new CapacityExceededError('EVENT_CAPACITY_FULL')
-        if (livePassCapacity !== null && passCount >= livePassCapacity) throw new CapacityExceededError('PASS_CAPACITY_FULL')
+        if (exceedsCapacity(totalCount, units, eventCapacity)) throw new CapacityExceededError('EVENT_CAPACITY_FULL')
+        if (exceedsCapacity(passCount, units, livePassCapacity)) throw new CapacityExceededError('PASS_CAPACITY_FULL')
 
         // Coupon usage cap — re-checked in-transaction (couponRef is in the read set). The
         // loser of a race for the last use is refused here and refunded, so `currentUses`
@@ -687,6 +712,10 @@ export async function settleCapturedRegistration(args: {
           // RD-B3 Task 5 · the team entry and Warn Only match validated at create-order, from the
           // intent snapshot. Recorded, never re-validated here: the money is already captured.
           ...(intent.team ? { registrationType: 'team', team: intent.team } : {}),
+          // Team Registration 2.0 — additive marker fields; the frozen `team` snapshot above is unchanged.
+          ...(memberPlan ? memberModelBookingFields(memberPlan) : {}),
+          // Phase 9 — the per-participant price breakdown the charge was computed from (intent snapshot).
+          ...(intent.teamPricing ? { teamPricing: intent.teamPricing } : {}),
           ...(intent.duplicateWarning ? { duplicateWarning: intent.duplicateWarning } : {}),
           ...(attachedDocs.length ? { documents: attachedDocs } : {}),
           registeredAt:    FieldValue.serverTimestamp(),
@@ -724,12 +753,13 @@ export async function settleCapturedRegistration(args: {
           txn.set(counterRef, {
             eventSlug:    intent.eventSlug,
             pendingCount: FieldValue.increment(1),
-            ...buildReservationDelta(intent.passId, 1),
+            ...buildReservationDelta(intent.passId, 1, bookingTeamExtra),   // Phase 9 — a team reserves its people
             updatedAt:    FieldValue.serverTimestamp(),
           }, { merge: true })
         } else {
           txn.set(counterRef, buildCounterIncrement(intent.eventSlug, intent.passId, {
             amountPaise: counterRevenuePaise,
+            teamExtra:   bookingTeamExtra,   // Phase 9
           }), { merge: true })
           // RD-FIN-01 · the organizer daily rollup, in the SAME transaction as the counter —
           // exactly as createRegistration does for free registrations. Online paid registrations
@@ -745,7 +775,13 @@ export async function settleCapturedRegistration(args: {
           status: 'paid', registrationId, paymentId, updatedAt: FieldValue.serverTimestamp(),
           ...paidAtFields(),   // PAID_AT-1 — the same value as the registration (one commit)
         })
-        txn.set(ticketCodeClaimRef, { registrationId, eventSlug: intent.eventSlug, createdAt: FieldValue.serverTimestamp() })
+        txn.set(ticketCodeClaimRef, {
+          registrationId, eventSlug: intent.eventSlug,
+          ...(memberPlan ? leaderClaimFields(memberPlan) : {}),
+          createdAt: FieldValue.serverTimestamp(),
+        })
+        // Team Registration 2.0 — m1..mN and the claims of m2..mN, in THIS transaction (exactly-once with the booking).
+        if (memberPlan) stageTeamMembers(txn, memberPlan)
 
         if (regRules?.limitPerEmail) {
           txn.set(emailClaimRef, { registrationId, eventSlug: intent.eventSlug, email: normEmail, createdAt: FieldValue.serverTimestamp() })

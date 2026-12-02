@@ -26,6 +26,7 @@
 //
 // Both collections are server-only (no client rules) and retained on event deletion.
 
+import { bookingIdOfPrintItemKey } from '../memberItems'
 import crypto from 'crypto'
 import { FieldPath, FieldValue, Timestamp, type Transaction } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
@@ -422,7 +423,11 @@ export async function claimBadgeForItem(
   const billing = billingOf(job)
   if (!billing) throw new Error('claimBadgeForItem on a job without billing')
   const iRef = itemRef(job.jobId, registrationId)
-  const cRef = claimRef(job.eventId, registrationId)
+  // Team Registration 2.0 · Phase 8 — `registrationId` is the ITEM KEY; a team member's card is billed under its
+  // BOOKING's claim (one claim per booking, as before — blueprint decision 7 is not taken here). The first member card
+  // creates the claim, the others find it ('prior'). An individual's key IS its registration id: unchanged.
+  const bookingId = bookingIdOfPrintItemKey(registrationId)
+  const cRef = claimRef(job.eventId, bookingId)
   const rRef = billing.mode === 'paid' ? roundRef(job.jobId, billing.round) : null
   return adminDb.runTransaction(async tx => {
     const [iSnap, cSnap, rSnap] = await Promise.all([tx.get(iRef), tx.get(cRef), rRef ? tx.get(rRef) : Promise.resolve(null)])
@@ -440,7 +445,7 @@ export async function claimBadgeForItem(
     if (decision === 'new' || decision === 'complimentary') {
       tx.create(cRef, {
         claimId: cRef.id, organizerUid: job.organizerUid, eventId: job.eventId, eventSlug: job.eventSlug,
-        registrationId, jobId: job.jobId,
+        registrationId: bookingId, jobId: job.jobId,
         round:   decision === 'new' ? billing.round : null,
         roundId: decision === 'new' ? roundDocId(job.jobId, billing.round) : null,
         mode:    decision === 'new' ? 'units' : 'complimentary',

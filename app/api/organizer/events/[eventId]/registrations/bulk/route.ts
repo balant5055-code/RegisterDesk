@@ -27,7 +27,7 @@ import { scheduleAttendeeDelivery }        from '@/lib/notifications/attendeeOut
 import {
   cancelRegistration, restoreRegistration, checkInRegistration,
   RegistrationNotFoundError, UnauthorizedCancellationError,
-  AlreadyCancelledError, NotCancelledError, CapacityBlocksRestoreError, CheckInNotAllowedError,
+  AlreadyCancelledError, NotCancelledError, CapacityBlocksRestoreError, CheckInNotAllowedError, MemberLevelCheckinError,
   PaymentNotRefundedError, PaymentNotApprovableError,
 } from '@/lib/firebase/firestore/registrations'
 import type { RegistrationDocument, AuditAction } from '@/lib/registrations/types'
@@ -208,6 +208,7 @@ function mapActionError(action: Exclude<BulkAction, 'resend_email'>, err: unknow
     if (err instanceof PaymentNotApprovableError)  return 'Payment refunded'   // RD-B11 D1
     if (err instanceof CapacityBlocksRestoreError) return err.reason === 'LICENCE_INACTIVE' ? 'Licence not active' : err.reason === 'PASS_CAPACITY_FULL' ? 'Pass is at capacity' : 'Event is at capacity'
   } else { // check_in
+    if (err instanceof MemberLevelCheckinError) return 'Team members check in individually'
     if (err instanceof CheckInNotAllowedError) {
       switch (err.reason) {
         case 'CANCELLED': return 'Registration is cancelled'

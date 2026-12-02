@@ -29,6 +29,8 @@ import { resolveIdentifierConfig }      from '@/lib/identifiers/config'
 import { IdentifierError }              from '@/lib/identifiers/types'
 import { checkInBlockReason, type CheckInBlockReason } from '@/lib/registrations/checkinEligibility'
 import type { RegistrationDocument }    from '@/lib/registrations/types'
+import { memberClaimFor, admitMember, type MemberTicketInfo } from '@/lib/checkin/memberCheckin'
+import { memberAttendanceRecorded } from '@/lib/registrations/teamMembers'
 
 // ─── Response types ───────────────────────────────────────────────────────────
 
@@ -43,6 +45,12 @@ export interface CheckInResult {
   checkedInAt?: string          // ISO string
   error?:       string
   /**
+   * Team Registration 2.0 · Phase 6 — on an "already checked in" answer to an OFFLINE replay: the stored admission
+   * carries this request's idempotency key, i.e. it IS this scan (its first answer was lost in transit), not a
+   * second scan by someone else. The gate shows it as synced rather than as a duplicate.
+   */
+  sameScan?:    boolean
+  /**
    * RD-CHECKIN-BIB-01 — set when this event issues identifiers and THIS attendee
    * has none. The caller may collect one and retry with `identifierValue`, or retry
    * with `skipIdentifier: true` to check the attendee in without one
@@ -56,6 +64,8 @@ export interface CheckInResult {
   identifierLabel?:    string
   /** The value that was assigned as part of this check-in, when one was. */
   identifierValue?:    string
+  /** Team Registration 2.0 · Phase 5 — set when the code was a team member's: who, which team, which booking. */
+  member?:             MemberTicketInfo
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -94,11 +104,23 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   let rawScannedAt: unknown
   let rawHandoverId: unknown
   let rawOriginalOperatorUid: unknown
+  // Team Registration 2.0 · Phase 6 — an offline replay's own identity. Evidence (and a consistency check for
+  // memberId); never used to find a ticket, a member or an operator.
+  let replayMemberId: string | null = null
+  let idempotencyKey: string | null = null
+  let deviceId: string | null = null
+  let gateSessionId: string | null = null
   try {
     const body = await req.json() as {
       ticketCode?: unknown; source?: unknown; eventSlug?: unknown; identifierValue?: unknown; skipIdentifier?: unknown
       scannedAt?: unknown; handoverId?: unknown; originalOperatorUid?: unknown
+      memberId?: unknown; idempotencyKey?: unknown; deviceId?: unknown; gateSessionId?: unknown
     }
+    const token = (v: unknown, re: RegExp) => (typeof v === 'string' && re.test(v) ? v : null)
+    replayMemberId = token(body.memberId, /^[A-Za-z0-9_-]{1,160}$/)
+    idempotencyKey = token(body.idempotencyKey, /^[A-Za-z0-9-]{8,64}$/)
+    deviceId       = token(body.deviceId, /^[A-Za-z0-9-]{8,64}$/)
+    gateSessionId  = token(body.gateSessionId, /^[A-Za-z0-9-]{8,64}$/)
     // RD-CHECKIN-AUDIT Gap B — a removed operator's queued scan, replayed under an approved handover. Both are
     // CLAIMS until verifyHandoverForScan matches them against the stored approval below.
     rawHandoverId          = body.handoverId
@@ -128,6 +150,44 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
       : undefined
   } catch {
     return NextResponse.json({ success: false, error: 'INVALID_BODY' }, { status: 400 })
+  }
+
+  // ── Team Registration 2.0 · Phase 5 — a MEMBER's code ─────────────────────
+  // With teamMembersV2 on, a code whose claim names a member admits THAT member only (lib/checkin/memberCheckin),
+  // verified end to end from server records. It never reaches the booking query below — a member code can admit
+  // one person or nobody, never a whole team. Every other code continues exactly as before.
+  const memberClaim = await memberClaimFor(ticketCode)
+  const isOfflineReplay = toCheckinMethod(source) === 'offline'
+  // Final-audit · old offline queue — a scan queued BEFORE member-level check-in carries only the code (no memberId).
+  // For a member-model booking that code is the LEADER's: admitting member 1 alone would silently drop the rest of the
+  // team; admitting the whole team would bypass member-level check-in. Neither is guessed — the replay is refused
+  // (409), so the device keeps it as a CONFLICT with its original operator, device and scan time, for review / rescan.
+  if (memberClaim && isOfflineReplay && !replayMemberId) {
+    return NextResponse.json({ success: false, error: 'MEMBER_SCAN_REQUIRED' }, { status: 409 })
+  }
+  if (memberClaim) {
+    const out = await admitMember({
+      claim: memberClaim, ticketCode, ctx: authz, expectedEventSlug, source,
+      // Phase 6 — an offline member scan: the device's evidence, verified or recorded beside the admission.
+      ...(isOfflineReplay ? { offline: {
+        memberId: replayMemberId, idempotencyKey, deviceId, gateSessionId,
+        deviceScannedAt: normalizeDeviceScannedAt(rawScannedAt, Date.now()),
+        handover: rawHandoverId !== undefined && rawHandoverId !== null ? { id: rawHandoverId, originalOperatorUid: rawOriginalOperatorUid } : null,
+      } } : {}),
+    })
+    if (out.kind === 'refused') return NextResponse.json({ success: false, error: out.error }, { status: out.status })
+    return NextResponse.json({
+      success: true, alreadyCheckedIn: out.kind === 'already',
+      attendee: { name: out.name, passName: out.passName }, eventName: out.eventName,
+      checkedInAt: out.at ?? undefined, member: out.info,
+      ...(out.kind === 'already' && out.sameScan ? { sameScan: true } : {}),
+    })
+  }
+  // Phase 6 — a scan the device recorded as ONE MEMBER's (it names the member) is never replayed as a booking-level
+  // admission. If the server no longer resolves the code to a member (the feature was switched off, or the member
+  // record is gone) the scan is refused and stays on the device as a conflict — it never admits a whole team.
+  if (replayMemberId) {
+    return NextResponse.json({ success: false, error: 'MEMBER_CHECKIN_UNAVAILABLE' }, { status: 409 })
   }
 
   // ── Lookup registration by ticketCode ─────────────────────────────────────
@@ -230,6 +290,8 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
       attendee:        { name: reg.attendee.name, passName: reg.passName },
       eventName:       reg.eventName,
       checkedInAt:     checkedInAt ?? undefined,
+      // Phase 6 — this very scan, replayed after its first answer was lost.
+      ...(idempotencyKey && (reg as { checkedInIdempotencyKey?: string }).checkedInIdempotencyKey === idempotencyKey ? { sameScan: true } : {}),
     })
   }
 
@@ -350,12 +412,14 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   // read and this transaction used to be admitted anyway, because only `checkedIn` was re-checked here.
   // The same canonical rule now runs on the transaction's own read (the pattern session check-in already
   // used — lib/sessions/service.sessionCheckIn), so the admission and the eligibility are one decision.
-  type Verdict = { kind: 'admitted' } | { kind: 'already' } | { kind: 'blocked'; reason: CheckInBlockReason }
+  type Verdict = { kind: 'admitted' } | { kind: 'already' } | { kind: 'blocked'; reason: CheckInBlockReason } | { kind: 'member_level' }
   const verdict = await adminDb.runTransaction<Verdict>(async txn => {
     // Re-read inside transaction to prevent double check-in under concurrent load
     const freshSnap = await txn.get(regRef)
     const fresh     = freshSnap.data() as RegistrationDocument
     if (fresh.checkedIn) return { kind: 'already' }  // already done — idempotent
+    // Final-audit H5 — a booking whose attendance is kept per member is never admitted at booking level (flag off).
+    if (memberAttendanceRecorded(fresh as unknown as Record<string, unknown>)) return { kind: 'member_level' }
     const freshBlock = checkInBlockReason(fresh)
     if (freshBlock) return { kind: 'blocked', reason: freshBlock }
 
@@ -369,6 +433,8 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
       ...(source ? { checkedInSource: source } : {}),
       // Gap B — beside, never instead of, the original operator.
       ...(handover ? { checkedInSyncedBy: callerUid, checkedInHandoverId: handover.id } : {}),
+      // Phase 6 — which offline scan this was, so a lost-answer retry is recognised as the same scan.
+      ...(isOfflineReplay && idempotencyKey ? { checkedInIdempotencyKey: idempotencyKey } : {}),
     })
 
     // Increment attendance counters (event-level + per-pass) atomically — GA-5 S3:
@@ -387,6 +453,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   if (verdict.kind === 'blocked') {
     return NextResponse.json({ success: false, error: errorByReason[verdict.reason] }, { status: 422 })
   }
+  if (verdict.kind === 'member_level') {
+    return NextResponse.json({ success: false, error: 'MEMBER_LEVEL_CHECKIN' }, { status: 409 })
+  }
 
   // ── Lost the race ─────────────────────────────────────────────────────────
   // Somebody else admitted this attendee between the pre-check above and the
@@ -396,7 +465,8 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
   // record of it.
   if (verdict.kind === 'already') {
     const after = await regRef.get()
-    const ts = (after.data() as RegistrationDocument | undefined)?.checkedInAt as
+    const afterData = after.data() as (RegistrationDocument & { checkedInIdempotencyKey?: string }) | undefined
+    const ts = afterData?.checkedInAt as
       { toDate?: () => Date } | undefined
     return NextResponse.json({
       success:          true,
@@ -404,6 +474,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
       attendee:         { name: reg.attendee.name, passName: reg.passName },
       eventName:        reg.eventName,
       checkedInAt:      ts?.toDate ? ts.toDate().toISOString() : undefined,
+      ...(idempotencyKey && afterData?.checkedInIdempotencyKey === idempotencyKey ? { sameScan: true } : {}),
     })
   }
 
@@ -441,6 +512,12 @@ export async function POST(req: NextRequest): Promise<NextResponse<CheckInResult
       ?? null,
     // M2 — only an offline replay carries a device scan time; normalised (or dropped) — evidence only.
     deviceScannedAt: toCheckinMethod(source) === 'offline' ? normalizeDeviceScannedAt(rawScannedAt, Date.now()) : null,
+    // Phase 6 — the offline scan's own identity: which scan, from which device and gate session.
+    ...(isOfflineReplay ? {
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(deviceId ? { deviceId } : {}),
+      ...(gateSessionId ? { gateSessionId } : {}),
+    } : {}),
   })
 
   void enqueueWebhook(uid, 'registration.checked_in', {

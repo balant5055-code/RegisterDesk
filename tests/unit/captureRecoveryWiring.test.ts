@@ -199,7 +199,7 @@ describe('10 · per-pass capacity counters are written as a nested map, not a do
 
   it('the capacity gate still reads the nested map', () => {
     // RD-B11 R1 — through seatsTaken, which reads the nested passCounts (and reservedPassCounts) maps.
-    expect(settle).toContain('const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, intent.passId)')
+    expect(settle).toContain('const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, intent.passId, capUnit)')   // Phase 9
     expect(read('lib/registrations/capacityReservation.ts')).toContain('pass:  n(map(counter?.passCounts)[passId]) + n(map(counter?.reservedPassCounts)[passId]),')
   })
 })

@@ -39,6 +39,7 @@ import { passAgeLimits } from '@/lib/passes/passRaceRules'
 import { registrationPagePasses, passVisibilityMode, passInviteConfigured } from '@/lib/passes/passAccess'
 import { resolveRegistrationMode } from '@/lib/registrations/teamRegistration'
 import { assetDimensions } from '@/lib/media/imageDimensions'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 
 // RD-LAUNCH-07 — registration links are shared constantly (WhatsApp, Slack, DMs) and
 // previously produced a preview with no title, description or image at all. Built from
@@ -541,6 +542,8 @@ export default async function RegisterPage({
         // RD-B3 Task 5 — Individual / Team Only / Both and the team rules, from the published form.
         registrationMode={resolveRegistrationMode(regRules)}
         teamSettings={regRules?.teamSettings ?? null}
+        // Team Registration 2.0 · Phase 9 — a team is priced per participant (display only; the server prices it).
+        teamPricedPerParticipant={await isTeamMembersV2Enabled()}
         attendeePaysFees={
           (await resolvePlatformPricing()).features.pricingEngineEnabled
           && explicitFeeModel(rawPricing) === 'customer_pays'

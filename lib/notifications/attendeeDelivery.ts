@@ -20,6 +20,7 @@ import { sendApprovalEmailOutcome } from '@/lib/registrations/sendApprovalEmail'
 import { sendRejectionEmailOutcome } from '@/lib/registrations/sendRejectionEmail'
 import { sendCancellationEmailOutcome } from '@/lib/registrations/sendCancellationEmail'
 import { confirmationSkipReason, stateNoticeSkipReason, confirmationPreferenceSkip } from '@/lib/registrations/confirmationEligibility'
+import { sendMemberTicketEmail } from '@/lib/registrations/sendMemberTicketEmail'
 import type { AttendeeFinancials } from '@/lib/fees/attendeeBreakdown'
 import type { AttendeeAudience } from './attendeeOutbox'
 
@@ -65,6 +66,9 @@ export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<
     }
     return expected === 'rejected' ? sendRejectionEmailOutcome(a.registrationId) : sendCancellationEmailOutcome(a.registrationId)
   }
+  // Team Registration 2.0 · Phase 7 — one member's own ticket: its own eligibility (verified contact + consent + the
+  // booking's validity) is decided inside, from the authoritative records. Never the leader's confirmation path.
+  if (a.notification === 'member_ticket') return sendMemberTicketEmail(a.registrationId, a.memberId)
   const snap = await adminDb.collection('registrations').doc(a.registrationId).get()
   const reg = snap.exists ? snap.data() as Reg : null
   const skip = confirmationSkipReason(reg)

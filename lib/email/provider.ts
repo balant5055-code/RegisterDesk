@@ -72,6 +72,18 @@ export interface RegistrationEmailParams {
    * the email renders exactly as before.
    */
   meetingAccess?: MeetingAccessEmail
+  /**
+   * Team Registration 2.0 · Phase 7 — every member's own ticket, for the team LEADER of a member-model booking.
+   * Attached only by lib/tickets/memberTickets.teamTicketsForEmail (flag on, member-model booking); absent ⇒ the email
+   * renders exactly as before.
+   */
+  teamTickets?:   TeamTicketsEmail
+}
+
+/** Team Registration 2.0 · Phase 7 — the leader's team ticket list. No contact details. */
+export interface TeamTicketsEmail {
+  teamName: string
+  members:  Array<{ name: string; memberIndex: number; teamSize: number; role: 'leader' | 'member'; ticketCode: string; ticketPageUrl: string }>
 }
 
 /** RD-MEETING-ACCESS-01 — see lib/registrations/meetingAccess.ts (`MeetingAccess`). */

@@ -26,6 +26,9 @@ import type { RegistrationDocument } from '@/lib/registrations/types'
 // RD-RACEOPS-01 (D3): supplies the race values for {{distance}}/{{finishTime}}/{{position}}.
 import { resolveCertificateRaceResult } from '@/features/race-operations/services/certificateResults'
 import { resolveOwnedEventSlug } from '@/lib/events/liveEventRef'
+import { memberCertificateTargets, memberCertificateInput, certificateTargetsOfBooking, teamAwareCertificateTargets } from './memberCertificates'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
+import type { GenerateContextInput } from './generate'
 
 // Event-level fields resolved once per process() call from the event draft.
 export interface JobEventContext {
@@ -124,18 +127,26 @@ async function fetchPage(
     .where('organizerUid', '==', job.organizerUid)
     .where('eventSlug',    '==', ctx.eventSlug)
     .where('status',       '==', 'confirmed')
-  if (job.scope === 'checked_in') q = q.where('checkedIn', '==', true)
+  // Final-audit H1 — with teamMembersV2 on, a member-model team whose booking is NOT (yet) checked in can still have
+  // members who attended (a partly attended team). The 'checked_in' scope then pages every confirmed booking and keeps
+  // those that yield at least one certificate (certificateTargetsOfBooking — an individual still only when checked in).
+  // Flag off: the query is exactly as before.
+  const membersOn = job.scope === 'checked_in' && await isTeamMembersV2Enabled()
+  if (job.scope === 'checked_in' && !membersOn) q = q.where('checkedIn', '==', true)
   q = q.orderBy(FieldPath.documentId())
   if (cursor) q = q.startAfter(cursor)
   q = q.limit(limit)
 
   const snap = await q.get()
   const rawRegs: Reg[] = snap.docs.map(d => ({ ...(d.data() as RegistrationDocument), id: d.id }))
+  const scoped = membersOn
+    ? rawRegs.filter(r => certificateTargetsOfBooking(r as unknown as Record<string, unknown>, 'checked_in', true) > 0)
+    : rawRegs
   // "Generate by program" (GA-6 S3): keep the cursor on the last FETCHED doc (stable
   // paging) but only PROCESS participants matching the program filter — O(1) each.
   const regs = job.assignmentFilter
-    ? rawRegs.filter(r => evaluateRule(job.assignmentFilter!, buildAssignmentContext(r)))
-    : rawRegs
+    ? scoped.filter(r => evaluateRule(job.assignmentFilter!, buildAssignmentContext(r)))
+    : scoped
   return {
     regs,
     nextCursor: rawRegs.length ? rawRegs[rawRegs.length - 1].id : cursor,
@@ -171,8 +182,7 @@ async function generateForReg(
   })
 
   try {
-    await generateCertificate({
-      input: {
+    const baseInput: GenerateContextInput = {
         eventId:        job.eventId,
         eventSlug:      ctx.eventSlug,
         organizerUid:   job.organizerUid,
@@ -195,7 +205,9 @@ async function generateForReg(
         // exactly as before. No N+1: the photo BYTES are fetched inside generateCertificate,
         // and only when the template actually places an attendeePhoto element.
         attendeePhotoKey: reg.attendeePhotoKey,
-      },
+    }
+    const issue = (input: GenerateContextInput) => generateCertificate({
+      input,
       certificateType: job.certificateType,
       source:          'bulk',
       template,
@@ -204,6 +216,14 @@ async function generateForReg(
       email:           false,   // the job decides emailing (below), not the engine
       prefetched,               // template + assets fetched once per chunk (R-5)
     })
+    // Team Registration 2.0 · Phase 7 — a member-model booking: one certificate PER MEMBER (each idempotent per
+    // member), and in the checked_in scope only the members who themselves attended. Otherwise exactly as before.
+    const targets = await memberCertificateTargets(reg.id, reg, { requireAttendance: job.scope === 'checked_in' })
+    if (targets === null) {
+      await issue(baseInput)
+    } else {
+      for (const t of targets) await issue(memberCertificateInput(baseInput, t))
+    }
 
     // RD-CERT-EMAIL-BULK — GENERATION NO LONGER SENDS EMAIL.
     //
@@ -334,6 +354,11 @@ export async function countScopeTotal(
     .where('organizerUid', '==', organizerUid)
     .where('eventSlug',    '==', eventSlug)
     .where('status',       '==', 'confirmed')
+  // Final-audit H1 — team-aware (one per eligible member) whenever it can be counted; else the booking count, as before.
+  if (scope === 'checked_in' || scope === 'all') {
+    const team = await teamAwareCertificateTargets(organizerUid, eventSlug, scope)
+    if (team) return team.targets
+  }
   if (scope === 'checked_in') q = q.where('checkedIn', '==', true)
   const agg = await q.count().get()
   return agg.data().count

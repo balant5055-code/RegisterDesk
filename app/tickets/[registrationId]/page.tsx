@@ -23,6 +23,9 @@ import { getTemplate }       from '@/lib/certificates/firestore'
 import { EventUtilityLayout } from '@/components/marketing/layout/EventUtilityLayout'
 import { TicketActions, type TicketCalendar } from './TicketActions'
 import { TicketSuccessBanner } from './TicketSuccessBanner'
+import { TeamTickets }       from './TeamTickets'
+import { loadTeamTickets }   from '@/lib/tickets/memberTickets'
+import { bookingAccessAllowed } from '@/lib/tickets/bookingAccess'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 import type { EventDetailsDraft }    from '@/components/wizard/eventDetailsConfig'
 
@@ -49,7 +52,8 @@ function toIso(val: unknown): string | null {
 type PageProps = {
   params: Promise<{ registrationId: string }>
   /** `?success=1` is set by the post-registration CTA. Absent on a cold URL. */
-  searchParams: Promise<{ success?: string }>
+  /** Final-audit B2 — `?token=` is the signed booking token a member-model booking's page requires. */
+  searchParams: Promise<{ success?: string; token?: string }>
 }
 
 // RD-SEO-8A · SEO-19 — a ticket URL is a bearer link (see the header): it is shared, pasted into
@@ -61,14 +65,19 @@ const TICKET_ROBOTS = { index: false, follow: false } as const
 const TICKET_DESCRIPTION = 'An event ticket issued through RegisterDesk. Present the QR code or ticket ID at the entry gate.'
 const TICKET_NOT_FOUND: Metadata = { title: 'Ticket Not Found – RegisterDesk', robots: TICKET_ROBOTS }
 
-export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
+export async function generateMetadata({ params, searchParams }: PageProps): Promise<Metadata> {
   const { registrationId } = await params
+  const { token } = await searchParams
   // M2-10 — a malformed id made Firestore throw (500); it is simply not found
   if (!isValidDocId(registrationId)) return TICKET_NOT_FOUND
   // A failed read gets the same not-found metadata (still noindex); the page body makes its own read.
   const snap = await adminDb.collection('registrations').doc(registrationId).get().catch(() => null)
   if (!snap?.exists) return TICKET_NOT_FOUND
   const reg = snap.data() as RegistrationDocument
+  // Final-audit B2 — without the booking token a member-model booking's page names nobody, not even in its title.
+  if (!bookingAccessAllowed(registrationId, reg as { memberModel?: unknown }, token)) {
+    return { title: 'Team ticket – RegisterDesk', robots: { index: false, follow: false } }
+  }
   // M2-10 — stored documents can lack fields the type promises: never throw, never print "undefined"
   const eventName = typeof reg.eventName === 'string' && reg.eventName ? reg.eventName : 'Event'
   return {
@@ -85,6 +94,7 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   // Presentation-only flag. It grants no access and is never trusted for anything:
   // the ticket renders identically with or without it.
   const justRegistered = (await searchParams).success === '1'
+  const { token: bookingToken } = await searchParams   // final-audit B2
 
   // ── Load registration ─────────────────────────────────────────────────────
   // M2-10 — a malformed id made Firestore throw (500); it is the same generic not-found as a missing one
@@ -99,6 +109,25 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   // M2-10 — the ONE verdict for this page and the PDF route: is this a USABLE entry ticket? Only then is a QR built,
   // the ticket offered for download, and the attendee told to present it. M0 decides voiding; this adds nothing to M0.
   const access = publicTicketAccess(reg)
+
+  // ── Final-audit B2 — a TEAM booking's full ticket set needs the signed booking token ─────────────────────
+  // Every member's own QR and ticket link carries this registration id, so for a member-model booking the id alone
+  // must not open the lead's admitting QR, every teammate's ticket, or the receipt with the lead's contact details.
+  // Nothing about the booking is rendered or computed before this check. Every other booking: unchanged.
+  if (!bookingAccessAllowed(registrationId, reg as { memberModel?: unknown }, bookingToken)) {
+    // The same public chrome as every ticket page (EventUtilityLayout); only the notice inside differs.
+    return (
+      <EventUtilityLayout>
+        <div data-testid="ticket-access-required" className="mx-auto flex min-h-[60vh] max-w-md flex-col items-center justify-center px-4 py-16 text-center">
+          <h1 className="text-xl font-bold text-foreground">This team ticket needs its secure link</h1>
+          <p className="mt-3 text-[14px] leading-relaxed text-muted-foreground">
+            Open it from the link in the booking confirmation email. Team members: use the link to your own ticket,
+            or find it with your own ticket code.
+          </p>
+        </div>
+      </EventUtilityLayout>
+    )
+  }
 
   // ── Signed download token (null when TICKET_SECRET is not configured) ─────
   const pdfToken = signTicketToken(registrationId)
@@ -172,6 +201,9 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   // The label, the void state and the note now come from ticketValidity (the gate's checkInBlockReason); partial refunds
   // and refunds still in progress keep a valid ticket, as the gate does.
   const validity     = ticketValidity(reg)
+  // Team Registration 2.0 · Phase 7 — the booking holder (team leader) sees every member's own ticket. Null when the
+  // flag is off or the booking is not on the member model: the page is then exactly as before.
+  const team = await loadTeamTickets(registrationId, reg)
   const isCancelled  = validity.voided
   // M2-10 — anything that is not a usable ticket (voided, pending, rejected, waitlisted, unknown status, no code) is
   // presented as NOT valid for entry: no QR, no download / calendar / share, no "present this at the gate".
@@ -355,6 +387,7 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                   </p>
                 </div>
               </div>
+              {team && team.length > 0 && <TeamTickets registrationId={registrationId} team={team} />}
             </div>
 
             {/* ══ Sidebar — actions and certificate ════════════════════════ */}
@@ -402,7 +435,7 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                             Your certificate is ready to download.
                           </p>
                           <a
-                            href={`/api/certificates/download/${registrationId}`}
+                            href={`/api/certificates/download/${registrationId}${(reg as { memberModel?: unknown }).memberModel === 'v2' ? `?access=${encodeURIComponent(pdfToken)}` : ''}`}
                             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-action px-5 py-2.5 text-[13px] font-semibold text-action-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                           >
                             <svg className="size-4" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden>

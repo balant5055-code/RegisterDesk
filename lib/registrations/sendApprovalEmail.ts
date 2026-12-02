@@ -15,8 +15,10 @@ import { writeEmailLog }                  from '@/lib/email-logs/write'
 import { generateIcs }                    from '@/lib/calendar/ics'
 import type { RegistrationDocument }      from './types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
+import { teamTicketsForEmail } from '@/lib/tickets/memberTickets'
 import { meetingAccessForRegistration } from './meetingAccess'
 import type { AttendeeEmailOutcome } from './sendConfirmationEmail'
+import { bookingTicketPageUrl } from '@/lib/tickets/bookingAccess'
 
 export async function sendApprovalEmail(registrationId: string): Promise<void> {
   await sendApprovalEmailOutcome(registrationId)
@@ -106,6 +108,8 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
   const meetingAccess = await meetingAccessForRegistration({
     registrationId, eventSlug: reg.eventSlug, eventDetails: rawDetails, registration: reg,
   })
+  // Team Registration 2.0 · Phase 7 — the leader receives every member's own ticket (member-model bookings only).
+  const teamTickets = await teamTicketsForEmail(registrationId, baseUrl)
 
   let emailStatus: 'sent' | 'failed' = 'failed'
   let emailFailureReason: string | undefined
@@ -124,11 +128,12 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
       ticketCode:         reg.ticketCode,
       passName:           reg.passName,
       registrationId,
-      ticketPageUrl:      `${baseUrl}/tickets/${registrationId}`,
+      ticketPageUrl:      bookingTicketPageUrl(baseUrl, registrationId, reg as { memberModel?: unknown }),   // final-audit B2
       pdfDownloadUrl:     pdfUrl,
       receiptDownloadUrl: receiptUrl,
       icsContent,
       meetingAccess:      meetingAccess ?? undefined,
+      teamTickets,
     }, emailProviderName)
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) {

@@ -72,6 +72,12 @@ export interface GenerateContextInput {
    * the template actually uses them.
    */
   attendeePhotoKey?: string
+  /**
+   * Team Registration 2.0 · Phase 7 — set ONLY for one team member's own certificate. `registrationId` stays the
+   * parent booking (the financial and eligibility record); `attendeeName` / `ticketCode` / `attendeeEmail` are the
+   * member's. The dedup tuple becomes (event, registration, type, member). Absent ⇒ exactly the individual path.
+   */
+  memberId?: string
 }
 
 /**
@@ -300,6 +306,7 @@ export async function generateCertificate(
 ): Promise<GenerateCertificateResult> {
   const { input, certificateType, source, template } = params
   const { eventId, registrationId } = input
+  const memberId = input.memberId || null
 
   // 0. Eligibility gate (P7.1) — never issue to a cancelled/rejected/refunded
   //    registration. Authoritative server-side check; throws when ineligible.
@@ -307,7 +314,7 @@ export async function generateCertificate(
 
   // 1. Fast path — return an already-completed certificate (also covers any
   //    pre-claim records). Strongly consistent Firestore query.
-  const existing = await findCertificate(eventId, registrationId, certificateType)
+  const existing = await findCertificate(eventId, registrationId, certificateType, memberId)
   if (existing) return { certificate: existing, created: false }
 
   // 1b. RD-CERT-2E — the template must actually carry a design. Placed AFTER the fast path
@@ -321,7 +328,7 @@ export async function generateCertificate(
   //    Financial remediation P2-5 — the claim records the allowance ledger its unit comes from, so an
   //    interrupted issuance can be verified and its unit released by the stale-claim sweep.
   const allowanceDraftId = await draftIdForEventSlug(input.eventSlug)
-  const { certificateId, owned } = await reserveCertificateId(eventId, registrationId, certificateType, { allowanceDraftId })
+  const { certificateId, owned } = await reserveCertificateId(eventId, registrationId, certificateType, { allowanceDraftId, memberId })
 
   if (!owned) {
     // Another request owns generation; wait briefly for its record to appear.
@@ -344,7 +351,7 @@ export async function generateCertificate(
     fromAllowance = outcome.mode === 'allowance'
   }
   if (!fromAllowance) {
-    await releaseCertificateClaim(eventId, registrationId, certificateType)
+    await releaseCertificateClaim(eventId, registrationId, certificateType, memberId)
     throw new CertificateAllowanceExhaustedError()
   }
 
@@ -409,6 +416,7 @@ export async function generateCertificate(
       organizerUid:   input.organizerUid,
       issuedBy:       params.issuedBy ?? input.organizerUid,
       registrationId,
+      ...(memberId ? { memberId } : {}),   // Phase 7 — written only on a member's own certificate
       attendeeName:   input.attendeeName,
       attendeeEmail:  input.attendeeEmail,
       eventName:      input.eventName,
@@ -457,7 +465,12 @@ export async function generateCertificate(
     // Reuses the Notification/WhatsApp engine + certificate_ready template. Never throws (a
     // delivery problem must not fail generation). Scheduled with after() so it is not frozen
     // with the response (lib/server/afterResponse); outside a request it runs inline.
-    await runAfterResponse(`certificate-whatsapp ${certificateId}`, () => sendCertificateWhatsApp({
+    // Team Registration 2.0 · Phase 7 — NOT for a member's certificate: the only phone on file is the booking's (the
+    // leader's) or one the leader typed for the member — neither is a verified contact of this member
+    // (lib/registrations/memberContact.memberWhatsAppDelivery). No message, no charge.
+    // Final-audit H3 — member 1 is the booking holder: the booking's phone is THEIR own, so their certificate is sent to
+    // it exactly as before members existed (same engine, same consent rules, same charge). No other member's is.
+    if (!memberId || memberId === `${registrationId}_m1`) await runAfterResponse(`certificate-whatsapp ${certificateId}`, () => sendCertificateWhatsApp({
       certificateId,
       registrationId,
       organizerUid:  input.organizerUid,
@@ -495,7 +508,7 @@ export async function generateCertificate(
     // decide from the records, in one transaction with the claim.
     let settled: Awaited<ReturnType<typeof settleFailedIssuance>> | 'unknown'
     try {
-      settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId })
+      settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId, memberId })
     } catch (e) {
       // Cannot decide now: leave the claim, the unit and the artifact exactly as they are. The stale-claim
       // sweep settles it with the same rules once the claim is old enough (fail closed — never a guess).

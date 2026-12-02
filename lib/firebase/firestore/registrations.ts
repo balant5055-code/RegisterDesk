@@ -13,6 +13,8 @@ import { seatsTaken, type CapacityCounter } from '@/lib/registrations/capacityRe
 import { stageDailyStatsIncrement } from '@/lib/dashboard/dailyStatsAdmin'
 import { registrationRevenueBasisPaise } from '@/lib/registrations/revenueBasis'
 import { deriveStoredEventCapacity } from '@/lib/registrations/capacity'
+import { effectiveCapacityUnit, capacityUnitsFor, bookingHeadcount, teamExtraOf, exceedsCapacity } from '@/lib/registrations/capacityUnit'
+import { teamExtraDeltaForUpdate, teamExtraDelta } from '@/lib/firebase/firestore/registrationCounters'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock, LICENCE_INACTIVE } from '@/lib/licensing/licenceRegistrationBlock'
 import { deletionGateRef, settlementRefusedByDeletionGate, EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
@@ -23,6 +25,10 @@ import { resolveEventWaiver, waiverRegistrationFields } from '@/lib/registration
 import { crmRecordRegistration } from '@/lib/crm/service'
 import { readSessionSnaps, applyReleaseWrites, applyRestoreWrites } from '@/lib/sessions/allocation'
 import { checkInBlockReason } from '@/lib/registrations/checkinEligibility'
+import {
+  isTeamMembersV2Enabled, planTeamMembers, assertMemberCodesUnclaimed, stageTeamMembers,
+  memberModelBookingFields, leaderClaimFields, MEMBER_MODEL_V2, memberAttendanceRecorded, type TeamMemberPlan,
+} from '@/lib/registrations/teamMembers'
 import { COMP_REASON_MIN } from '@/lib/checkin/walkinPayment'
 import {
   appendCheckinHistorySafe, stageCheckinHistory, toCheckinMethod,
@@ -108,6 +114,13 @@ export interface CreateRegistrationInput {
   // counter's checkedInCount is incremented in the same transaction.
   checkInOnCreate?:      { byUid: string; workspaceUid: string }
   /**
+   * Team Registration 2.0 · Phase 8 — an ON-SITE TEAM: the members present at the desk are admitted, PER MEMBER, in
+   * this same transaction (each member's own check-in + one history entry each). The booking is checked in — and the
+   * attendance counter moves, once — only when EVERY member is present (the Phase 5 rule: a booking is checked in when
+   * its whole team is). Requires `team` and teamMembersV2; never together with booking-level `checkInOnCreate`.
+   */
+  memberCheckInOnCreate?: { byUid: string; workspaceUid: string; presentMemberIndexes: number[]; method: CheckinMethod }
+  /**
    * RD-CHECKIN-AUDIT Gap A — the registration's audit entry, written IN the registration transaction
    * (`registrations/{id}/auditLog/{auto}`): the record and the registration commit together or not at all.
    * REQUIRED when `paymentMethod` is 'complimentary' (see ComplimentaryAuditRequiredError).
@@ -132,6 +145,9 @@ export interface CreateRegistrationInput {
   // RD-B3 Task 5 — a TEAM entry (validated by the calling route: lib/registrations/teamRegistration).
   // Still one registration, one seat, one ticket; absent for an individual entry.
   team?:                 TeamRecord
+  // Team Registration 2.0 · Phase 9 — the booking's price breakdown (lib/registrations/teamPricing): present only for a
+  // team priced per participant (teamMembersV2 on). Additive record; `amount` stays the charge.
+  teamPricing?:      { unitPaise: number; quantity: number; subtotalPaise: number }
   // RD-B3 Task 5 — Warn Only matched an existing registration; recorded, never refused.
   duplicateWarning?:     DuplicateWarning
   /**
@@ -145,6 +161,8 @@ export interface CreateRegistrationInput {
 export interface CreateRegistrationResult {
   registrationId: string
   ticketCode:     string
+  /** Team Registration 2.0 — the member document ids, when this TEAM booking was written with members. */
+  memberIds?:     string[]
 }
 
 export class CapacityExceededError extends Error {
@@ -198,6 +216,14 @@ export class UnauthorizedCancellationError extends Error {
  * with it (a reason of at least 3 characters, the granting operator, and an audit entry). Thrown BEFORE the
  * transaction: nothing is written. Defence in depth — the walk-in route already refuses this case.
  */
+/** Phase 8 — an on-site team could not be created on the member model (flag off, no team, or a conflicting request). */
+export class TeamMembersUnavailableError extends Error {
+  constructor(message = 'Team members are not available for this registration') {
+    super(message)
+    this.name = 'TeamMembersUnavailableError'
+  }
+}
+
 export class ComplimentaryAuditRequiredError extends Error {
   constructor() {
     super('A complimentary registration requires a reason, the granting operator and an audit record')
@@ -308,6 +334,9 @@ export async function createRegistration(
     }
   }
 
+  // Phase 8 — member check-in on create is only ever for a team, and never mixed with a booking-level admission.
+  if (input.memberCheckInOnCreate && (input.checkInOnCreate || !input.team)) throw new TeamMembersUnavailableError('Conflicting check-in on create')
+
   const registrationId = crypto.randomUUID()
 
   const normEmail = input.attendee.email  // already normalised by callers
@@ -345,12 +374,48 @@ export async function createRegistration(
         .collection('coupons').doc(input.couponInfo.couponDocId)
     : null
 
+  // Team Registration 2.0 · Phase 1 — a TEAM booking also gets one member document per person, behind the
+  // teamMembersV2 flag (read once, before the transaction; fail-closed). Individual bookings never do.
+  // Phase 9 — the flag also decides whether the event's capacity method is in effect (read once, cached).
+  const teamsOn = await isTeamMembersV2Enabled()
+  const withMembers = !!input.team && teamsOn
+  // Phase 9 — this booking's people (1 for an individual; the team's size for a team) and its extras.
+  const bookingPeople = bookingHeadcount({ registrationType: input.team ? 'team' : undefined, team: input.team ?? null })
+  const bookingTeamExtra = bookingPeople - 1
+  // Phase 8 — an on-site team admits PEOPLE; without the member model there is nobody to admit individually. Refused
+  // before anything is written, never created as a team without members.
+  if (input.memberCheckInOnCreate && !withMembers) throw new TeamMembersUnavailableError()
+  let memberPlan: TeamMemberPlan | null = null
+
   // F1: retry loop — on the extremely rare ticket code collision, generate a new
   //     code and retry.  All other errors propagate immediately to the caller.
   let ticketCode = ''
   for (let attempt = 0; attempt < 5; attempt++) {
     ticketCode = generateTicketCode()
     const ticketCodeClaimRef = adminDb.collection('ticketCodeClaims').doc(ticketCode)
+    // Fresh member codes on every attempt; the SAME deterministic member ids (registrationId is fixed above).
+    memberPlan = withMembers && input.team ? planTeamMembers({
+      registrationId, eventSlug: input.eventSlug, organizerUid: input.organizerUid,
+      passId: input.passId, passName: input.passName, leaderTicketCode: ticketCode,
+      attendee: input.attendee, team: input.team, generateCode: generateTicketCode,
+    }) : null
+    // Phase 8 — the members present at the desk are created already admitted (each one's own check-in).
+    const present = input.memberCheckInOnCreate && memberPlan
+      ? new Set(input.memberCheckInOnCreate.presentMemberIndexes.filter(i => memberPlan!.members.some(m => m.memberIndex === i)))
+      : null
+    if (present && memberPlan && input.memberCheckInOnCreate) {
+      const mc = input.memberCheckInOnCreate
+      for (const m of memberPlan.members) {
+        if (!present.has(m.memberIndex)) continue
+        ;(m as { checkin: unknown }).checkin = {
+          state: 'checked_in', at: FieldValue.serverTimestamp(), by: mc.byUid, workspaceUid: mc.workspaceUid,
+          eventSlug: input.eventSlug, source: mc.method,
+        }
+      }
+    }
+    const membersAdmitted = present?.size ?? 0
+    const teamCompleteOnCreate = !!memberPlan && !!present && membersAdmitted === memberPlan.members.length
+    const admittedOnCreate = !!input.checkInOnCreate || teamCompleteOnCreate
 
     try {
       await adminDb.runTransaction(async txn => {
@@ -396,6 +461,8 @@ export async function createRegistration(
 
         // F1: ticket code collision — throws so outer loop retries with new code
         if (ticketClaimSnap.exists) throw new TicketCodeCollisionError()
+        // Team Registration 2.0 — every member code is checked the same way, in this read phase.
+        if (memberPlan) await assertMemberCodesUnclaimed(txn, memberPlan)
 
         // H2: duplicate check — throws if claim already held by another registration
         if (emailClaimSnap?.exists) {
@@ -436,19 +503,23 @@ export async function createRegistration(
         // commutative FieldValue.increment that needs no prior read, so counts stay
         // exact). Capped events are unchanged: they read + gate here, so capacity is
         // enforced and overselling is impossible.
+        // Team Registration 2.0 · Phase 9 — the event's capacity method (people / bookings) and what THIS booking
+        // consumes under it, decided on the transaction's own event read.
+        const capUnit = effectiveCapacityUnit(eventData as { capacityUnit?: unknown } | null, teamsOn)
+        const units   = capacityUnitsFor(capUnit, bookingPeople)
         let totalCount = 0, passCount = 0
         if (eventCapacity !== null || livePassCapacity !== null) {
           const counterSnap = await txn.get(counterRef)
           // RD-B11 R1 — seats held by paid registrations awaiting approval are taken too.
-          const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, input.passId)
+          const taken = seatsTaken(counterSnap.exists ? counterSnap.data() as CapacityCounter : null, input.passId, capUnit)
           totalCount = taken.event
           passCount  = taken.pass
         }
 
-        if (eventCapacity !== null && totalCount >= eventCapacity) {
+        if (exceedsCapacity(totalCount, units, eventCapacity)) {
           throw new CapacityExceededError('EVENT_CAPACITY_FULL')
         }
-        if (livePassCapacity !== null && passCount >= livePassCapacity) {
+        if (exceedsCapacity(passCount, units, livePassCapacity)) {
           throw new CapacityExceededError('PASS_CAPACITY_FULL')
         }
 
@@ -491,6 +562,8 @@ export async function createRegistration(
           ...waiverRegistrationFields(waiver, input.waiverAcceptance ?? null),
           // RD-B3 Task 5 — nothing at all for an individual entry, so existing readers see no change.
           ...(input.team ? { registrationType: 'team', team: input.team } : {}),
+          // Team Registration 2.0 — additive marker fields; the frozen `team` snapshot above is unchanged.
+          ...(memberPlan ? memberModelBookingFields(memberPlan) : {}),
           ...(input.duplicateWarning ? { duplicateWarning: input.duplicateWarning } : {}),
           ticketCode,
           ticket: {
@@ -508,12 +581,23 @@ export async function createRegistration(
           // it simply was never initialised at birth. Written for EVERY creation path
           // — online, walk-in, import and bulk — because they all come through here.
           hasIdentifier: false,
-          checkedIn:    !!input.checkInOnCreate,
+          checkedIn:    admittedOnCreate,
           ...(input.checkInOnCreate ? {
             checkedInAt:           FieldValue.serverTimestamp(),
             checkedInBy:           input.checkInOnCreate.byUid,         // operator (attribution)
             checkedInWorkspaceUid: input.checkInOnCreate.workspaceUid,
             checkedInSource:       'walkin',
+          } : {}),
+          // Phase 8 — an on-site team: the per-member summary (as the Phase 5 scan keeps it), and the booking's own
+          // admission only when the whole team was present.
+          ...(present && memberPlan && input.memberCheckInOnCreate ? {
+            memberCheckin: { admitted: membersAdmitted, total: memberPlan.members.length, complete: teamCompleteOnCreate, lastAt: FieldValue.serverTimestamp() },
+            ...(teamCompleteOnCreate ? {
+              checkedInAt:           FieldValue.serverTimestamp(),
+              checkedInBy:           input.memberCheckInOnCreate.byUid,
+              checkedInWorkspaceUid: input.memberCheckInOnCreate.workspaceUid,
+              checkedInSource:       'members',
+            } : {}),
           } : {}),
           ...(input.paymentMethod   ? { paymentMethod:   input.paymentMethod }   : {}),
           ...(input.referenceNumber ? { referenceNumber: input.referenceNumber } : {}),
@@ -529,6 +613,7 @@ export async function createRegistration(
           registeredAt: FieldValue.serverTimestamp(),
           updatedAt:    FieldValue.serverTimestamp(),
           ...(input.uid ? { uid: input.uid } : {}),
+          ...(input.teamPricing ? { teamPricing: input.teamPricing } : {}),   // Phase 9
           ...(input.couponInfo ? {
             couponCode:     input.couponInfo.code,
             discountAmount: input.couponInfo.discountAmount,
@@ -563,6 +648,17 @@ export async function createRegistration(
         if (input.checkInOnCreate && input.checkInHistoryOnCreate) {
           stageCheckinHistory(txn, { ...input.checkInHistoryOnCreate, registrationId, action: 'CHECK_IN' })
         }
+        // Phase 8 — one CHECK_IN entry PER admitted member, in this commit (the same shape the Phase 5 scan writes).
+        if (present && memberPlan && input.memberCheckInOnCreate && input.checkInHistoryOnCreate) {
+          for (const m of memberPlan.members) {
+            if (!present.has(m.memberIndex)) continue
+            stageCheckinHistory(txn, {
+              ...input.checkInHistoryOnCreate, registrationId, action: 'CHECK_IN',
+              scope: 'member', memberId: m.memberId, memberName: m.name, memberIndex: m.memberIndex, memberTicketCode: m.ticketCode,
+              ...(teamCompleteOnCreate && m.memberIndex === memberPlan.members[memberPlan.members.length - 1].memberIndex ? { bookingCompleted: true } : {}),
+            })
+          }
+        }
         // Only count confirmed registrations into totalCount/revenue. Pending
         // registrations are counted when the organizer approves them (see
         // approveRegistration) but are tracked in pendingCount so the list
@@ -570,7 +666,8 @@ export async function createRegistration(
         if (!isPending) {
           txn.set(counterRef, buildCounterIncrement(input.eventSlug, input.passId, {
             amountPaise: input.amountPaise ?? 0,   // confirmed revenue (0 for free events)
-            checkedIn:   !!input.checkInOnCreate,  // walk-ins are checked in at creation
+            checkedIn:   admittedOnCreate,         // walk-ins are checked in at creation (a team: only when complete)
+            teamExtra:   bookingTeamExtra,         // Phase 9 — the team's people beyond this one booking
           }), { merge: true })
 
           // RD-DASHBOARD-02 — the organizer daily rollup, in the SAME transaction as
@@ -580,7 +677,7 @@ export async function createRegistration(
           stageDailyStatsIncrement(txn, input.organizerUid, input.eventSlug, Date.now(), {
             action: 'confirm', amountPaise: input.amountPaise ?? 0,
           })
-          if (input.checkInOnCreate) {
+          if (admittedOnCreate) {
             stageDailyStatsIncrement(txn, input.organizerUid, input.eventSlug, Date.now(), { action: 'checkin' })
           }
         } else {
@@ -604,8 +701,11 @@ export async function createRegistration(
         txn.set(ticketCodeClaimRef, {
           registrationId,
           eventSlug: input.eventSlug,
+          ...(memberPlan ? leaderClaimFields(memberPlan) : {}),
           createdAt: FieldValue.serverTimestamp(),
         })
+        // Team Registration 2.0 — m1..mN and the claims of m2..mN, in THIS transaction (exactly-once with the booking).
+        if (memberPlan) stageTeamMembers(txn, memberPlan)
 
         // Idempotency: write key doc atomically so concurrent retries can't double-register
         if (idempotencyRef) {
@@ -657,7 +757,8 @@ export async function createRegistration(
     phone: input.attendee.phone ?? null, registrationId, eventSlug: input.eventSlug, eventName: input.eventName,
   })
 
-  return { registrationId, ticketCode }
+  return { registrationId, ticketCode, ...(memberPlan ? { memberIds: memberPlan.members.map(m => m.memberId) } : {}) }
+
 }
 
 // ─── Ownership resolution ───────────────────────────────────────────────────
@@ -812,6 +913,14 @@ export async function cancelRegistration(
         const amt          = registrationRevenueBasisPaise(reg)
         if (currentTotal > 0)               updates.totalCount                   = FieldValue.increment(-1)
         if (currentPass  > 0)               updates[`passCounts.${reg.passId}`] = FieldValue.increment(-1)
+        // Phase 9 — release the team's extra people with its seat (guarded like the booking's own decrement).
+        {
+          const extra = teamExtraOf(reg as never)
+          const cd = counterData as { teamExtraCount?: number; passTeamExtraCounts?: Record<string, number> }
+          if (extra > 0 && (cd.teamExtraCount ?? 0) >= extra && ((cd.passTeamExtraCounts ?? {})[reg.passId] ?? 0) >= extra) {
+            Object.assign(updates, teamExtraDeltaForUpdate(reg.passId, extra, -1))
+          }
+        }
         if (amt > 0 && currentRev >= amt)   updates.revenuePaise                = FieldValue.increment(-amt)
         txn.update(counterRef, updates)
 
@@ -828,7 +937,7 @@ export async function cancelRegistration(
         stageDailyStatsIncrement(txn, reg.organizerUid, reg.eventSlug, Date.now(), { action: 'record_cancel' })
       } else if (reg.status === 'pending') {
         if ((counterData.pendingCount ?? 0) > 0) updates.pendingCount = FieldValue.increment(-1)
-        if (releaseReservation) Object.assign(updates, buildReservationDeltaForUpdate(reg.passId, -1))
+        if (releaseReservation) Object.assign(updates, buildReservationDeltaForUpdate(reg.passId, -1, teamExtraOf(reg as never)))
         txn.update(counterRef, updates)
       }
     }
@@ -874,6 +983,7 @@ export async function restoreRegistration(
   organizerUid:   string,
 ): Promise<void> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
+  const teamsOnRestore = await isTeamMembersV2Enabled()   // Phase 9 — capacity method in effect
 
   await adminDb.runTransaction(async txn => {
     const regSnap = await txn.get(regRef)
@@ -907,13 +1017,16 @@ export async function restoreRegistration(
       : null
 
     // RD-B11 R1 — seats held by paid registrations awaiting approval are taken too.
-    const { event: totalCount, pass: passCount } = seatsTaken(counterData as CapacityCounter | null, reg.passId)
+    // Phase 9 — the event's capacity method and this booking's units under it.
+    const restoreUnit  = effectiveCapacityUnit(eventData as { capacityUnit?: unknown } | null, teamsOnRestore)
+    const restoreUnits = capacityUnitsFor(restoreUnit, bookingHeadcount(reg as never))
+    const { event: totalCount, pass: passCount } = seatsTaken(counterData as CapacityCounter | null, reg.passId, restoreUnit)
 
     if (licenceBlocked) throw new CapacityBlocksRestoreError(LICENCE_INACTIVE)
 
     // Event-level capacity check
     const eventCapacity = deriveStoredEventCapacity(eventData)
-    if (eventCapacity !== null && totalCount >= eventCapacity) {
+    if (exceedsCapacity(totalCount, restoreUnits, eventCapacity)) {
       throw new CapacityBlocksRestoreError('EVENT_CAPACITY_FULL')
     }
 
@@ -923,7 +1036,7 @@ export async function restoreRegistration(
     const passUnlimited = pass?.unlimited === true
     const passCapacity  = passUnlimited ? null : (typeof pass?.quantity === 'number' ? pass.quantity : null)
 
-    if (passCapacity !== null && passCount >= passCapacity) {
+    if (exceedsCapacity(passCount, restoreUnits, passCapacity)) {
       throw new CapacityBlocksRestoreError('PASS_CAPACITY_FULL')
     }
 
@@ -943,7 +1056,7 @@ export async function restoreRegistration(
     })
 
     // Re-confirm: restore the seat + its revenue and release the cancelled slot.
-    const restoreUpdate = buildCounterIncrement(reg.eventSlug, reg.passId, { amountPaise: registrationRevenueBasisPaise(reg) })   // RD-FIN-02 B5
+    const restoreUpdate = buildCounterIncrement(reg.eventSlug, reg.passId, { amountPaise: registrationRevenueBasisPaise(reg), teamExtra: teamExtraOf(reg as never) })   // RD-FIN-02 B5 · Phase 9
 
     // Mirror of cancel: give the ORIGINAL day back its registration and revenue, and
     // un-record the cancellation on today's bucket.
@@ -962,6 +1075,19 @@ export async function restoreRegistration(
 }
 
 // ─── Check-in ─────────────────────────────────────────────────────────────────
+
+/**
+ * Team Registration 2.0 · Phase 5 — a booking-level check-in or undo on a TEAM booking whose attendance is kept
+ * per member. Refused (never half-applied): with teamMembersV2 on, members are checked in individually; and a
+ * booking that already has individually admitted members can never have its check-in undone at booking level,
+ * flag or not — that would orphan their attendance records.
+ */
+export class MemberLevelCheckinError extends Error {
+  constructor() {
+    super('MEMBER_LEVEL_CHECKIN')
+    this.name = 'MemberLevelCheckinError'
+  }
+}
 
 export class CheckInNotAllowedError extends Error {
   constructor(public readonly reason: 'CANCELLED' | 'PENDING' | 'REJECTED' | 'REFUNDED') {
@@ -986,6 +1112,7 @@ export async function checkInRegistration(
   opts:           { byUid: string; workspaceUid: string; source?: string },
 ): Promise<CheckInOutcome> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
+  const membersOn = await isTeamMembersV2Enabled()
 
   // RD-CHECKIN-2.0 — captured for the history entry appended after the transaction.
   // Only set on the branch that actually admits someone, so an idempotent repeat
@@ -999,6 +1126,9 @@ export async function checkInRegistration(
     const reg = regSnap.data() as RegistrationDocument
     if (reg.organizerUid !== organizerUid) throw new UnauthorizedCancellationError()
     if (reg.checkedIn) return { status: 'already_checked_in' }   // idempotent — no counter change
+    // Team Registration 2.0 · Phase 5 — a member-model team is checked in member by member.
+    // Final-audit H5 — and, whatever the flag, never once a member's own admission (or a legacy group admission) exists.
+    if ((membersOn && (reg as { memberModel?: string }).memberModel === MEMBER_MODEL_V2) || memberAttendanceRecorded(reg as unknown as Record<string, unknown>)) throw new MemberLevelCheckinError()
 
     // RD-ORGANIZER-01 P0-1: canonical eligibility (shared with the QR scan route).
     const blockReason = checkInBlockReason(reg)
@@ -1062,6 +1192,7 @@ export async function uncheckInRegistration(
   organizerUid:   string,
   opts:           { byUid: string; workspaceUid: string },
 ): Promise<UncheckInOutcome> {
+  const membersOn = await isTeamMembersV2Enabled()   // Team Registration 2.0 · Phase 5
   const regRef = adminDb.collection('registrations').doc(registrationId)
 
   // RD-CHECKIN-2.0 — captured INSIDE the transaction, from the state that is about
@@ -1077,6 +1208,10 @@ export async function uncheckInRegistration(
     const reg = snap.data() as RegistrationDocument
     if (reg.organizerUid !== organizerUid) throw new UnauthorizedCancellationError()
     if (!reg.checkedIn) return { status: 'not_checked_in' }   // idempotent — nothing to undo
+    // Team Registration 2.0 · Phase 5 — never undo a booking whose attendance is kept per member.
+    const mc = (reg as { memberModel?: string; memberCheckin?: { admitted?: number } })
+    // Final-audit H5 — whatever the flag: no booking-level undo once member attendance (individual or legacy group) exists.
+    if ((membersOn && mc.memberModel === MEMBER_MODEL_V2) || memberAttendanceRecorded(reg as unknown as Record<string, unknown>)) throw new MemberLevelCheckinError()
 
     reverted = {
       eventSlug: reg.eventSlug,
@@ -1256,6 +1391,7 @@ export async function approveRegistration(
   organizerUid:   string,
 ): Promise<void> {
   const regRef = adminDb.collection('registrations').doc(registrationId)
+  const teamsOnApprove = await isTeamMembersV2Enabled()   // Phase 9 — capacity method in effect
 
   await adminDb.runTransaction(async txn => {
     // ── reads ──
@@ -1305,11 +1441,14 @@ export async function approveRegistration(
     // against confirmed + reserved seats.
     const reserved = reg.capacityReserved === true
     if (!reserved) {
-      const { event: totalCount, pass: passCount } = seatsTaken(counterData as CapacityCounter | null, reg.passId)
+      // Phase 9 — the event's capacity method and this booking's units under it.
+      const approveUnit  = effectiveCapacityUnit(eventData as { capacityUnit?: unknown } | null, teamsOnApprove)
+      const approveUnits = capacityUnitsFor(approveUnit, bookingHeadcount(reg as never))
+      const { event: totalCount, pass: passCount } = seatsTaken(counterData as CapacityCounter | null, reg.passId, approveUnit)
 
       // Event-level capacity check
       const eventCapacity = deriveStoredEventCapacity(eventData)
-      if (eventCapacity !== null && totalCount >= eventCapacity) {
+      if (exceedsCapacity(totalCount, approveUnits, eventCapacity)) {
         throw new CapacityBlocksApprovalError('EVENT_CAPACITY_FULL')
       }
 
@@ -1319,7 +1458,7 @@ export async function approveRegistration(
       const passUnlimited = pass?.unlimited === true
       const passCapacity  = passUnlimited ? null : (typeof pass?.quantity === 'number' ? pass.quantity : null)
 
-      if (passCapacity !== null && passCount >= passCapacity) {
+      if (exceedsCapacity(passCount, approveUnits, passCapacity)) {
         throw new CapacityBlocksApprovalError('PASS_CAPACITY_FULL')
       }
     }
@@ -1356,11 +1495,13 @@ export async function approveRegistration(
 
     // Count this registration now that it's confirmed: seat + revenue in, and
     // release the pending slot it held.
-    const approveUpdate = buildCounterIncrement(reg.eventSlug, reg.passId, { amountPaise: registrationRevenueBasisPaise(reg) })   // RD-FIN-02 B5
+    const approveUpdate = buildCounterIncrement(reg.eventSlug, reg.passId, { amountPaise: registrationRevenueBasisPaise(reg), teamExtra: teamExtraOf(reg as never) })   // RD-FIN-02 B5 · Phase 9
     if (reserved) {
       // The reserved seat becomes the confirmed one. Nested-map form: applied with set({ merge }).
       approveUpdate.reservedCount      = FieldValue.increment(-1)
       approveUpdate.reservedPassCounts = { [reg.passId]: FieldValue.increment(-1) }
+      // Phase 9 — the team's reserved people become confirmed ones too.
+      Object.assign(approveUpdate, teamExtraDelta(reg.passId, teamExtraOf(reg as never), -1, 'reserved'))
     }
 
     // Attributed to TODAY: a manually approved registration becomes real revenue on
@@ -1438,7 +1579,7 @@ export async function rejectRegistration(
         pendingCount:  FieldValue.increment(-1),
         rejectedCount: FieldValue.increment(1),
         updatedAt:     FieldValue.serverTimestamp(),
-        ...(releaseReservation ? buildReservationDelta(reg.passId, -1) : {}),
+        ...(releaseReservation ? buildReservationDelta(reg.passId, -1, teamExtraOf(reg as never)) : {}),
       },
       { merge: true },
     )

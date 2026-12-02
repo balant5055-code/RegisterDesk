@@ -190,7 +190,7 @@ async function deleteOne(
     if (cert.registrationId && cert.certificateType) {
       batch.delete(
         adminDb.collection(COLLECTIONS.CLAIMS)
-          .doc(certificateClaimId(cert.eventId, cert.registrationId, cert.certificateType)),
+          .doc(certificateClaimId(cert.eventId, cert.registrationId, cert.certificateType, (cert as { memberId?: string }).memberId)),
       )
     }
     await batch.commit()

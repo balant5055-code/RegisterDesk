@@ -22,7 +22,9 @@ import { loadOrganizerEmailBranding, resolveEmailBranding } from '@/lib/email/br
 import { sendWhatsAppConfirmation }         from './sendWhatsAppConfirmation'
 import { runAfterResponse }                 from '@/lib/server/afterResponse'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
+import { teamTicketsForEmail } from '@/lib/tickets/memberTickets'
 import { meetingAccessForRegistration } from './meetingAccess'
+import { bookingTicketPageUrl } from '@/lib/tickets/bookingAccess'
 
 // ─── Args ─────────────────────────────────────────────────────────────────────
 
@@ -197,6 +199,12 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
   // RD-MEETING-ACCESS-01 — online / hybrid joining details, only for a confirmed registration of
   // this event (checked against the registration document, server-side).
   const meetingAccess = await meetingAccessForRegistration({ registrationId, eventSlug, eventDetails: rawDetails })
+  // Team Registration 2.0 · Phase 7 — the leader receives every member's own ticket (member-model bookings only).
+  const teamTickets = await teamTicketsForEmail(registrationId, baseUrl)
+  // Final-audit B2 — a member-model booking's page needs the booking token, so the holder's link carries it (read
+  // here: the confirmation is built from its args, which do not say whether the booking is on the member model).
+  const ticketPageUrl = bookingTicketPageUrl(baseUrl, registrationId,
+    await adminDb.collection('registrations').doc(registrationId).get().then(s => s.data() as { memberModel?: unknown } | undefined).catch(() => undefined))
 
   let emailStatus: 'sent' | 'failed' = 'failed'
   let emailFailureReason: string | undefined
@@ -218,7 +226,7 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
       ticketCode,
       passName,
       registrationId,
-      ticketPageUrl:      `${baseUrl}/tickets/${registrationId}`,
+      ticketPageUrl,
       pdfDownloadUrl:     pdfUrl,
       receiptDownloadUrl: receiptUrl,
       icsContent,
@@ -226,6 +234,7 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
       // carries no attendee fees), so the email is unchanged for every registration sent today.
       feeBreakdown: buildAttendeeFeeBreakdown(financials) ?? undefined,
       meetingAccess: meetingAccess ?? undefined,
+      teamTickets,
     }, emailProviderName)
 
     emailStatus = result.success ? 'sent' : 'failed'

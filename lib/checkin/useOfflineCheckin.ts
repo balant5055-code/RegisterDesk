@@ -20,9 +20,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   setCurrentEvent, replaceAttendees, getAttendee, markLocalCheckedIn,
-  countAttendees, enqueue, getQueue, updateQueueItem, isQueued, stampHandover,
+  countAttendees, enqueue, getQueue, updateQueueItem, isQueued, stampHandover, getDeviceId, newScanId,
   type QueueItem,
 } from '@/lib/checkin/offlineDb'
+import type { MemberTicketInfo } from '@/lib/checkin/memberCheckin'
 import {
   runOfflineSync, isReplayable, isOwnConflict, isHandoverConflict, recoveryGroups, retryDelayMs,
   type RecoveryGroup,
@@ -89,7 +90,13 @@ export interface OfflineCheckin {
   checkRecovery: (eventSlug: string, operatorUid: string | null) => Promise<RecoveryStanding | null>
   /** Gap B — record an approval on the server, attach it to the group's items, and sync them. */
   approveHandover: (group: RecoveryGroup, reason: string) => Promise<{ ok: true; stamped: number } | { ok: false; error: string }>
+  /** Team Registration 2.0 · Phase 6 — this operator's latest offline scans at THIS event, newest first, each with
+   *  its own state (pending / synced / duplicate / conflict). */
+  scans:         QueueItem[]
 }
+
+/** Phase 6 — how many of this operator's offline scans the gate lists. */
+const SCAN_LIST_LIMIT = 12
 
 export function useOfflineCheckin({ eventSlug, eventName, token, getToken, operatorUid = null, operatorName = null, onSynced }: Params): OfflineCheckin {
   const [online,         setOnline]         = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
@@ -103,6 +110,14 @@ export function useOfflineCheckin({ eventSlug, eventName, token, getToken, opera
   const [truncated,      setTruncated]      = useState(false)
   const [syncing,        setSyncing]        = useState(false)
   const [cacheError,     setCacheError]     = useState<string | null>(null)
+  const [scans,          setScans]          = useState<QueueItem[]>([])
+  // Phase 6 — this browser's id (kept in IndexedDB across restarts) and this gate page's own session id.
+  const deviceIdRef      = useRef<string | null>(null)
+  const gateSessionIdRef = useRef<string>('')
+  useEffect(() => {
+    if (!gateSessionIdRef.current) gateSessionIdRef.current = newScanId()
+    getDeviceId().then(id => { deviceIdRef.current = id }).catch(() => { /* evidence only */ })
+  }, [])
   const syncingRef  = useRef(false)
   const failuresRef = useRef(0)
   const retryTimer  = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -115,8 +130,14 @@ export function useOfflineCheckin({ eventSlug, eventName, token, getToken, opera
         setOtherPending(queue.filter(i => (i.status === 'pending' || i.status === 'failed') && !isReplayable(i, operatorUid)).length)
         setConflicts(queue.filter(i => isOwnConflict(i, operatorUid)))
         setRecovery(recoveryGroups(queue, operatorUid))
+        // Phase 6 — the per-scan list: this operator's own scans (and handovers they approved) at this event.
+        setScans(queue
+          .filter(i => i.eventSlug === eventSlug && !!operatorUid
+            && (i.operatorUid === operatorUid || i.handover?.approvedBy === operatorUid))
+          .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))
+          .slice(0, SCAN_LIST_LIMIT))
       }).catch(() => { /* counts are best-effort */ })
-  }, [operatorUid])
+  }, [operatorUid, eventSlug])
 
   const refreshCache = useCallback(() => {
     if (!token) return
@@ -146,6 +167,50 @@ export function useOfflineCheckin({ eventSlug, eventName, token, getToken, opera
     if (blockReason) return { success: false, error: OFFLINE_BLOCK_ERROR[blockReason] }
 
     const attendee = { name: att.attendeeName, passName: att.passName }
+    // Phase 6 — every queued scan carries its own identity (idempotency key, device, gate session).
+    const scanIdentity = {
+      idempotencyKey: newScanId(),
+      ...(deviceIdRef.current ? { deviceId: deviceIdRef.current } : {}),
+      ...(gateSessionIdRef.current ? { gateSessionId: gateSessionIdRef.current } : {}),
+    }
+
+    // ── Team Registration 2.0 · Phase 6 — a team member's OWN ticket ─────────
+    // Admits THAT member only, exactly as online (Phase 5): the device records one member, nobody else's entry
+    // changes, and the replay names the member so the server can confirm it is the same person. The leader's
+    // booking code is member 1's entry, so it can never admit the team.
+    if (att.member) {
+      const m = att.member
+      if (m.memberStatus !== 'active') return { success: false, error: 'MEMBER_INACTIVE' }
+      const base: Omit<MemberTicketInfo, 'checkin'> = {
+        memberId: m.memberId, memberIndex: m.memberIndex, teamSize: m.teamSize, teamName: m.teamName, role: m.role,
+        isCaptain: false, bookingRef: m.bookingRef, registrationId: att.registrationId,
+      }
+      if (m.state !== 'not_checked_in' || await isQueued(code)) {
+        // legacy_group stays legacy_group: a historical team admission is never re-labelled as an individual one.
+        const state = m.state === 'legacy_group' ? 'legacy_group' as const : 'checked_in' as const
+        return {
+          success: true, alreadyCheckedIn: true, attendee, checkedInAt: att.checkedInAt ?? undefined,
+          member: { ...base, checkin: { state, at: att.checkedInAt ?? null, by: null, byName: null } },
+        }
+      }
+      const at = new Date().toISOString()
+      await markLocalCheckedIn(code, at)
+      await enqueue({
+        ticketCode: code, registrationId: att.registrationId, attendeeName: att.attendeeName,
+        eventSlug, ...(eventName ? { eventName } : {}), scannedAt: at, source: 'offline', status: 'pending',
+        ...(operatorUid ? { operatorUid } : {}),
+        ...(operatorUid && operatorName ? { operatorName } : {}),
+        ...scanIdentity,
+        memberId: m.memberId, memberIndex: m.memberIndex, teamSize: m.teamSize, teamName: m.teamName,
+        bookingRef: m.bookingRef, organizerUid: m.organizerUid,
+      })
+      refreshCounts()
+      return {
+        success: true, alreadyCheckedIn: false, attendee, checkedInAt: at,
+        member: { ...base, checkin: { state: 'checked_in', at, by: operatorUid, byName: operatorName } },
+      }
+    }
+
     if (att.checkedIn || await isQueued(code)) {
       return { success: true, alreadyCheckedIn: true, attendee, checkedInAt: att.checkedInAt ?? undefined }
     }
@@ -164,6 +229,7 @@ export function useOfflineCheckin({ eventSlug, eventName, token, getToken, opera
       eventSlug, ...(eventName ? { eventName } : {}), scannedAt: at, source: 'offline', status: 'pending',
       ...(operatorUid ? { operatorUid } : {}),
       ...(operatorUid && operatorName ? { operatorName } : {}),
+      ...scanIdentity,
     })
     refreshCounts()
     return { success: true, alreadyCheckedIn: false, attendee, checkedInAt: at }
@@ -305,6 +371,6 @@ export function useOfflineCheckin({ eventSlug, eventName, token, getToken, opera
   return {
     online, cachedCount, pendingCount, conflictCount: conflicts.length, conflicts, otherOperatorPending: otherPending,
     authRequired, retryScheduled, truncated, syncing, cacheError, refreshCache, scanOffline, syncNow, retryConflict,
-    recovery, checkRecovery, approveHandover,
+    recovery, checkRecovery, approveHandover, scans,
   }
 }

@@ -156,8 +156,10 @@ describe('6 · source contracts', () => {
     expect(R).toContain('isOwner: authz.isOwner')
   })
   it('a card is billed only AFTER it renders, and only through the claim transaction', () => {
-    const p = G.slice(G.indexOf('async processItem({ item, reg }, job, ctx)'))
-    expect(p.indexOf('await renderCard(job, ctx, item.registrationId, reg!)')).toBeLessThan(p.indexOf('claimBadgeForItem(job, item.registrationId)'))
+    // Team Registration 2.0 · Phase 8 — the unit is the item's subject (booking, or one team member's card).
+    const p = G.slice(G.indexOf('async processItem({ item, subj }, job, ctx)'))
+    expect(p.indexOf('await renderCard(job, ctx, subj)')).toBeGreaterThan(0)
+    expect(p.indexOf('await renderCard(job, ctx, subj)')).toBeLessThan(p.indexOf('claimBadgeForItem(job, item.registrationId)'))
     expect(p).toContain('if (billed) await markBilledItemFailed(job.jobId, item.registrationId, message)')
   })
   it('the store refers to the same jobs collection as generationJob', async () => {

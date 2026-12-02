@@ -15,16 +15,30 @@ export interface CapacityCounter {
   passCounts?:         unknown
   reservedCount?:      unknown
   reservedPassCounts?: unknown
+  /** Team Registration 2.0 · Phase 9 — people beyond one per booking (lib/registrations/capacityUnit). */
+  teamExtraCount?:              unknown
+  passTeamExtraCounts?:         unknown
+  reservedTeamExtraCount?:      unknown
+  reservedPassTeamExtraCounts?: unknown
 }
 
 const n = (v: unknown): number => typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0
 const map = (v: unknown): Record<string, unknown> => v && typeof v === 'object' ? v as Record<string, unknown> : {}
 
-/** Seats taken for capacity purposes: confirmed + reserved, event-wide and for this pass. */
-export function seatsTaken(counter: CapacityCounter | null | undefined, passId: string): { event: number; pass: number } {
-  return {
+/**
+ * Seats taken for capacity purposes: confirmed + reserved, event-wide and for this pass. Booking-based (the default,
+ * every existing caller): BOOKINGS, exactly as before. People-based (Team Registration 2.0 · Phase 9): bookings plus
+ * the people beyond one per team booking — i.e. people.
+ */
+export function seatsTaken(counter: CapacityCounter | null | undefined, passId: string, unit: 'person' | 'registration' = 'registration'): { event: number; pass: number } {
+  const bookings = {
     event: n(counter?.totalCount) + n(counter?.reservedCount),
     pass:  n(map(counter?.passCounts)[passId]) + n(map(counter?.reservedPassCounts)[passId]),
+  }
+  if (unit !== 'person') return bookings
+  return {
+    event: bookings.event + n(counter?.teamExtraCount) + n(counter?.reservedTeamExtraCount),
+    pass:  bookings.pass + n(map(counter?.passTeamExtraCounts)[passId]) + n(map(counter?.reservedPassTeamExtraCounts)[passId]),
   }
 }
 

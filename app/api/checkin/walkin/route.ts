@@ -20,10 +20,16 @@ import { adminDb }                   from '@/lib/firebase/admin'
 import {
   createRegistration,
   CapacityExceededError, DuplicateRegistrationError, IdempotencyHitError, ComplimentaryAuditRequiredError,
+  TeamMembersUnavailableError,
 } from '@/lib/firebase/firestore/registrations'
+import { validateTeamSubmission, resolveRegistrationMode, teamSizeBounds, type TeamSettingsInput, type TeamRecord } from '@/lib/registrations/teamRegistration'
+import { isTeamMembersV2Enabled, REGISTRATION_MEMBERS_COLLECTION } from '@/lib/registrations/teamMembers'
+import { parseTeamWalkin, sameTeamRoster } from '@/lib/checkin/teamWalkin'
 import { EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import { autoAssignIfEnabled, consumeIdentifier } from '@/lib/identifiers/engine'
 import { decideWalkinPayment } from '@/lib/checkin/walkinPayment'
+import { bookingPrice } from '@/lib/registrations/teamPricing'
+import { effectiveCapacityUnit } from '@/lib/registrations/capacityUnit'
 import type { WorkspaceContext } from '@/lib/team/workspace'
 import { confirmationOutboxId, scheduleAttendeeDelivery } from '@/lib/notifications/attendeeOutbox'
 
@@ -40,7 +46,7 @@ function canGrantComplimentary(authz: WorkspaceContext): boolean {
 
 interface LivePass { id: string; name: string; price: number; unlimited: boolean; quantity: number | null; status?: string }
 
-type LoadedEvent = { ok: true; passes: LivePass[]; eventName: string; rules?: { limitPerEmail?: boolean; limitPerMobile?: boolean } }
+type LoadedEvent = { ok: true; passes: LivePass[]; eventName: string; capacityUnit?: unknown; rules?: { limitPerEmail?: boolean; limitPerMobile?: boolean; registrationMode?: unknown; teamSettings?: TeamSettingsInput | null } }
 type LoadResult  = { ok: false; error: NextResponse } | LoadedEvent
 
 /** Loads an event the caller's workspace owns, or returns an error response. */
@@ -64,8 +70,8 @@ async function loadOwnedEvent(slug: string, workspaceUid: string): Promise<LoadR
   const details   = event.eventDetails as Record<string, unknown> | undefined
   const info      = details?.info as Record<string, unknown> | undefined
   const eventName = typeof info?.name === 'string' ? info.name : 'Event'
-  const rules     = (event.registrationForm as { registrationRules?: { limitPerEmail?: boolean; limitPerMobile?: boolean } } | null)?.registrationRules
-  return { ok: true, passes, eventName, rules }
+  const rules     = (event.registrationForm as { registrationRules?: LoadedEvent['rules'] } | null)?.registrationRules
+  return { ok: true, passes, eventName, rules, capacityUnit: (event as { capacityUnit?: unknown }).capacityUnit }
 }
 
 // ─── GET — passes + remaining capacity for the walk-in form ───────────────────
@@ -110,11 +116,15 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   const counterSnap = await adminDb.collection('registrationCounters').doc(slug).get()
   const passCounts  = (counterSnap.data()?.passCounts ?? {}) as Record<string, number>
+  // Team Registration 2.0 · Phase 9 — on a people-based event a pass's places are taken by PEOPLE: the extra members of
+  // its team bookings count too. Booking-based (and flag off) is unchanged.
+  const peopleBased = effectiveCapacityUnit({ capacityUnit: loaded.capacityUnit }, await isTeamMembersV2Enabled()) === 'person'
+  const passExtras  = peopleBased ? (counterSnap.data()?.passTeamExtraCounts ?? {}) as Record<string, number> : {}
 
   const passes = loaded.passes
     .filter(p => p.id && p.status !== 'inactive')
     .map(p => {
-      const sold = passCounts[p.id] ?? 0
+      const sold = (passCounts[p.id] ?? 0) + (passExtras[p.id] ?? 0)
       return {
         id:        p.id,
         name:      p.name,
@@ -126,9 +136,16 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       }
     })
 
+  // Team Registration 2.0 · Phase 8 — whether this event takes ON-SITE TEAMS here (flag on AND the event takes teams),
+  // and the event's own team rules for the panel's form. The POST re-decides everything.
+  const mode = resolveRegistrationMode(loaded.rules)
+  const teamWalkin = (await isTeamMembersV2Enabled()) && mode !== 'individual'
+    ? { enabled: true, mode, ...teamSizeBounds(loaded.rules?.teamSettings), teamNameRequired: loaded.rules?.teamSettings?.teamNameRequired !== false, captainRequired: loaded.rules?.teamSettings?.captainRequired === true }
+    : { enabled: false }
+
   // M3 — tells the panel whether to OFFER Complimentary on a paid pass. The POST re-decides it regardless.
   return NextResponse.json(
-    { eventName: loaded.eventName, passes, canComplimentary: canGrantComplimentary(authz) },
+    { eventName: loaded.eventName, passes, canComplimentary: canGrantComplimentary(authz), teamWalkin },
     { headers: { 'Cache-Control': 'no-store' } },
   )
 }
@@ -145,6 +162,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   let body: {
     slug?: unknown; passId?: unknown; name?: unknown; email?: unknown; phone?: unknown; paymentMode?: unknown
     referenceNumber?: unknown; reason?: unknown; idempotencyKey?: unknown
+    /** Team Registration 2.0 · Phase 8 — an on-site TEAM (the leader is `name` / `email` / `phone`). */
+    team?: unknown; presentMembers?: unknown
   }
   try { body = await req.json() } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 }) }
 
@@ -194,8 +213,32 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // `registrations` only, with a reason — Complimentary. Everything else is refused before anything is
   // written, whatever the request says.
   const pricePaise = Math.round((pass.price || 0) * 100)
+
+  // ── Team Registration 2.0 · Phase 8 — an ON-SITE TEAM ─────────────────────────────────────────────────
+  // Only with the feature on (checked HERE, not just hidden in the panel) and on an event that takes teams. The roster
+  // is validated by the SAME rules as online registration (validateTeamSubmission); the leader is member 1. One
+  // booking. Phase 9: priced per participant (the pass price × the team's size) and counted as its people on a
+  // people-based event — the same rules as an online team. Parsed BEFORE the payment is decided, so the amount
+  // collected at the desk is the team's total.
+  // Members present at the desk are admitted individually in the creation transaction; the rest check in later with
+  // their own codes. Leader-entered member contacts are recorded as typed — never treated as verified.
+  let team: TeamRecord | null = null
+  let presentMemberIndexes: number[] = []
+  if (body.team !== undefined && body.team !== null) {
+    if (!await isTeamMembersV2Enabled()) {
+      return NextResponse.json({ error: 'On-site team registration is not available.', reason: 'TEAM_WALKIN_DISABLED' }, { status: 400 })
+    }
+    const parsed = parseTeamWalkin(loaded.rules ?? null, body.team, body.presentMembers, validateTeamSubmission)
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error, reason: parsed.code }, { status: 400 })
+    team = parsed.team
+    presentMemberIndexes = parsed.presentMemberIndexes
+  }
+
+  // ── Payment, decided against the booking's total (Phase 9: pass price × participants for a team) ─────────
+  // `team` is set only with teamMembersV2 on (refused above otherwise), so an individual walk-in is priced as before.
+  const price = bookingPrice(pricePaise, team, team !== null)
   const payment = decideWalkinPayment({
-    pricePaise, mode: body.paymentMode, canComp: canGrantComplimentary(authz), reason: body.reason,
+    pricePaise: price.subtotalPaise, mode: body.paymentMode, canComp: canGrantComplimentary(authz), reason: body.reason,
   })
   if (!payment.ok) {
     return NextResponse.json({ error: payment.message, reason: payment.error }, { status: payment.status })
@@ -221,7 +264,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       referenceNumber:       referenceNumber || undefined,
       amountPaise,
       paymentStatusOverride,
-      checkInOnCreate: { byUid: callerUid, workspaceUid: uid },
+      ...(price.quantity > 1 ? { teamPricing: price } : {}),   // Phase 9
+      // An individual walk-in is admitted as before; an on-site team admits its PRESENT MEMBERS individually (Phase 8).
+      ...(team
+        ? { team, memberCheckInOnCreate: { byUid: callerUid, workspaceUid: uid, presentMemberIndexes, method: 'walkin' as const } }
+        : { checkInOnCreate: { byUid: callerUid, workspaceUid: uid } }),
       // Gap A — one commit: registration + admission + audit + history (+ the complimentary grant).
       auditOnCreate: {
         action: 'walkin_created', actor: callerUid, actorType: 'organizer', workspaceUid: uid,
@@ -233,6 +280,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           referenceNumber: referenceNumber || null,
           complimentary:   payment.complimentary,
           reason:          payment.reason,
+          // Phase 8 — an on-site team: its shape, never its members' contact details.
+          ...(team ? { teamName: team.name || null, teamSize: team.size, membersPresent: presentMemberIndexes.length } : {}),
         },
       },
       ...(payment.complimentary && payment.reason
@@ -250,9 +299,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       // attempt created instead of creating a second one. Namespaced so it can never match a key minted by
       // public registration on the same event.
       ...(idempotencyKey ? { idempotencyKey: `walkin_${idempotencyKey}` } : {}),
-      // EMAIL-REL-2 — a walk-in is a confirmed registration with a validated address: its confirmation (ticket) is staged
-      // on the durable outbox in the registration transaction; delivery re-checks the Phase 1 eligibility rule.
-      stageConfirmationEmail: true,
+        // EMAIL-REL-2 — a walk-in is a confirmed registration with a validated address: its confirmation (ticket) is staged
+        // on the durable outbox in the registration transaction; delivery re-checks the Phase 1 eligibility rule.
+        stageConfirmationEmail: true,
     })
     scheduleAttendeeDelivery(confirmationOutboxId(result.registrationId))
 
@@ -266,7 +315,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // assignment, so events without identifier setup are unaffected. The walk-in
     // is already checked in, so consume the identifier immediately too.
     let identifier: string | null = null
-    try {
+    // Phase 8 — identifiers are per BOOKING and not member-aware: an on-site team is not auto-assigned one.
+    if (!team) try {
       const assigned = await autoAssignIfEnabled({
         eventSlug: slug, registrationId: result.registrationId,
         actor: callerUid, source: 'walkin', passId,
@@ -285,6 +335,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       registrationId: result.registrationId,
       ticketCode:     result.ticketCode,
       ...(identifier ? { identifier } : {}),
+      ...(team ? { members: await teamMembersOf(result.registrationId) } : {}),
     }, { status: 201 })
   } catch (err) {
     if (err instanceof IdempotencyHitError) {
@@ -295,9 +346,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       if (!prior || prior.organizerUid !== uid || prior.eventSlug !== slug || prior.registrationSource !== 'walkin') {
         return NextResponse.json({ error: 'This submission key was already used.', reason: 'IDEMPOTENCY_KEY_CONFLICT' }, { status: 409 })
       }
+      // Phase 8 — a retry must be the SAME submission: a changed roster (or team ↔ individual) is refused, never
+      // answered with the booking the first attempt created for a different set of people.
+      const priorTeam = (prior as { team?: TeamRecord }).team ?? null
+      if (!sameTeamRoster(priorTeam, team)) {
+        return NextResponse.json({ error: 'This submission was already registered with a different team. Start a new registration.', reason: 'ROSTER_CHANGED' }, { status: 409 })
+      }
       return NextResponse.json({
         success: true, registrationId: err.registrationId, ticketCode: err.ticketCode, idempotentReplay: true,
+        ...(priorTeam ? { members: await teamMembersOf(err.registrationId) } : {}),
       }, { status: 200 })
+    }
+    if (err instanceof TeamMembersUnavailableError) {
+      return NextResponse.json({ error: 'On-site team registration is not available.', reason: 'TEAM_WALKIN_DISABLED' }, { status: 409 })
     }
     if (err instanceof ComplimentaryAuditRequiredError) {
       return NextResponse.json({ error: 'A reason is required for a complimentary admission.', reason: 'REASON_REQUIRED' }, { status: 400 })
@@ -322,4 +383,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     console.error('[walkin] registration failed:', err)
     return NextResponse.json({ error: 'Registration failed. Please try again.' }, { status: 500 })
   }
+}
+
+/**
+ * Team Registration 2.0 · Phase 8 — what the desk shows after an on-site team registers: each member's place, name,
+ * OWN ticket code and whether they were admitted. Never anyone's email or phone (the operator typed them; they are
+ * not echoed back). Read from the members the booking itself lists.
+ */
+async function teamMembersOf(registrationId: string): Promise<Array<{ memberId: string; memberIndex: number; name: string; role: string; ticketCode: string; checkedIn: boolean }>> {
+  const reg = (await adminDb.collection('registrations').doc(registrationId).get()).data() as { memberIds?: unknown } | undefined
+  const ids = Array.isArray(reg?.memberIds) ? (reg!.memberIds as unknown[]).filter((x): x is string => typeof x === 'string') : []
+  if (ids.length === 0) return []
+  const snaps = await adminDb.getAll(...ids.map(id => adminDb.collection(REGISTRATION_MEMBERS_COLLECTION).doc(id)))
+  return snaps.filter(s => s.exists).map(s => s.data() as { memberId: string; memberIndex: number; name: string; role: string; ticketCode: string; checkin?: { state?: string } })
+    .sort((a, b) => a.memberIndex - b.memberIndex)
+    .map(m => ({ memberId: m.memberId, memberIndex: m.memberIndex, name: m.name, role: m.role, ticketCode: m.ticketCode, checkedIn: m.checkin?.state === 'checked_in' }))
 }

@@ -13,6 +13,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { adminAuth }                 from '@/lib/firebase/admin'
 import { checkDuplicateRegistration, findDuplicateWarning, resolveDuplicatePolicy } from '@/lib/registrations/duplicateCheck'
 import { validateTeamSubmission } from '@/lib/registrations/teamRegistration'
+import { bookingPrice } from '@/lib/registrations/teamPricing'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 import { resolveApprovalMode } from '@/lib/registrations/approvalMode'
 import { captureFinancialError }     from '@/lib/monitoring/sentry'
 import { checkRegistrationGate }     from '@/lib/registrations/gate'
@@ -278,8 +280,10 @@ export async function POST(
   // (before its cutoff), otherwise the regular price. Resolved from the stored pass only
   // via the ONE canonical resolver — the client amount is never trusted. Backward-
   // compatible: passes without early bird resolve to Math.round(price*100) unchanged.
-  const originalAmountPaise = resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event))
-  if (originalAmountPaise === 0) {
+  // Team Registration 2.0 · Phase 9 — this is the price of ONE participant; the booking's total is priced below,
+  // once the team is validated. A free pass is free for any team size, so the free-pass refusal is unchanged.
+  const unitPricePaise = resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event))
+  if (unitPricePaise === 0) {
     return NextResponse.json(
       { error: 'This pass is free. Use /api/registrations/submit instead.' },
       { status: 400 },
@@ -347,6 +351,19 @@ export async function POST(
   const teamCheck = validateTeamSubmission(regRules, { registrationType: body.registrationType, team: body.team })
   if (!teamCheck.ok) {
     return NextResponse.json({ error: teamCheck.error, reason: teamCheck.code }, { status: 400 })
+  }
+  // Team Registration 2.0 · Phase 9 — the booking's undiscounted total: the pass price × participants for a team
+  // (flag on), the pass price otherwise. From the VALIDATED team only; the client's amount is never read.
+  const teamsOn = await isTeamMembersV2Enabled()
+  const price = bookingPrice(unitPricePaise, teamCheck.team, teamsOn)
+  const originalAmountPaise = price.subtotalPaise
+  // Phase 9 — a team on a people-based event needs room for all of its people, checked before anything is charged
+  // (the settlement transaction re-decides; this only avoids taking money for a booking that cannot fit).
+  if (price.quantity > 1) {
+    const teamGate = await checkRegistrationGate(slug, passId, { headcount: price.quantity })
+    if (!teamGate.allowed) {
+      return NextResponse.json({ error: 'Registration is not available', reason: teamGate.reason }, { status: 403 })
+    }
   }
   // RD-B3 Task 5 · Warn Only — a same-email / same-phone match is RECORDED, never refused.
   const duplicateWarning = await findDuplicateWarning({
@@ -783,6 +800,7 @@ export async function POST(
       approvalMode: resolveApprovalMode(event),
       // RD-B3 Task 5 · validated above; absent for an individual entry / no Warn Only match.
       ...(teamCheck.team ? { registrationType: 'team' as const, team: teamCheck.team } : {}),
+      ...(price.quantity > 1 ? { teamPricing: price } : {}),   // Phase 9
       ...(duplicateWarning ? { duplicateWarning } : {}),
       ...(inviteCode?.trim() ? { inviteCode: inviteCode.trim() } : {}),
       ...(typeof passInviteCode === 'string' && passInviteCode.trim() ? { passInviteCode: passInviteCode.trim() } : {}),

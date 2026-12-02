@@ -194,7 +194,9 @@ describe('TEST 6 — paid-event behaviour and the payment path are untouched', (
     // The visibility fix must not be mistaken for the payment guard — that lives server
     // side and keys on the resolved pass amount, never on feeModel.
     const order = readFileSync(resolve(process.cwd(), 'app/api/registrations/create-order/route.ts'), 'utf8')
-    expect(order).toContain('originalAmountPaise === 0')
+    // Team Registration 2.0 · Phase 9 — the guard keys on the pass's per-participant price (a free pass is free for
+    // any team size), resolved the same way.
+    expect(order).toContain('unitPricePaise === 0')
     expect(order).toContain('This pass is free.')
   })
 })

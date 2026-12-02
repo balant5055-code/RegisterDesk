@@ -10,11 +10,15 @@ import { validateCoupon }            from '@/lib/coupons/validate'
 import { resolveEffectivePassPricePaise, eventTimezone } from '@/lib/pricing/earlyBird'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import { getFeatureFlags }           from '@/lib/config/resolveFeatureFlags'
+import { bookingPrice, previewTeamSize } from '@/lib/registrations/teamPricing'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 
 interface ValidateCouponBody {
   slug:       string
   passId:     string
   couponCode: string
+  /** Team Registration 2.0 · Phase 9 — the team's size (preview only; clamped to the event's bounds). */
+  teamSize?:  unknown
 }
 
 export interface ValidateCouponResponse {
@@ -85,7 +89,12 @@ export async function POST(
   // while active, else regular. Previously this used the raw regular `pass.price`, so
   // during an active early bird the preview discounted a higher base than the charge,
   // making the amount shown at checkout differ from the amount charged.
-  const originalPaise = resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event))
+  // Phase 9 — the coupon is tried against the booking's total (pass price × the team's participants, flag on), the
+  // same base create-order discounts; the client's size is clamped to the event's bounds and only previews.
+  const teamsOn = await isTeamMembersV2Enabled()
+  const regRules = (event.registrationForm as { registrationRules?: Record<string, unknown> } | null | undefined)?.registrationRules ?? null
+  const size = previewTeamSize(body.teamSize, regRules as Parameters<typeof previewTeamSize>[1], teamsOn)
+  const originalPaise = bookingPrice(resolveEffectivePassPricePaise(pass, Date.now(), eventTimezone(event)), size > 1 ? { size } : null, teamsOn).subtotalPaise
 
   const result = await validateCoupon(slug, couponCode, passId, originalPaise)
 

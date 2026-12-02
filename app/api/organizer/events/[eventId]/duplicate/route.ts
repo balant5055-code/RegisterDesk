@@ -13,6 +13,8 @@ import { randomUUID }                  from 'crypto'
 import type { DuplicateEventResponse } from '@/types/events'
 import { getEventTypeAvailability }    from '@/lib/events/eventTypeAvailabilityServer'
 import { isEventTypeAvailable, EVENT_TYPE_UNAVAILABLE_CODE, EVENT_TYPE_UNAVAILABLE_MESSAGE } from '@/lib/events/eventTypeAvailability'
+import { NEW_EVENT_CAPACITY_UNIT } from '@/lib/registrations/capacityUnit'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 
 export async function POST(
   req:     NextRequest,
@@ -95,6 +97,8 @@ export async function POST(
     // Server-only: start fresh
     communicationBilling: null,
     publishedAt:          null,
+    // Team Registration 2.0 · Phase 9 — a duplicate is a NEW event: people-based, like every new event (flag on only).
+    ...(await isTeamMembersV2Enabled() ? { capacityUnit: NEW_EVENT_CAPACITY_UNIT } : {}),
     cancelledAt:          null,
     cancelledBy:          null,
     cancelReason:         null,

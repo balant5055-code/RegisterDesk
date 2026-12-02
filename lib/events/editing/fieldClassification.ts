@@ -39,6 +39,9 @@ export const SAFE_EDIT_KEYS: readonly string[] = [
   'whatsappEnabled', 'certEnabled', 'smsEnabled',
   // Phase 5F.2 — the event-cancellation WhatsApp switch: a flag like the three above (organizer, own event, via PATCH /edit).
   'whatsappCancellationEnabled',
+  // Team Registration 2.0 · Phase 9 — the capacity counting method. 'safe' only means the key is not rejected as
+  // unknown: the route refuses it while teamMembersV2 is off, and the mapper throws unless the route allowed it.
+  'capacityUnit',
 ] as const
 
 /**

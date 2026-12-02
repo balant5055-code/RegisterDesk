@@ -165,9 +165,10 @@ describe('5 — the undo carries three server-side limits', () => {
   it('and therefore keeps the counter reversal, idempotency and audit entry', () => {
     const reg = code(read('lib/firebase/firestore/registrations.ts'))
     const fn  = reg.slice(reg.indexOf('export async function uncheckInRegistration'))
-    expect(fn.slice(0, 1600)).toContain('writeCheckinDelta')
-    expect(fn.slice(0, 1600)).toContain("return { status: 'not_checked_in' }")
-    expect(fn.slice(0, 2000)).toContain('check_in_undone')
+    // Windows widened for the Team Registration 2.0 · Phase 5 member-level guard at the top of the transaction.
+    expect(fn.slice(0, 2200)).toContain('writeCheckinDelta')
+    expect(fn.slice(0, 2200)).toContain("return { status: 'not_checked_in' }")
+    expect(fn.slice(0, 2600)).toContain('check_in_undone')
   })
 
   it('nothing to undo is refused', () => {

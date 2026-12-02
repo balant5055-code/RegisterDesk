@@ -27,6 +27,7 @@ import { getFeatureFlags } from '@/lib/config/resolveFeatureFlags'
 import type { AnalyticsModuleContext } from '@/lib/analytics/modules'
 import type { AnalyticsResponse } from '@/lib/analytics/contract'
 import type { TeamPermission } from '@/lib/team/types'
+import { effectiveCapacityUnit } from '@/lib/registrations/capacityUnit'
 
 export type AnalyticsOverviewResponse =
   | { success: true;  analytics: AnalyticsResponse }
@@ -155,6 +156,23 @@ export async function GET(
     capabilities,
     eventId: identity!.draftId,
   })
+
+  // 9 · Team Registration 2.0 · Phase 10 — the team / member section: flag on, and only when the event has confirmed
+  //     team bookings with individual members (readTeamAnalytics answers null otherwise). Aggregates only; no
+  //     member contact detail can appear in it. Its failure never fails the response — the section is just absent.
+  if (flags.teamMembersV2 === true) {
+    const doc = identity!.document
+    const rawPasses = Array.isArray((doc.pricing as Record<string, unknown> | undefined)?.passes)
+      ? ((doc.pricing as Record<string, unknown>).passes as Array<Record<string, unknown>>) : []
+    // Loaded only when the flag is on: the module reads Firestore, and nothing else on this path needs it.
+    const { readTeamAnalytics } = await import('@/lib/analytics/teamAnalytics')
+    const teams = await readTeamAnalytics({
+      eventSlug: eventId, organizerUid: identity!.organizerUid,
+      capacityUnit: effectiveCapacityUnit(doc as { capacityUnit?: unknown }, true),
+      passes: rawPasses.filter(p => typeof p.id === 'string').map(p => ({ id: p.id as string, name: typeof p.name === 'string' ? p.name : 'Pass' })),
+    }).catch(() => null)
+    if (teams) (analytics as AnalyticsResponse).teams = teams
+  }
 
   return NextResponse.json({ success: true, analytics }, { headers: { 'Cache-Control': 'no-store' } })
 }

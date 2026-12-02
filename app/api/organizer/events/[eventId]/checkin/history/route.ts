@@ -138,8 +138,9 @@ async function hydrate(
       registrationId:  e.registrationId,
       // A deleted registration leaves its history behind — that is the point of an
       // append-only log. The row renders with a null attendee rather than vanishing.
-      attendeeName:    reg?.attendee?.name ?? null,
-      ticketCode:      reg?.ticketCode ?? null,
+      // Team Registration 2.0 · Phase 5 — an individual member's admission names THAT member, not the booking's lead.
+      attendeeName:    e.memberName ?? reg?.attendee?.name ?? null,
+      ticketCode:      e.memberTicketCode ?? reg?.ticketCode ?? null,
       passName:        reg?.passName ?? null,
       operatorName:    e.operatorUid ? names[e.operatorUid] ?? null : null,
     }

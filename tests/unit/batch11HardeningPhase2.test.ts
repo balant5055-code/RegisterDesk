@@ -68,21 +68,23 @@ describe('R1 · seats held by paid registrations awaiting approval', () => {
   it('every capacity decision uses seatsTaken: create, settle, approve, restore, the gate', () => {
     expect(code('lib/firebase/firestore/registrations.ts').match(/seatsTaken\(/g)?.length).toBeGreaterThanOrEqual(3)
     expect(code('lib/payments/settleCapturedRegistration.ts')).toContain('const taken = seatsTaken(')
-    expect(code('lib/registrations/gate.ts')).toContain('const { event: eventCount, pass: passCount } = seatsTaken(counter, passId)')
+    // Phase 9 — the same call, told the event's capacity method.
+    expect(code('lib/registrations/gate.ts')).toContain('const { event: eventCount, pass: passCount } = seatsTaken(counter, passId, capUnit)')
   })
   it('settlement reserves for PENDING only, in the same write as the registration and pendingCount', () => {
     const src = code('lib/payments/settleCapturedRegistration.ts')
     expect(src).toContain("...(settledStatus === 'pending' ? { capacityReserved: true } : {}),")
     const pendingBranch = src.slice(src.indexOf("if (settledStatus === 'pending') {"), src.indexOf('} else {', src.indexOf("if (settledStatus === 'pending') {")))
-    expect(pendingBranch).toContain('...buildReservationDelta(intent.passId, 1),')
+    expect(pendingBranch).toContain('...buildReservationDelta(intent.passId, 1, bookingTeamExtra),')   // Phase 9 — + a team's extra people
   })
   it('approval converts (reserved −1 with total +1); reject / cancel release once (flag cleared in the same write)', () => {
     const src = code('lib/firebase/firestore/registrations.ts')
     expect(src).toContain('approveUpdate.reservedCount      = FieldValue.increment(-1)')
     expect(src).toContain("...(reserved ? { capacityReserved: false } : {}),")
     expect(src.match(/\.\.\.\(releaseReservation \? \{ capacityReserved: false \} : \{\}\),/g)).toHaveLength(2)
-    expect(src).toContain('...(releaseReservation ? buildReservationDelta(reg.passId, -1) : {}),')
-    expect(src).toContain('if (releaseReservation) Object.assign(updates, buildReservationDeltaForUpdate(reg.passId, -1))')
+    // Phase 9 — the release also gives back a team's extra people.
+    expect(src).toContain('...(releaseReservation ? buildReservationDelta(reg.passId, -1, teamExtraOf(reg as never)) : {}),')
+    expect(src).toContain('if (releaseReservation) Object.assign(updates, buildReservationDeltaForUpdate(reg.passId, -1, teamExtraOf(reg as never)))')
   })
 })
 
@@ -216,7 +218,7 @@ describe('R1 · a COMPLETED full refund releases the reservation, atomically and
     const fn = src.slice(src.indexOf('export function stageRefundedReservationRelease('), src.indexOf('export async function releaseRefundedReservation('))
     expect(fn).toContain("if (!reg || reg.status !== 'pending' || reg.capacityReserved !== true) return false")
     expect(fn).toContain('tx.update(regRef, { capacityReserved: false')
-    expect(fn).toContain('buildReservationDelta(reg.passId, -1)')
+    expect(fn).toContain('buildReservationDelta(reg.passId, -1, teamExtraOf(reg))')   // Phase 9 — + a team's extra people
     expect(src).toContain("if (!reg || reg.paymentStatus !== 'refunded') return false")   // never on a merely pending refund
   })
 })

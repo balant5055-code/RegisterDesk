@@ -607,7 +607,7 @@ describe('server contracts', () => {
     expect(s).toContain('throw new CertificateAllowanceExhaustedError()')
     // Financial remediation P2-5 — the unit is given back only when the claim proves no certificate was
     // issued (settleFailedIssuance, one transaction with the claim), never on the error alone.
-    expect(s).toContain('settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId })')
+    expect(s).toContain('settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId, memberId })')
     // RD-COMMS-P1 — no capacity ⇒ refused (no wallet charge, no free certificate).
     expect(s).toContain('if (!fromAllowance) {')
     expect(s).not.toContain('chargeCertificate(')

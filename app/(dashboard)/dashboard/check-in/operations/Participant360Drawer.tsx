@@ -81,6 +81,8 @@ export function Participant360Drawer({ reg, eventId, token, identity, onClose, o
   // RD-PRINT-P0 — the job whose card is ready. The card is rendered on demand and fetched
   // with the Authorization header (blobDownload); no token-bearing URL is ever built.
   const [badgeJobId, setBadgeJobId] = useState('')
+  // Team Registration 2.0 · Phase 8 — a team booking prints ONE card per member (items keyed {regId}__{memberId}).
+  const [badgeCards, setBadgeCards] = useState<{ registrationId: string; name: string }[]>([])
 
   const loadTemplates = useCallback(async () => {
     try {
@@ -143,9 +145,13 @@ export function Participant360Drawer({ reg, eventId, token, identity, onClose, o
     // ready within a beat of the response; re-check a few times without a long poll.
     for (let i = 0; i < 4; i++) {
       const items = await fetch(`/api/organizer/print-jobs/${jobId}/items`, { headers, cache: 'no-store' })
-      const data = await items.json().catch(() => ({})) as { success?: boolean; items?: { registrationId: string; ready: boolean }[] }
-      const it = data.items?.find(x => x.registrationId === reg.id)
-      if (it?.ready) { setBadgeJobId(jobId); showToast('Badge ready', 'success'); return }
+      const data = await items.json().catch(() => ({})) as { success?: boolean; items?: { registrationId: string; name?: string; ready: boolean }[] }
+      // This booking's card — or, for a team booking, every member's card.
+      const mine = (data.items ?? []).filter(x => x.registrationId === reg.id || x.registrationId.startsWith(`${reg.id}__`))
+      if (mine.length > 0 && mine.every(x => x.ready)) {
+        setBadgeCards(mine.map(x => ({ registrationId: x.registrationId, name: x.name ?? '' })))
+        setBadgeJobId(jobId); showToast(mine.length > 1 ? `${mine.length} team ID cards ready` : 'Badge ready', 'success'); return
+      }
       await sleep(1200)
     }
     showToast('Badge is generating — check the Print Operations Center shortly', 'success')
@@ -162,8 +168,24 @@ export function Participant360Drawer({ reg, eventId, token, identity, onClose, o
     void gen.start({ kind: 'create', templateId, filters: { registrationIds: [reg.id] } })
   }
 
-  const downloadBadge = () => run('badge-dl', () =>
-    blobDownload(`/api/organizer/print-jobs/${badgeJobId}/items/${reg.id}/download`, `badge-${reg.ticketCode || reg.id}.pdf`))
+  const isTeamSet = badgeCards.length > 1 || badgeCards.some(c => c.registrationId !== reg.id)
+  const downloadBadge = () => run('badge-dl', async () => {
+    if (!isTeamSet) return blobDownload(`/api/organizer/print-jobs/${badgeJobId}/items/${reg.id}/download`, `badge-${reg.ticketCode || reg.id}.pdf`)
+    // The complete team set: every member's card on print sheets, one PDF (the existing sheets download).
+    const res = await fetch(`/api/organizer/print-jobs/${badgeJobId}/sheets`, {
+      method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ registrationIds: badgeCards.map(c => c.registrationId) }),
+    })
+    if (!res.ok || !(res.headers.get('content-type') ?? '').includes('pdf')) {
+      const d = await res.json().catch(() => ({})) as { error?: string }
+      throw new Error(d.error ?? 'Not available')
+    }
+    const blob = await res.blob()
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `team-id-cards-${reg.ticketCode || reg.id}.pdf`; a.click()
+    URL.revokeObjectURL(a.href)
+  })
+  const downloadMemberCard = (key: string, i: number) => run(`badge-dl-${i}`, () =>
+    blobDownload(`/api/organizer/print-jobs/${badgeJobId}/items/${encodeURIComponent(key)}/download`, `id-card-${i + 1}.pdf`))
 
   const category = reg.bibCategory || reg.passType || '—'
   const responses = Object.entries(reg.attendee.formResponses ?? {}).filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
@@ -255,13 +277,23 @@ export function Participant360Drawer({ reg, eventId, token, identity, onClose, o
                 <EmptyState icon={Printer} title="No badge template" description="Create a print template for this event to generate badges." />
               ) : (
                 <div className="space-y-2">
-                  <select value={templateId} onChange={e => { setTemplateId(e.target.value); setBadgeJobId('') }} className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-[13px]">
+                  <select value={templateId} onChange={e => { setTemplateId(e.target.value); setBadgeJobId(''); setBadgeCards([]) }} className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-[13px]">
                     {templates.map(t => <option key={t.id} value={t.id}>{printTemplatePickerLabel(t)}</option>)}
                   </select>
                   <div className="flex gap-2">
                     <button onClick={generateBadge} disabled={busy === 'badge' || !templateId || (badgeDialog && gen.state.phase !== 'done')} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'flex-1')}>{busy === 'badge' ? <Loader2 className="size-4 animate-spin" /> : <Printer className="size-4" />} {badgeJobId ? 'Reprint' : 'Generate'}</button>
-                    {badgeJobId && <button type="button" onClick={downloadBadge} disabled={busy === 'badge-dl'} className={cn(buttonVariants({ variant: 'primary', size: 'sm' }), 'flex-1')}>{busy === 'badge-dl' ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />} Download</button>}
+                    {badgeJobId && <button type="button" onClick={downloadBadge} disabled={busy === 'badge-dl'} className={cn(buttonVariants({ variant: 'primary', size: 'sm' }), 'flex-1')}>{busy === 'badge-dl' ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />} {isTeamSet ? `Team set (${badgeCards.length})` : 'Download'}</button>}
                   </div>
+                  {badgeJobId && isTeamSet && (
+                    <ul data-testid="team-id-cards" className="divide-y divide-border rounded-lg border border-border">
+                      {badgeCards.map((c, i) => (
+                        <li key={c.registrationId} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[12.5px]">
+                          <span className="min-w-0 truncate">{c.name || `Member ${i + 1}`}</span>
+                          <button type="button" onClick={() => downloadMemberCard(c.registrationId, i)} disabled={busy === `badge-dl-${i}`} className="shrink-0 text-[12px] font-semibold text-primary hover:underline disabled:opacity-50">Card</button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {!templates.length && <p className="text-[11px] text-muted-foreground">Manage templates in Print Assets.</p>}
                 </div>
               )}

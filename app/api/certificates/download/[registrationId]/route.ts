@@ -25,6 +25,8 @@ import { getClientIp }                       from '@/lib/rateLimit'
 import { RATE_POLICY, checkPolicy }          from '@/lib/rateLimit/policies'
 import type { RegistrationDocument }         from '@/lib/registrations/types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
+import { bookingAccessAllowed } from '@/lib/tickets/bookingAccess'
+import { authorizeWorkspace } from '@/lib/team/workspace'
 
 type Params = { params: Promise<{ registrationId: string }> }
 
@@ -75,6 +77,16 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     return NextResponse.json({ eligible: false, reason: 'not_found' } satisfies CertificateEligibilityResponse, { status: 404 })
   }
   const reg = regSnap.data() as RegistrationDocument
+
+  // Final-audit B2 — for a MEMBER-MODEL booking the registration id is in every member's QR and link, so it is not a
+  // capability here: the signed booking token (`?access=` — `?token=` is the certificate's own verification token) or
+  // the booking's organizer is. Same answer as a missing booking otherwise. Every other booking: unchanged.
+  if (!bookingAccessAllowed(registrationId, reg as { memberModel?: unknown }, req.nextUrl.searchParams.get('access'))) {
+    const authz = req.headers.get('authorization') ? await authorizeWorkspace(req, 'registrations') : null
+    if (!authz?.ok || authz.workspaceUid !== reg.organizerUid) {
+      return NextResponse.json({ eligible: false, reason: 'not_found' } satisfies CertificateEligibilityResponse, { status: 404 })
+    }
+  }
 
   if (reg.status !== 'confirmed') {
     return NextResponse.json({ eligible: false, reason: 'not_confirmed' } satisfies CertificateEligibilityResponse, { status: 403 })
@@ -159,7 +171,11 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
   //
   // The legacy find-or-create below is untouched and still runs for events that only
   // ever used the MVP path — no migration, no behaviour change for them.
+  // Team Registration 2.0 · Phase 7 — a member-model booking's holder is its leader (member 1): their own certificate.
   const modern = await findCertificate(eventId, registrationId, template.type)
+    ?? ((reg as { memberModel?: string }).memberModel === 'v2'
+      ? await findCertificate(eventId, registrationId, template.type, `${registrationId}_m1`)
+      : null)
   if (modern) {
     // Revoked is refused here rather than by redirecting into a 410, so the attendee
     // sees this route's own vocabulary.

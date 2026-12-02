@@ -14,6 +14,7 @@ import { IMPACTFUL_EDIT_KEYS } from './fieldClassification'
 import { buildFeeCollection } from '@/lib/fees/explicitFeeModel'
 import { sponsorSourceList } from '@/lib/events/eventPeople'
 import { mergeEditedRecords, applySponsorListEdit } from './recordListMerge'
+import { CAPACITY_UNITS, storedCapacityUnit } from '@/lib/registrations/capacityUnit'
 
 /** The stored sponsor list readers show — canonical, else legacy — for the edit-history snapshot. */
 const sponsorSnapshot = (details: Record<string, unknown>): EventEditPayload['sponsors'] => {
@@ -54,6 +55,12 @@ export interface EditMapperContext {
   actorUid:         string
   /** ISO-8601, passed in so a retried transaction and a test both produce a stable value. */
   nowIso:           string
+  /**
+   * Team Registration 2.0 · Phase 9 — set ONLY by the Settings edit route, after it checked teamMembersV2 and counted
+   * the event's people. Every other caller (the edit-history rollback included) leaves it off, so the capacity method
+   * can never change without the flag, the confirmation and the people count.
+   */
+  capacityUnitEditable?: boolean
 }
 
 const DEFAULT_MAPPER_CONTEXT: EditMapperContext = { feeModelEditable: false, actorUid: '', nowIso: '' }
@@ -216,6 +223,19 @@ export function buildEventEditUpdate(
   // priced and paid for through the licensing quote, never through a content edit.
   for (const flag of ['whatsappEnabled', 'certEnabled', 'smsEnabled', 'whatsappCancellationEnabled'] as const) {
     if (payload[flag] !== undefined) set(flag, `pricing.${flag}`, payload[flag] === true)
+  }
+
+  // Team Registration 2.0 · Phase 9 — the capacity counting method, a top-level event field. Written only when it
+  // actually changes the method in force (a missing value is the legacy booking-based method), so re-saving the same
+  // choice is a no-op and never records an edit.
+  if (payload.capacityUnit !== undefined) {
+    if (!ctx.capacityUnitEditable) {
+      throw new RangeError('The capacity counting method can only be changed from the event settings.')
+    }
+    if (!(CAPACITY_UNITS as readonly unknown[]).includes(payload.capacityUnit)) {
+      throw new RangeError('Choose either people-based or booking-based capacity.')
+    }
+    if (payload.capacityUnit !== storedCapacityUnit(draftData)) set('capacityUnit', 'capacityUnit', payload.capacityUnit)
   }
 
   // Pass capacity — can only stay ≥ sold count (never corrupts a sold pass)

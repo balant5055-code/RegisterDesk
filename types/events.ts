@@ -135,6 +135,12 @@ export interface EventEditPayload {
   smsEnabled?:      boolean
   /** Phase 5F.2 — the event-cancellation WhatsApp switch (one gate of several; never enables anything alone). */
   whatsappCancellationEnabled?: boolean
+  /**
+   * Team Registration 2.0 · Phase 9 — how the event's capacity is counted: 'person' (each participant is one
+   * unit; a team of five uses five) or 'registration' (each booking is one unit, whatever its size). Accepted
+   * only while teamMembersV2 is on; a switch to 'person' first counts the event's earlier team bookings in.
+   */
+  capacityUnit?:    'person' | 'registration'
   // RD-PRODUCT-01F — optional edit reason, recorded in version history (not a field edit).
   reason?: string
 }

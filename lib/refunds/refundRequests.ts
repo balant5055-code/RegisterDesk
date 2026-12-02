@@ -35,6 +35,7 @@ import { stageAdminAudit } from '@/lib/admin/audit'
 import { refundBalance, readOperations, disputeChargebackGross } from '@/lib/refunds/refundOperations'
 import { isConfirmedRefundRecord } from '@/lib/refunds/refundPolicy'
 import { readProvider } from '@/lib/payments/providers/types'
+import { memberRefundPlan } from '@/lib/refunds/memberRefund'
 
 export const REFUND_REQUESTS = 'organizerRefundRequests'
 export const REFUND_REQUEST_LOCKS = 'organizerRefundRequestLocks'
@@ -211,10 +212,18 @@ export type CreateRefundRequestResult =
  */
 export async function createRefundRequest(input: {
   registrationId: string; workspaceUid: string; callerUid: string; amountPaise: unknown; reason: string; requestKey: string
+  /**
+   * Team Registration 2.0 · Phase 10 — a request for ONE CANCELLED MEMBER's place. The amount is then NOT taken from
+   * the caller: it is computed here, in the transaction, from the booking and its payment (lib/refunds/memberRefund),
+   * and refused when the records do not establish it. The request is linked to the member, at most one standing
+   * request per member. Everything else (lock, balance, review, gateway) is the ordinary request flow.
+   */
+  member?: { memberId: string }
 }): Promise<CreateRefundRequestResult> {
   const fail = (status: number, code: string, error: string) => ({ ok: false as const, status, code, error })
-  if (!Number.isSafeInteger(input.amountPaise) || (input.amountPaise as number) <= 0) return fail(400, 'INVALID_AMOUNT', 'Enter a refund amount greater than zero.')
-  const amount = input.amountPaise as number
+  if (!input.member && (!Number.isSafeInteger(input.amountPaise) || (input.amountPaise as number) <= 0)) return fail(400, 'INVALID_AMOUNT', 'Enter a refund amount greater than zero.')
+  let amount = input.member ? 0 : input.amountPaise as number
+  const memberRef = input.member ? adminDb.collection('registrationMembers').doc(input.member.memberId) : null
   const regRef = adminDb.collection('registrations').doc(input.registrationId)
   const lockRef = adminDb.doc(`${REFUND_REQUEST_LOCKS}/${input.registrationId}`)
   const pre = await regRef.get()
@@ -224,6 +233,13 @@ export async function createRefundRequest(input: {
     if (!regSnap.exists) return fail(404, 'NOT_FOUND', 'Registration not found')
     const reg = regSnap.data() as Record<string, unknown>
     if (reg.organizerUid !== input.workspaceUid) return fail(403, 'FORBIDDEN', 'Forbidden')
+    // Phase 10 — the member (read phase): this booking's, cancelled, not replaced, no standing refund of its own.
+    const memberSnap = memberRef ? await tx.get(memberRef) : null
+    const member = memberSnap?.exists ? memberSnap.data() as Record<string, unknown> : null
+    const priorId = (member?.memberRefund as { requestId?: unknown } | undefined)?.requestId
+    const priorSnap = typeof priorId === 'string' ? await tx.get(adminDb.doc(`${REFUND_REQUESTS}/${priorId}`)) : null
+    // Final-audit H4 — every request of this booking (read phase), to tell refunds made FOR MEMBERS from any other.
+    const bookingRequests = input.member ? await tx.get(adminDb.collection(REFUND_REQUESTS).where('registrationId', '==', input.registrationId)) : null
     if (lockSnap.exists) {
       const openId = String(lockSnap.get('requestId') ?? '')
       const openSnap = openId ? await tx.get(adminDb.doc(`${REFUND_REQUESTS}/${openId}`)) : null
@@ -234,6 +250,34 @@ export async function createRefundRequest(input: {
     }
     const intent = intentSnap.empty ? null : intentSnap.docs[0].data() as Record<string, unknown>
     const r = computeRefundability(reg, intent, false, rowOf(await tx.get(ptxRefOf(input.registrationId))))
+    if (input.member) {
+      if (!member || member.registrationId !== input.registrationId || member.organizerUid !== input.workspaceUid) return fail(404, 'MEMBER_NOT_FOUND', 'Member not found.')
+      if (member.status === 'replaced') return fail(409, 'MEMBER_REPLACED', 'This member’s place was given to a replacement, so it is still in use and cannot be refunded.')
+      if (member.status !== 'cancelled') return fail(409, 'MEMBER_NOT_CANCELLED', 'Cancel the member before requesting a refund for their place.')
+      const priorStatus = priorSnap?.exists ? String(priorSnap.get('status')) : null
+      if (priorStatus && (OPEN_REQUEST_STATUSES.has(priorStatus as RefundRequestStatus) || priorStatus === 'processed')) {
+        return fail(409, 'MEMBER_ALREADY_REFUNDED', 'A refund has already been requested for this member.')
+      }
+      const plan = memberRefundPlan(reg, intent)
+      if (!plan.ok) return fail(409, plan.code, plan.error)
+      amount = plan.amountPaise
+      // Final-audit H4 — money already refunded on this payment that is NOT a processed member-place refund (a
+      // booking-level partial refund, a manual refund, one made outside RegisterDesk) cannot be attributed to any
+      // member, so a member's place might already have been paid back. Refused — never a second refund of a place.
+      const memberRefunded = (bookingRequests?.docs ?? [])
+        .map(d => d.data() as Record<string, unknown>)
+        .filter(d => typeof d.memberId === 'string' && d.status === 'processed')
+        .reduce((s, d) => s + int(typeof d.approvedPaise === 'number' ? d.approvedPaise : d.requestedPaise), 0)
+      if (r.previouslyRefundedPaise > memberRefunded || r.inFlightPaise > 0) {
+        return fail(409, 'BOOKING_REFUND_NOT_ATTRIBUTED',
+          'Part of this payment has already been refunded (or is being refunded) without being linked to a team member, so a member’s place cannot be refunded on its own. Refund it through the booking instead.')
+      }
+      // The team lead can never be cancelled, so a member's place is never the whole remaining payment: a request that
+      // would empty it (and mark the booking fully refunded while the lead is still active) is refused.
+      if (amount >= r.remainingPaise) {
+        return fail(409, 'MEMBER_REFUND_WOULD_EMPTY_BOOKING', 'This refund would use up everything left on the payment while the team lead is still registered. Refund it through the booking instead.')
+      }
+    }
     if (r.reasons.length) return fail(409, r.reasons[0].toUpperCase(), INELIGIBLE_MESSAGES[r.reasons[0]])
     if (amount > r.remainingPaise) return fail(422, 'AMOUNT_EXCEEDS_REFUNDABLE', 'The amount is more than what is left to refund on this payment.')
     const ref = adminDb.collection(REFUND_REQUESTS).doc()
@@ -249,6 +293,8 @@ export async function createRefundRequest(input: {
       chargedPaise: r.chargedPaise, previouslyRefundedPaise: r.previouslyRefundedPaise, remainingAtRequestPaise: r.remainingPaise,
       requestedPaise: amount, refundType: amount === r.chargedPaise && r.previouslyRefundedPaise === 0 ? 'full' : 'partial',
       reason: input.reason, requestKey: input.requestKey, requestedBy: input.callerUid, passRefundable,
+      // Phase 10 — a member's place (absent on every booking-level request).
+      ...(input.member && member ? { memberId: input.member.memberId, memberName: String(member.name ?? ''), memberIndex: Number(member.memberIndex ?? 0) } : {}),
       status: 'pending_review' as RefundRequestStatus, history: [historyEntry('pending_review', input.callerUid, null)],
       reviewedBy: null, reviewReason: null, reviewedAt: null, approvedPaise: null, gatewayRefundId: null,
       processingAt: null, completedAt: null, failedAt: null, failureReason: null,
@@ -256,10 +302,13 @@ export async function createRefundRequest(input: {
     }
     tx.create(ref, doc)
     tx.create(lockRef, { requestId: ref.id, registrationId: input.registrationId, createdAt: FieldValue.serverTimestamp() })
+    if (memberRef && input.member) {
+      tx.update(memberRef, { memberRefund: { requestId: ref.id, amountPaise: amount, requestedAt: FieldValue.serverTimestamp(), requestedBy: input.callerUid }, updatedAt: FieldValue.serverTimestamp() })
+    }
     stageAdminAudit(tx, {
       adminUid: input.callerUid, actorRole: 'organizer', action: 'registration.refund_request_created', entityType: 'registration',
       entityId: input.registrationId, reason: input.reason, after: { status: 'pending_review', requestedPaise: amount },
-      metadata: { requestId: ref.id, organizerUid: input.workspaceUid, requestedPaise: amount, chargedPaise: r.chargedPaise, previouslyRefundedPaise: r.previouslyRefundedPaise },
+      metadata: { requestId: ref.id, organizerUid: input.workspaceUid, requestedPaise: amount, chargedPaise: r.chargedPaise, previouslyRefundedPaise: r.previouslyRefundedPaise, ...(input.member ? { memberId: input.member.memberId } : {}) },
       correlation: { registrationId: input.registrationId, organizerUid: input.workspaceUid, eventId: str(reg.eventSlug) ?? undefined },
     })
     return { ok: true, duplicate: false, request: toRefundRequestView(ref.id, { ...doc, createdAt: Timestamp.fromMillis(nowMs) }) }

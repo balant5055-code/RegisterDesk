@@ -147,6 +147,14 @@ export default function AttendeeConfirmation({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3">
           <dl className="divide-y divide-border">
             <Row label="Ticket code" value={attendee.ticketCode} />
+            {/* Team Registration 2.0 · Phase 5 — a team member's own ticket: who they are within the team, and
+                the booking they belong to. Checking in admits THIS person only. */}
+            {attendee.member && (
+              <>
+                <Row label="Team" value={`${attendee.member.teamName || 'Team'} · Member ${attendee.member.memberIndex} of ${attendee.member.teamSize}${attendee.member.role === 'leader' ? ' (leader)' : ''}`} />
+                {attendee.member.bookingRef && <Row label="Booking" value={attendee.member.bookingRef} />}
+              </>
+            )}
             {attendee.attendeeEmail && <Row label="Email" value={attendee.attendeeEmail} />}
             {attendee.attendeePhone && <Row label="Phone" value={attendee.attendeePhone} />}
             {attendee.passName && <Row label="Category" value={attendee.passName} />}
@@ -190,8 +198,9 @@ export default function AttendeeConfirmation({
 
           {/* ── Identifier ───────────────────────────────────────────────────
               Hidden for a blocked attendee: "you will be asked for it next" is a
-              promise this card must not make when there is no next step. */}
-          {!blocked && (
+              promise this card must not make when there is no next step. Hidden for a
+              team member too (Phase 5): an individual member admission assigns no identifier. */}
+          {!blocked && !attendee.member && (
           <div className="mt-4 rounded-xl border border-border bg-muted/20 px-4 py-3">
             <div className="flex items-center justify-between gap-3">
               <p className="text-fs-2xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -221,7 +230,18 @@ export default function AttendeeConfirmation({
           </div>
           )}
 
-          {attendee.checkedIn && (
+          {attendee.checkedIn && attendee.member?.checkin.state === 'legacy_group' ? (
+            // Team Registration 2.0 · Phase 5 — the team was admitted together before members existed. That is a
+            // historical GROUP admission: stated as such, never shown as this person's individual check-in.
+            <p role="status" data-testid="member-legacy-group" className="mt-3 rounded-xl border border-accent-event-fg/20 bg-accent-event-bg px-4 py-2.5 text-fs-sm text-foreground">
+              Admitted with the team before individual check-in existed
+              {attendee.checkedInAt && (() => {
+                const d = new Date(attendee.checkedInAt)
+                return Number.isNaN(d.getTime()) ? '' : ` (${d.toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true })})`
+              })()}
+              . No new check-in is needed.
+            </p>
+          ) : attendee.checkedIn && (
             // The ORIGINAL time is the point of this banner: "already checked in"
             // is a question about when, and answering it here saves the operator
             // from having to ask anyone.
@@ -277,7 +297,7 @@ export default function AttendeeConfirmation({
               )}
             >
               {busy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <UserCheck className="size-4" aria-hidden />}
-              {assigned ? 'Check In' : 'Continue'}
+              {assigned || attendee.member ? 'Check In' : 'Continue'}
             </button>
           )}
         </div>

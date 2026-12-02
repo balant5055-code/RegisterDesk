@@ -33,6 +33,7 @@ import type { EventDetailResponse, EventPeopleSummary, SponsorDetail } from '@/a
 import type { EventEditPayload } from '@/types/events'
 import { EventCapacityManager } from '@/components/dashboard/EventCapacityManager'
 import { EventRefundWindowSettings } from '@/components/dashboard/EventRefundWindowSettings'
+import { CapacityCountingSection } from '@/components/dashboard/CapacityCountingSection'
 import EventActionsPanel from '../EventActionsPanel'
 import { countGallery, GALLERY_URL_MAX, GALLERY_UPLOAD_MAX } from '@/lib/events/galleryLimits'
 import { eventEditorPath, type EditorSection } from '@/lib/events/editorPath'
@@ -561,6 +562,12 @@ export default function SettingsTab({ event, eventId, token, onSuccess }: Settin
           <EditorLink href={editor('passes')} label="Edit passes & pricing" testId="settings-edit-passes" />
         </div>
       </Section>
+
+      {/* Team Registration 2.0 · Phase 9 — present only while the feature is on (the payload carries it then). */}
+      {event.capacityUnit && (
+        <CapacityCountingSection key={event.capacityUnit} eventId={eventId} token={token}
+          capacityUnit={event.capacityUnit} editable={isEditable} onChanged={onSuccess} />
+      )}
 
       {/* ══ C · Content managed here ════════════════════════════════════════ */}
       <Heading id="settings-content" title="Content" blurb="Gallery and sponsors, people, agenda and fundraising." />

@@ -21,6 +21,8 @@ export interface PrintVariableSources {
     name?: VarValue; email?: VarValue; phone?: VarValue
     ticket?: VarValue; id?: VarValue; company?: VarValue
     designation?: VarValue; category?: VarValue; bibNumber?: VarValue
+    /** Team Registration 2.0 · Phase 8 — a team member's card ('' on an individual's). */
+    teamName?: VarValue; teamSize?: VarValue; memberIndex?: VarValue; memberRole?: VarValue; memberPosition?: VarValue
   }
   event?:     { name?: VarValue; date?: VarValue; location?: VarValue }
   organizer?: { name?: VarValue }
@@ -57,6 +59,11 @@ export const PRINT_VARIABLES: readonly PrintVariableDef[] = [
   // called 'bib' to show a delegate number. The organizer's own word for it lives in
   // the identifier configuration and is shown beside the token in the picker.
   { token: 'identifier',   source: 'registration', label: 'Participant number', description: 'The number this participant was issued — bib, delegate, badge, whatever this event calls it.', example: '1024' },
+  // Team Registration 2.0 · Phase 8 — a team member's own card. Empty on an individual's card.
+  { token: 'teamName',       source: 'registration', label: 'Team name',       description: "The member's team (blank for an individual).", example: 'Rockets' },
+  { token: 'memberPosition', source: 'registration', label: 'Team position',   description: 'Place in the team, e.g. "Member 2 of 5" (blank for an individual).', example: 'Member 2 of 5' },
+  { token: 'memberRole',     source: 'registration', label: 'Team role',       description: '"Team leader" or "Team member" (blank for an individual).', example: 'Team member' },
+  { token: 'teamSize',       source: 'registration', label: 'Team size',       description: 'Number of people in the team (blank for an individual).', example: '5' },
   { token: 'event',        source: 'event',        label: 'Event',        description: 'Event name.',                example: 'Tech Summit 2026' },
   { token: 'eventDate',    source: 'event',        label: 'Event Date',   description: 'Event date.',                example: '15 June 2026' },
   { token: 'eventLocation',source: 'event',        label: 'Event Location',description: 'Event venue / city.',        example: 'Chennai, India' },
@@ -87,6 +94,12 @@ export function buildVariableMap(sources: PrintVariableSources): Map<string, str
     ['category',     str(r.category)],
     ['bibNumber',    str(r.bibNumber)],
     ['identifier',   str(r.bibNumber)],   // RD-BIB-01 · one value, two token names
+    // Team Registration 2.0 · Phase 8 — team tokens ('' on an individual card)
+    ['teamName',       str(r.teamName)],
+    ['teamSize',       str(r.teamSize)],
+    ['memberIndex',    str(r.memberIndex)],
+    ['memberRole',     str(r.memberRole)],
+    ['memberPosition', str(r.memberPosition)],
     ['event',        str(sources.event?.name)],
     ['eventDate',    str(sources.event?.date)],
     ['eventLocation',str(sources.event?.location)],

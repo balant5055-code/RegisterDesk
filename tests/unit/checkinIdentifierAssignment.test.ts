@@ -179,8 +179,10 @@ describe('5 — QR, manual and lookup share one implementation', () => {
     // one unchanged `submitCode`. The property under test — a single shared
     // implementation for QR, manual and lookup — is unchanged.
     expect(OPS).toContain('const submitCode = useCallback(async (rawCode: string, identifierValue?: string, skipIdentifier = false)')
-    expect(OPS).toContain('onCode={resolveAttendee}')            // QR
-    expect(OPS).toContain('void resolveAttendee(manualCode)')     // manual
+    // Team Registration 2.0 · Phase 6 — QR and manual share one entry point that resolves first whenever online.
+    expect(OPS).toContain('onCode={enterCode}')                  // QR
+    expect(OPS).toContain('void enterCode(manualCode)')           // manual
+    expect(OPS).toContain('if (online) return resolveAttendee(rawCode)')
     expect(OPS).toContain('onSelect={row => void resolveAttendee(row.ticketCode)}')   // lookup
     // …and exactly one place performs the check-in.
     expect(OPS.match(/fetch\('\/api\/checkin\/scan'/g)).toHaveLength(1)

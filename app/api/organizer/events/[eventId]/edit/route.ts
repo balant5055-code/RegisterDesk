@@ -35,6 +35,9 @@ import { introducedValueIssues, applyFieldPaths } from '@/lib/events/eventValueR
 import { galleryChangeProblem, galleryOf } from '@/lib/events/galleryLimits'
 import { resolvePlatformPricing }    from '@/lib/platform/pricing/resolver'
 import { contentEditLock, editLockedBody, type EditLock } from '@/lib/events/editing/editEligibility'
+import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
+import { storedCapacityUnit, effectiveCapacityUnit } from '@/lib/registrations/capacityUnit'
+import { backfillTeamExtraCounters } from '@/lib/registrations/teamExtraCounts'
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
@@ -88,6 +91,19 @@ export async function PATCH(
     }
   }
 
+  // Team Registration 2.0 · Phase 9 — the capacity counting method is part of team registration: refused outright
+  // while teamMembersV2 is off (server-side; the Settings control is hidden too, but that is only a courtesy).
+  let capacityUnitEditable = false
+  if (Object.prototype.hasOwnProperty.call(body, 'capacityUnit')) {
+    capacityUnitEditable = await isTeamMembersV2Enabled()
+    if (!capacityUnitEditable) {
+      return NextResponse.json(
+        { success: false, error: 'Capacity counting options are not available for this event.', code: 'TEAM_MEMBERS_V2_DISABLED' },
+        { status: 403 },
+      )
+    }
+  }
+
   const forbidden = findForbiddenEditKeys(Object.keys(body))
   if (forbidden.length > 0) {
     return NextResponse.json(
@@ -125,6 +141,7 @@ export async function PATCH(
   // Resolving here (not at write time) also means the registration counter below is read
   // under the SAME slug the live document actually uses.
   let liveRef: FirebaseFirestore.DocumentReference | null = null
+  let liveCapSource: { capacityUnit?: unknown } | null = null
   let slug: string | null = draftPublicSlug(d)
 
   if (isPublished) {
@@ -142,6 +159,7 @@ export async function PATCH(
     }
     liveRef = lookup.ref
     slug    = lookup.slug
+    liveCapSource = lookup.snap.data() ?? null   // Phase 9 — the live event's capacity method
   }
 
   // ── 4. Load registration counter for pass capacity validation ─────────────
@@ -150,6 +168,12 @@ export async function PATCH(
     const counterSnap = await adminDb.collection('registrationCounters').doc(slug).get()
     if (counterSnap.exists) {
       passCounts = (counterSnap.data() as { passCounts?: Record<string, number> }).passCounts ?? {}
+      // Team Registration 2.0 · Phase 9 — on a people-based event (flag on) the floor is the pass's participants.
+      if (effectiveCapacityUnit(liveCapSource ?? d, await isTeamMembersV2Enabled()) === 'person') {
+        const extras = (counterSnap.data() as { passTeamExtraCounts?: Record<string, number> }).passTeamExtraCounts ?? {}
+        passCounts = Object.fromEntries([...new Set([...Object.keys(passCounts), ...Object.keys(extras)])]
+          .map(pid => [pid, (passCounts[pid] ?? 0) + (extras[pid] ?? 0)]))
+      }
     }
   }
 
@@ -160,6 +184,7 @@ export async function PATCH(
     // so the recorded actor is the person who made the choice even on a delegated workspace.
     built = buildEventEditUpdate(payload, d, passCounts, {
       feeModelEditable,
+      capacityUnitEditable,
       actorUid: authz.callerUid,
       nowIso:   new Date().toISOString(),
     })
@@ -194,8 +219,36 @@ export async function PATCH(
     if (gallery) return NextResponse.json({ success: false, error: gallery, code: 'GALLERY_LIMIT' }, { status: 422 })
   }
 
+  // Team Registration 2.0 · Phase 9 — switching to PEOPLE-based: the event's team bookings made before the people
+  // counters existed are counted in FIRST (under the counter-repair guard), so the very next capacity check already
+  // sees every participant. Bookings arriving meanwhile move the same counters themselves, so the order is safe.
+  // A guard conflict (registrations landing during the count) is retried, then reported — never guessed through.
+  if (updates.capacityUnit === 'person' && slug) {
+    let counted = false
+    for (let attempt = 0; attempt < 3 && !counted; attempt++) {
+      try { counted = (await backfillTeamExtraCounters(slug)).ok } catch (err) {
+        // Final-audit B1 — the participant count could not be completed (e.g. its index is not deployed yet). The method
+        // is NOT changed: switching without the count would under-count people already registered.
+        console.error('[edit] people count failed:', err)
+        return NextResponse.json(
+          { success: false, error: 'Participants could not be counted right now, so the capacity method was not changed. Please try again later.', code: 'CAPACITY_COUNT_UNAVAILABLE' },
+          { status: 503 },
+        )
+      }
+    }
+    if (!counted) {
+      return NextResponse.json(
+        { success: false, error: 'Registrations are coming in right now, so participants could not be counted. Please try again in a moment.', code: 'CAPACITY_COUNT_BUSY' },
+        { status: 409 },
+      )
+    }
+  }
+
   // Capture the "before" snapshot of exactly the changed fields (for rollback + audit).
   const beforeSnapshot = pickPayload(extractEditableSnapshot(d), changedFields)
+  // Phase 9 — the method in force before the change (legacy = booking-based), for the history record. A rollback
+  // replaying it is refused by the mapper: the method only changes here, with the flag and the people count.
+  if (changedFields.includes('capacityUnit')) (beforeSnapshot as EventEditPayload).capacityUnit = storedCapacityUnit(d)
   const afterSnapshot  = pickPayload(payload, changedFields)
 
   const meta = { updatedAt: FieldValue.serverTimestamp(), updatedBy: uid }

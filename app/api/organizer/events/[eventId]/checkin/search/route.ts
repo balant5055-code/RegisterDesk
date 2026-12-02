@@ -54,6 +54,7 @@ import {
 } from '@/lib/checkin/lookup'
 import { SEARCH_MIN_CHARS, SEARCH_MAX_CHARS } from '@/lib/registrations/search'
 import type { RegistrationDocument } from '@/lib/registrations/types'
+import { memberClaimFor, lookupMemberTicket, type MemberTicketInfo } from '@/lib/checkin/memberCheckin'
 
 // ─── Response types ───────────────────────────────────────────────────────────
 
@@ -89,6 +90,11 @@ export interface AttendeeSearchResult {
    * this role must not receive.
    */
   detail?: AttendeeDetail
+  /**
+   * Team Registration 2.0 · Phase 5 — present when the code is a TEAM MEMBER's (teamMembersV2 on). The row is
+   * then that one person: name / contact are the member's, status / paymentStatus are the booking's.
+   */
+  member?: MemberTicketInfo
 }
 
 /** One labelled answer from the attendee's registration form. */
@@ -294,10 +300,29 @@ export async function GET(
   for (const probe of plan.probes) {
     // ── Ticket code — globally unique, one read ──────────────────────────────
     if (probe.kind === 'ticket') {
-      const snap = await base.where('ticketCode', '==', probe.value).limit(1).get()
-      const doc  = snap.docs[0]
-      const row  = doc ? own(doc.id, doc.data() as RegistrationDocument) : null
-      if (row) rows = [row]
+      // Team Registration 2.0 · Phase 5 — a member's code (incl. the lead's booking code on a member-model
+      // booking) is that one person. It is resolved through its claim, for THIS workspace and event only, and is
+      // never handed to the booking query below (which would present the whole team).
+      const memberClaim = await memberClaimFor(probe.value)
+      if (memberClaim) {
+        const found = await lookupMemberTicket(memberClaim, uid, slug)
+        if (found.ok) {
+          const c = found.info.checkin
+          rows = [{
+            id: found.reg.id ?? memberClaim.registrationId, ticketCode: probe.value,
+            attendeeName: found.member.name, attendeeEmail: found.member.email ?? '', attendeePhone: found.member.phoneNormalized,
+            passName: found.reg.passName, status: found.reg.status, paymentStatus: found.reg.paymentStatus,
+            checkedIn: c.state !== 'not_checked_in', checkedInAt: c.state === 'not_checked_in' ? null : c.at,
+            identifierValue: null, member: found.info,
+            detail: { eventName: found.reg.eventName ?? ready.eventName, identifierLabel: null, identifierValue: null, answers: [] },
+          }]
+        }
+      } else {
+        const snap = await base.where('ticketCode', '==', probe.value).limit(1).get()
+        const doc  = snap.docs[0]
+        const row  = doc ? own(doc.id, doc.data() as RegistrationDocument) : null
+        if (row) rows = [row]
+      }
     }
 
     // ── Email — exact, safe: every write path stores trim+lowercase ──────────
@@ -412,7 +437,8 @@ export async function GET(
 
   // ── 5. Detail — one resolved person only ───────────────────────────────────
   // Never on a list, and never on the name path, which is a browse.
-  if (results.length === 1 && resolvedBy !== null && resolvedBy !== 'name') {
+  // A member row already carries its own detail; the booking's form answers belong to its LEAD, not to them.
+  if (results.length === 1 && resolvedBy !== null && resolvedBy !== 'name' && !results[0].member) {
     const draftSnap = await adminDb.doc(`users/${uid}/eventDrafts/${eventId}`).get()
     const draft     = (draftSnap.data() ?? {}) as Record<string, unknown>
     const doc       = await adminDb.collection('registrations').doc(results[0].id).get()

@@ -25,6 +25,8 @@ import type { RegistrationDocument } from '@/lib/registrations/types'
 import type { CertificateType }      from '@/lib/certificates/types'
 // RD-RACEOPS-01 (D3): supplies the race values for {{distance}}/{{finishTime}}/{{position}}.
 import { resolveCertificateRaceResult } from '@/features/race-operations/services/certificateResults'
+import { memberCertificateTargets, memberCertificateInput } from '@/lib/certificates/memberCertificates'
+import type { GenerateContextInput } from '@/lib/certificates/generate'
 
 type Params = { params: Promise<{ eventId: string }> }
 
@@ -144,8 +146,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   // ── Generate ───────────────────────────────────────────────────────────────
   try {
-    const { certificate, created } = await generateCertificate({
-      input: {
+    const baseInput: GenerateContextInput = {
         eventId,
         eventSlug:      slug,
         organizerUid:   uid,
@@ -169,12 +170,40 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
         // silently would not. The bytes are fetched inside generateCertificate, and only when
         // the template actually places an attendeePhoto element.
         attendeePhotoKey: reg.attendeePhotoKey,
-      },
+    }
+    const issue = (input: GenerateContextInput) => generateCertificate({
+      input,
       certificateType: assignedType,
       source:   'manual',
       template: assignedTemplate,
       issuedBy: callerUid,
     })
+
+    // ── Team Registration 2.0 · Phase 7 — a member-model booking: per MEMBER ───
+    // `memberId` issues that one member's certificate; without it, every active member gets their own (each
+    // idempotent per member). Flag off / not a member-model booking: targets is null and the request is exactly as
+    // before. A memberId on a booking that is not on the member model, or of another booking, is refused.
+    const rawMemberId = str((body as Record<string, unknown>)?.memberId)
+    const targets = await memberCertificateTargets(registrationId, reg, { requireAttendance: false })
+    if (targets === null && rawMemberId) {
+      return NextResponse.json({ error: 'Team member not found' }, { status: 404 })
+    }
+    if (targets !== null) {
+      const chosen = rawMemberId ? targets.filter(t => t.memberId === rawMemberId) : targets
+      if (chosen.length === 0) return NextResponse.json({ error: 'Team member not found' }, { status: 404 })
+      const issued: Array<{ memberId: string; created: boolean; certificate: ReturnType<typeof serializeCertificate> }> = []
+      for (const t of chosen) {
+        const r = await issue(memberCertificateInput(baseInput, t))
+        issued.push({ memberId: t.memberId, created: r.created, certificate: serializeCertificate(r.certificate) })
+      }
+      const anyCreated = issued.some(i => i.created)
+      return NextResponse.json(
+        { success: true, created: anyCreated, certificate: issued[0].certificate, memberCertificates: issued },
+        { status: anyCreated ? 201 : 200 },
+      )
+    }
+
+    const { certificate, created } = await issue(baseInput)
 
     return NextResponse.json(
       { success: true, created, certificate: serializeCertificate(certificate) },

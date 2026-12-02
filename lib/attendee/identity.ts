@@ -2,6 +2,7 @@
 // An attendee is identified by the email used during registration or donation.
 
 import { adminDb } from '@/lib/firebase/admin'
+import { isTeamMembersV2Enabled, REGISTRATION_MEMBERS_COLLECTION } from '@/lib/registrations/teamMembers'
 
 /** Canonical email form used for lookups + storage (matches registration/submit). */
 export function normalizeEmail(email: string): string {
@@ -31,5 +32,10 @@ export async function attendeeEmailExists(normalizedEmail: string): Promise<bool
     adminDb.collection('registrations').where('attendee.email', '==', normalizedEmail).limit(1).get(),
     ...PAID_DONATION_STATUSES.map(s => donations.where('status', '==', s).limit(1).get()),
   ])
-  return !regSnap.empty || donSnaps.some(s => !s.empty)
+  if (!regSnap.empty || donSnaps.some(s => !s.empty)) return true
+  // Team Registration 2.0 · Phase 7 — a team member whose own email is on the booking may sign in (email OTP proves
+  // they own it) to reach THEIR ticket. Flag off: exactly as before.
+  if (!await isTeamMembersV2Enabled()) return false
+  const memSnap = await adminDb.collection(REGISTRATION_MEMBERS_COLLECTION).where('email', '==', normalizedEmail).limit(1).get()
+  return !memSnap.empty
 }

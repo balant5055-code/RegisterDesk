@@ -64,6 +64,9 @@ export interface PaymentIntentRecord {
   // live event by the same rule).
   approvalMode?:     'auto' | 'manual'
   team?:             TeamRecord
+  // Team Registration 2.0 · Phase 9 — the booking's price breakdown (lib/registrations/teamPricing): present only for a
+  // team priced per participant (teamMembersV2 on). Additive record; `amount` stays the charge.
+  teamPricing?:      { unitPaise: number; quantity: number; subtotalPaise: number }
   /** RD-REG-DOCS-01 — documents verified at create-order; attached by settlement exactly once. */
   documents?:        RegistrationDocumentRecord[]
   duplicateWarning?: DuplicateWarning
