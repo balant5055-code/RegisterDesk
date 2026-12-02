@@ -150,7 +150,7 @@ export function renderServicePurchasedEmail(p: ServicePurchasedEmailParams): Cus
     (p.licenceActivation ? `<p>Your event licence is now active for this event.</p>` : '') +
     linesTable(p.lines) +
     `<table style="border-collapse:collapse;font-size:14px;margin-top:12px;">` +
-      (p.discountPaise ? kv('Activation discount', `− ${paise2(p.discountPaise)}`) : '') +
+      (p.discountPaise ? kv(p.discountLabel ?? 'Activation discount', `− ${paise2(p.discountPaise)}`) : '') +
       (p.gstPaise !== null ? kv('GST included', paise2(p.gstPaise)) : '') +
       kv('Amount paid', paise2(p.amountPaise)) +
       kv('Order reference', p.orderId) +

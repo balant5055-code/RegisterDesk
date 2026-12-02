@@ -26,6 +26,7 @@ import { setRegistrationSessions } from '@/lib/sessions/service'
 import { SessionError }            from '@/lib/sessions/types'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import { validateInviteCode }       from '@/app/api/registrations/validate-invite-code/route'
+import { checkPassInvite }          from '@/lib/passes/passAccess'
 import { validateTermsConsent }     from '@/lib/legal/platformTerms'
 import { resolveEventWaiver, checkWaiverAcceptance } from '@/lib/registrations/waiver'
 import { confirmationOutboxId, deliverAttendeeNow } from '@/lib/notifications/attendeeOutbox'
@@ -53,6 +54,8 @@ interface SubmitBody {
   formResponses:   Record<string, string>
   idempotencyKey?: string
   inviteCode?:     string
+  /** RD-PASS-ACCESS S-2 — the Invite Only pass's own code (separate from the event-wide inviteCode). */
+  passInviteCode?: string
   couponCode?:     string
   selectedSessions?: string[]   // optional conference session picks (G.3)
   // Mandatory Terms & Conditions consent — validated server-side below.
@@ -132,7 +135,7 @@ export async function POST(
     )
   }
 
-  const { slug, passId, formResponses, idempotencyKey, inviteCode, couponCode } = body
+  const { slug, passId, formResponses, idempotencyKey, inviteCode, couponCode, passInviteCode } = body
 
   if (!slug || !passId || !body.attendee?.name?.trim() || !body.attendee?.email?.trim()) {
     return NextResponse.json(
@@ -223,6 +226,13 @@ export async function POST(
       { success: false, reason: 'INVITE_CODE_INVALID', error: acCheck.error ?? 'Invalid invite code.' },
       { status: 403 },
     )
+  }
+
+  // ── 5c. RD-PASS-ACCESS S-2 · the Invite Only pass's own invite code ───────
+  // The pass id alone never grants access; an Invite Only pass with no code configured fails closed.
+  const passInvite = checkPassInvite(pass, passInviteCode)
+  if (!passInvite.ok) {
+    return NextResponse.json({ success: false, reason: passInvite.reason, error: passInvite.error }, { status: 403 })
   }
 
   // ── 6. Server-side form validation ────────────────────────────────────────

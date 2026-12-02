@@ -66,6 +66,8 @@ export function CustomHero({ props, kicker, admission }: {
     : admission.kind === 'opens'   ? 'Opening soon'
     : admission.kind === 'soldout' ? 'Sold out'
     : admission.kind === 'soon'    ? 'Opening soon'
+    : admission.kind === 'link_only'   ? 'Registration by direct link'
+    : admission.kind === 'invite_only' ? 'By invitation'
     : 'Registration closed'
 
   const seal = parseCalendarDate(props.startDate)

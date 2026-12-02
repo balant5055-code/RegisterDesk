@@ -37,6 +37,8 @@ import {
   validateLicenseCoupon, normalizeCouponCode, type LicenseCouponSnapshot, COUPON_USAGE_UNVERIFIED_MESSAGE,
 } from '@/lib/licensing/coupons'
 import { decideCreatedOrderReuse } from '@/lib/licensing/existingOrderDecision'
+import { resolveCombinedCoupon } from '@/lib/licensing/coupons/couponQuote'
+import { buildPricedOrderFields, isPricedOrder } from '@/lib/licensing/coupons/pricedOrder'
 import { orderListPricePaise, PHOTO_CAPACITY_HELD_MESSAGE, LIFECYCLE_HOLD_REASON } from '@/lib/licensing/finalizeLicensePurchase'
 import { readDraftCommerceStage, DRAFT_ALREADY_SUBMITTED_MESSAGE } from '@/lib/licensing/draftSubmission'
 import { supersededActivationOrderId, RAZORPAY_ORDER_ID_RE, resolveOrderHoldPayment } from '@/lib/licensing/manualRefundHold'
@@ -45,7 +47,7 @@ import {
   type ServiceChargeItem, type ServiceSelection,
 } from '@/lib/licensing/serviceAllowances'
 import { getServiceAllowancesConfig } from '@/lib/licensing/serviceAllowanceConfig'
-import { readDraftCoverage, purchaseAddon, quoteAddon } from '@/lib/licensing/draftCommerce'
+import { readDraftCoverage, purchaseAddon } from '@/lib/licensing/draftCommerce'
 import { mediaBasePhotoCap } from '@/lib/licensing/mediaAllowance'
 import { readEventPhotoLedger, checkPhotoSelection } from '@/lib/licensing/photoCapacityServer'
 
@@ -362,16 +364,29 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const lic = licSnap.exists ? licSnap.data() : undefined
     if (lic?.status === 'paid' && lic.organizerUid === ctx.workspaceUid && lic.commercialModel === 'capacity') {
       const coverage = await readDraftCoverage(eventId, ctx.workspaceUid)
-      const aq = quoteAddon({ coverage, capacity: requestedCapacity, services: servicesRequested, catalog })
-      if (aq.ok && aq.totalPaise > 0) {
-        const stale = staleQuote(body.expectedTotalPaise, aq.totalPaise)
-        if (stale) return stale
-      }
+      // RD-COUPON-COMBINED — the stale-total check now runs INSIDE purchaseAddon, against the payable after any
+      // combined coupon (the same figure the page was shown), before any Razorpay order exists.
       const addon = await purchaseAddon({
         draftId: eventId, organizerUid: ctx.workspaceUid, tier: request.tier,
         capacity: requestedCapacity, services: servicesRequested, catalog, coverage, mediaBaseCap: mediaBase,
         draftOnly: true,   // F-04 — re-checked inside the add-on slot transaction
+        couponCode, eventType, expectedTotalPaise: body.expectedTotalPaise,
       })
+      if (addon.kind === 'stale') return staleQuote(body.expectedTotalPaise, addon.totalPaise) ?? NextResponse.json({ ok: false, status: 'failed', failureReason: 'quote_changed', code: 'QUOTE_CHANGED', currentTotalPaise: addon.totalPaise }, { status: 409 })
+      if (addon.kind === 'error' && addon.couponFailure) {
+        return NextResponse.json({
+          ok: false, status: 'failed', failureReason: addon.couponFailure === 'coupon_usage_unverified' ? 'coupon_usage_unverified' : 'invalid_coupon',
+          couponFailure: addon.couponFailure, message: addon.message,
+        }, { status: addon.retryable ? 503 : 422, headers: { 'Cache-Control': 'no-store' } })
+      }
+      if (addon.kind === 'free') {
+        // RD-COUPON-COMBINED — a ₹0 combined-coupon add-on: no Razorpay checkout; the page confirms it (zeroPayable).
+        return NextResponse.json({
+          ok: true, status: 'created', orderId: addon.orderId, purpose: 'addon', receipt: prepared.receipt, checkout: null, pricePaise: 0,
+          settlementMode: 'free_coupon', couponCode: addon.order.couponCode, discountPaise: addon.order.discountPaise, originalPricePaise: addon.order.originalPricePaise,
+          pricing: { lines: addon.order.pricedLines, totals: addon.order.pricingTotals },
+        }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
+      }
       if (addon.kind === 'error' && addon.submitted) return alreadySubmitted()
       if (addon.kind === 'covered') {
         return NextResponse.json({ ok: true, status: 'paid', alreadyPaid: true, receipt: prepared.receipt, pricePaise: 0, checkout: null }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
@@ -389,6 +404,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         checkout: { provider: 'razorpay', razorpayOrderId: addon.razorpayOrderId, amountPaise: addon.amountPaise, currency: 'INR', keyId: RAZORPAY_KEY_ID },
         pricePaise: addon.amountPaise,
         capacityCharge: addon.order.capacityChange ?? null, serviceItems: addon.order.serviceItems ?? [],
+        ...(isPricedOrder(addon.order) ? {
+          couponCode: addon.order.couponCode, discountPaise: addon.order.discountPaise, originalPricePaise: addon.order.originalPricePaise,
+          pricing: { lines: addon.order.pricedLines, totals: addon.order.pricingTotals },
+        } : {}),
       }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
     }
   }
@@ -425,9 +444,25 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // Resolving the coupon first means the CURRENT authoritative price is known before we
   // decide whether a persisted order may still be reused. Nothing about the coupon engine,
   // its validation rules, or the discount maths changes — only when it runs.
+  // RD-COUPON-COMBINED — a COMBINED coupon prices the WHOLE selection (every eligible line, pre-GST, one
+  // discount, GST re-derived per line) through the one engine; nothing below this block re-derives it. An
+  // ACTIVATION-scope coupon keeps the legacy path exactly as before (activation fee only).
+  const combined = await resolveCombinedCoupon({
+    rawCode: couponCode, organizerUid: ctx.workspaceUid, eventType, capacity: capacitySnapshot, items: serviceItems, nowMs: Date.now(),
+  })
+  if (combined.kind === 'refused') {
+    return NextResponse.json({
+      ok: false, status: 'failed', failureReason: combined.failure === 'coupon_usage_unverified' ? 'coupon_usage_unverified' : 'invalid_coupon',
+      couponFailure: combined.failure, message: combined.message,
+    }, { status: combined.retryable ? 503 : 422, headers: { 'Cache-Control': 'no-store' } })
+  }
+  const v2Fields = combined.kind === 'priced'
+    ? buildPricedOrderFields({ lines: combined.lines, totals: combined.totals, application: combined.application })
+    : null
+  const legacyCouponCode = combined.kind === 'legacy' ? couponCode : ''
   // The coupon discounts the ACTIVATION only. Prepaid service lines are never discounted.
   const basePricePaise = activationBasePaise
-  if (couponCode && basePricePaise <= 0) {
+  if (legacyCouponCode && basePricePaise <= 0) {
     return NextResponse.json({ ok: false, status: 'failed', failureReason: 'invalid_coupon', message: 'Coupons apply to the activation fee only, and this capacity has no activation fee.' }, { status: 422, headers: { 'Cache-Control': 'no-store' } })
   }
   let finalPricePaise  = basePricePaise
@@ -435,7 +470,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     couponCode: string; campaign: string; originalPricePaise: number
     discountPaise: number; finalPricePaise: number; couponSnapshot: LicenseCouponSnapshot
   } | null = null
-  if (couponCode) {
+  if (legacyCouponCode) {
     const [coupon, cfg, usage] = await Promise.all([
       getLicenseCoupon(couponCode),
       getLicenseCouponsConfig(),
@@ -466,8 +501,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       discountPaise: cres.discountPaise, finalPricePaise: finalPricePaise + servicesTotalPaise, couponSnapshot: cres.snapshot,
     }
   }
-  // The WHOLE amount payable in this order: (discounted) activation + every service line.
-  finalPricePaise += servicesTotalPaise
+  // The WHOLE amount payable in this order: (discounted) activation + every service line — or, for a combined
+  // coupon, the engine's payable (every line already discounted and taxed per line).
+  finalPricePaise = v2Fields ? v2Fields.amountPaise : finalPricePaise + servicesTotalPaise
   const requestedSelection = { capacity: requestedCapacity, services: { ...servicesRequested } }
   {
     const stale = staleQuote(body.expectedTotalPaise, finalPricePaise)
@@ -636,7 +672,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       // OP-A3 · LIC-8 — a checkout is payable for 30 minutes (licenceOrderExpiry.ts): one past its reuse window is never
       // handed out again; it is replaced through the SAME verified-unpaid supersede as a price drift (fresh order, F2A archive).
       const expiredCheckout = !isLicenceCheckoutReusable(existing.createdAt, Date.now())
-      if (decision === 'supersede' || !coversFullPrice || !sameSelection || expiredCheckout) {
+      // RD-COUPON-COMBINED — a v1 order is never reused for a v2 (combined-coupon) request, nor the reverse.
+      const samePricingVersion = isPricedOrder(existing) === (v2Fields !== null)
+      if (decision === 'supersede' || !coversFullPrice || !sameSelection || expiredCheckout || !samePricingVersion) {
         // Before superseding, make absolutely sure the old payable order has NOT been
         // paid. `findCapturedLicensePayment` is the SAME helper the self-heal above
         // uses. If money was captured against it, superseding would orphan a real
@@ -685,6 +723,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           discountPaise:      existing.discountPaise,
           couponCode:         existing.couponCode,
         } : {}),
+        // RD-COUPON-COMBINED — a reused v2 order shows ITS OWN stored pricing (never re-priced).
+        ...(isPricedOrder(existing) ? { pricing: { lines: existing.pricedLines, totals: existing.pricingTotals }, settlementMode: existing.settlementMode } : {}),
       }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
       }
     }
@@ -738,6 +778,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       // reads the combined amount from the order itself.
       ...(serviceItems.length ? { serviceItems, servicesTotalPaise, ...(couponFields ? {} : { finalPricePaise }) } : {}),
       selection: requestedSelection,
+      // RD-COUPON-COMBINED — the version-2 record (per-line pricing, frozen terms + caps, settlement mode).
+      ...(v2Fields ?? {}),
     }
     // ══ RD-F2A · the replaced activation order is ARCHIVED in the same transaction ══════════
     // Writing `lic_{eventId}` OVERWRITES the previous order. A superseded order's Razorpay order
@@ -788,13 +830,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     message: 'A payment for this event was just completed. Refresh the page to continue — you will not be charged again.',
   }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
 
+  // RD-COUPON-COMBINED — what the organizer is shown about a combined coupon: the server's own lines + totals.
+  const v2Response = v2Fields && combined.kind === 'priced'
+    ? { originalPricePaise: v2Fields.originalPricePaise, discountPaise: v2Fields.discountPaise, couponCode: combined.code,
+        pricing: { lines: combined.lines, totals: combined.totals }, settlementMode: v2Fields.settlementMode }
+    : {}
+
   if (pricePaise <= 0) {
-    if ((couponFields || supersededExisting) && (await persistCreatedOrder(null)) === 'already_paid') return alreadyPaidMidway()
+    // A ₹0 combined-coupon order (allowFreeOrder, D9) is persisted like a ₹0 legacy coupon order: confirm then
+    // settles it through the SAME activation transaction (verifyPricedOrder + the redemption rules), no payment.
+    if ((couponFields || v2Fields || supersededExisting) && (await persistCreatedOrder(null)) === 'already_paid') return alreadyPaidMidway()
     if (submittedMidway) return alreadySubmitted()
     return NextResponse.json({
       ok: true, status: 'created', receipt: prepared.receipt,
       pricePaise, checkout: null,
       ...(couponFields ? { originalPricePaise: couponFields.originalPricePaise, discountPaise: couponFields.discountPaise, couponCode } : {}),
+      ...v2Response,
     }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
   }
 
@@ -814,6 +865,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       checkout: { provider: 'razorpay', razorpayOrderId, amountPaise: pricePaise, currency: 'INR', keyId: RAZORPAY_KEY_ID },
       pricePaise, orderId: `lic_${eventId}`, capacityCharge: capacitySnapshot, serviceItems,
       ...(couponFields ? { originalPricePaise: couponFields.originalPricePaise, discountPaise: couponFields.discountPaise, couponCode } : {}),
+      ...v2Response,
     }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
   } catch {
     const failure: PurchaseLicenseResponse = {

@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import { passInviteCodeProblem, PASS_INVITE_CODE_MAX_LENGTH } from '@/lib/passes/passAccess'
 import type { MilestoneAlert } from '@/lib/events/milestoneAlerts'
 import { MILESTONE_THRESHOLD_MAX, MILESTONE_MESSAGE_MAX } from '@/lib/events/milestoneAlerts'
 import { useFeatureFlags } from '@/lib/config/featureFlagsClient'
@@ -103,6 +104,12 @@ export interface EventPassFull {
   salesEndDate:       string
   showRemainingSeats: boolean
   visibility:         PassVisibility
+  /**
+   * RD-PASS-ACCESS S-2 — the Invite Only pass's own invite code (server-only secret: the public pages,
+   * registration payload and organizer API never carry it). Required for an Invite Only pass to accept
+   * registrations; absent / invalid ⇒ the server refuses every registration for the pass.
+   */
+  inviteCode?:        string
   featured:           boolean
   benefits:           string[]
   customBenefits:     string[]
@@ -1282,9 +1289,9 @@ function TabAdvanced({
         <p className="mb-3 text-[13px] font-semibold text-foreground">Pass Visibility</p>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           {([
-            { id: 'public',      label: 'Public',      icon: Globe,  desc: 'Anyone can see and book'    },
-            { id: 'private',     label: 'Private',     icon: Lock,   desc: 'Hidden, link access only'   },
-            { id: 'invite_only', label: 'Invite Only', icon: Shield, desc: 'Invited people only'        },
+            { id: 'public',      label: 'Public',      icon: Globe,  desc: 'Anyone can discover and book' },
+            { id: 'private',     label: 'Private',     icon: Lock,   desc: 'Hidden from public listings; anyone with the direct link can register' },
+            { id: 'invite_only', label: 'Invite Only', icon: Shield, desc: 'Hidden; needs the direct link and an invite code' },
           ] as { id: PassVisibility; label: string; icon: typeof Globe; desc: string }[]).map(opt => {
             const Icon     = opt.icon
             const selected = pass.visibility === opt.id
@@ -1316,6 +1323,30 @@ function TabAdvanced({
             )
           })}
         </div>
+        {pass.visibility === 'invite_only' && (() => {
+          const problem = passInviteCodeProblem(pass.inviteCode)
+          return (
+            <div className="mt-3">
+              <FieldGroup label="Pass invite code" hint="Share this code only with the people you invite. Attendees enter it after opening the pass's registration link.">
+                <input
+                  className={inputCls}
+                  placeholder="e.g. VIPGUEST26"
+                  value={pass.inviteCode ?? ''}
+                  onChange={e => onChange({ inviteCode: e.target.value.toUpperCase().replace(/s+/g, '') })}
+                  maxLength={PASS_INVITE_CODE_MAX_LENGTH}
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-invalid={problem !== null}
+                />
+              </FieldGroup>
+              {problem && (
+                <p className="mt-1 text-[12px] text-amber-700" role="status">
+                  {problem} Until a valid code is set, nobody can register for this pass.
+                </p>
+              )}
+            </div>
+          )
+        })()}
       </div>
 
       {/* Access Control */}
@@ -1334,7 +1365,7 @@ function TabAdvanced({
               ? 'Private — link only'
               : 'Invite Only'}
           </span>
-          {' '}above. Invite codes, member verification, and approval flows are available from event settings after publishing.
+          {' '}above. An Invite Only pass uses its own invite code (set above). An event-wide invite code and approval flows are available from event settings.
         </p>
       </AdvAccordion>
 

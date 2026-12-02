@@ -39,7 +39,7 @@ export function CustomTemplate(props: EventDetailProps) {
     showGallery, gallery, showSponsors, sponsors, supportEmail, supportPhone, showSocial,
   } = props
 
-  const admission = resolveAdmissionState({ slug, passes, availability, registrationOpen, regClosedMessage })
+  const admission = resolveAdmissionState({ slug, passes, availability, registrationOpen, regClosedMessage, hiddenPasses: props.hiddenPasses })
 
   // The organizer's own subtype if they set one, else the city. Never the raw type id —
   // "CUSTOM" is our vocabulary, not the attendee's.

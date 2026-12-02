@@ -56,6 +56,7 @@ import type { CouponDocument }       from '@/lib/coupons/types'
 import { validateInviteCode }        from '@/app/api/registrations/validate-invite-code/route'
 import type { PaymentIntentRecord } from '@/lib/firebase/firestore/paymentIntents'
 import { paymentIntentFromData } from '@/lib/firebase/firestore/paymentIntents'
+import { checkPassInvite } from '@/lib/passes/passAccess'
 import { upsertReconciliationCase } from '@/lib/payments/reconciliationCases'
 import { attendeeOutboxRef, confirmationOutboxId, pendingApprovalOutboxId, deliverAttendeeNow, stageAttendeeNotification } from '@/lib/notifications/attendeeOutbox'
 import { resolveApprovalMode }       from '@/lib/registrations/approvalMode'
@@ -600,6 +601,10 @@ export async function settleCapturedRegistration(args: {
         const livePasses = Array.isArray(rawPricing?.passes) ? (rawPricing?.passes as Record<string, unknown>[]) : []
         const livePass   = livePasses.find(p => p.id === intent.passId)
         if (!livePass) throw new CapacityExceededError('PASS_NOT_AVAILABLE')
+        // RD-PASS-ACCESS S-2 — the Invite Only pass's own code, re-checked against the LIVE pass (the code on
+        // the intent was stored by create-order after its own check, never a client value at this point).
+        // A refusal is held for review like an event invite-code refusal; nothing is granted.
+        if (!checkPassInvite(livePass, intentData.passInviteCode ?? '').ok) throw new InviteCodeError('INVITE_CODE_INVALID')
         const livePassCapacity = livePass.unlimited === true
           ? null
           : typeof livePass.quantity === 'number' ? livePass.quantity : null

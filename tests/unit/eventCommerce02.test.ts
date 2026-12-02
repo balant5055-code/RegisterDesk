@@ -644,7 +644,11 @@ describe('COMMERCE-03 · server guarantees', () => {
     expect(pub).toContain('if (!ev || ev.uid !== uid) return fail(404')
     expect(pub).toContain('if (!isPurchaseEligibleLifecycle(ev)) return fail(409')
     expect(pub).toContain("if (q.quote.capacity < sold) {")
-    expect(pub).toContain("return fail(409, 'QUOTE_CHANGED'")
+    // RD-COUPON-COMBINED — without a coupon the list total is compared here; with one, each branch compares the
+    // discounted payable itself (purchaseAddon / createCapacityChangeOrder) before any Razorpay order exists.
+    expect(pub).toContain("fail(409, 'QUOTE_CHANGED'")
+    expect(pub).toContain('if (!couponCode && body.expectedTotalPaise !== undefined && body.expectedTotalPaise !== null && body.expectedTotalPaise !== payable) {')
+    expect(pub).toContain('...(couponCode ? { expectedTotalPaise: body.expectedTotalPaise } : {})')
     expect(pub).toContain('validateServiceQuantity(k, additional[k], catalog[k])')
     expect(pub).not.toMatch(/body\.(amount|totalPaise|rate|gst|price)/)
   })
@@ -669,9 +673,11 @@ describe('COMMERCE-03 · server guarantees', () => {
     expect(cap).toMatch(/if \(snapshot\.capacity < soldFromCounter\(ctrSnap\.exists/)
   })
   it('capacity change: Razorpay asked for capacity + services; service lines applied in the SAME transaction', () => {
-    expect(cap).toContain('const razorpayAmountPaise = quote.totalPaise + servicesTotal')
+    // v1: capacity + services at list; v2 (combined coupon): the engine's verified payable over the same lines.
+    expect(cap).toContain('const payablePaise = v2Fields ? v2Fields.amountPaise : quote.totalPaise + servicesTotal')
+    expect(cap).toContain('const razorpayAmountPaise = payablePaise')
     expect(cap).toContain('txnApplyServiceItems(txn, ledgerSnap, { draftId: order.allowanceDraftId, organizerUid, orderId, items: serviceItems })')
-    expect(code('app/api/licensing/capacity/confirm/route.ts')).toContain('const orderTotal = charge.totalPaise + sumServiceItems(serviceItems)')
+    expect(code('app/api/licensing/capacity/confirm/route.ts')).toContain('const orderTotal = v2 ? (v2.ok ? v2.payablePaise : -1) : charge.totalPaise + sumServiceItems(serviceItems)')
   })
   it('RD-PHOTO-01 · paid media units ARE the photo capacity at the upload boundary (transactional gate)', () => {
     const prep = code('app/api/organizer/media-studio/uploads/prepare/route.ts')
@@ -689,7 +695,10 @@ describe('COMMERCE-03 · server guarantees', () => {
   })
   it('draft purchase: stale-quote guard on activation and add-on', () => {
     const d = code('app/api/licensing/purchase/route.ts')
-    expect(d).toContain('staleQuote(body.expectedTotalPaise, aq.totalPaise)')
+    // RD-COUPON-COMBINED — the add-on stale check moved INTO purchaseAddon (against the payable after any coupon).
+    expect(d).toContain('expectedTotalPaise: body.expectedTotalPaise')
+    expect(d).toContain("if (addon.kind === 'stale') return staleQuote(body.expectedTotalPaise, addon.totalPaise)")
+    expect(code('lib/licensing/draftCommerce.ts')).toContain('if (args.expectedTotalPaise !== undefined && args.expectedTotalPaise !== null && args.expectedTotalPaise !== payablePaise) {')
     expect(d).toContain('staleQuote(body.expectedTotalPaise, finalPricePaise)')
     expect(d).toContain("checkPhotoSelection('draft', servicesRequested.media")
   })

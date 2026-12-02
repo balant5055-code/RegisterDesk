@@ -29,6 +29,7 @@ import { stripMarkdown } from '@/components/event-templates/shared/ui/RichText'
 import { publicOnlineVenue, eventImageUrls } from '@/lib/events/eventPageProps'
 import { seoPerformers } from '@/lib/events/eventPeople'
 import type { EventIndexState } from '@/lib/events/eventIndexability'
+import { passVisibilityMode } from '@/lib/passes/passAccess'
 
 const SCHEMA = 'https://schema.org/'
 
@@ -271,7 +272,9 @@ function offerFor(pass: PassPublic, ctx: EventJsonLdContext, eventUrl: string, t
   }, now, false, ctx.lifecycleStatus ?? null)
 
   // Not offered to the public at all → no Offer, rather than a misleading one.
-  if (view.kind === 'inactive' || view.kind === 'hidden') return null
+  // RD-PASS-ACCESS — visibility is no longer a sales state in passAvailability; a hidden pass (already filtered
+  // out by eventPageProps) is still refused here, defence in depth.
+  if (view.kind === 'inactive' || passVisibilityMode(pass) !== 'public') return null
 
   const gateZone  = tz?.trim() || 'UTC'
   const nowLocal  = nowLocalInTz(gateZone, new Date(now))

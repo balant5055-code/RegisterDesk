@@ -149,6 +149,8 @@ export interface RegisterClientProps {
   conditionalRules:   ConditionalRule[]
   approvalMode:       'auto' | 'manual'
   requiresInviteCode: boolean
+  /** RD-PASS-ACCESS S-2 — the id of the Invite Only pass this link opened (it needs its own code), else null. */
+  passInvitePassId?:  string | null
   /** RD-RT3.0: policy URLs for the review consent rows. Empty string = not published. */
   termsUrl?:          string
   refundPolicyUrl?:   string
@@ -666,6 +668,7 @@ export function RegisterClient({
   conditionalRules,
   approvalMode,
   requiresInviteCode,
+  passInvitePassId = null,
   termsUrl,
   refundPolicyUrl,
   whatsappUpdatesAvailable = false,
@@ -936,6 +939,15 @@ export function RegisterClient({
   const [inviteCodeChecking, setInviteCodeChecking] = useState(false)
   const [verifiedCode,       setVerifiedCode]       = useState('')
 
+  // ── RD-PASS-ACCESS S-2 · the Invite Only pass's own code ─────────────────────
+  // Asked only for the pass the link opened. The client learns only THAT a code is needed; the
+  // server re-checks the code at submit / create-order / settlement.
+  const [passCodeVerified, setPassCodeVerified] = useState(!passInvitePassId)
+  const [passCodeInput,    setPassCodeInput]    = useState('')
+  const [passCodeError,    setPassCodeError]    = useState<string | null>(null)
+  const [passCodeChecking, setPassCodeChecking] = useState(false)
+  const [verifiedPassCode, setVerifiedPassCode] = useState('')
+
   // ── Coupon state ──────────────────────────────────────────────────────────
   const [couponInput,    setCouponInput]    = useState('')
   const [couponChecking, setCouponChecking] = useState(false)
@@ -1041,6 +1053,31 @@ export function RegisterClient({
       setInviteCodeError('Network error. Please try again.')
     } finally {
       setInviteCodeChecking(false)
+    }
+  }
+
+  async function handleVerifyPassCode() {
+    const code = passCodeInput.trim()
+    if (!code) { setPassCodeError('Please enter an invite code.'); return }
+    setPassCodeError(null)
+    setPassCodeChecking(true)
+    try {
+      const res  = await fetch('/api/registrations/validate-invite-code', {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ slug: eventSlug, passId: passInvitePassId, passInviteCode: code }),
+      })
+      const json = await res.json() as { valid: boolean; error?: string }
+      if (json.valid) {
+        setVerifiedPassCode(code)
+        setPassCodeVerified(true)
+      } else {
+        setPassCodeError(json.error ?? 'That invite code is not valid for this pass.')
+      }
+    } catch {
+      setPassCodeError('Network error. Please try again.')
+    } finally {
+      setPassCodeChecking(false)
     }
   }
 
@@ -1765,6 +1802,8 @@ export function RegisterClient({
       formResponses: values,
       idempotencyKey,
       ...(verifiedCode  ? { inviteCode: verifiedCode         } : {}),
+      // RD-PASS-ACCESS S-2 — only for the Invite Only pass the link opened (never for a switched-to public pass).
+      ...(verifiedPassCode && pass.id === passInvitePassId ? { passInviteCode: verifiedPassCode } : {}),
       ...(couponApplied ? { couponCode: couponApplied.code   } : {}),
       // Mandatory consent. The server re-validates this on BOTH endpoints — the client
       // gate above is UX, this is the value the server actually checks and stores.
@@ -1968,6 +2007,31 @@ export function RegisterClient({
         checking={inviteCodeChecking}
         onChange={v => { setInviteCodeInput(v); setInviteCodeError(null) }}
         onSubmit={() => void handleVerifyInviteCode()}
+      />
+    )
+  }
+
+  // RD-PASS-ACCESS S-2 — the Invite Only pass's own code, after any event-wide code. Applies only
+  // while that pass is selected; switching to a public pass needs no pass code.
+  if (passInvitePassId && pass?.id === passInvitePassId && !passCodeVerified) {
+    return (
+      <InviteGate
+        scope="pass"
+        eventSlug={eventSlug}
+        eventName={eventName}
+        bannerUrl={bannerUrl}
+        bannerDims={bannerDims}
+        startDate={startDate}
+        startTime={startTime}
+        venueName={venueName}
+        venueCity={venueCity}
+        venueType={venueType}
+        passName={pass?.name ?? null}
+        value={passCodeInput}
+        error={passCodeError}
+        checking={passCodeChecking}
+        onChange={v => { setPassCodeInput(v); setPassCodeError(null) }}
+        onSubmit={() => void handleVerifyPassCode()}
       />
     )
   }

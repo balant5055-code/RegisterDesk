@@ -20,6 +20,7 @@ import { refundWindowFactsOf, policyHoursOf } from '@/lib/events/refundRequestWi
 import { deriveStoredEventCapacity, resolveEventCapacitySummary } from '@/lib/registrations/capacity'
 import type { EventLifecycleStatus } from '@/types/events'
 import { feePolicyApplies } from '@/lib/legal/organizerAgreement'
+import { passInviteConfigured } from '@/lib/passes/passAccess'
 import { resolveEventPeople, resolveSponsors, type SponsorSource } from '@/lib/events/eventPeople'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -94,6 +95,8 @@ export interface PassDetail {
   earlyBirdEndDate: string | null
   /** How many inclusions this pass lists — the detail itself lives in the builder. */
   benefitsCount: number
+  /** RD-PASS-ACCESS — an Invite Only pass has a usable invite code. A BOOLEAN: the code itself never leaves the builder. */
+  inviteCodeSet: boolean
 }
 
 export interface SpeakerDetail {
@@ -483,6 +486,7 @@ export async function GET(
       earlyBirdEndDate: pass.earlyBirdEnabled === true ? str(pass.earlyBirdEndDate) : null,
       benefitsCount: (Array.isArray(pass.benefits) ? pass.benefits.length : 0)
         + (Array.isArray(pass.customBenefits) ? pass.customBenefits.length : 0),
+      inviteCodeSet: passInviteConfigured(pass),
     }
   })
 

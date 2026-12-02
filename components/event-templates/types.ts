@@ -128,6 +128,12 @@ export interface EventDetailProps {
   customEventSubtype?: string
   registrationOpen: boolean
   regClosedMessage: string
+  /**
+   * RD-PASS-ACCESS G-3 · whether the event has hidden passes still on sale — BOOLEANS ONLY (never a
+   * name, price or id), so the page can say "available through a direct link" / "by invitation"
+   * instead of "opens soon" when no pass is publicly listed. Absent ⇒ none.
+   */
+  hiddenPasses?: { linkOnly: boolean; inviteOnly: boolean }
   /** RD-CUSTOM-AUDIT-02 · the organizer's "Registration Opens" date (Passes & Pricing). Absent ⇒ none set. */
   registrationOpensOn?: string
   /** RD-CUSTOM-AUDIT-02 · the organizer's "Registration Closes" date. Absent ⇒ none set. */

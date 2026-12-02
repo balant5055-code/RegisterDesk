@@ -46,6 +46,19 @@ const SERVICE_LABEL: Record<string, string> = { whatsapp: 'WhatsApp messages', c
 export function purchaseLines(order: Rec): ServicePurchaseLine[] {
   const lines: ServicePurchaseLine[] = []
   const c = order.capacityChange as CapacityChargeSnapshot | undefined
+  // RD-COUPON-COMBINED — a version-2 (combined-coupon) order lists each line at what was actually charged for it:
+  // its stored NET taxable value, its OWN GST, and its net total (the table sums to the amount paid). Never recomputed.
+  const priced = order.pricingVersion === 2 && Array.isArray(order.pricedLines)
+    ? order.pricedLines as Array<{ line: string; quantity: number; netTaxablePaise: number; netGstPaise: number; netTotalPaise: number; capacityOperation?: string }>
+    : null
+  if (priced) {
+    for (const l of priced) {
+      const qty = l.line === 'capacity' && c ? Math.abs(int(c.capacity) - int(c.previousCapacity ?? 0)) : int(l.quantity)
+      const label = l.line === 'capacity' ? (l.capacityOperation === 'decrease' ? 'Registration capacity reduction' : 'Registration capacity') : SERVICE_LABEL[l.line] ?? l.line
+      lines.push({ label, quantity: qty, basePaise: int(l.netTaxablePaise), gstPaise: int(l.netGstPaise), totalPaise: int(l.netTotalPaise) })
+    }
+    return lines
+  }
   if (c && (c.operation === 'activation' || c.operation === 'increase' || c.operation === 'decrease')) {
     const delta = int(c.capacity) - int(c.previousCapacity ?? 0)
     lines.push({
@@ -72,6 +85,8 @@ export { superAdminRecipients }
 /** EMAIL-REL-3 — everything a purchase notice says, read from the order and its records as they are NOW. */
 export type ServicePurchaseContext = {
   uid: string; eventName: string; lines: ServicePurchaseLine[]; amountPaise: number; gstPaise: number; discountPaise: number | null
+  /** RD-COUPON-COMBINED — the discount row's label (v2: "Coupon discount (before GST)"); absent ⇒ the v1 label. */
+  discountLabel?: string
   orderId: string; paymentId: string | null; purchasedAt: string; balances: ServicePurchaseBalance[]; draftId: string | null
   userName: string; userEmail: string | null
   /** the order's capacity snapshot is the ACTIVATION — i.e. this order is the event's licence purchase */
@@ -134,7 +149,12 @@ export async function servicePurchaseContext(orderId: string, read: DocReader = 
     .toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })
   return { kind: 'ok', ctx: {
     uid, eventName, lines, amountPaise: int(order.amountPaise), gstPaise: lines.reduce((n, l) => n + (l.gstPaise ?? 0), 0),
-    discountPaise: int(order.discountPaise) || null, orderId, paymentId: str(order.razorpayPaymentId), purchasedAt, balances,
+    // RD-COUPON-COMBINED — a v2 order shows its PRE-GST discount (the lines above are already net of it).
+    ...(order.pricingVersion === 2
+      ? { discountPaise: int((order.pricingTotals as { discountTaxablePaise?: unknown } | undefined)?.discountTaxablePaise) || null,
+          discountLabel: `Coupon ${str(order.couponCode) ?? ''} discount (before GST)`.replace('  ', ' ') }
+      : { discountPaise: int(order.discountPaise) || null }),
+    orderId, paymentId: str(order.razorpayPaymentId), purchasedAt, balances,
     draftId, userName: str(user.name) ?? '', userEmail: str(user.email),
     licenceActivation: (order.capacityChange as { operation?: unknown } | undefined)?.operation === 'activation',
   } }
@@ -144,7 +164,7 @@ export async function servicePurchaseContext(orderId: string, read: DocReader = 
 export function servicePurchasedPayload(c: ServicePurchaseContext): Omit<ServicePurchasedEmailParams, 'to'> {
   return {
     organizerName: c.userName, eventName: c.eventName, lines: c.lines, amountPaise: c.amountPaise, gstPaise: c.gstPaise,
-    discountPaise: c.discountPaise, orderId: c.orderId, paymentId: c.paymentId, purchasedAt: c.purchasedAt, balances: c.balances,
+    discountPaise: c.discountPaise, ...(c.discountLabel ? { discountLabel: c.discountLabel } : {}), orderId: c.orderId, paymentId: c.paymentId, purchasedAt: c.purchasedAt, balances: c.balances,
     walletUrl: walletLink(c.draftId), ...(c.licenceActivation ? { licenceActivation: true } : {}),
   }
 }

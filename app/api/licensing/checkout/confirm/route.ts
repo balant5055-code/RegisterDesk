@@ -23,9 +23,9 @@ import { CURRENT_LICENSE_VERSION, isValidTierForVersion, defaultLicenseTierForVe
 import { getEffectiveDefinitionForVersion } from '@/lib/licensing/resolveCatalog'
 import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter } from '@/lib/licensing/schema'
 import { deriveLicenseCharge, activateLicenseOrder, holdExhaustedCouponRemainder, holdPhotoCapacityExceeded, PHOTO_CAPACITY_HELD_MESSAGE, orderListPricePaise, LIFECYCLE_HOLD_REASON, ORDER_EVENT_DELETED } from '@/lib/licensing/finalizeLicensePurchase'
-import { couponRefusalMessage } from '@/lib/licensing/couponSettlement'
+import { couponRefusalMessage, type CouponSettlementRefusal } from '@/lib/licensing/couponSettlement'
 import { isConsistentServiceItem } from '@/lib/licensing/serviceAllowances'
-import { activateAddonOrder, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE, ADDON_EVENT_REVIEW_CLOSED, ADDON_EVENT_NOT_LIVE, ADDON_CAPACITY_AFTER_PUBLISH, resolveCapacityAfterPublishHold, ADDON_EVENT_DELETED, ADDON_EVENT_DELETED_HOLD_REASON } from '@/lib/licensing/draftCommerce'
+import { activateAddonOrder, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE, ADDON_EVENT_REVIEW_CLOSED, ADDON_EVENT_NOT_LIVE, ADDON_CAPACITY_AFTER_PUBLISH, resolveCapacityAfterPublishHold, ADDON_EVENT_DELETED, ADDON_EVENT_DELETED_HOLD_REASON, ORDER_COUPON_REFUSED } from '@/lib/licensing/draftCommerce'
 import { confirmBadgePurchase } from '@/lib/licensing/printBadgePurchase/confirm'
 import { holdSupersededPayment, isSupersededUnheld, supersededActivationOrderId, RAZORPAY_ORDER_ID_RE, recordDuplicateLicensePayment, resolveOrderHoldPayment, recordSkippedSupersededPayment } from '@/lib/licensing/manualRefundHold'
 import { NotificationType } from '@/lib/notifications'
@@ -90,6 +90,27 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (addon.status === 'paid') {
       return NextResponse.json({ success: true, orderId: addonOrderId, alreadyPaid: true }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
     }
+    // ══ RD-COUPON-COMBINED · a ₹0 FREE-coupon add-on (allowFreeOrder): no payment exists, so none is verified. It is
+    // settled by the SAME transaction (activateAddonOrder), which accepts a paymentless call ONLY for a v2 order that
+    // re-derives exactly to ₹0 with no Razorpay order, and re-checks the coupon (D13) and allowFreeOrder there.
+    if (addon.pricingVersion === 2 && addon.settlementMode === 'free_coupon' && !addon.razorpayOrderId) {
+      const result = await activateAddonOrder({ orderId: addonOrderId, razorpayOrderId: null, razorpayPaymentId: null, detectedBy: 'free_confirm' })
+      if (result === 'ok' || result === 'already') {
+        scheduleServicePurchaseNotification(addonOrderId)
+        console.info(`[license] free coupon add-on settled · eventId=${eventId} order=${addonOrderId} ${result}`)
+        return NextResponse.json({ success: true, orderId: addonOrderId, alreadyPaid: result === 'already', settlementMode: 'free_coupon' }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
+      }
+      const refused = result === 'coupon_refused'
+        ? ((await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(addonOrderId).get().catch(() => null))?.get('failDetail') as string | undefined)
+        : undefined
+      const reason = typeof refused === 'string' && refused.startsWith('coupon_') ? refused.slice(7) as CouponSettlementRefusal : undefined
+      return NextResponse.json({
+        error: result === 'coupon_refused' ? couponRefusalMessage(reason, false) : 'This free order could not be applied. Nothing was charged — please start again.',
+        code: result === 'coupon_refused' ? 'COUPON_NOT_REDEEMABLE' : 'ORDER_NOT_PAYABLE', ...(reason ? { couponRefusal: reason } : {}),
+      }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
+    // RD-COUPON-COMBINED — refused (and held) because its coupon could no longer be redeemed: verified below, answered with the hold.
+    const couponHeldAddon = addon.status === 'failed' && (addon as { failReason?: unknown }).failReason === ORDER_COUPON_REFUSED && addon.pricingVersion === 2
     // RD-F2 — a SUPERSEDED add-on is still verified (below) so that a captured payment on it can be
     // recorded as a manual-refund hold; it is never settled.
     const supersededAddon = isSupersededUnheld(addon as never, `license_hold_${addonOrderId}`)
@@ -102,8 +123,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const deletedHeldAddon = addon.status === 'failed' && (addon as { failReason?: unknown }).failReason === ADDON_EVENT_DELETED
     // F-05b follow-up — held under a hold none of the branches above owns (its own hold for another reason, or another hold
     // id): verified below, then THIS payment's hold or its own duplicate (never "restart", never an unrecorded refusal).
-    const otherHeldAddon = !supersededAddon && !licenceRefusedAddon && !capacityHeldAddon && !deletedHeldAddon && isHeldOrder(addon as never)
-    if ((addon.status !== 'created' && !supersededAddon && !licenceRefusedAddon && !capacityHeldAddon && !deletedHeldAddon && !otherHeldAddon) || !addon.razorpayOrderId) {
+    const otherHeldAddon = !supersededAddon && !licenceRefusedAddon && !capacityHeldAddon && !deletedHeldAddon && !couponHeldAddon && isHeldOrder(addon as never)
+    if ((addon.status !== 'created' && !supersededAddon && !licenceRefusedAddon && !capacityHeldAddon && !deletedHeldAddon && !couponHeldAddon && !otherHeldAddon) || !addon.razorpayOrderId) {
       return NextResponse.json({ error: 'This checkout is no longer valid. Please restart the payment.' }, { status: 409 })
     }
     const aOrderId   = typeof body.razorpay_order_id   === 'string' ? body.razorpay_order_id   : null
@@ -194,6 +215,20 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         error: 'This event has been deleted, so nothing was applied. Your payment is on hold for review by the RegisterDesk team — nothing further will be charged. Please do not pay again.',
         code: 'PAYMENT_HELD',
       }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+    }
+    // RD-COUPON-COMBINED — the order's combined coupon could no longer be redeemed (paused / archived / disabled /
+    // master switch off / limits): nothing was applied; the order was failed and the payment held in the settlement
+    // transaction (a different payment ⇒ its duplicate hold).
+    if (result === 'coupon_refused') {
+      const held = await resolveOrderHoldPayment({
+        orderId: addonOrderId, razorpayOrderId: aOrderId, paymentId: aPaymentId, amountPaise: addon.razorpayAmountPaise ?? 0,
+        eventId, organizerUid: uid, detectedBy: 'confirm', failReason: ORDER_COUPON_REFUSED, reason: 'coupon_exhausted', purpose: 'addon',
+      })
+      const fd = (await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(addonOrderId).get().catch(() => null))?.get('failDetail')
+      const reason = typeof fd === 'string' && fd.startsWith('coupon_') ? fd.slice(7) as CouponSettlementRefusal : undefined
+      console.warn(`[license] add-on coupon refused at settlement — HELD for review · order=${addonOrderId} hold=${held.holdId} duplicate=${held.duplicate}`)
+      return NextResponse.json({ error: couponRefusalMessage(reason, true), code: 'COUPON_NOT_REDEEMABLE', ...(reason ? { couponRefusal: reason } : {}) },
+        { status: 409, headers: { 'Cache-Control': 'no-store' } })
     }
     // RD-PHOTO-01 — its photo units would take the event above 3,000 (another photo purchase settled
     // first). Nothing was granted and the order is now superseded: hold the payment for review.

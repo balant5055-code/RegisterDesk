@@ -58,6 +58,8 @@ import { liveEventBelongsTo } from '@/lib/events/liveEventRef'
 import { isConsistentBadgeSnapshot, type BadgePurchaseSnapshot } from '@/lib/licensing/printBadgePurchase/pricing'
 import { badgeOrderRef, badgeOrderRefundsRef, BADGE_COUPON_RELEASES_SUBCOLLECTION } from '@/lib/licensing/printBadgePurchase/orderDoc'
 import { badgeCouponRef, badgeCouponOrganizerCounterRef } from '@/lib/licensing/badgeCoupons/store'
+import { netLineTotalPaise } from '@/lib/licensing/coupons/pricedOrder'
+import type { PricedLineKind } from '@/lib/licensing/coupons/combinedPricing'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { serviceRequestAlert, serviceRequestDecisionNotice, type ServiceRequestDecision } from '@/lib/notifications/actionAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
@@ -331,10 +333,18 @@ const paidOrders = (rec: EventRecords) => rec.orders.filter(o => o.status === 'p
 const orderAt = (o: Rec) => tsMs(o.paidAt) ?? tsMs(o.createdAt) ?? 0
 // RD-INTEG · D1 — paid orders, plus refunded orders whose units the admin licence refund retired
 // (their consumed units stay as zero-value lots, so FIFO and `purchased` still line up).
+// RD-COUPON-COMBINED — a PAID version-2 (combined-coupon) order's line is valued at its stored NET total (what was
+// actually paid for it, after the discount), exactly; a v1 line keeps its list total and the per-part floor.
+const lineNet = (o: Rec, service: LedgerService): number | null =>
+  o.status === 'paid' ? netLineTotalPaise(o as never, service as PricedLineKind) : null
 const lineLots = (rec: EventRecords, service: LedgerService): (PurchaseLot & { item: ServiceChargeItem })[] =>
   rec.orders.filter(o => o.status === 'paid' || (o.status === 'refunded' && !!o.servicesRetiredOnRefund)).flatMap(o => retainedServiceLines(o)
     .filter(i => i && i.service === service && int(i.quantity) > 0)
-    .map((i, n) => ({ orderId: n === 0 ? o.orderId : `${o.orderId}#${n}`, at: orderAt(o), quantity: int(i.quantity), totalPaise: int(i.totalPaise), item: i })))
+    .map((i, n) => {
+      const net = lineNet(o, service)
+      return { orderId: n === 0 ? o.orderId : `${o.orderId}#${n}`, at: orderAt(o), quantity: int(i.quantity),
+        totalPaise: net ?? int(i.totalPaise), ...(net !== null ? { exact: true } : {}), item: i }
+    }))
 
 const approvedRequests = (rec: EventRecords, service: RequestableService, exceptId?: string) => rec.requests
   .filter(r => r.id !== exceptId && r.kind === 'refund' && r.service === service && unitsRetiredStatus(r.status))
@@ -347,7 +357,7 @@ const base = (service: RequestableService): ServiceState => ({
   service, applicable: false, notApplicableReason: null, purchased: 0, used: null, carriedIn: 0, carriedOut: 0, refunded: 0,
   remaining: 0, ownUnused: 0, paidPaise: 0, lots: [], usedFront: 0, removedBack: 0, problem: null, facts: {},
 })
-const strip = (lots: (PurchaseLot & { item?: unknown })[]): PurchaseLot[] => lots.map(({ orderId, at, quantity, totalPaise }) => ({ orderId, at, quantity, totalPaise }))
+const strip = (lots: (PurchaseLot & { item?: unknown })[]): PurchaseLot[] => lots.map(({ orderId, at, quantity, totalPaise, exact }) => ({ orderId, at, quantity, totalPaise, ...(exact ? { exact: true } : {}) }))
 const OWNER_PROBLEM = { code: 'LEDGER_UNRECONCILED' as const, reason: 'This event’s allowance does not match its owner — requires Super Admin review.' }
 
 function messagingState(rec: EventRecords, service: 'whatsapp' | 'certificates'): ServiceState {
@@ -420,6 +430,10 @@ function capacityLots(rec: EventRecords): { lots: PurchaseLot[]; free: Set<numbe
     const f = int(c.freeCapacity); free.add(f)
     const units = Math.max(0, int(c.capacity) - f) - Math.max(0, int(c.previousCapacity ?? 0) - f)
     if (units <= 0) continue
+    // RD-COUPON-COMBINED — a version-2 order: what was collected for the capacity is its stored NET capacity line
+    // (the combined coupon discounted the service lines too, so the v1 subtraction below would be wrong); exact.
+    const net = netLineTotalPaise(o as never, 'capacity')
+    if (net !== null) { lots.push({ orderId: o.orderId, at: orderAt(o), quantity: units, totalPaise: net, exact: true }); continue }
     // What was collected for the capacity: the order total minus its (never-discounted) service
     // lines, never more than the snapshot's own capacity total (Option A: an activation coupon
     // reduced exactly this part).

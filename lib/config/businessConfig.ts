@@ -87,6 +87,12 @@ export interface LicenseCouponsConfig {
   maxFixedDiscountPaise: number    // paise; 0 = no cap
   allowFreeLicense:      boolean    // permit 100%-off / free-license coupons
   allowStacking:         boolean    // reserved (future) — unused in S2
+  /**
+   * RD-COUPON-COMBINED (D9) — permit a COMBINED coupon to bring a licence/service purchase to ₹0
+   * (settled without a payment). Default OFF. Optional in storage: a stored section written before
+   * this field existed resolves it from the default (deepMerge), i.e. OFF.
+   */
+  allowFreeOrder?:       boolean
 }
 
 /** Operational licensing settings + optional per-tier overrides. Tier definitions
@@ -711,6 +717,7 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
       maxFixedDiscountPaise: 0,       // 0 = no cap
       allowFreeLicense:      true,
       allowStacking:         false,   // reserved — stacking not supported in S2
+      allowFreeOrder:        false,   // RD-COUPON-COMBINED (D9) — ₹0 combined-coupon orders: OFF by default
     },
     // RD-CAPACITY-01 — capacity-based commercial defaults (100 free · ₹1.50/registration ·
     // 18% GST · 2.5% attendee fee · 1% decrease charge · 200,000 ceiling).
@@ -1090,6 +1097,7 @@ function validateLicensing(v: unknown): ConfigValidationResult {
     if (!isNonNegInt(cp.maxFixedDiscountPaise)) errors.push('licensing.coupons.maxFixedDiscountPaise must be a non-negative integer')
     if (!isBool(cp.allowFreeLicense)) errors.push('licensing.coupons.allowFreeLicense must be a boolean')
     if (!isBool(cp.allowStacking)) errors.push('licensing.coupons.allowStacking must be a boolean')
+    if (cp.allowFreeOrder !== undefined && !isBool(cp.allowFreeOrder)) errors.push('licensing.coupons.allowFreeOrder must be a boolean')
   }
   // RD-CAPACITY-01 — the capacity commercial defaults. Validated by the shared validator
   // that also guards the per-event override, so global and per-event terms can never

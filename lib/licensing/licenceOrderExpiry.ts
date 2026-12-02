@@ -63,6 +63,51 @@ export function expiryKindOf(orderId: string, o: Record<string, unknown>): Kind 
   return null
 }
 
+/**
+ * RD-COUPON-COMBINED (D14) · PURE — an abandoned ₹0 FREE-COUPON order (allowFreeOrder) due to expire at `nowMs`.
+ * It has no Razorpay order and no payment can ever exist on it, so — unlike a paid checkout — it needs no gateway
+ * lookup and is expired in BOTH modes, 30 minutes after its server `createdAt`. Nothing is reserved at creation,
+ * so expiring it releases nothing but the add-on slot it may hold.
+ */
+export function isExpirableFreeCouponOrder(orderId: string, o: Record<string, unknown>, nowMs: number): boolean {
+  const created = millisOfTs(o.createdAt)
+  return expiryKindOf(orderId, o) !== null && o.status === 'created' && o.manualRefundHoldId == null
+    && o.pricingVersion === 2 && o.settlementMode === 'free_coupon' && o.amountPaise === 0 && o.razorpayOrderId == null
+    && !(typeof o.razorpayPaymentId === 'string' && o.razorpayPaymentId)
+    && created !== null && isFreeCouponCheckoutExpired(o.createdAt, nowMs)
+}
+
+/**
+ * RD-COUPON-COMBINED (D14) · PURE — may a ₹0 free-coupon checkout no longer be CONFIRMED at `nowMs`? Checked inside
+ * every settlement transaction (couponSettlement.combinedSettlementRefusal), so the 30 minutes hold even when the
+ * expiry cron is late, halted or unavailable. Expired from exactly 30 minutes after the SERVER `createdAt` — the
+ * same boundary the cron uses. An order with no trusted createdAt is treated as expired (fail closed: a grant with
+ * no payment needs a server-proven age), whereas the cron, which only writes, leaves an unknown age alone.
+ */
+export function isFreeCouponCheckoutExpired(createdAt: unknown, nowMs: number): boolean {
+  const created = millisOfTs(createdAt)
+  return created === null || nowMs >= created + LICENCE_CHECKOUT_TTL_MS
+}
+
+/** The conditional free-order expiry write (re-checked in the transaction). True when THIS call expired it. */
+export async function expireFreeCouponOrder(orderId: string, nowMs: number): Promise<boolean> {
+  const ref = adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId)
+  return adminDb.runTransaction(async txn => {
+    const snap = await txn.get(ref)
+    const o = snap.exists ? snap.data() as Record<string, unknown> : undefined
+    if (!o || !isExpirableFreeCouponOrder(orderId, o, nowMs)) return false
+    const kind = expiryKindOf(orderId, o)
+    const draftId = String(o.eventId ?? '')
+    const lRef = kind === 'addon' && draftId ? ledgerRef(draftId) : null
+    const lSnap = lRef ? await txn.get(lRef) : null
+    txn.set(ref, { status: 'failed', failReason: 'superseded', supersededBy: 'expiry', supersededAt: FieldValue.serverTimestamp(),
+      expiredAt: FieldValue.serverTimestamp(), expiry: { ttlMs: LICENCE_CHECKOUT_TTL_MS, decidedAtMs: nowMs, gateway: 'not_applicable_free_coupon' },
+      updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    if (lRef && lSnap?.exists && lSnap.get('pendingAddonOrderId') === orderId) txn.set(lRef, { pendingAddonOrderId: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    return true
+  })
+}
+
 /** PURE — is this order an abandoned checkout due to expire at `nowMs`? */
 export function isExpirableCheckout(orderId: string, o: Record<string, unknown>, nowMs: number): boolean {
   const created = millisOfTs(o.createdAt)
@@ -125,6 +170,8 @@ export interface LicenceExpiryReport {
   kept: { captured: number; authorized: number; unknown: number }; changed: number
   lookups: number; complete: boolean
   entries: Array<{ orderId: string; outcome: ExpiryOutcome }>
+  /** RD-COUPON-COMBINED (D14) — abandoned ₹0 free-coupon orders expired this run (both modes; no gateway lookup). */
+  freeCouponExpired?: number
 }
 
 /**
@@ -153,6 +200,14 @@ export async function expireAbandonedLicenceOrders(opts: {
     const snap = await q.get()
     for (const d of snap.docs) {
       const o = d.data() as Record<string, unknown>
+      // RD-COUPON-COMBINED (D14) — a ₹0 free-coupon order holds no money: expired directly, in either mode.
+      if (isExpirableFreeCouponOrder(d.id, o, nowMs)) {
+        r.scanned++
+        cursor = d.id
+        if (await expireFreeCouponOrder(d.id, nowMs)) { r.freeCouponExpired = (r.freeCouponExpired ?? 0) + 1; note(d.id, 'expired') }
+        else { r.changed++; note(d.id, 'changed') }
+        continue
+      }
       const due = isExpirableCheckout(d.id, o, nowMs)
       // Out of lookups: stop BEFORE this order — the cursor stays on the last one fully handled, so the next run starts here.
       if (due && (r.lookups >= maxLookups || (opts.deadlineAtMs !== undefined && Date.now() >= opts.deadlineAtMs))) { deferred = true; break }

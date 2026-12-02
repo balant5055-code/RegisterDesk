@@ -495,7 +495,17 @@ function CouponsWorkspace() {
     if (action === 'clone') {
       const newCode = (await prompt({ title: 'Clone coupon', message: 'New coupon code:', required: true, placeholder: 'SUMMER2026' }))?.trim()
       if (!newCode) return
-      extra = { newCode }
+      // RD-COUPON-COMBINED · D2 — a coupon's scope never changes; converting one means cloning it with a new scope.
+      const from = scopeOf((coupons ?? []).find(c => c.code === code))
+      const scope = (await prompt({
+        title: 'Scope of the clone',
+        message: `Type "activation" (the activation fee of a new event only) or "combined" (capacity + every prepaid service, before GST). Leave blank to keep "${from}".`,
+        required: false, placeholder: from,
+      }))
+      if (scope === null) return
+      const sc = scope.trim().toLowerCase() || from
+      if (sc !== 'activation' && sc !== 'combined') { setErr('Scope must be "activation" or "combined".'); return }
+      extra = { newCode, scope: sc }
     } else if (action === 'archive' && !(await confirm({ message: `Archive coupon ${code}? It can no longer be applied.`, tone: 'danger' }))) return
     const reason = (await prompt({ title: 'Reason required', message: `Reason to ${label.toLowerCase()}:`, required: true }))?.trim()
     if (!reason) return
@@ -539,7 +549,10 @@ function CouponsWorkspace() {
                 : filtered.map(c => (
                   <tr key={c.code} className="border-b border-border/60">
                     <td className="px-4 py-2"><button onClick={() => setDetailCode(c.code)} className="font-mono font-medium text-primary hover:underline">{c.code}</button><div className="max-w-[180px] truncate text-[11px] text-muted-foreground">{c.description}</div></td>
-                    <td className="px-4 py-2">{c.type === 'percentage' ? `${c.value}%` : c.type === 'fixed' ? rupees(c.value) : 'Free'}</td>
+                    <td className="px-4 py-2">
+                      {couponValueLabel(c)}
+                      <div className="mt-0.5"><StatusPill tone={scopeOf(c) === 'combined' ? 'info' : 'neutral'}>{SCOPE_LABEL[scopeOf(c)]}</StatusPill></div>
+                    </td>
                     <td className="px-4 py-2 text-muted-foreground">{c.campaign || '—'}</td>
                     <td className="px-4 py-2"><StatusPill tone={COUPON_TONE[c.lifecycle]}>{c.lifecycle}</StatusPill></td>
                     <td className="px-4 py-2 text-right tabular-nums">{num(c.currentUses)}{c.usageLimit != null ? `/${num(c.usageLimit)}` : ''}</td>
@@ -567,6 +580,17 @@ function CouponsWorkspace() {
   )
 }
 
+// RD-COUPON-COMBINED — a missing scope is an activation coupon (every coupon created before scopes existed).
+const scopeOf = (c: Pick<CouponView, 'scope'> | undefined): 'activation' | 'combined' => (c?.scope === 'combined' ? 'combined' : 'activation')
+const SCOPE_LABEL = { activation: 'Activation fee', combined: 'Combined' } as const
+const couponValueLabel = (c: Pick<CouponView, 'type' | 'value' | 'scope'>): string =>
+  c.type === 'percentage' ? `${c.value}%`
+  : c.type === 'fixed' ? `${rupees(c.value)}${scopeOf(c) === 'combined' ? ' before GST' : ''}`
+  : 'Free'
+/** ₹ typed by the admin → integer paise (null when blank). */
+const paiseOrNull = (v: string): number | null => (v.trim() === '' ? null : Math.round(Number(v) * 100))
+const intOrNull = (v: string): number | null => (v.trim() === '' ? null : Number(v))
+
 const COUPON_TONE: Record<CouponView['lifecycle'], PillTone> = {
   draft: 'neutral', scheduled: 'info', active: 'success', paused: 'warning', expired: 'neutral', archived: 'neutral',
 }
@@ -577,11 +601,21 @@ function IconBtn({ title, onClick, children }: { title: string; onClick: () => v
 
 function CouponCreateDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const [code, setCode] = useState('')
+  const [scope, setScope] = useState<'activation' | 'combined'>('activation')
   const [type, setType] = useState<'percentage' | 'fixed' | 'free'>('percentage')
   const [value, setValue] = useState('')
+  const [description, setDescription] = useState('')
   const [campaign, setCampaign] = useState('')
+  const [activatesAt, setActivatesAt] = useState('')
   const [expiresAt, setExpiresAt] = useState('')
   const [usageLimit, setUsageLimit] = useState('')
+  const [perOrganizerLimit, setPerOrganizerLimit] = useState('')
+  const [maxDiscount, setMaxDiscount] = useState('')
+  const [minPurchase, setMinPurchase] = useState('')
+  const [maxPurchase, setMaxPurchase] = useState('')
+  const [eventTypes, setEventTypes] = useState('')
+  const [visibility, setVisibility] = useState<'private' | 'public'>('private')
+  const [internalNotes, setInternalNotes] = useState('')
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -589,11 +623,16 @@ function CouponCreateDialog({ onClose, onCreated }: { onClose: () => void; onCre
   async function submit() {
     if (!reason.trim()) { setErr('A reason is required'); return }
     setBusy(true); setErr(null)
+    // A fixed value is typed in ₹ and sent as integer PAISE (it used to be sent as typed, i.e. 100× too small).
     const coupon: Record<string, unknown> = {
-      code, type, campaign: campaign || undefined,
-      value: type === 'free' ? 0 : Number(value),
+      code, scope, type, campaign: campaign || undefined, description: description || undefined,
+      value: type === 'free' ? 0 : type === 'fixed' ? Math.round(Number(value) * 100) : Number(value),
+      activatesAt: activatesAt ? new Date(activatesAt).toISOString() : null,
       expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
-      usageLimit: usageLimit ? Number(usageLimit) : null,
+      usageLimit: intOrNull(usageLimit), perOrganizerLimit: intOrNull(perOrganizerLimit),
+      maxDiscountPaise: paiseOrNull(maxDiscount), minPurchasePaise: paiseOrNull(minPurchase), maxPurchasePaise: paiseOrNull(maxPurchase),
+      eventTypes: eventTypes.split(',').map(x => x.trim()).filter(Boolean),
+      visibility, internalNotes: internalNotes || undefined,
       enabled: true,
     }
     try { await authedSend('/api/admin/license-coupons', 'POST', { reason: reason.trim(), coupon }); onCreated() }
@@ -602,22 +641,44 @@ function CouponCreateDialog({ onClose, onCreated }: { onClose: () => void; onCre
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
-      <div className="w-full max-w-md rounded-2xl bg-card p-5 shadow-xl" onClick={e => e.stopPropagation()}>
+      {/* The full form is taller than a laptop viewport: the panel scrolls, so Create is always reachable. */}
+      <div className="max-h-full w-full max-w-md overflow-y-auto rounded-2xl bg-card p-5 shadow-xl" onClick={e => e.stopPropagation()} data-testid="coupon-create-dialog">
         <div className="mb-4 flex items-center justify-between"><h2 className="text-[16px] font-semibold text-foreground">New license coupon</h2><IconButton onClick={onClose}><X className="size-4" /></IconButton></div>
         {err && <div className="mb-3"><ErrorBanner>{err}</ErrorBanner></div>}
         <div className="space-y-3 text-[13px]">
           <Field label="Code"><input value={code} onChange={e => setCode(e.target.value.toUpperCase())} placeholder="SUMMER2026" className={inputCls} /></Field>
+          <Field label="Scope (cannot be changed later)">
+            <select value={scope} onChange={e => setScope(e.target.value as typeof scope)} className={inputCls} data-testid="coupon-scope">
+              <option value="activation">Activation fee only — a new event’s activation (incl. GST)</option>
+              <option value="combined">Combined — capacity + all prepaid services, before GST</option>
+            </select>
+          </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Type"><select value={type} onChange={e => setType(e.target.value as typeof type)} className={inputCls}><option value="percentage">Percentage</option><option value="fixed">Fixed (₹)</option><option value="free">Free</option></select></Field>
-            <Field label={type === 'percentage' ? 'Percent (1–100)' : type === 'fixed' ? 'Amount (₹)' : 'Value'}><input value={value} onChange={e => setValue(e.target.value)} disabled={type === 'free'} type="number" className={inputCls} /></Field>
+            <Field label={type === 'percentage' ? 'Percent (1–100)' : type === 'fixed' ? (scope === 'combined' ? 'Amount (₹, before GST)' : 'Amount (₹, incl. GST)') : 'Value'}><input value={value} onChange={e => setValue(e.target.value)} disabled={type === 'free'} type="number" min={0} step={type === 'fixed' ? '0.01' : '1'} className={inputCls} /></Field>
           </div>
-          <Field label="Campaign (optional)"><input value={campaign} onChange={e => setCampaign(e.target.value)} placeholder="launch" className={inputCls} /></Field>
+          <Field label="Description (optional)"><input value={description} onChange={e => setDescription(e.target.value)} className={inputCls} /></Field>
           <div className="grid grid-cols-2 gap-3">
+            <Field label="Max discount (₹, optional)"><input value={maxDiscount} onChange={e => setMaxDiscount(e.target.value)} type="number" min={0} className={inputCls} /></Field>
+            <Field label="Campaign (optional)"><input value={campaign} onChange={e => setCampaign(e.target.value)} placeholder="launch" className={inputCls} /></Field>
+            <Field label={scope === 'combined' ? 'Min purchase (₹, before GST)' : 'Min purchase (₹)'}><input value={minPurchase} onChange={e => setMinPurchase(e.target.value)} type="number" min={0} className={inputCls} /></Field>
+            <Field label={scope === 'combined' ? 'Max purchase (₹, before GST)' : 'Max purchase (₹)'}><input value={maxPurchase} onChange={e => setMaxPurchase(e.target.value)} type="number" min={0} className={inputCls} /></Field>
+            <Field label="Starts (optional)"><input value={activatesAt} onChange={e => setActivatesAt(e.target.value)} type="date" className={inputCls} /></Field>
             <Field label="Expires (optional)"><input value={expiresAt} onChange={e => setExpiresAt(e.target.value)} type="date" className={inputCls} /></Field>
-            <Field label="Usage limit (optional)"><input value={usageLimit} onChange={e => setUsageLimit(e.target.value)} type="number" className={inputCls} /></Field>
+            <Field label="Usage limit (optional)"><input value={usageLimit} onChange={e => setUsageLimit(e.target.value)} type="number" min={0} className={inputCls} /></Field>
+            <Field label="Per-organizer limit (optional)"><input value={perOrganizerLimit} onChange={e => setPerOrganizerLimit(e.target.value)} type="number" min={0} className={inputCls} /></Field>
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Event types (comma-separated, optional)"><input value={eventTypes} onChange={e => setEventTypes(e.target.value)} placeholder="marathon, conference" className={inputCls} /></Field>
+            <Field label="Visibility"><select value={visibility} onChange={e => setVisibility(e.target.value as typeof visibility)} className={inputCls}><option value="private">Private</option><option value="public">Public</option></select></Field>
+          </div>
+          <Field label="Internal notes (optional)"><input value={internalNotes} onChange={e => setInternalNotes(e.target.value)} className={inputCls} /></Field>
           <Field label="Reason (required, audited)"><input value={reason} onChange={e => setReason(e.target.value)} placeholder="Launch promo" className={inputCls} /></Field>
-          <p className="text-[11px] text-muted-foreground">Fixed amounts are in ₹ and stored as paise; the value shown is what you type here (rupees for fixed). New coupons start enabled; the coupon engine derives the lifecycle from dates + flags.</p>
+          <p className="text-[11px] text-muted-foreground">
+            Amounts are typed in ₹ and stored as paise. {scope === 'combined'
+              ? 'A combined coupon discounts the eligible capacity and prepaid-service lines before GST; a capacity reduction charge is never discounted. A coupon that makes an order ₹0 is refused unless free orders are allowed in Business Configuration.'
+              : 'An activation coupon discounts only the activation fee of a new event; prepaid services stay at full price.'} New coupons start enabled; the lifecycle follows the dates and flags.
+          </p>
         </div>
         <div className="mt-5 flex justify-end gap-2">
           <button onClick={onClose} className={btnOutline}>Cancel</button>
@@ -643,15 +704,17 @@ function CouponDrawer({ code, onClose, onChanged }: { code: string; onClose: () 
     return () => { alive = false }
   }, [code, reloadKey])
 
-  async function editField(field: 'description' | 'campaign' | 'usageLimit' | 'expiresAt', label: string) {
+  type EditableField = 'description' | 'campaign' | 'usageLimit' | 'expiresAt' | 'activatesAt' | 'perOrganizerLimit' | 'maxDiscountPaise' | 'minPurchasePaise' | 'maxPurchasePaise' | 'internalNotes'
+  async function editField(field: EditableField, label: string) {
     const raw = (await prompt({ title: `Edit ${label}`, message: `New ${label}:`, required: false }))
     if (raw === null) return
     const v = raw.trim()
     const reason = (await prompt({ title: 'Reason required', message: 'Reason for edit:', required: true }))?.trim()
     if (!reason) return
     const patch: Record<string, unknown> =
-      field === 'usageLimit' ? { usageLimit: v ? Number(v) : null }
-      : field === 'expiresAt' ? { expiresAt: v ? new Date(v).toISOString() : null }
+      field === 'usageLimit' || field === 'perOrganizerLimit' ? { [field]: v ? Number(v) : null }
+      : field === 'expiresAt' || field === 'activatesAt' ? { [field]: v ? new Date(v).toISOString() : null }
+      : field === 'maxDiscountPaise' || field === 'minPurchasePaise' || field === 'maxPurchasePaise' ? { [field]: paiseOrNull(v) }
       : { [field]: v }
     try { await authedSend(`/api/admin/license-coupons/${code}`, 'POST', { action: 'update', reason, coupon: patch }); setReloadKey(k => k + 1); onChanged() }
     catch (e) { setErr(e instanceof Error ? e.message : 'Update failed') }
@@ -667,7 +730,8 @@ function CouponDrawer({ code, onClose, onChanged }: { code: string; onClose: () 
           <div className="space-y-4 text-[13.5px]">
             <div className="flex flex-wrap items-center gap-2">
               <StatusPill tone={COUPON_TONE[c.lifecycle]}>{c.lifecycle}</StatusPill>
-              <StatusPill tone="neutral">{c.type === 'percentage' ? `${c.value}%` : c.type === 'fixed' ? rupees(c.value) : 'free'}</StatusPill>
+              <StatusPill tone="neutral">{couponValueLabel(c)}</StatusPill>
+              <StatusPill tone={scopeOf(c) === 'combined' ? 'info' : 'neutral'}>{SCOPE_LABEL[scopeOf(c)]}</StatusPill>
               <StatusPill tone="neutral">{c.visibility}</StatusPill>
               {c.stackable && <StatusPill tone="info">stackable</StatusPill>}
             </div>
@@ -678,7 +742,31 @@ function CouponDrawer({ code, onClose, onChanged }: { code: string; onClose: () 
               <Stat label="Per-organizer limit" value={c.perOrganizerLimit != null ? num(c.perOrganizerLimit) : '∞'} />
               <Stat label="Campaign" value={c.campaign || '—'} />
               <Stat label="Expires" value={c.expiresAt ? fmtDay(c.expiresAt) : 'Never'} />
+              <Stat label="Starts" value={c.activatesAt ? fmtDay(c.activatesAt) : 'Immediately'} />
+              <Stat label="Max discount" value={c.maxDiscountPaise != null ? rupees(c.maxDiscountPaise) : '—'} />
+              <Stat label={scopeOf(c) === 'combined' ? 'Min / max purchase (before GST)' : 'Min / max purchase'} value={`${c.minPurchasePaise != null ? rupees(c.minPurchasePaise) : '—'} / ${c.maxPurchasePaise != null ? rupees(c.maxPurchasePaise) : '—'}`} />
             </div>
+            {data.usage.redemptions && (
+              <div className="rounded-lg border border-border px-3 py-2 text-[12.5px]" data-testid="coupon-redemptions">
+                <p className="font-semibold text-foreground">Redemptions (settled checkouts)</p>
+                <p className="text-muted-foreground">
+                  {num(data.usage.redemptions.total)}{data.usage.redemptions.truncated ? '+' : ''} total · activation {num(data.usage.redemptions.byOrderType.lic)} · add-on {num(data.usage.redemptions.byOrderType.add)} · capacity {num(data.usage.redemptions.byOrderType.cap)} · free orders {num(data.usage.redemptions.freeOrders)}
+                </p>
+                <p className="text-muted-foreground">
+                  Discount before GST {rupees(data.usage.redemptions.discountTaxablePaise)} · total reduction incl. GST {rupees(data.usage.redemptions.payableReductionPaise)}
+                </p>
+                {data.usage.redemptions.recent.length > 0 && (
+                  <ul className="mt-1.5 space-y-0.5">
+                    {data.usage.redemptions.recent.slice(0, 10).map(r => (
+                      <li key={r.redemptionId} className="flex justify-between gap-2 font-mono text-[11px] text-muted-foreground">
+                        <span className="truncate">{r.orderId}</span>
+                        <span className="shrink-0">{r.settlementMode === 'free_coupon' ? 'free' : rupees(r.payablePaise)} · −{rupees(r.payableReductionPaise)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             {(c.restrictions.tiers.length > 0 || c.restrictions.eventTypes.length > 0) && (
               <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-[12.5px]">
                 <p className="font-semibold text-foreground">Restrictions</p>
@@ -686,12 +774,25 @@ function CouponDrawer({ code, onClose, onChanged }: { code: string; onClose: () 
                 {c.restrictions.eventTypes.length > 0 && <p className="text-muted-foreground">Event types: {c.restrictions.eventTypes.join(', ')}</p>}
               </div>
             )}
-            {data.permissions?.canEditPricing === true && <ActionGroup title="Edit (audited)">
-              <Act icon={PencilLine} label="Description" onClick={() => void editField('description', 'description')} />
-              <Act icon={PencilLine} label="Campaign" onClick={() => void editField('campaign', 'campaign')} />
-              <Act icon={CalendarClock} label="Usage limit" onClick={() => void editField('usageLimit', 'usageLimit')} />
-              <Act icon={CalendarClock} label="Expiry" onClick={() => void editField('expiresAt', 'expiresAt')} />
-            </ActionGroup>}
+            {data.permissions?.canEditPricing === true && <>
+              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300" data-testid="coupon-edit-warning">
+                Edits apply to checkouts started after the change. {scopeOf(c) === 'combined'
+                  ? 'Unpaid combined-coupon orders already started keep the terms they were priced on, but are still refused at payment if the coupon is paused, archived, disabled, switched off or out of uses.'
+                  : 'An activation coupon is re-checked against its current terms when the payment settles.'} The scope cannot be changed — clone the coupon to convert it.
+              </p>
+              <ActionGroup title="Edit (audited)">
+                <Act icon={PencilLine} label="Description" onClick={() => void editField('description', 'description')} />
+                <Act icon={PencilLine} label="Campaign" onClick={() => void editField('campaign', 'campaign')} />
+                <Act icon={PencilLine} label="Internal notes" onClick={() => void editField('internalNotes', 'internal notes')} />
+                <Act icon={CalendarClock} label="Usage limit" onClick={() => void editField('usageLimit', 'usage limit')} />
+                <Act icon={CalendarClock} label="Per-organizer limit" onClick={() => void editField('perOrganizerLimit', 'per-organizer limit')} />
+                <Act icon={CalendarClock} label="Starts" onClick={() => void editField('activatesAt', 'start date (YYYY-MM-DD)')} />
+                <Act icon={CalendarClock} label="Expiry" onClick={() => void editField('expiresAt', 'expiry date (YYYY-MM-DD)')} />
+                <Act icon={PencilLine} label="Max discount (₹)" onClick={() => void editField('maxDiscountPaise', 'max discount in ₹')} />
+                <Act icon={PencilLine} label="Min purchase (₹)" onClick={() => void editField('minPurchasePaise', 'min purchase in ₹')} />
+                <Act icon={PencilLine} label="Max purchase (₹)" onClick={() => void editField('maxPurchasePaise', 'max purchase in ₹')} />
+              </ActionGroup>
+            </>}
           </div>
         )}
       </div>

@@ -18,7 +18,7 @@ function check(label: string, cond: boolean): void {
 const PASS = {
   id: 'p1', name: 'GA', description: null, price: 10000, unlimited: false, capacity: 100,
   sold: 0, status: 'active', salesStartDate: null, salesEndDate: null,
-  code: null, type: 'paid', visibility: 'public', featured: false,
+  code: null, type: 'paid', visibility: 'public', featured: false, inviteCodeSet: false,
   hideWhenSoldOut: false, showRemainingSeats: false,
   minPurchase: null, maxPurchase: null,
   earlyBirdPrice: null, earlyBirdEndDate: null, benefitsCount: 0,

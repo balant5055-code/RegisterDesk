@@ -71,17 +71,33 @@ describe('source contracts — inside the activation transaction, before any wri
   const fin = src('lib/licensing/finalizeLicensePurchase.ts')
   const at = fin.indexOf('export async function activateLicenseOrder(')
   const body = fin.slice(at, fin.indexOf('\nexport ', at + 10))
+  // RD-COUPON-COMBINED — the coupon read / decision / write moved VERBATIM (same rules, same order) into the shared
+  // redemption module; the activation transaction calls it. The guarantees pinned here are unchanged.
   it('missing coupon ⇒ refused; re-validation follows the limit checks; all before the first txn write', () => {
-    const missing = body.indexOf("if (!couponSnap.exists) { couponRefusal = 'not_found'; return 'coupon_exhausted' }")
-    const reval = body.indexOf('await revalidateCouponAtSettlement({')
+    const red = src('lib/licensing/coupons/redemption.ts')
+    const legacy = red.slice(red.indexOf('export async function decideLegacyRedemption('), red.indexOf('export async function decideCombinedRedemption('))
+    const missing = legacy.indexOf("if (!c) return { ok: false, refusal: 'not_found' }")
+    const globalLimit = legacy.indexOf("refusal: 'usage_limit_reached'")
+    const orgLimit = legacy.indexOf("refusal: 'per_organizer_limit_reached'")
+    const revalInLegacy = legacy.indexOf('await revalidateCouponAtSettlement({')
+    expect(missing).toBeGreaterThan(-1)
+    expect(globalLimit).toBeGreaterThan(missing)
+    expect(orgLimit).toBeGreaterThan(globalLimit)
+    expect(revalInLegacy).toBeGreaterThan(orgLimit)
+    // In the activation transaction: read → decide → refuse, all before the first write (the F-04 hold aside).
+    const read = body.indexOf('await txnReadCouponRedemption(txn, {')
+    const decide = body.indexOf('await decideLegacyRedemption(redemptionRead, {')
+    const refuse = body.indexOf("if (!decision.ok) { couponRefusal = decision.refusal; return 'coupon_exhausted' }")
     const firstWrite = body.search(/\btxn\.(set|update|create|delete)\(/)
     const lifecycleHold = body.indexOf('txn.create(holdRef')   // F-04's own hold write sits in an earlier, returning branch
-    expect(missing).toBeGreaterThan(-1)
-    expect(reval).toBeGreaterThan(missing)
+    expect(read).toBeGreaterThan(-1)
+    expect(decide).toBeGreaterThan(read)
+    expect(refuse).toBeGreaterThan(decide)
     expect(firstWrite).toBe(lifecycleHold)
-    const writesAfterCoupon = body.slice(reval).search(/\btxn\.(set|update|create|delete)\(/)
+    const writesAfterCoupon = body.slice(refuse).search(/\btxn\.(set|update|create|delete)\(/)
     expect(writesAfterCoupon).toBeGreaterThan(0)
-    expect(body.indexOf("if (refusal) { couponRefusal = refusal; return 'coupon_exhausted' }")).toBeGreaterThan(reval)
+    // The redemption WRITES happen only after the grant's own writes, through the one writer.
+    expect(body.indexOf('txnWriteCouponRedemption(txn, redemptionRead, redemptionOk, {')).toBeGreaterThan(refuse)
   })
   it('every caller holds the captured money WITH the reason', () => {
     for (const f of ['app/api/licensing/checkout/confirm/route.ts', 'app/api/licensing/purchase/route.ts', 'lib/licensing/licencePaymentRecovery.ts', 'lib/licensing/activationSelfHeal.ts']) {

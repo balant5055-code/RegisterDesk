@@ -15,20 +15,32 @@
 // disagreed with the server about a price the server would simply win —
 // which is the correct shape for a screen that spends someone's money.
 //
+// RD-COUPON-COMBINED — an optional COMBINED licence coupon. The code goes to the capacity quote, which prices it
+// with the one engine; only a code the server accepted is sent with the order, together with the payable the
+// page showed (the order transaction re-prices and refuses a different total). A coupon that brings the change to
+// ₹0 creates a free-coupon order that is confirmed with no payment.
+//
 // ═══ THE ONE THING IT MUST SAY OUT LOUD ══════════════════════════════════════
 // Reducing capacity is NOT a refund. The organizer paid for capacity; giving it back costs a
 // percentage of what is removed. A surface that let someone click "reduce" expecting money
 // back would be a support ticket at best, so the decrease case says so before the button.
 
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Loader2, TrendingUp, TrendingDown, AlertCircle, CheckCircle2 } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { CapacitySelector } from '@/components/wizard/CapacitySelector'
 import { DEFAULT_COMMERCIAL_TERMS } from '@/lib/licensing/capacityCommercial'
+import { formatPaise } from '@/lib/licensing/capacityPricing'
+import {
+  CouponCodeField, CouponDiscountRows, appliedCouponCode, payableWithCoupon, readStoredCoupon, writeStoredCoupon,
+  type CouponQuoteView,
+} from '@/components/wizard/CouponCodeField'
 
 interface CapacityOrderResponse {
   ok?:              boolean
   paymentRequired?: boolean
+  freeCoupon?:      boolean
+  couponFailure?:   string
   applied?:         boolean
   unchanged?:       boolean
   orderId?:         string
@@ -64,9 +76,51 @@ export function EventCapacityManager({
   const [error, setError]   = useState<string | null>(null)
   const [done,  setDone]    = useState<string | null>(null)
 
+  // ── RD-COUPON-COMBINED · coupon (server-priced on the capacity quote) ──────────
+  const couponScope = `cap.${eventId}`
+  const [couponCode, setCouponCodeState] = useState<string | null>(null)
+  const [couponQuote, setCouponQuote] = useState<{ code: string; capacity: number; listTotalPaise: number; coupon: CouponQuoteView | null } | null>(null)
+  const [couponChecking, setCouponChecking] = useState(false)
+  useEffect(() => {
+    const t = setTimeout(() => { const c = readStoredCoupon(couponScope); if (c) setCouponCodeState(c) }, 0)
+    return () => clearTimeout(t)
+  }, [couponScope])
+  const setCouponCode = useCallback((c: string | null) => { setCouponCodeState(c); setCouponQuote(null); writeStoredCoupon(couponScope, c) }, [couponScope])
+
   const busy      = phase !== 'idle' && phase !== 'done'
   const unchanged = typeof currentCapacity === 'number' && capacity === currentCapacity
   const isDecrease = typeof currentCapacity === 'number' && capacity < currentCapacity
+
+  // Re-price the requested code whenever the target capacity changes (debounced). Display only.
+  useEffect(() => {
+    if (!couponCode || unchanged || typeof currentCapacity !== 'number') return
+    let alive = true
+    const t = setTimeout(() => {
+      void (async () => {
+        setCouponChecking(true)
+        try {
+          const res = await fetch('/api/licensing/capacity/quote', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ eventId, capacity, couponCode }),
+          })
+          const j = await res.json().catch(() => ({})) as { ok?: boolean; quote?: { totalPaise: number }; coupon?: CouponQuoteView | null; error?: string }
+          if (!alive) return
+          setCouponQuote(res.ok && j.ok && j.quote
+            ? { code: couponCode, capacity, listTotalPaise: j.quote.totalPaise, coupon: j.coupon ?? null }
+            : { code: couponCode, capacity, listTotalPaise: 0, coupon: { code: couponCode, state: 'refused', failure: 'quote_failed', message: j.error ?? 'This change could not be priced.', retryable: true } })
+        } catch {
+          if (alive) setCouponQuote({ code: couponCode, capacity, listTotalPaise: 0, coupon: { code: couponCode, state: 'refused', failure: 'network', message: 'Could not reach the pricing service. Check your connection.', retryable: true } })
+        } finally { if (alive) setCouponChecking(false) }
+      })()
+    }, 250)
+    return () => { alive = false; clearTimeout(t) }
+  }, [couponCode, capacity, unchanged, currentCapacity, eventId, token])
+  const couponCurrent = couponQuote && couponQuote.code === couponCode && couponQuote.capacity === capacity ? couponQuote : null
+  const acceptedCoupon = couponCurrent ? appliedCouponCode(couponCurrent.coupon, couponCode) : null
+  const couponPayable = couponCurrent && acceptedCoupon ? payableWithCoupon(couponCurrent.listTotalPaise, couponCurrent.coupon, couponCode) : null
+  // A requested code whose verdict is not in yet blocks the button — the organizer must see the price first.
+  const couponPending = !!couponCode && !unchanged && (couponChecking || !couponCurrent)
 
   const post = useCallback(async (path: string, body: unknown) => {
     const res = await fetch(path, {
@@ -87,22 +141,30 @@ export function EventCapacityManager({
     if (!res.ok) { setPhase('idle'); setError(data.error ?? 'Could not confirm the payment.'); return }
     setPhase('done')
     setDone(`Capacity updated to ${(data.capacity ?? capacity).toLocaleString('en-IN')} registrations.`)
+    setCouponCode(null)
     onChanged()
-  }, [post, eventId, capacity, onChanged])
+  }, [post, eventId, capacity, onChanged, setCouponCode])
 
   const submit = useCallback(async () => {
-    if (busy || unchanged) return
+    if (busy || unchanged || couponPending) return
     setError(null); setDone(null); setPhase('ordering')
 
     // Only the capacity is sent. The server quotes it, claims a sequence number and creates
     // the order in one transaction, so two concurrent changes cannot price from the same
     // stale capacity.
-    const { res, data } = await post('/api/licensing/capacity/order', { eventId, capacity })
+    const { res, data } = await post('/api/licensing/capacity/order', {
+      eventId, capacity,
+      ...(acceptedCoupon && couponPayable !== null ? { couponCode: acceptedCoupon, expectedTotalPaise: couponPayable } : {}),
+    })
     if (!res.ok || !data.ok) {
       setPhase('idle')
       setError(data.error ?? 'Could not start the capacity change.')
+      if (data.code === 'QUOTE_CHANGED' || data.couponFailure) setCouponQuote(null)   // re-price what is shown
       return
     }
+
+    // RD-COUPON-COMBINED — the coupon covered the whole change: a free-coupon order, confirmed with no payment.
+    if (data.freeCoupon && data.orderId) { await confirm(data.orderId); return }
 
     // Free (nothing to collect) → already applied server-side.
     if (!data.paymentRequired) {
@@ -154,7 +216,7 @@ export function EventCapacityManager({
     }
     script.onerror = () => { setPhase('idle'); setError('Could not load the payment window. Please try again.') }
     document.body.appendChild(script)
-  }, [busy, unchanged, post, eventId, capacity, confirm, isDecrease, onChanged])
+  }, [busy, unchanged, couponPending, acceptedCoupon, couponPayable, post, eventId, capacity, confirm, isDecrease, onChanged])
 
   // ── The enforced capacity could not be read — never price against a guess ────
   if (currentCapacity === undefined) {
@@ -227,6 +289,28 @@ export function EventCapacityManager({
             </p>
           )}
 
+          {!unchanged && (
+            <div className="mt-4 rounded-xl border border-border/60 p-3" data-testid="capacity-coupon">
+              <CouponCodeField
+                requested={couponCode} coupon={couponCurrent?.coupon ?? null} checking={couponChecking}
+                onApply={c => setCouponCode(c)} onRemove={() => setCouponCode(null)}
+                note="A combined coupon discounts the added capacity before GST. A capacity reduction charge is never discounted." />
+              {couponCurrent && acceptedCoupon && couponPayable !== null && (
+                <div className="mt-2">
+                  <div className="flex items-baseline justify-between gap-3 py-1 text-[12.5px]">
+                    <span className="text-muted-foreground">Capacity change (incl. GST)</span>
+                    <span className="shrink-0 tabular-nums font-medium text-foreground">{formatPaise(couponCurrent.listTotalPaise)}</span>
+                  </div>
+                  <CouponDiscountRows coupon={couponCurrent.coupon} requested={couponCode} />
+                  <div className="flex items-baseline justify-between gap-3 border-t border-border/40 pt-1.5 text-[13px]">
+                    <span className="font-semibold text-foreground">Payable now</span>
+                    <span className="shrink-0 tabular-nums font-bold text-foreground" data-testid="capacity-coupon-payable">{formatPaise(couponPayable)}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {error && (
             <p className="mt-3 flex items-start gap-2 text-[13px] text-destructive">
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden /><span>{error}</span>
@@ -241,10 +325,10 @@ export function EventCapacityManager({
           <button
             type="button"
             onClick={() => void submit()}
-            disabled={busy || unchanged}
+            disabled={busy || unchanged || couponPending}
             className={cn(
               'mt-4 inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[14px] font-semibold transition-colors',
-              busy || unchanged
+              busy || unchanged || couponPending
                 ? 'cursor-not-allowed bg-muted text-muted-foreground'
                 : 'bg-primary text-primary-foreground hover:opacity-90',
             )}

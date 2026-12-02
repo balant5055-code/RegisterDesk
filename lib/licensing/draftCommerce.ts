@@ -40,6 +40,12 @@ import { recordManualRefundHold, recordDuplicateLicensePayment, manualRefundHold
 export { readDraftCoverage, quoteAddon, type DraftCoverage } from './draftCoverage'
 import type { AnyEventLicenseTier } from './eventLicense'
 import { txnAssertNotRefundedBeforeSettlement } from './refundBeforeSettlement'
+import { resolveCombinedCoupon } from './coupons/couponQuote'
+import { buildPricedOrderFields, isPricedOrder, verifyPricedOrder } from './coupons/pricedOrder'
+import {
+  txnReadCouponRedemption, decideCombinedRedemption, txnWriteCouponRedemption, type CouponRedemptionRead, type RedemptionDecision,
+} from './coupons/redemption'
+import type { CouponSettlementRefusal } from './couponSettlement'
 
 const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.Timestamp
 
@@ -75,9 +81,14 @@ const ADDON_DRAFT_SUBMITTED = { kind: 'error', message: DRAFT_ALREADY_SUBMITTED_
 export type AddonPurchaseResult =
   | { kind: 'covered' }
   | { kind: 'checkout'; orderId: string; razorpayOrderId: string; amountPaise: number; reused: boolean; order: LicenseOrderDoc }
+  /** RD-COUPON-COMBINED — a ₹0 combined-coupon add-on (allowFreeOrder): no Razorpay order; settled by confirm. */
+  | { kind: 'free'; orderId: string; order: LicenseOrderDoc }
   | { kind: 'processing' }
-  /** F-04 — `submitted`: a `draftOnly` caller's draft was submitted (or deleted); no order was created or reused. */
-  | { kind: 'error'; message: string; submitted?: true }
+  /** RD-COUPON-COMBINED — the page showed a different total than the server now computes. Nothing was created. */
+  | { kind: 'stale'; totalPaise: number }
+  /** F-04 — `submitted`: a `draftOnly` caller's draft was submitted (or deleted); no order was created or reused.
+   *  RD-COUPON-COMBINED — `couponFailure`: the coupon cannot be applied (organizer-facing message). */
+  | { kind: 'error'; message: string; submitted?: true; couponFailure?: string; retryable?: boolean }
 
 /**
  * Creates (or reuses) the single payable add-on order for a draft whose activation is PAID.
@@ -95,11 +106,34 @@ export async function purchaseAddon(args: {
    * (/api/licensing/published/purchase) applies its own lifecycle rule and does not pass this — unchanged.
    */
   draftOnly?: boolean
+  /** RD-COUPON-COMBINED — an optional licence coupon code (only a COMBINED coupon can apply to an add-on). */
+  couponCode?: unknown
+  /** The draft's event type (coupon event-type restriction). */
+  eventType?: string | null
+  /** RD-COUPON-COMBINED — the total the page displayed; a different server total is refused (`stale`). Optional. */
+  expectedTotalPaise?: unknown
 }): Promise<AddonPurchaseResult> {
   const { draftId, organizerUid, capacity, services, coverage } = args
   const quote = quoteAddon({ coverage, capacity, services, catalog: args.catalog })
   if (!quote.ok) return { kind: 'error', message: quote.message }
   if (quote.totalPaise <= 0) return { kind: 'covered' }
+  const lineItems = withMediaBaseCap(quote.serviceItems, args.mediaBaseCap ?? null)
+
+  // ── RD-COUPON-COMBINED · price the add-on with the ONE engine when a combined coupon is given ────────
+  const coupon = await resolveCombinedCoupon({
+    rawCode: args.couponCode, organizerUid, eventType: args.eventType ?? null, capacity: quote.capacityCharge, items: lineItems, nowMs: Date.now(),
+  })
+  if (coupon.kind === 'legacy') {
+    return { kind: 'error', couponFailure: 'scope_not_applicable', message: 'This coupon applies only to the registration-capacity activation fee of a new event.' }
+  }
+  if (coupon.kind === 'refused') return { kind: 'error', couponFailure: coupon.failure, message: coupon.message, retryable: coupon.retryable }
+  const v2Fields = coupon.kind === 'priced'
+    ? buildPricedOrderFields({ lines: coupon.lines, totals: coupon.totals, application: coupon.application })
+    : null
+  const payablePaise = v2Fields ? v2Fields.amountPaise : quote.totalPaise
+  if (args.expectedTotalPaise !== undefined && args.expectedTotalPaise !== null && args.expectedTotalPaise !== payablePaise) {
+    return { kind: 'stale', totalPaise: payablePaise }
+  }
   // F-04 — before any reuse or Razorpay order (the slot transaction below re-checks it authoritatively).
   if (args.draftOnly && (await readDraftCommerceStage(draftId, organizerUid)).stage !== 'never_submitted') return ADDON_DRAFT_SUBMITTED
   // RD-SA-COMMERCE-P1 — never open a checkout for a published event whose licence is inactive
@@ -123,7 +157,9 @@ export async function purchaseAddon(args: {
   const pending = coverage.pendingAddon
   if (pending?.razorpayOrderId) {
     // OP-A3 · LIC-8 — reused only inside its 30-minute window; an older one is superseded below like a changed selection.
-    if (sameSelection(pending.selection, capacity, services) && pending.amountPaise === quote.totalPaise && isLicenceCheckoutReusable(pending.createdAt, Date.now())) {
+    // RD-COUPON-COMBINED — and only for the same coupon and the same pricing version (never re-priced).
+    const sameCoupon = (pending.couponCode ?? null) === (v2Fields ? v2Fields.couponCode : null) && isPricedOrder(pending) === (v2Fields !== null)
+    if (sameSelection(pending.selection, capacity, services) && pending.amountPaise === payablePaise && sameCoupon && isLicenceCheckoutReusable(pending.createdAt, Date.now())) {
       return { kind: 'checkout', orderId: pending.orderId, razorpayOrderId: pending.razorpayOrderId, amountPaise: pending.amountPaise, reused: true, order: pending }
     }
     // A different selection: supersede the unpaid order — unless money may already be on it.
@@ -144,23 +180,28 @@ export async function purchaseAddon(args: {
   }
 
   const orderId = `add_${draftId}_${Date.now().toString(36)}`
-  let razorpayOrderId: string
-  try {
-    const rz = await razorpay.orders.create({
-      amount: quote.totalPaise, currency: 'INR', receipt: orderId.slice(0, 40),
-      notes: { kind: 'license', purpose: 'addon', eventId: draftId, organizerUid, orderId },
-    })
-    razorpayOrderId = rz.id
-  } catch {
-    return { kind: 'error', message: 'Failed to create payment order' }
+  // RD-COUPON-COMBINED — a ₹0 combined-coupon add-on has no Razorpay order (a ₹0 order is not payable).
+  let razorpayOrderId: string | null = null
+  if (payablePaise > 0) {
+    try {
+      const rz = await razorpay.orders.create({
+        amount: payablePaise, currency: 'INR', receipt: orderId.slice(0, 40),
+        notes: { kind: 'license', purpose: 'addon', eventId: draftId, organizerUid, orderId, ...(v2Fields ? { couponCode: v2Fields.couponCode ?? '', pricingVersion: 2 } : {}) },
+      })
+      razorpayOrderId = rz.id
+    } catch {
+      return { kind: 'error', message: 'Failed to create payment order' }
+    }
   }
   const order: LicenseOrderDoc = {
     orderId, eventId: draftId, organizerUid, tier: args.tier, fromTier: null, purpose: 'addon',
     amountPaise: quote.totalPaise, currency: 'INR', status: 'created',
     razorpayOrderId, razorpayPaymentId: null, razorpayAmountPaise: quote.totalPaise,
     ...(quote.capacityCharge ? { commercialModel: 'capacity' as const, capacityChange: quote.capacityCharge } : {}),
-    ...(quote.serviceItems.length ? { serviceItems: withMediaBaseCap(quote.serviceItems, args.mediaBaseCap ?? null), servicesTotalPaise: sumServiceItems(quote.serviceItems) } : {}),
+    ...(quote.serviceItems.length ? { serviceItems: lineItems, servicesTotalPaise: sumServiceItems(quote.serviceItems) } : {}),
     selection: { capacity, services: { ...services } },
+    // RD-COUPON-COMBINED — the version-2 record overrides the money fields with the engine's payable.
+    ...(v2Fields ?? {}),
     createdAt: now(), updatedAt: now(), paidAt: null,
   }
   // The pointer and the order are written together; a racing request that already set a
@@ -173,13 +214,21 @@ export async function purchaseAddon(args: {
     if (current && current !== (pending?.orderId ?? null)) return true
     const fits = photoFits(l.exists ? l.data() as ServiceLedgerDoc : undefined)
     if (fits !== true && !fits.ok) return true
+    // RD-COUPON-COMBINED — a pending FREE add-on (no Razorpay order, so nothing can ever be captured on it) that
+    // this order replaces is closed here, atomically, so it can never be confirmed afterwards.
+    if (current && pending && pending.orderId === current && !pending.razorpayOrderId) {
+      const pRef = adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(pending.orderId)
+      const pSnap = await txn.get(pRef)
+      if (pSnap.exists && pSnap.get('status') === 'created') txn.set(pRef, { status: 'failed', failReason: 'superseded', updatedAt: now() }, { merge: true })
+    }
     txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).withConverter(licenseOrderConverter).doc(orderId), order)
     txn.set(ledgerRef(draftId), { draftId, organizerUid, pendingAddonOrderId: orderId, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
     return false
   })
   if (lost === 'submitted') return ADDON_DRAFT_SUBMITTED
   if (lost) return { kind: 'processing' }
-  return { kind: 'checkout', orderId, razorpayOrderId, amountPaise: quote.totalPaise, reused: false, order }
+  if (!razorpayOrderId) return { kind: 'free', orderId, order }
+  return { kind: 'checkout', orderId, razorpayOrderId, amountPaise: payablePaise, reused: false, order }
 }
 
 /**
@@ -189,6 +238,13 @@ export async function purchaseAddon(args: {
  */
 export type AddonActivationKind = 'ok' | 'already' | 'not_payable' | 'inconsistent' | 'over_capacity' | 'licence_inactive'
   | 'capacity_after_publish' | 'event_deleted'
+  // RD-COUPON-COMBINED — the order's combined coupon can no longer be redeemed (D13 stops / limits). Nothing granted;
+  // in the same transaction the order is failed (`coupon_exhausted`, `failDetail: coupon_<reason>`), the slot released
+  // and — when money was captured — THE manual-refund hold created. A ₹0 free order is only failed (nothing to hold).
+  | 'coupon_refused'
+
+/** RD-COUPON-COMBINED — the failReason a refused combined coupon leaves on an add-on / capacity order. */
+export const ORDER_COUPON_REFUSED = 'coupon_exhausted'
 
 /**
  * F-03 · 'capacity_after_publish' — a CAPACITY add-on (priced against the draft's paid coverage) whose
@@ -314,12 +370,37 @@ export async function activateAddonOrder(input: {
     if (o.status === 'failed' && (o as { failReason?: unknown }).failReason === ADDON_CAPACITY_AFTER_PUBLISH) return 'capacity_after_publish'
     // F-04 — refused (and held, atomically) because its event is being / was deleted: the same answer on every retry.
     if (o.status === 'failed' && (o as { failReason?: unknown }).failReason === ADDON_EVENT_DELETED) return 'event_deleted'
+    // RD-COUPON-COMBINED — refused (and, with a payment, held) earlier for its coupon: the same answer on every retry.
+    if (o.status === 'failed' && (o as { failReason?: unknown }).failReason === ORDER_COUPON_REFUSED && isPricedOrder(o)) return 'coupon_refused'
     if (o.status !== 'created') return 'not_payable'
     const items = o.serviceItems ?? []
     const cap = o.capacityChange ?? null
-    const capOk = !cap || (cap.basePaise + cap.gstPaise === cap.totalPaise && cap.chargeableCapacity * cap.activationRatePaise === cap.basePaise)
-    const total = (cap?.totalPaise ?? 0) + sumServiceItems(items)
-    if (!capOk || !items.every(isConsistentServiceItem) || total !== o.amountPaise || o.razorpayAmountPaise !== o.amountPaise) return 'inconsistent'
+    const pricedV2 = isPricedOrder(o)
+    if (pricedV2) {
+      // RD-COUPON-COMBINED — a v2 order must re-derive EXACTLY from its own snapshot + frozen terms (never re-priced).
+      if (!verifyPricedOrder(o).ok) return 'inconsistent'
+    } else {
+      const capOk = !cap || (cap.basePaise + cap.gstPaise === cap.totalPaise && cap.chargeableCapacity * cap.activationRatePaise === cap.basePaise)
+      const total = (cap?.totalPaise ?? 0) + sumServiceItems(items)
+      if (!capOk || !items.every(isConsistentServiceItem) || total !== o.amountPaise || o.razorpayAmountPaise !== o.amountPaise) return 'inconsistent'
+      if (o.couponCode) return 'inconsistent'   // a v1 add-on never carries a coupon
+    }
+    // RD-COUPON-COMBINED — no payment ⇒ only a verified ₹0 FREE-coupon order may settle (never a payable one).
+    if (!input.razorpayPaymentId && !(pricedV2 && o.amountPaise === 0 && o.settlementMode === 'free_coupon' && !o.razorpayOrderId)) return 'not_payable'
+    if (pricedV2 && o.amountPaise === 0 && input.razorpayPaymentId) return 'not_payable'
+    // RD-COUPON-COMBINED — the coupon is read + decided BEFORE any write (Firestore); its refusal is applied below,
+    // after the lifecycle refusals (which keep their own, more specific holds).
+    let redemptionRead: CouponRedemptionRead | null = null
+    let redemptionOk: Extract<RedemptionDecision, { ok: true }> | null = null
+    let couponRefusal: CouponSettlementRefusal | null = null
+    if (pricedV2 && o.couponCode) {
+      redemptionRead = await txnReadCouponRedemption(txn, {
+        code: o.couponCode, organizerUid: o.organizerUid, orderId: o.orderId, razorpayOrderId: o.razorpayOrderId, orderCreatedAt: o.createdAt,
+      })
+      const decision = await decideCombinedRedemption(redemptionRead, { order: o })
+      if (decision.ok) redemptionOk = decision
+      else couponRefusal = decision.refusal
+    }
     // OP-A3 · PAY-9 — a payment fully refunded (or about to be) BEFORE this activation commits never grants units or
     // capacity: read in THIS transaction, serialised with the refund recorder's write. Throws ⇒ nothing written.
     await txnAssertNotRefundedBeforeSettlement(txn, input.razorpayPaymentId, typeof o.razorpayAmountPaise === 'number' ? o.razorpayAmountPaise : null)
@@ -333,7 +414,7 @@ export async function activateAddonOrder(input: {
     const deletion = (await readDraftCommerceStage(o.eventId, o.organizerUid, txn)).deletion
     const eventDeleted = deletion !== null
     // F-03 — read before any write: a capacity add-on on a live draft is held below, in this transaction.
-    const holdSnap = (cap && live.length > 0) || eventDeleted ? await txn.get(holdRef) : null
+    const holdSnap = (cap && live.length > 0) || eventDeleted || couponRefusal ? await txn.get(holdRef) : null
     // RD-REVIEW-02 — an event closed during review (owner closure or expired deadlines) is permanently
     // closed: a checkout opened before the closure but paid after it grants nothing. It takes the SAME
     // refusal as an inactive licence (order failed, slot released, the caller holds the captured
@@ -407,6 +488,26 @@ export async function activateAddonOrder(input: {
       }
       return 'event_deleted'
     }
+    // RD-COUPON-COMBINED — the coupon can no longer be redeemed: nothing granted; failed + (with money) THE hold +
+    // the slot released, all in this transaction.
+    if (couponRefusal) {
+      const failDetail = `coupon_${couponRefusal}`
+      if (input.razorpayPaymentId && !holdSnap?.exists) {
+        txn.create(holdRef, manualRefundHoldDoc({
+          orderDocId: o.orderId, razorpayOrderId: input.razorpayOrderId ?? o.razorpayOrderId ?? null, paymentId: input.razorpayPaymentId,
+          amountPaise: o.razorpayAmountPaise ?? o.amountPaise, eventId: o.eventId, organizerUid: o.organizerUid,
+          reason: 'coupon_exhausted', source: 'license', failReason: ORDER_COUPON_REFUSED,
+          details: { currency: 'INR', purpose: 'addon', failDetail, ...(input.detectedBy ? { detectedBy: input.detectedBy } : {}) },
+        }))
+      }
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(o.orderId), {
+        status: 'failed', failReason: ORDER_COUPON_REFUSED, failDetail, ...(input.razorpayPaymentId ? { manualRefundHoldId: holdRef.id } : {}), updatedAt: now(),
+      }, { merge: true })
+      if ((ledgerSnap.data() as ServiceLedgerDoc | undefined)?.pendingAddonOrderId === o.orderId) {
+        txn.set(ledgerRef(o.eventId), { pendingAddonOrderId: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      }
+      return 'coupon_refused'
+    }
     const mediaAdding = mediaUnitsIn(items)
     if (mediaAdding > 0) {
       const l = ledgerSnap.exists ? ledgerSnap.data() as ServiceLedgerDoc : undefined
@@ -421,6 +522,19 @@ export async function activateAddonOrder(input: {
     txn.set(orderRef, { ...o, status: 'paid', razorpayOrderId: input.razorpayOrderId ?? o.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, paidAt: now(), updatedAt: now() })
     // Applies the service lines (if any) and clears the pending pointer, exactly once.
     txnApplyServiceItems(txn, ledgerSnap, { draftId: o.eventId, organizerUid: o.organizerUid, orderId: o.orderId, items, clearPendingAddon: true })
+    // RD-COUPON-COMBINED — redeem the coupon atomically with the grant, through the ONE redemption writer.
+    if (redemptionRead && redemptionOk && o.couponCode) {
+      txnWriteCouponRedemption(txn, redemptionRead, redemptionOk, {
+        orderId: o.orderId, orderType: 'add', code: o.couponCode,
+        couponVersion: typeof o.couponSnapshot?.version === 'number' ? o.couponSnapshot.version : null,
+        scope: 'combined', organizerUid: o.organizerUid, eventId: o.eventId, pricingVersion: 2,
+        discountTaxablePaise: o.pricingTotals?.discountTaxablePaise ?? null,
+        payableReductionPaise: Math.max(0, (o.originalPricePaise ?? o.amountPaise) - o.amountPaise),
+        payablePaise: o.amountPaise, settlementMode: o.amountPaise === 0 ? 'free_coupon' : 'razorpay',
+        razorpayOrderId: input.razorpayOrderId ?? o.razorpayOrderId ?? null, razorpayPaymentId: input.razorpayPaymentId,
+        settledBy: input.detectedBy ?? (input.razorpayPaymentId ? 'confirm' : 'free_confirm'),
+      })
+    }
     const history: LicenseHistoryDoc = {
       id: historyRef.id, eventId: o.eventId, organizerUid: o.organizerUid, action: 'purchased',
       fromTier: null, toTier: o.tier, source: 'self_serve', orderId: o.orderId, actorUid: o.organizerUid,

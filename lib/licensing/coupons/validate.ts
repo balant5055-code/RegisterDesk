@@ -6,6 +6,8 @@ import type {
   LicenseCouponDoc, LicenseCouponLifecycle, LicenseCouponContext,
   LicenseCouponValidation, LicenseCouponSnapshot, LicenseCouponFailure,
 } from './types'
+import { couponScopeOf } from './types'
+import type { CombinedCouponTerms } from './combinedPricing'
 
 /** Single source of truth for a coupon's lifecycle — derived from flags + dates. */
 export function deriveCouponLifecycle(c: LicenseCouponDoc, nowMs: number): LicenseCouponLifecycle {
@@ -38,6 +40,9 @@ export function validateLicenseCoupon(
 ): LicenseCouponValidation {
   if (!ctx.couponsEnabled)  return fail('coupons_disabled', 'License coupons are not currently available.')
   if (!coupon)              return fail('not_found', 'This coupon code is not valid.')
+  // RD-COUPON-COMBINED — this is the ACTIVATION-scope (legacy) engine. A combined coupon is priced only by
+  // coupons/combinedPricing; it must never be applied with this function's activation-only maths.
+  if (couponScopeOf(coupon) !== 'activation') return fail('scope_not_applicable', 'This coupon cannot be used on this purchase.')
 
   const lifecycle = deriveCouponLifecycle(coupon, nowMs)
   if (lifecycle === 'expired')                                  return fail('expired', 'This coupon has expired.')
@@ -85,4 +90,48 @@ export function validateLicenseCoupon(
   if (discount <= 0) return fail('no_discount', 'This coupon does not reduce the price.')
 
   return { ok: true, discountPaise: discount, finalPricePaise: ctx.pricePaise - discount, snapshot: snapshotOf(coupon) }
+}
+
+// ─── RD-COUPON-COMBINED · combined-scope coupons ─────────────────────────────────────────────────
+
+/** The terms a combined coupon prices an order on — frozen onto the order when it is created (D13). */
+export function combinedTermsOf(c: LicenseCouponDoc): CombinedCouponTerms {
+  return {
+    code: c.code, type: c.type, value: c.value,
+    maxDiscountPaise: c.maxDiscountPaise ?? null, minPurchasePaise: c.minPurchasePaise ?? null, maxPurchasePaise: c.maxPurchasePaise ?? null,
+    eventTypes: [...(c.restrictions?.eventTypes ?? [])], expiresAt: c.expiresAt ?? null,
+    couponVersion: c.version, campaign: c.campaign ?? '', description: c.description ?? '',
+  }
+}
+
+export interface CombinedCouponGateContext {
+  couponsEnabled:       boolean
+  eventType:            string | null
+  organizerRedemptions: number
+}
+
+export type CombinedCouponGate =
+  | { ok: true; terms: CombinedCouponTerms; snapshot: LicenseCouponSnapshot }
+  | { ok: false; failure: LicenseCouponFailure; message: string }
+
+/**
+ * The NON-money checks for a combined coupon at quote / preview / order creation: master switch, existence,
+ * scope, lifecycle and dates, event type, and both usage limits (the global one is re-checked atomically at
+ * settlement). The money — subtotal bounds, discount, allocation, GST, payable — is combinedPricing's job.
+ */
+export function gateCombinedCoupon(coupon: LicenseCouponDoc | null, ctx: CombinedCouponGateContext, nowMs: number): CombinedCouponGate {
+  const no = (failure: LicenseCouponFailure, message: string): CombinedCouponGate => ({ ok: false, failure, message })
+  if (!ctx.couponsEnabled) return no('coupons_disabled', 'License coupons are not currently available.')
+  if (!coupon)             return no('not_found', 'This coupon code is not valid.')
+  if (couponScopeOf(coupon) !== 'combined') return no('scope_not_applicable', 'This coupon applies only to the registration-capacity activation fee of a new event.')
+  const lifecycle = deriveCouponLifecycle(coupon, nowMs)
+  if (lifecycle === 'expired')   return no('expired', 'This coupon has expired.')
+  if (lifecycle === 'scheduled') return no('not_started', 'This coupon is not active yet.')
+  if (lifecycle !== 'active')    return no('not_active', 'This coupon is not active.')
+  const types = coupon.restrictions?.eventTypes ?? []
+  if (types.length > 0 && (!ctx.eventType || !types.includes(ctx.eventType))) return no('event_type_not_allowed', 'This coupon does not apply to this event type.')
+  if (coupon.usageLimit != null && coupon.currentUses >= coupon.usageLimit) return no('usage_limit_reached', 'This coupon has reached its usage limit.')
+  if (coupon.perOrganizerLimit != null && ctx.organizerRedemptions >= coupon.perOrganizerLimit)
+    return no('per_organizer_limit_reached', 'You have already used this coupon the maximum number of times.')
+  return { ok: true, terms: combinedTermsOf(coupon), snapshot: { ...snapshotOf(coupon), scope: 'combined' } }
 }

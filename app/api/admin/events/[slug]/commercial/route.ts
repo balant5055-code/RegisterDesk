@@ -71,6 +71,12 @@ async function capacityPaymentHistory(eventId: string, draftId: string | null) {
       selection:          o.selection ?? null,
       couponCode:         o.couponCode ?? null,
       discountPaise:      o.discountPaise ?? 0,
+      // RD-COUPON-COMBINED — a combined-coupon order: its scope, the per-line split and totals, as stored.
+      pricingVersion:     o.pricingVersion ?? null,
+      couponScope:        o.couponScope ?? null,
+      pricedLines:        o.pricedLines ?? null,
+      pricingTotals:      o.pricingTotals ?? null,
+      settlementMode:     o.settlementMode ?? null,
       paidAt:    o.paidAt ?? null,
       createdAt: o.createdAt ?? null,
       razorpayOrderId:   o.razorpayOrderId ?? null,

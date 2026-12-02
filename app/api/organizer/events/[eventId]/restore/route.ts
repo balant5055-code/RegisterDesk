@@ -32,6 +32,12 @@ export async function POST(
   }
 
   const result = await applyLifecycleTransition(uid, eventId, 'restore', undefined, undefined, authz.callerUid)
+  // RD-PASS-ACCESS G-5 — a restored live event emails any Private-pass link not yet sent (idempotent).
+  if (result.success) {
+    void import('@/lib/notifications/privatePassLink')
+      .then(m => m.schedulePrivatePassLinkSyncForDraft(uid, eventId))
+      .catch(() => undefined)
+  }
 
   return NextResponse.json(
     { success: result.success, lifecycleStatus: result.lifecycleStatus, error: result.error },

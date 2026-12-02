@@ -75,7 +75,9 @@ describe('RD-PHASE4-S2 · the admin UI reflects the server (which stays authorit
   it('licence coupon controls appear only with the capability', () => {
     const lc = code('app/(admin)/admin/license-center/PageClient.tsx')
     expect(lc).toContain('{canEdit && <button onClick={() => setCreating(true)}')
-    expect(lc).toContain("{data.permissions?.canEditPricing === true && <ActionGroup title=\"Edit (audited)\">")
+    // RD-COUPON-COMBINED — the gated block now also carries the frozen-terms edit warning before the edit actions.
+    expect(lc).toContain('{data.permissions?.canEditPricing === true && <>')
+    expect(lc).toContain('<ActionGroup title="Edit (audited)">')
   })
 })
 

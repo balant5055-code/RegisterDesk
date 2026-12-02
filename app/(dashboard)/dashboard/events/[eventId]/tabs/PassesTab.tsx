@@ -21,17 +21,19 @@
 // Anything that looks like a statistic here is either authoritative or says it is not.
 
 import Link from 'next/link'
+import { useState } from 'react'
 import {
-  AlertTriangle, ArrowRight, CalendarClock, Check, CircleSlash, Clock, EyeOff, Info,
-  Layers, Package, ShoppingCart, Sparkles, Star, Tag, Ticket, TrendingUp, Users,
+  AlertTriangle, ArrowRight, CalendarClock, Check, CircleSlash, Clock, Copy, EyeOff, Globe, Info,
+  KeyRound, Layers, Lock, Package, Share2, Shield, ShoppingCart, Sparkles, Star, Tag, Ticket, TrendingUp, Users,
 } from 'lucide-react'
+import { buildRegisterHref } from '@/lib/events/registerHref'
 import { cn } from '@/lib/utils/cn'
 import { accent, type AccentTone } from '@/lib/dashboard/accents'
 import { useEventContext } from '@/components/dashboard/EventContextProvider'
 import type { EventDetailResponse, PassDetail } from '@/app/api/organizer/events/[eventId]/route'
 import {
   UNAVAILABLE, capacityView, formatPassPrice, passAvailability, passEditRoute,
-  passFillComparison, passNoun, passTypeLabel, passesSummary, salesWindowLabel,
+  passFillComparison, passNoun, passTypeLabel, passesSummary, salesWindowLabel, passVisibilityView,
   type PassAvailability,
 } from '@/lib/passes/passView'
 
@@ -50,7 +52,7 @@ const STATUS_ICON: Record<PassAvailability, typeof Check> = {
   'scheduled':    CalendarClock,
   'closed':       Clock,
   'inactive':     CircleSlash,
-  'hidden':       EyeOff,
+  'needs-invite-code': KeyRound,
   'event-closed': AlertTriangle,
   'unknown':      Info,
 }
@@ -137,15 +139,76 @@ function OverviewMetric({ icon: Icon, tone, value, label, sub, unavailable }: {
   )
 }
 
+// ─── RD-PASS-ACCESS G-1 · the pass's direct registration link ─────────────────
+//
+// Built from the event's own slug and this pass's own id, both from the event the shell loaded
+// (GET /api/organizer/events/[eventId], owner-authorised) — never from anything typed here. The
+// link is canonical (buildRegisterHref) and absolute on this origin. No request, no effect.
+function PassLinkActions({ slug, pass }: { slug: string; pass: PassDetail }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const path = buildRegisterHref(slug, pass.id)
+  const url  = () => `${window.location.origin}${path}`
+  const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function'
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(url())
+      setState('copied')
+    } catch {
+      setState('failed')
+    }
+    setTimeout(() => setState('idle'), 2500)
+  }
+  async function share() {
+    try { await navigator.share({ title: pass.name, url: url() }) } catch { /* dismissed — nothing to do */ }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={() => void copy()}
+        aria-label={`Copy the registration link for ${pass.name}`}
+        className="inline-flex h-8 items-center gap-1.5 rounded-control border border-border bg-card px-2.5 text-fs-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {state === 'copied' ? <Check className="size-3.5" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+        {state === 'copied' ? 'Link copied' : 'Copy registration link'}
+      </button>
+      {canShare && (
+        <button
+          type="button"
+          onClick={() => void share()}
+          aria-label={`Share the registration link for ${pass.name}`}
+          className="inline-flex h-8 items-center gap-1.5 rounded-control border border-border bg-card px-2.5 text-fs-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Share2 className="size-3.5" aria-hidden /> Share
+        </button>
+      )}
+      <span role="status" aria-live="polite" className="text-fs-2xs text-muted-foreground">
+        {state === 'failed' ? 'Couldn’t copy — select the link below instead.' : ''}
+      </span>
+      {state === 'failed' && (
+        <code className="block w-full select-all break-all rounded-control bg-muted px-2 py-1 text-fs-2xs text-foreground">{url()}</code>
+      )}
+    </div>
+  )
+}
+
+const VISIBILITY_ICON = { public: Globe, private: Lock, invite_only: Shield } as const
+
 // ─── One pass ─────────────────────────────────────────────────────────────────
 
-function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus }: {
+function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus, slug }: {
   pass: PassDetail
   now: number
   statsUnavailable: boolean
   timeZone: string | null
   lifecycleStatus: string | null
+  /** The live event's slug — null until the event is published (no link exists yet). */
+  slug: string | null
 }) {
+  const vis = passVisibilityView(pass.visibility)
+  const VisIcon = VISIBILITY_ICON[vis.mode]
   const avail = passAvailability(pass, now, statsUnavailable, lifecycleStatus)
   const cap   = capacityView(pass, statsUnavailable)
   const window = salesWindowLabel(pass.salesStartDate, pass.salesEndDate, timeZone)
@@ -274,6 +337,23 @@ function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus }: 
               </p>
             )}
           </div>
+        </div>
+
+        {/* ── RD-PASS-ACCESS G-1 / G-2 · who can see it, and its direct link ──── */}
+        <div className="mt-3 border-t border-border pt-3">
+          <p className="flex items-start gap-1.5 text-fs-2xs text-muted-foreground">
+            <VisIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+            <span className="min-w-0"><span className="font-semibold text-foreground">{vis.label}</span> — {vis.detail}</span>
+          </p>
+          {slug && pass.status !== 'inactive' ? (
+            <div className="mt-2">
+              <PassLinkActions slug={slug} pass={pass} />
+            </div>
+          ) : vis.linkMatters ? (
+            <p className="mt-2 text-fs-2xs text-muted-foreground">
+              {slug ? 'This pass is switched off, so its link does not accept registrations.' : 'The registration link is available once the event is published.'}
+            </p>
+          ) : null}
         </div>
 
         {/* ── Window + configured traits ─────────────────────────────────── */}
@@ -511,6 +591,7 @@ export default function PassesTab({ event }: { event: EventDetailResponse }) {
               statsUnavailable={statsUnavailable}
               timeZone={event.timezone}
               lifecycleStatus={event.lifecycleStatus}
+              slug={event.slug}
             />
           ))}
         </ul>

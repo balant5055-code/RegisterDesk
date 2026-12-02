@@ -24,6 +24,10 @@ export type AdmissionState =
   | { kind: 'closed';  message: string }
   /** Registration is open but no pass has been published yet. */
   | { kind: 'soon' }
+  /** RD-PASS-ACCESS G-3 — no public pass; Private passes are on sale through their direct links. */
+  | { kind: 'link_only' }
+  /** RD-PASS-ACCESS G-3 — no public pass; only Invite Only passes are on sale. */
+  | { kind: 'invite_only' }
 
 /** The passes an attendee may see — the exact filter TicketSection applies. */
 export function visibleAdmissionPasses(
@@ -56,19 +60,29 @@ export function resolveAdmissionPrice(
 }
 
 export function resolveAdmissionState({
-  slug, passes, availability, registrationOpen, regClosedMessage,
+  slug, passes, availability, registrationOpen, regClosedMessage, hiddenPasses,
 }: {
   slug: string
   passes: PassPublic[]
   availability: Record<string, PassAvailability>
   registrationOpen: boolean
   regClosedMessage: string
+  /** RD-PASS-ACCESS G-3 — booleans only; see EventDetailProps.hiddenPasses. */
+  hiddenPasses?: { linkOnly: boolean; inviteOnly: boolean }
 }): AdmissionState {
   const closedMessage = regClosedMessage?.trim() || 'Registration is no longer available.'
   if (!registrationOpen) return { kind: 'closed', message: closedMessage }
 
   const visible = visibleAdmissionPasses(passes, availability)
-  if (visible.length === 0) return { kind: 'soon' }
+  if (visible.length === 0) {
+    // RD-PASS-ACCESS G-3 — "opens soon" only when there is genuinely nothing: public passes hidden
+    // because they sold out are SOLD OUT, and hidden (Private / Invite Only) passes on sale are named
+    // for what they are — without revealing any of them.
+    if (passes.some(p => p.status !== 'inactive' && p.hideWhenSoldOut && availability[p.id]?.status === 'sold_out')) return { kind: 'soldout' }
+    if (hiddenPasses?.linkOnly)   return { kind: 'link_only' }
+    if (hiddenPasses?.inviteOnly) return { kind: 'invite_only' }
+    return { kind: 'soon' }
+  }
 
   const purchasable = visible.filter(p => isPassPurchasable(p, availability))
   if (purchasable.length > 0) {

@@ -35,7 +35,7 @@ type Notice = { kind: 'cancelled' | 'failed' | 'verifying' | 'paid'; message: st
 /** The coverage-aware payable figure from /api/licensing/checkout/quote. */
 export interface PayableNow {
   kind:       'activation' | 'addon' | 'covered' | 'capacity_change'
-  /** Server total before any activation coupon. */
+  /** Server total before any coupon. */
   totalPaise: number
 }
 
@@ -55,10 +55,11 @@ export interface ActivationPaymentPanelProps {
   services:     ServiceSelection
   /** null while quoting, or when any selected item cannot be quoted (payment refused). */
   payable:      PayableNow | null
-  /** The amount the summary shows as payable now (coupon applied to the activation only). */
+  /** The amount the summary shows as payable now (after the coupon the server accepted, if any). */
   amountPaise:  number | null
   /** Why payable is null, when it is. */
   blockedReason: string | null
+  /** RD-COUPON-COMBINED — only a code the server ACCEPTED on the current quote; sent in every mode. */
   couponCode:   string | null
   /** True once the server reports the full selection as paid AND at least one paid order exists. */
   activationPaid: boolean
@@ -170,18 +171,24 @@ export function ActivationPaymentPanel({
         // page DISPLAYED: the server only compares it with its own and refuses a stale quote.
         body:    JSON.stringify({
           eventId: draftId, capacity, services,
-          ...(mode === 'draft' && couponCode ? { couponCode } : {}),
+          ...(couponCode ? { couponCode } : {}),
           ...(amountPaise !== null ? { expectedTotalPaise: amountPaise } : {}),
           ...(mode === 'draft' && agreement ? { agreement } : {}),
         }),
       })
       const purchase = await pRes.json().catch(() => ({})) as {
         ok?: boolean; alreadyPaid?: boolean; applied?: boolean; message?: string; error?: string; code?: string; orderId?: string
+        couponFailure?: string; retryable?: boolean
         confirmVia?: 'checkout' | 'capacity' | null
         checkout?: { keyId: string; razorpayOrderId: string; amountPaise: number } | null
       }
       if (purchase.code === 'QUOTE_CHANGED') {
         setNotice({ kind: 'failed', message: purchase.message ?? 'The price changed. Review the updated total and try again — nothing was charged.' })
+        release(); await refreshAll(); finish('failed'); return
+      }
+      if (purchase.couponFailure) {
+        // RD-COUPON-COMBINED — the server refused the coupon at purchase (e.g. paused, exhausted): nothing was created.
+        setNotice({ kind: 'failed', message: `${purchase.message ?? purchase.error ?? 'This coupon can no longer be applied.'} Nothing was charged — remove the coupon or try again.` })
         release(); await refreshAll(); finish('failed'); return
       }
       if (!pRes.ok || !purchase.ok) throw new Error(purchase.message ?? purchase.error ?? 'Could not start payment')
@@ -193,7 +200,8 @@ export function ActivationPaymentPanel({
         setNotice({ kind: 'paid', message: 'This selection is already paid — nothing was charged.' })
         release(); await refreshAll(); finish('paid'); return
       }
-      // No checkout only when a coupon brought the whole amount to ₹0 → the server confirms it.
+      // No checkout only when a coupon brought the whole amount to ₹0 (a free-coupon order) → the server confirms it,
+      // with no payment, through the route the order belongs to (checkout or capacity).
       const via: 'checkout' | 'capacity' = purchase.confirmVia === 'capacity' ? 'capacity' : 'checkout'
       if (!purchase.checkout) { await confirm(purchase.orderId ?? null, undefined, via); return }
 

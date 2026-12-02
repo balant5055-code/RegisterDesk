@@ -53,6 +53,7 @@ import { describeLiveContentChange, isEmptyChange, type LiveContentChange } from
 import { editHistoryCollection, stageEditHistory } from '@/lib/events/editing/editHistory'
 import { relevantImpactfulFields } from '@/lib/events/editing/fieldClassification'
 import { DRAFT_CONFLICT_CODE, DRAFT_CONFLICT_MESSAGE, DRAFT_VERSION_HEADER, draftVersionOf, parseDraftVersion } from '@/lib/events/draftVersion'
+import { schedulePrivatePassLinkSync } from '@/lib/notifications/privatePassLink'
 
 /** A refusal decided inside the transaction — carried out so no write is committed. */
 class SaveRefusal extends Error {
@@ -219,6 +220,10 @@ export async function POST(
       })
       .catch(err => console.error('[save-changes] Change-log write failed:', err))
   }
+
+  // RD-PASS-ACCESS G-5 — a pass made Private (or switched back on) on this LIVE event emails the organizer its
+  // link; one made public / switched off resets its ledger. Only changed passes send. Idempotent; after the response.
+  schedulePrivatePassLinkSync(slug)
 
   // Assigned inside the transaction callback; read back through a cast (TS narrows it to null here).
   const change = recorded as LiveContentChange | null

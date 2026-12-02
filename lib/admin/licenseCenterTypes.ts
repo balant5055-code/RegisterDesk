@@ -103,6 +103,8 @@ export interface CouponView {
   internalNotes:     string
   priority:          number
   stackable:         boolean
+  /** RD-COUPON-COMBINED — absent on coupons created before scopes existed (= 'activation'). */
+  scope?:            'activation' | 'combined'
 }
 
 /** RD-PHASE4-S2 — server-decided (verified token): may this caller issue / change coupons? */
@@ -110,7 +112,16 @@ export interface CouponPermissions { canEditPricing: boolean }
 
 export interface CouponListResponse { coupons: CouponView[]; permissions?: CouponPermissions }
 
-export interface CouponUsageView { currentUses: number; paidRedemptions: number; discountGivenPaise: number }
+export interface CouponUsageView {
+  currentUses: number; paidRedemptions: number; discountGivenPaise: number
+  /** RD-COUPON-COMBINED — from the immutable redemption records (lib/admin/licenseCouponService). */
+  redemptions?: {
+    total: number; truncated: boolean
+    byOrderType: { lic: number; add: number; cap: number }
+    discountTaxablePaise: number; payableReductionPaise: number; freeOrders: number
+    recent: Array<{ redemptionId: string; orderId: string; orderType: string; eventId: string; organizerUid: string; pricingVersion: number; payablePaise: number; payableReductionPaise: number; settlementMode: string; createdAtMs: number | null }>
+  }
+}
 
 export interface CouponDetailResponse { coupon: CouponView; usage: CouponUsageView; permissions?: CouponPermissions }
 

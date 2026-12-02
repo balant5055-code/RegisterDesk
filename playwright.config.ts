@@ -85,5 +85,14 @@ export default defineConfig({
       testMatch: /communicationTabs\.spec\.ts/,
       use: { ...devices['Desktop Chrome'] },
     },
+    {
+      // RD-COUPON-COMBINED · the Admin "New license coupon" dialog stores a fixed ₹ amount as paise
+      // (₹100 → 10,000), read back from the EMULATOR and re-displayed as ₹100. Signs in as the
+      // emulator's ADMIN_UIDS Super Admin; refuses to run off the emulator. No server started —
+      // see e2e/adminFixedCoupon.spec.ts.
+      name: 'admin-coupons',
+      testMatch: /adminFixedCoupon\.spec\.ts/,
+      use: { ...devices['Desktop Chrome'] },
+    },
   ],
 })

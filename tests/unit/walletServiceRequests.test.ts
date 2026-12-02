@@ -152,13 +152,19 @@ describe('the 24-hour refund window (2026-10-06; was 30 days) and coupons (Optio
     const svc = code('lib/wallet/serviceRequests.ts')
     expect(svc).toContain("const e = eligibilityOf(rec, r.kind, state, { exceptId: id })")
   })
-  it('Option A — no coupon allocation anywhere in the refund path; the premise is pinned to the code', () => {
+  it('Option A (v1) — no ad-hoc coupon allocation in the refund path; v1 activation coupons discount the activation fee only', () => {
     expect(code('lib/wallet/serviceRequests.ts')).not.toMatch(/couponOnServiceOrder|COUPON_ALLOCATION/)
     const purchase = code('app/api/licensing/purchase/route.ts')
     expect(purchase).toContain('tier: request.tier, eventType, pricePaise: basePricePaise,')
-    expect(purchase).toContain('finalPricePaise += servicesTotalPaise')
+    // v1: services are added at full price on top of the (activation-only) discounted fee
+    expect(purchase).toContain('finalPricePaise = v2Fields ? v2Fields.amountPaise : finalPricePaise + servicesTotalPaise')
     expect(code('lib/licensing/coupons/validate.ts')).toContain('discount = Math.max(0, Math.min(discount, ctx.pricePaise))')
-    for (const f of ['lib/licensing/capacityChange.ts', 'lib/licensing/draftCommerce.ts']) expect(code(f), f).not.toMatch(/coupon|discountPaise/i)
+  })
+  it('RD-COUPON-COMBINED (v2) — service and capacity lots use the stored NET line totals, valued exactly', () => {
+    const svc = code('lib/wallet/serviceRequests.ts')
+    expect(svc).toContain("o.status === 'paid' ? netLineTotalPaise(o as never, service as PricedLineKind) : null")
+    expect(svc).toContain('totalPaise: net ?? int(i.totalPaise), ...(net !== null ? { exact: true } : {}), item: i }')
+    expect(svc).toContain("const net = netLineTotalPaise(o as never, 'capacity')")
   })
   it('capacity: the activation coupon reduced exactly the capacity part — its lot is what was COLLECTED for it', () => {
     expect(code('lib/wallet/serviceRequests.ts')).toContain('Math.min(int(c.totalPaise), int(o.amountPaise) - int(o.servicesTotalPaise))')

@@ -56,6 +56,12 @@ import { licenceRegistrationBlock } from './licenceRegistrationBlock'
 import { reservedSeats } from '@/lib/registrations/capacityReservation'
 import { txnAssertNotRefundedBeforeSettlement } from './refundBeforeSettlement'
 import { isLicenceCheckoutReusable } from './licenceOrderExpiry'
+import { priceGatedCoupon, type GatedCombinedCoupon } from './coupons/couponQuote'
+import { buildPricedOrderFields, isPricedOrder, verifyPricedOrder } from './coupons/pricedOrder'
+import {
+  txnReadCouponRedemption, decideCombinedRedemption, txnWriteCouponRedemption, type CouponRedemptionRead, type RedemptionDecision,
+} from './coupons/redemption'
+import type { CouponSettlementRefusal } from './couponSettlement'
 
 const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.Timestamp
 
@@ -220,7 +226,9 @@ export interface CreateCapacityChangeOrderResult {
   /** RD-L6 D1 — `reuse` mode only: an identical pending order was returned instead of a new one. */
   reused?:             boolean
   /** RD-L6 D1 — set when `reused`: that order's existing Razorpay order (never a second one). */
-  razorpayOrderId?:    string
+  razorpayOrderId?:    string | null
+  /** RD-COUPON-COMBINED — a ₹0 combined-coupon order: no Razorpay order; settled by capacity/confirm (zeroPayable). */
+  freeCoupon?:         boolean
 }
 
 /**
@@ -282,9 +290,17 @@ export async function createCapacityChangeOrder(input: {
    * younger than CAPACITY_ORDER_STARTING_WINDOW_MS) is ORDER_STARTING. Off ⇒ unchanged behaviour.
    */
   reuse?:        boolean
+  /**
+   * RD-COUPON-COMBINED — a combined coupon that ALREADY passed its non-money gate (gateCombinedCouponCode). It is
+   * priced HERE, inside the transaction, on the snapshot built from the capacity read in it (priceGatedCoupon —
+   * the one engine). Absent ⇒ a list-price order, exactly as before.
+   */
+  coupon?:       GatedCombinedCoupon | null
+  /** RD-COUPON-COMBINED — with a coupon, the total the page showed; a different payable is refused (QUOTE_CHANGED). */
+  expectedTotalPaise?: unknown
 }): Promise<
   | { ok: true;  result: CreateCapacityChangeOrderResult }
-  | { ok: false; code: CapacityChangeFailure | 'QUOTE_REJECTED'; message: string }
+  | { ok: false; code: CapacityChangeFailure | 'QUOTE_REJECTED'; message: string; extra?: Record<string, unknown> }
   | { ok: false; code: 'ORDER_STARTING' | 'ORDER_PENDING'; message: string; pending: PendingCapacityOrder }
 > {
   const { eventId, organizerUid } = input
@@ -293,7 +309,7 @@ export async function createCapacityChangeOrder(input: {
 
   type Outcome =
     | { kind: 'ok'; result: CreateCapacityChangeOrderResult }
-    | { kind: 'fail'; code: CapacityChangeFailure | 'QUOTE_REJECTED'; message: string }
+    | { kind: 'fail'; code: CapacityChangeFailure | 'QUOTE_REJECTED'; message: string; extra?: Record<string, unknown> }
     | { kind: 'pending'; code: 'ORDER_STARTING' | 'ORDER_PENDING'; message: string; pending: PendingCapacityOrder }
 
   const outcome = await adminDb.runTransaction<Outcome>(async (txn) => {
@@ -342,9 +358,22 @@ export async function createCapacityChangeOrder(input: {
       return { kind: 'fail', code: 'QUOTE_REJECTED', message: 'Service lines need the event’s draft id.' }
     }
 
+    // ── RD-COUPON-COMBINED · price the gated combined coupon on THIS snapshot (before any write) ───────
+    const nothingToBuy = quote.kind === 'unchanged' && serviceItems.length === 0
+    const freeChange = quote.kind === 'unchanged' || (!quote.paymentRequired && servicesTotal === 0)
+    let v2Fields: ReturnType<typeof buildPricedOrderFields> | null = null
+    if (input.coupon && !freeChange) {
+      const priced = priceGatedCoupon(input.coupon, snapshot, serviceItems)
+      if (priced.kind === 'refused') return { kind: 'fail', code: 'QUOTE_REJECTED', message: priced.message, extra: { couponFailure: priced.failure } }
+      v2Fields = buildPricedOrderFields({ lines: priced.lines, totals: priced.totals, application: priced.application })
+    }
+    const payablePaise = v2Fields ? v2Fields.amountPaise : quote.totalPaise + servicesTotal
+    if (input.coupon && !freeChange && input.expectedTotalPaise !== undefined && input.expectedTotalPaise !== null && input.expectedTotalPaise !== payablePaise) {
+      return { kind: 'fail', code: 'QUOTE_REJECTED', message: 'The price changed since it was shown. Review the updated total and try again — nothing was charged.', extra: { quoteChanged: true, currentTotalPaise: payablePaise } }
+    }
+
     // ── RD-L6 D1 · at most ONE payable capacity order per event ─────────────────
     const latest = latestSnap?.exists ? latestSnap.data() as Partial<LicenseOrderDoc> & { manualRefundHoldId?: unknown } : null
-    const nothingToBuy = quote.kind === 'unchanged' && serviceItems.length === 0
     if (latestRef && latest && !nothingToBuy && latest.status === 'created' && latest.manualRefundHoldId == null
         && isCapacityChangePurpose(latest.purpose)) {
       const pendingRzp = typeof latest.razorpayOrderId === 'string' && latest.razorpayOrderId ? latest.razorpayOrderId : null
@@ -352,10 +381,20 @@ export async function createCapacityChangeOrder(input: {
       const pc = latest.capacityChange
       const identical = latest.organizerUid === organizerUid && latest.eventId === eventId && !!pc
         && pc.capacity === quote.capacity && pc.previousCapacity === currentCapacity && pc.totalPaise === quote.totalPaise
-        && sameServiceSelection(latest.serviceItems, serviceItems) && pendingAmount === quote.totalPaise + servicesTotal
+        && sameServiceSelection(latest.serviceItems, serviceItems) && pendingAmount === payablePaise
         && (serviceItems.length === 0 || latest.allowanceDraftId === input.draftId)
+        // RD-COUPON-COMBINED — the same coupon and pricing version (an order is never re-priced).
+        && (latest.couponCode ?? null) === (v2Fields?.couponCode ?? null) && isPricedOrder(latest) === (v2Fields !== null)
       const pending: PendingCapacityOrder = { orderId: latestRef.id, razorpayOrderId: pendingRzp, razorpayAmountPaise: pendingAmount, identical }
-      if (!pendingRzp) {
+      const latestFree = latest.settlementMode === 'free_coupon' && isPricedOrder(latest)
+      if (latestFree && identical && isLicenceCheckoutReusable(latest.createdAt, Date.now())) {
+        // RD-COUPON-COMBINED — an identical pending ₹0 free-coupon order is reused (nothing to pay; confirmed as is).
+        return { kind: 'ok', result: { orderId: latestRef.id, quote, snapshot: pc!, razorpayAmountPaise: 0, reused: true, razorpayOrderId: null, freeCoupon: true } }
+      }
+      if (latestFree) {
+        // A different (or expired) pending FREE order holds no money: closed here, atomically, then replaced.
+        txn.set(latestRef, { status: 'failed', failReason: 'superseded', updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+      } else if (!pendingRzp) {
         const created = millisOf(latest.createdAt)
         if (created !== null && Date.now() - created < CAPACITY_ORDER_STARTING_WINDOW_MS) {
           return { kind: 'pending', code: 'ORDER_STARTING', message: 'A checkout for this event is still being prepared. Please try again in a moment.', pending }
@@ -375,7 +414,7 @@ export async function createCapacityChangeOrder(input: {
     // An unchanged capacity, or a change that costs nothing, needs no order at all — the
     // caller applies it directly. Creating a ₹0 order would leave an unpayable document.
     // (A change WITH paid service lines always needs an order.)
-    if (quote.kind === 'unchanged' || (!quote.paymentRequired && servicesTotal === 0)) {
+    if (freeChange) {
       return {
         kind: 'ok',
         result: { orderId: '', quote, snapshot, razorpayAmountPaise: 0 },
@@ -387,8 +426,8 @@ export async function createCapacityChangeOrder(input: {
     const orderId = capacityOrderDocId(eventId, seq)
 
     // Razorpay collects the WHOLE amount — never a share (RD-LICENSE-PAYMENT-01) — for the
-    // capacity change AND any service lines bought with it.
-    const razorpayAmountPaise = quote.totalPaise + servicesTotal
+    // capacity change AND any service lines bought with it (RD-COUPON-COMBINED: after the combined coupon).
+    const razorpayAmountPaise = payablePaise
 
     const order: LicenseOrderDoc = {
       orderId,
@@ -413,6 +452,8 @@ export async function createCapacityChangeOrder(input: {
       ...(serviceItems.length > 0 ? {
         serviceItems, servicesTotalPaise: servicesTotal, allowanceDraftId: input.draftId,
       } : {}),
+      // RD-COUPON-COMBINED — the version-2 record (money fields = the engine's payable; frozen terms + caps).
+      ...(v2Fields ?? {}),
       createdAt:           now(),
       updatedAt:           now(),
       paidAt:              null,
@@ -423,12 +464,12 @@ export async function createCapacityChangeOrder(input: {
     // changes: the second racer contends on this licence document and re-runs.
     txn.set(licenceRef(eventId), { capacityOpSeq: seq, updatedAt: now() }, { merge: true })
 
-    return { kind: 'ok', result: { orderId, quote, snapshot, razorpayAmountPaise } }
+    return { kind: 'ok', result: { orderId, quote, snapshot, razorpayAmountPaise, ...(v2Fields && razorpayAmountPaise === 0 ? { freeCoupon: true } : {}) } }
   })
 
   if (outcome.kind === 'ok') return { ok: true, result: outcome.result }
   if (outcome.kind === 'pending') return { ok: false, code: outcome.code, message: outcome.message, pending: outcome.pending }
-  return { ok: false, code: outcome.code, message: outcome.message }
+  return { ok: false, code: outcome.code, message: outcome.message, ...(outcome.extra ? { extra: outcome.extra } : {}) }
 }
 
 /**
@@ -471,6 +512,12 @@ export async function supersedeCapacityOrder(orderId: string, razorpayOrderId: s
 // RD-L6 D3 — 'lifecycle_ineligible': the event is no longer live (cancelled / archived / completed …); the
 // order is made terminal in the apply transaction and the caller holds the captured payment.
 export type CapacityApplyKind = 'ok' | 'already' | 'stale' | 'underpaid' | 'not_found' | 'ineligible' | 'lifecycle_ineligible'
+  // RD-COUPON-COMBINED — the order's combined coupon can no longer be redeemed (D13). Terminal in the apply
+  // transaction (failed `coupon_exhausted`, failDetail coupon_<reason>); the caller holds any captured payment.
+  | 'coupon_refused'
+
+/** RD-COUPON-COMBINED — the failReason of a capacity order refused for its coupon (= the lic_/add_ value). */
+export const CAPACITY_COUPON_REFUSED = 'coupon_exhausted'
 
 export interface ApplyCapacityChangeResult {
   kind:                CapacityApplyKind
@@ -515,7 +562,10 @@ export async function applyCapacityChange(input: {
     const snap  = order.capacityChange
     // RD-EVENT-COMMERCE-03 — the whole order: the capacity change plus any service lines.
     const serviceItems = order.serviceItems ?? []
-    const total = (snap?.totalPaise ?? order.amountPaise) + (snap ? sumServiceItems(serviceItems) : 0)
+    // RD-COUPON-COMBINED — a v2 order's whole total is its verified payable (the coupon discounted the lines).
+    const pricedV2 = isPricedOrder(order)
+    const v2Check = pricedV2 ? verifyPricedOrder(order) : null
+    const total = v2Check?.ok ? v2Check.payablePaise : (snap?.totalPaise ?? order.amountPaise) + (snap ? sumServiceItems(serviceItems) : 0)
     const ledgerSnap = serviceItems.length > 0 && order.allowanceDraftId ? await txn.get(ledgerRef(order.allowanceDraftId)) : null
     const razorpayAmountPaise = Math.max(0, order.razorpayAmountPaise ?? 0)
 
@@ -526,8 +576,31 @@ export async function applyCapacityChange(input: {
     // stale / held), refunded or unknown-status order is refused HERE, inside the transaction, so no
     // retry, webhook or later capacity change can revive it — even if the event's capacity comes back
     // to the value the order was priced against.
+    // RD-COUPON-COMBINED — refused earlier for its coupon: the same answer on every retry (the caller re-holds).
+    if (order.status === 'failed' && (order as { failReason?: unknown }).failReason === CAPACITY_COUPON_REFUSED && pricedV2) {
+      return { kind: 'coupon_refused', razorpayAmountPaise, totalPaise: total, newCapacity: snap?.capacity ?? null }
+    }
     if (order.status !== 'created' || (order as { manualRefundHoldId?: unknown }).manualRefundHoldId != null) {
       return { kind: 'ineligible', razorpayAmountPaise, totalPaise: total, newCapacity: snap?.capacity ?? null }
+    }
+    // RD-COUPON-COMBINED — no payment ⇒ only a verified ₹0 FREE-coupon order may be applied (never a payable one).
+    const freeOrder = pricedV2 && !!v2Check?.ok && v2Check.payablePaise === 0 && order.settlementMode === 'free_coupon' && !order.razorpayOrderId
+    if (!input.razorpayPaymentId && !freeOrder) return { kind: 'ineligible', razorpayAmountPaise, totalPaise: total, newCapacity: snap?.capacity ?? null }
+    if (freeOrder && input.razorpayPaymentId) return { kind: 'ineligible', razorpayAmountPaise, totalPaise: total, newCapacity: snap?.capacity ?? null }
+    // A v2 order that no longer re-derives from its own snapshot is never applied (the caller holds the payment).
+    if (pricedV2 && !v2Check?.ok) return { kind: 'underpaid', razorpayAmountPaise, totalPaise: total, newCapacity: snap?.capacity ?? null }
+    // RD-COUPON-COMBINED — the coupon is read + decided BEFORE any write; its refusal is applied after the
+    // capacity / lifecycle refusals below (which keep their own, more specific holds).
+    let redemptionRead: CouponRedemptionRead | null = null
+    let redemptionOk: Extract<RedemptionDecision, { ok: true }> | null = null
+    let couponRefusal: CouponSettlementRefusal | null = null
+    if (pricedV2 && order.couponCode) {
+      redemptionRead = await txnReadCouponRedemption(txn, {
+        code: order.couponCode, organizerUid: order.organizerUid, orderId, razorpayOrderId: order.razorpayOrderId, orderCreatedAt: order.createdAt,
+      })
+      const decision = await decideCombinedRedemption(redemptionRead, { order })
+      if (decision.ok) redemptionOk = decision
+      else couponRefusal = decision.refusal
     }
     // OP-A3 · PAY-9 — a payment fully refunded (or about to be) BEFORE this apply commits never grants capacity: read in
     // THIS transaction, serialised with the refund recorder's write (refundBeforeSettlement.ts). Throws ⇒ nothing written.
@@ -591,6 +664,13 @@ export async function applyCapacityChange(input: {
         return { kind: 'stale', razorpayAmountPaise, totalPaise: total, newCapacity: snap.capacity }
       }
     }
+    // RD-COUPON-COMBINED — the combined coupon can no longer be redeemed: terminal, nothing applied.
+    if (couponRefusal) {
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId), {
+        status: 'failed', failReason: CAPACITY_COUPON_REFUSED, failDetail: `coupon_${couponRefusal}`, updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
+      return { kind: 'coupon_refused', razorpayAmountPaise, totalPaise: total, newCapacity: snap.capacity }
+    }
 
     // ── WRITES ────────────────────────────────────────────────────────────────
 
@@ -646,6 +726,19 @@ export async function applyCapacityChange(input: {
     if (ledgerSnap && order.allowanceDraftId) {
       txnApplyServiceItems(txn, ledgerSnap, { draftId: order.allowanceDraftId, organizerUid, orderId, items: serviceItems })
     }
+    // RD-COUPON-COMBINED — redeem the coupon atomically with the capacity move, through the ONE redemption writer.
+    if (redemptionRead && redemptionOk && order.couponCode) {
+      txnWriteCouponRedemption(txn, redemptionRead, redemptionOk, {
+        orderId, orderType: 'cap', code: order.couponCode,
+        couponVersion: typeof order.couponSnapshot?.version === 'number' ? order.couponSnapshot.version : null,
+        scope: 'combined', organizerUid: order.organizerUid, eventId, pricingVersion: 2,
+        discountTaxablePaise: order.pricingTotals?.discountTaxablePaise ?? null,
+        payableReductionPaise: Math.max(0, (order.originalPricePaise ?? total) - total),
+        payablePaise: total, settlementMode: total === 0 ? 'free_coupon' : 'razorpay',
+        razorpayOrderId: input.razorpayOrderId ?? order.razorpayOrderId ?? null, razorpayPaymentId: input.razorpayPaymentId,
+        settledBy: input.razorpayPaymentId ? 'capacity_confirm' : 'free_confirm',
+      })
+    }
 
     return { kind: 'ok', razorpayAmountPaise, totalPaise: total, newCapacity: snap.capacity }
   })
@@ -669,8 +762,10 @@ export async function holdStaleCapacityRemainder(input: {
   paymentId:      string | null
   remainderPaise: number
   priorRefundId?: string | null
-  /** RD-L6 D3 — why the order was refused (default: stale capacity). */
-  reason?:        'capacity_stale' | 'lifecycle_ineligible'
+  /** RD-L6 D3 — why the order was refused (default: stale capacity). RD-COUPON-COMBINED: or its coupon. */
+  reason?:        'capacity_stale' | 'lifecycle_ineligible' | 'coupon_exhausted'
+  /** RD-COUPON-COMBINED — with reason 'coupon_exhausted': why the coupon was refused (hold failDetail). */
+  couponRefusal?: string
 }, opts: { rethrow?: boolean } = {}): Promise<void> {
   // RD-F3 — `rethrow`: the webhook needs a failed hold write to surface (non-2xx ⇒ Razorpay retries);
   // every other caller keeps the previous never-throws behaviour.
@@ -681,6 +776,7 @@ export async function holdStaleCapacityRemainder(input: {
     await recordManualRefundHold({
       orderDocId: orderId, razorpayOrderId: null, paymentId, amountPaise: remainderPaise, eventId,
       reason, source: 'license_capacity', failReason: reason,
+      ...(reason === 'coupon_exhausted' && input.couponRefusal ? { details: { failDetail: `coupon_${input.couponRefusal}` } } : {}),
     })
   } catch (err) {
     captureFinancialError(err, { scope: `license.${reason}_hold`, eventId, orderId, paymentId, amount: remainderPaise })

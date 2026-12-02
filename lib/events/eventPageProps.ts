@@ -23,6 +23,7 @@ import { adminDb } from '@/lib/firebase/admin'
 import { getRegistrationCounter } from '@/lib/firebase/firestore/registrationCounters'
 import { getCampaignBySlug, getCampaignCounter } from '@/lib/firebase/firestore/campaigns'
 import { computeEventAvailability } from '@/lib/registrations/availability'
+import { isPubliclyListedPass, isHiddenPass, passVisibilityMode } from '@/lib/passes/passAccess'
 import { deriveStoredEventCapacity } from '@/lib/registrations/capacity'
 import { resolveMilestoneAlertsByPass, resolveMilestoneAlert } from '@/lib/events/milestoneAlerts'
 import type { MilestoneAlert } from '@/lib/events/milestoneAlerts'
@@ -419,10 +420,16 @@ export function buildEventPageProps(
   // checkout charges (create-order uses the same canonical resolver). Baked into the
   // payload — no client Date.now() — so there's no hydration drift at the cutoff.
   const eventTz = (ed.schedule?.timezone as string | undefined)?.trim() || 'UTC'
-  const passes: PassPublic[] = withEffectivePrices(
-    rawPasses.filter(p => !!(p.name?.trim()) && p.visibility !== 'private' && p.visibility !== 'invite_only'),
-    eventTz,
-  )
+  // RD-PASS-ACCESS — ONE "publicly listed" rule (lib/passes/passAccess), shared with the registration
+  // page and discovery: active, named and Public. Private / Invite Only passes never reach this payload.
+  const passes: PassPublic[] = withEffectivePrices(rawPasses.filter(isPubliclyListedPass), eventTz)
+  // G-3 — whether hidden passes are still on sale, as two BOOLEANS (no name, price or id leaves here),
+  // so the page can say "by direct link" / "by invitation" instead of "opens soon".
+  const hiddenOnSale = withEffectivePrices(rawPasses.filter(isHiddenPass), eventTz).filter(p => p.saleState !== 'ended')
+  const hiddenPasses = {
+    linkOnly:   hiddenOnSale.some(p => passVisibilityMode(p) === 'private'),
+    inviteOnly: hiddenOnSale.some(p => passVisibilityMode(p) === 'invite_only'),
+  }
 
   // ── Availability ───────────────────────────────────────────────────────────
   // RD-CAPACITY-02 · the EFFECTIVE capacity, not the legacy bucket. `capacityPlan` rounds UP
@@ -493,6 +500,7 @@ export function buildEventPageProps(
       customEventSubtype: event.customEventSubtype?.trim() || undefined,
       registrationOpen,
       regClosedMessage,
+      hiddenPasses,
       // RD-CUSTOM-AUDIT-02 — the organizer's Registration Opens / Closes dates (Passes & Pricing).
       registrationOpensOn: typeof pricing?.registrationOpenDate === 'string' && pricing.registrationOpenDate.trim() ? pricing.registrationOpenDate.trim() : undefined,
       registrationClosesOn: typeof pricing?.registrationEndDate === 'string' && pricing.registrationEndDate.trim() ? pricing.registrationEndDate.trim() : undefined,

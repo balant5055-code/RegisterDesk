@@ -114,6 +114,8 @@ export interface ServicePurchasedEmailParams {
   amountPaise:    number
   gstPaise:       number | null
   discountPaise:  number | null
+  /** RD-COUPON-COMBINED — the discount row label for a v2 order (absent ⇒ "Activation discount"). */
+  discountLabel?: string
   orderId:        string
   paymentId:      string | null
   purchasedAt:    string

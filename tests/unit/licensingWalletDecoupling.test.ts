@@ -71,7 +71,10 @@ describe('Razorpay collects the WHOLE amount', () => {
   })
 
   it('capacity change: the order is created for the whole quoted total', () => {
-    expect(code('lib/licensing/capacityChange.ts')).toContain('const razorpayAmountPaise = quote.totalPaise')
+    // RD-COUPON-COMBINED — v1: the whole quoted total (+ services); v2: the engine's whole payable. Never a remainder.
+    const cc = code('lib/licensing/capacityChange.ts')
+    expect(cc).toContain('const payablePaise = v2Fields ? v2Fields.amountPaise : quote.totalPaise + servicesTotal')
+    expect(cc).toContain('const razorpayAmountPaise = payablePaise')
     // RD-L6 — both capacity routes create the Razorpay order through the shared helper.
     expect(code('lib/licensing/capacityOrderCheckout.ts')).toContain("amount: r.razorpayAmountPaise, currency: 'INR'")
   })
@@ -84,8 +87,10 @@ describe('Razorpay collects the WHOLE amount', () => {
     expect(code('app/api/licensing/checkout/confirm/route.ts')).toContain('if (underpaid) {')
     // Capacity: refused in the route BEFORE the verification branch, and again in the txn.
     const capConfirm = code('app/api/licensing/capacity/confirm/route.ts')
-    expect(capConfirm.indexOf('if (razorpayAmountPaise !== charge.totalPaise) {'))
-      .toBeLessThan(capConfirm.indexOf('if (razorpayAmountPaise > 0) {'))
+    // (Previously this looked for a line that no longer existed, so indexOf was −1 and the check was vacuous.)
+    const guard = capConfirm.indexOf('if (razorpayAmountPaise !== orderTotal) {')
+    expect(guard).toBeGreaterThan(-1)
+    expect(guard).toBeLessThan(capConfirm.indexOf('if (razorpayAmountPaise > 0) {'))
     expect(code('lib/licensing/capacityChange.ts')).toContain("if (razorpayAmountPaise !== total) {")
   })
 
@@ -94,7 +99,8 @@ describe('Razorpay collects the WHOLE amount', () => {
     expect(src).toContain('const coversFullPrice = remainder === existing.amountPaise')
     // RD-EVENT-COMMERCE-02 — also superseded when the persisted order is for a different selection.
     // OP-A3 · LIC-8 — and when the checkout is past its 30-minute window (licenceOrderExpiry.ts)
-    expect(src).toContain("if (decision === 'supersede' || !coversFullPrice || !sameSelection || expiredCheckout) {")
+    // RD-COUPON-COMBINED — and when the pending order was priced by a different engine version (v1 vs v2).
+    expect(src).toContain("if (decision === 'supersede' || !coversFullPrice || !sameSelection || expiredCheckout || !samePricingVersion) {")
   })
 })
 

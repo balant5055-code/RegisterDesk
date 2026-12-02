@@ -46,7 +46,11 @@ describe('wiring: hold only after the payment is verified; never a grant; one sh
     const hold = CONF.indexOf('if (supersededAddon) {')
     expect(hold).toBeGreaterThan(CONF.indexOf("if (!verifier.verifySignature({ orderId: aOrderId, paymentId: aPaymentId, signature: aSignature })) {"))
     expect(hold).toBeGreaterThan(CONF.indexOf('if (!ok) {'))
-    expect(hold).toBeLessThan(CONF.indexOf('const result = await activateAddonOrder('))
+    // RD-COUPON-COMBINED — the PAID add-on's settlement call (a ₹0 free-coupon add-on, which carries no payment to
+    // hold, settles earlier through its own paymentless branch; the transaction refuses any non-`created` order).
+    const paidSettle = CONF.indexOf("const result = await activateAddonOrder({ orderId: addonOrderId, razorpayOrderId: aOrderId, razorpayPaymentId: aPaymentId, detectedBy: 'confirm' })")
+    expect(paidSettle).toBeGreaterThan(-1)
+    expect(hold).toBeLessThan(paidSettle)
   })
   it('webhook: payment.captured on a superseded order → amount/currency checked → hold; never applied', () => {
     // RD-F3 — the superseded branch now ends where the stale-hold retry-completion branch begins.

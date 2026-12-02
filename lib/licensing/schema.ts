@@ -21,6 +21,7 @@ import {
 import type { CommercialTerms } from './capacityCommercial'
 import type { CapacityQuote, CapacityQuoteKind } from './capacityPricing'
 import type { ServiceChargeItem, ServiceSelection } from './serviceAllowances'
+import type { PricedLine, PricingTotals, CombinedCouponTerms, CombinedCouponConfig } from './coupons/combinedPricing'
 
 // ─── Collection names ───────────────────────────────────────────────────────────
 
@@ -263,9 +264,38 @@ export interface LicenseOrderDoc {
   /** RD-EVENT-COMMERCE-03 — on a capacity-change order carrying service lines: the event's
    *  draft id, i.e. the allowance-ledger key those lines are applied to. */
   allowanceDraftId?:   string
+  // ─── RD-COUPON-COMBINED · version-2 pricing. ADDITIVE + OPTIONAL. ────────────────
+  // Present ONLY on an order priced with a COMBINED coupon (any of lic_ / add_ / cap_). Every order
+  // without `pricingVersion` is version 1 and is settled, refunded and reported exactly as before.
+  // The legacy fields keep their meaning on a v2 order: amountPaise = razorpayAmountPaise =
+  // finalPricePaise = the payable; originalPricePaise = the list total; discountPaise = list − payable;
+  // serviceItems / capacityChange / servicesTotalPaise stay the LIST-price snapshots.
+  pricingVersion?:     2
+  couponScope?:        'combined'
+  /** Every line after the coupon — what was charged, per line, and what a refund is valued at. */
+  pricedLines?:        PricedLine[]
+  pricingTotals?:      PricingTotals
+  /** The coupon terms + business-config caps the order was priced on, frozen at creation (D13). */
+  couponApplication?:  CouponApplicationDoc
+  /** 'free_coupon' ⇒ a ₹0 order settled without a payment (allowFreeOrder, D9). */
+  settlementMode?:     'razorpay' | 'free_coupon'
   createdAt:         Timestamp
   updatedAt:         Timestamp
   paidAt:            Timestamp | null
+}
+
+/** RD-COUPON-COMBINED · the frozen basis of a v2 order's discount (never re-read from the live coupon). */
+export interface CouponApplicationDoc {
+  code:             string
+  scope:            'combined'
+  terms:            CombinedCouponTerms
+  config:           CombinedCouponConfig
+  /** Server clock (ms) when the order was priced — the D13 expiry test compares against `terms.expiresAt`. */
+  pricedAtMs:       number
+  engine:           'combined-v1'
+  allocationMethod: 'largest-remainder-v1'
+  /** Business Configuration version the caps / service prices were read at (null if unknown). */
+  businessConfigVersion: number | null
 }
 
 /** Immutable coupon snapshot embedded in an order (mirrors the domain snapshot;
@@ -277,6 +307,8 @@ export interface LicenseCouponSnapshotDoc {
   description: string
   campaign:    string
   version:     number
+  /** RD-COUPON-COMBINED — 'combined' on a v2 order; absent on every earlier order. */
+  scope?:      'activation' | 'combined'
 }
 
 // ─── licenseHistory/{autoId} ─────────────────────────────────────────────────────

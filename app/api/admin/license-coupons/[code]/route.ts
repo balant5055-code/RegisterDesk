@@ -9,7 +9,7 @@ import {
   getCouponUsage, updateCoupon, cloneCoupon, setCouponState,
   CouponAdminError, type CouponInput, type CouponStateAction,
 } from '@/lib/admin/licenseCouponService'
-import { getLicenseCoupon, deriveCouponLifecycle } from '@/lib/licensing/coupons'
+import { getLicenseCoupon, deriveCouponLifecycle, LICENSE_COUPON_SCOPES, type LicenseCouponScope } from '@/lib/licensing/coupons'
 
 type Ctx = { params: Promise<{ code: string }> }
 
@@ -44,7 +44,7 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
   if (!adminUid) return NextResponse.json({ error: 'Only a Super Admin can issue or change licence coupons.', code: 'SUPER_ADMIN_REQUIRED' }, { status: 403 })
   const { code } = await params
 
-  let body: { action?: unknown; reason?: unknown; coupon?: CouponInput; newCode?: unknown }
+  let body: { action?: unknown; reason?: unknown; coupon?: CouponInput; newCode?: unknown; scope?: unknown }
   try { body = await req.json() } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 }) }
   const action = typeof body.action === 'string' ? body.action : ''
   // RD-PHASE4-S4 · D3 — a reason of 3–500 characters.
@@ -57,7 +57,12 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
       await updateCoupon(code, body.coupon ?? {}, adminUid, reason)
     } else if (action === 'clone') {
       const newCode = typeof body.newCode === 'string' ? body.newCode : ''
-      const cloned = await cloneCoupon(code, newCode, adminUid, reason)
+      // RD-COUPON-COMBINED · D2 — an optional target scope converts the clone (e.g. activation → combined).
+      const scope = body.scope === undefined || body.scope === null ? undefined : body.scope
+      if (scope !== undefined && !LICENSE_COUPON_SCOPES.includes(scope as LicenseCouponScope)) {
+        return NextResponse.json({ error: `scope must be one of: ${LICENSE_COUPON_SCOPES.join(', ')}` }, { status: 400 })
+      }
+      const cloned = await cloneCoupon(code, newCode, adminUid, reason, scope as LicenseCouponScope | undefined)
       return NextResponse.json({ ok: true, coupon: cloned }, { status: 201 })
     } else if (STATE_ACTIONS.includes(action as CouponStateAction)) {
       await setCouponState(code, action as CouponStateAction, adminUid, reason)

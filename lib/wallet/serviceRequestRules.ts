@@ -14,7 +14,9 @@
 //   • the refund CAP is the verified value of exactly those unused units, from the actual paid
 //     purchase lines (incl. GST), minus anything already approved — valueUnits below;
 //   • coupons (Option A): a licence coupon discounts the ACTIVATION FEE only; service lines are
-//     charged at full price, so their verified line totals are used as-is, never re-allocated;
+//     charged at full price, so their verified line totals are used as-is, never re-allocated.
+//     RD-COUPON-COMBINED — a version-2 (combined-coupon) order's service lines are valued at their
+//     stored NET line totals (after the discount, incl. GST), exactly (PurchaseLot.exact);
 //   • the Super Admin approves an amount ≤ the cap re-derived at decision time, with a reason;
 //     approval never moves money; "processed" needs the external refund reference;
 //   • carry-forward: Super Admin approval, to an open event of the same organizer, units only.
@@ -95,7 +97,16 @@ export const isClosedLifecycle = (l: EventLifecycleStatus) => CLOSED.includes(l)
 
 // ── service state (built by the server from verified records) ───────────────────────────────────
 /** One paid purchase line: an order's service line, or a capacity order's paid units. */
-export interface PurchaseLot { orderId: string; at: number; quantity: number; totalPaise: number }
+export interface PurchaseLot {
+  orderId: string; at: number; quantity: number; totalPaise: number
+  /**
+   * RD-COUPON-COMBINED — a lot from a version-2 (combined-coupon) order: `totalPaise` is the line's stored NET total
+   * (after the discount, incl. GST) and its units are valued EXACTLY (F(n) = ⌊n × total ÷ quantity⌋, parts telescope),
+   * so repeated partial refunds of the lot sum to its net total to the paisa and never exceed it. Absent on every
+   * version-1 lot, whose valuation is unchanged.
+   */
+  exact?: boolean
+}
 
 export type StateProblemCode =
   | 'LEDGER_UNRECONCILED'          // counters disagree with paid orders / usage records
@@ -153,7 +164,9 @@ export function valueUnits(lots: readonly PurchaseLot[], usedFront: number, remo
     const s = Math.max(start, pos), e = Math.min(end, pos + l.quantity)
     if (e > s) {
       const units = e - s
-      parts.push({ orderId: l.orderId, units, valuePaise: units === l.quantity ? l.totalPaise : Math.floor((units * l.totalPaise) / l.quantity) })
+      // RD-COUPON-COMBINED — a v2 (discounted) lot is valued exactly; every v1 lot keeps the per-part floor.
+      const F = (n: number) => Math.floor((n * l.totalPaise) / l.quantity)
+      parts.push({ orderId: l.orderId, units, valuePaise: l.exact ? F(e - pos) - F(s - pos) : units === l.quantity ? l.totalPaise : Math.floor((units * l.totalPaise) / l.quantity) })
     }
     pos += l.quantity
   }

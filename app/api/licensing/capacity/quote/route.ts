@@ -20,11 +20,15 @@ const statusFor = (code: string): number =>
   : code === 'FORBIDDEN'     ? 403
   : 422
 
+import { adminDb } from '@/lib/firebase/admin'
+import { gateCombinedCouponCode, priceGatedCoupon, couponQuoteJson } from '@/lib/licensing/coupons/couponQuote'
+import { capacityChargeSnapshot } from '@/lib/licensing/schema'
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'events')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
 
-  let body: { eventId?: unknown; capacity?: unknown }
+  let body: { eventId?: unknown; capacity?: unknown; couponCode?: unknown }
   try { body = await req.json() as typeof body }
   catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }) }
 
@@ -54,10 +58,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   const q = quoted.quote
+  // RD-COUPON-COMBINED — an optional COMBINED coupon on the capacity change, priced by the one engine on this quote's
+  // snapshot (the dashboard's capacity order re-prices it inside its transaction and refuses a different total).
+  let coupon: Record<string, unknown> | null = null
+  if (typeof body.couponCode === 'string' && body.couponCode.trim()) {
+    const draft = await adminDb.doc(`users/${authz.workspaceUid}/eventDrafts/${requestedId}`).get()
+    const et = draft.exists ? draft.get('eventType') : (await adminDb.collection('events').doc(eventId).get()).get('eventType')
+    const g = await gateCombinedCouponCode({ rawCode: body.couponCode, organizerUid: authz.workspaceUid, eventType: typeof et === 'string' ? et : null, nowMs: Date.now() })
+    if (g.kind === 'legacy') coupon = { code: g.code, state: 'refused', failure: 'scope_not_applicable', message: 'This coupon applies only to the registration-capacity activation fee of a new event.', retryable: false }
+    else if (g.kind === 'refused') coupon = couponQuoteJson(g)
+    else if (g.kind === 'gated') coupon = couponQuoteJson(priceGatedCoupon(g.coupon, capacityChargeSnapshot(q), []))
+  }
   return NextResponse.json({
     ok: true,
     currentCapacity,
     quote: q,
+    coupon,
     // Pre-formatted for display so every surface renders the same rupee string from the
     // same paise, rather than each one re-implementing the conversion.
     display: {

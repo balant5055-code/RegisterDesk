@@ -30,6 +30,8 @@ import { RazorpayDonationGateway } from '@/lib/razorpay/donationGateway'
 import { LICENSE_ORDERS_COLLECTION, licenseOrderConverter, isCapacityChangePurpose } from '@/lib/licensing/schema'
 import { applyCapacityChange, holdStaleCapacityRemainder, resolveCapacityEventSlug } from '@/lib/licensing/capacityChange'
 import { sumServiceItems, isConsistentServiceItem } from '@/lib/licensing/serviceAllowances'
+import { isPricedOrder, verifyPricedOrder } from '@/lib/licensing/coupons/pricedOrder'
+import { couponRefusalMessage, type CouponSettlementRefusal } from '@/lib/licensing/couponSettlement'
 import { holdSupersededPayment, isSupersededUnheld, recordSkippedSupersededPayment, recordDuplicateLicensePayment } from '@/lib/licensing/manualRefundHold'
 import { CAPTURE_AFTER_REFUND_MESSAGE, guardConfirmCapture, settleRefundsAfterActivation } from '@/lib/licensing/captureAfterRefund'
 
@@ -97,7 +99,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // planned a communication-wallet share (created before this change) is refused here, before
   // any settlement — and a payable order can therefore never skip payment verification.
   // The whole order: the capacity change plus any service lines bought with it.
-  const orderTotal = charge.totalPaise + sumServiceItems(serviceItems)
+  // RD-COUPON-COMBINED — a v2 (combined-coupon) order's whole total is its verified payable; a v2 order that does not
+  // re-derive from its own snapshot has no valid total at all (-1) and is refused here.
+  const v2 = isPricedOrder(order) ? verifyPricedOrder(order) : null
+  const orderTotal = v2 ? (v2.ok ? v2.payablePaise : -1) : charge.totalPaise + sumServiceItems(serviceItems)
   if (razorpayAmountPaise !== orderTotal) {
     console.warn(`[capacity] confirm refused — order does not cover its full total · orderId=${orderId} razorpay=${razorpayAmountPaise} total=${orderTotal}`)
     return NextResponse.json({ error: 'This checkout is out of date. Please start the change again.' }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
@@ -167,6 +172,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({
       error: 'This event’s capacity changed before the payment completed, so the change was not applied. If you were charged, the payment is on hold for review by the RegisterDesk team — nothing further will be charged.',
       code: 'STALE_CAPACITY',
+    }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+  }
+
+  // RD-COUPON-COMBINED — the order's combined coupon could no longer be redeemed (D13): nothing applied, the order is
+  // terminal (marked in the apply transaction); a captured payment is HELD. A ₹0 free order is only refused.
+  if (applied.kind === 'coupon_refused') {
+    const fd = (await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId).get().catch(() => null))?.get('failDetail')
+    const reason = typeof fd === 'string' && fd.startsWith('coupon_') ? fd.slice(7) as CouponSettlementRefusal : undefined
+    await holdStaleCapacityRemainder({ orderId, eventId, paymentId, remainderPaise: razorpayAmountPaise, reason: 'coupon_exhausted', couponRefusal: reason })
+    return NextResponse.json({
+      error: couponRefusalMessage(reason, !!paymentId && razorpayAmountPaise > 0).replace('the licence was not activated', 'the capacity change was not applied'),
+      code: 'COUPON_NOT_REDEEMABLE', ...(reason ? { couponRefusal: reason } : {}),
     }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
   }
 

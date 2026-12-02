@@ -179,7 +179,8 @@ describe('a submitted event’s purchase quantities', () => {
     expect(pay).toContain('if (purchaseInFlight.current || !payRef.current) return')   // no double payment
   })
   it('a grant seen on refresh (e.g. a payment verified later) spends the pending selection', () => {
-    expect(LSS).toContain('if (lastGrantKey !== null) { setSelection({ ...EMPTY_SELECTION }); setEditing(false) }')
+    // RD-COUPON-COMBINED — the coupon request is spent with it.
+    expect(LSS).toContain('if (lastGrantKey !== null) { setSelection({ ...EMPTY_SELECTION }); setEditing(false); setCouponCode(null) }')
   })
   it('the payment panel has NO pay button here — the footer owns it; status + history stay', () => {
     expect(LSS).toContain('hidePayButton={!!embeddedFinal || isSubmitted}')

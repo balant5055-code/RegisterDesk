@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getEventBySlug }            from '@/lib/firebase/firestore/events'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
+import { checkPassInvite, passVisibilityMode, PASS_INVITE_MESSAGES } from '@/lib/passes/passAccess'
 
 export interface ValidateInviteCodeResponse {
   valid:   boolean
@@ -30,9 +31,24 @@ export async function POST(
   let body: unknown
   try { body = await req.json() } catch { body = null }
 
-  const { slug, inviteCode } = (body as Record<string, unknown> | null) ?? {}
+  const { slug, inviteCode, passId, passInviteCode } = (body as Record<string, unknown> | null) ?? {}
   if (typeof slug !== 'string' || !slug) {
     return NextResponse.json({ valid: false, error: 'slug is required' }, { status: 400 })
+  }
+
+  // RD-PASS-ACCESS S-2 — PASS mode: pre-checks an Invite Only pass's own code (same rate limit). The
+  // submit / create-order routes and payment settlement re-check it; this only gates the form.
+  if (typeof passId === 'string' && passId) {
+    if (typeof passInviteCode !== 'string' || !passInviteCode.trim()) {
+      return NextResponse.json({ valid: false, error: 'passInviteCode is required' }, { status: 400 })
+    }
+    const ev = await getEventBySlug(slug)
+    const passes = Array.isArray((ev?.pricing as Record<string, unknown> | null)?.passes)
+      ? ((ev!.pricing as Record<string, unknown>).passes as Record<string, unknown>[]) : []
+    const pass = passes.find(p => p.id === passId)
+    // A missing event / pass, or a pass that is not Invite Only, answers exactly like a wrong code: nothing here reveals which ids exist.
+    const check = pass && passVisibilityMode(pass) === 'invite_only' ? checkPassInvite(pass, passInviteCode) : { ok: false as const, error: PASS_INVITE_MESSAGES.PASS_INVITE_INVALID }
+    return NextResponse.json(check.ok ? { valid: true } : { valid: false, error: check.error })
   }
   if (typeof inviteCode !== 'string' || !inviteCode.trim()) {
     return NextResponse.json({ valid: false, error: 'inviteCode is required' }, { status: 400 })

@@ -40,11 +40,13 @@ export function CustomMobileBar({ admission, passes, availability, isFreeEvent }
     : admission.kind === 'opens'   ? (formatSalesMoment(admission.opensOn) ? `Opens ${formatSalesMoment(admission.opensOn)}` : 'Opens soon')
     : admission.kind === 'soldout' ? 'Sold out'
     : admission.kind === 'soon'    ? 'Opening soon'
+    : admission.kind === 'link_only'   ? 'Registration by direct link'
+    : admission.kind === 'invite_only' ? 'By invitation'
     : 'Registration closed'
 
   const action = isOpen
     ? { label: 'Register now', href: admission.directHref ?? '#tickets' }
-    : admission.kind === 'opens' || admission.kind === 'soon'
+    : admission.kind === 'opens' || admission.kind === 'soon' || admission.kind === 'link_only' || admission.kind === 'invite_only'
       ? { label: 'View details', href: '#tickets' }
       : null
 

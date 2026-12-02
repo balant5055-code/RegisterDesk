@@ -68,7 +68,8 @@ describe('the client cannot name a price', () => {
   it('creates the Razorpay order for the FULL price and persists the capacity order before checkout', () => {
     const src = code(PURCHASE)
     // RD-F2A — same rule; the persist now also reports a racing PAID order ('already_paid').
-    expect(src).toContain("if ((couponFields || supersededExisting) && (await persistCreatedOrder(null)) === 'already_paid') return alreadyPaidMidway()")
+    // RD-COUPON-COMBINED — a ₹0 version-2 order is persisted on the same path.
+    expect(src).toContain("if ((couponFields || v2Fields || supersededExisting) && (await persistCreatedOrder(null)) === 'already_paid') return alreadyPaidMidway()")
     expect(src).not.toContain('|| capacitySnapshot) await persistCreatedOrder(null)')
     expect(src).toContain('razorpayAmountPaise: finalPricePaise,')
     expect(src).toMatch(/createLicenseRazorpayOrder\(\{[\s\S]*?amountPaise: pricePaise,[\s\S]*?\}\)\s*if \(\(await persistCreatedOrder\(razorpayOrderId\)\) === 'already_paid'\) return alreadyPaidMidway\(\)/)
@@ -162,7 +163,8 @@ describe('the shared activation transaction', () => {
 
   it('still re-checks the coupon cap INSIDE the transaction, and refuses an underpaid order there', () => {
     const txn = src.slice(src.indexOf('runTransaction'))
-    expect(txn).toContain('await txn.get(couponRef)')
+    // RD-COUPON-COMBINED — the coupon is read INSIDE the transaction through the shared redemption module.
+    expect(txn).toContain('await txnReadCouponRedemption(txn, {')
     expect(txn).toContain("return 'coupon_exhausted'")
     // RD-LICENSE-PAYMENT-01 — no wallet read or 'insufficient' outcome; a Razorpay amount short
     // of the price is refused instead of being made up from the communication wallet.

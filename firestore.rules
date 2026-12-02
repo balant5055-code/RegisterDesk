@@ -271,6 +271,11 @@ service cloud.firestore {
     match /licenseHistory/{docId}     { allow read, write: if false; }
     // EA-4 S2 — license coupons (admin-managed; validated/redeemed server-side only).
     match /licenseCoupons/{docId}     { allow read, write: if false; }
+    // RD-COUPON-COMBINED — immutable licence-coupon redemption records (one per settled checkout), written ONLY by
+    // the shared redemption module inside the settlement transaction (Admin SDK). Never readable or writable by a client.
+    match /licenseCouponRedemptions/{docId} { allow read, write: if false; }
+    // RD-PASS-ACCESS G-5 — per-pass Private-link email ledger (idempotency). Server-only (Admin SDK).
+    match /privatePassLinkNotices/{docId} { allow read, write: if false; }
     // EA-4 S1 — immutable publish-governance baselines (identity snapshot). Written
     // exclusively server-side by the Publish Governance Engine (Admin SDK).
     match /publishBaselines/{docId}   { allow read, write: if false; }

@@ -5,6 +5,7 @@ import { adminDb } from '@/lib/firebase/admin'
 import { organizersQuery } from '@/lib/organizer/identity'
 import { isContentTakenDown } from '@/lib/admin/moderation'
 import { isArchivedEvent } from '@/lib/events/lifecycleStateMachine'
+import { isPubliclyListedPass, isHiddenPass } from '@/lib/passes/passAccess'
 import type { ModerationStatus } from '@/lib/admin/moderation'
 import { isIndexableLiveEvent, lastDayOf, todayInZone } from '@/lib/events/eventIndexability'
 
@@ -26,6 +27,11 @@ export interface PublicEventCard {
   logoUrl:       string | null
   isFreeEvent:   boolean
   minPrice:      number        // rupees
+  /**
+   * RD-PASS-ACCESS S-3 — a paid event whose passes are ALL hidden (Private / Invite Only): no public price
+   * exists, so the card says so instead of "Free" and never reveals a hidden price. Absent ⇒ false.
+   */
+  priceOnRequest?: boolean
   totalCapacity: number | null
   totalCount:    number        // registered
   organizerName: string | null
@@ -241,11 +247,20 @@ function matchesDateRange(
 }
 
 // Minimum active pass price (rupees) — same derivation the card uses.
+// RD-PASS-ACCESS S-3 — PUBLICLY LISTED passes only: a Private / Invite Only pass's price never shapes a
+// public "From ₹…" label, the free filter or the price sort.
 function minPriceOf(pricing: Record<string, unknown> | null, isFree: boolean): number {
   if (isFree) return 0
   const passes = Array.isArray(pricing?.passes) ? (pricing!.passes as Array<Record<string, unknown>>) : []
-  const prices = passes.filter(p => p.status !== 'inactive' && p.name).map(p => Number(p.price ?? 0)).filter(n => n > 0)
+  const prices = passes.filter(isPubliclyListedPass).map(p => Number(p.price ?? 0)).filter(n => n > 0)
   return prices.length ? Math.min(...prices) : 0
+}
+
+/** RD-PASS-ACCESS S-3 — a paid event with no publicly listed pass but at least one hidden one. */
+function hiddenOnlyPaid(pricing: Record<string, unknown> | null, isFree: boolean): boolean {
+  if (isFree) return false
+  const passes = Array.isArray(pricing?.passes) ? (pricing!.passes as Array<Record<string, unknown>>) : []
+  return !passes.some(isPubliclyListedPass) && passes.some(isHiddenPass)
 }
 
 // The ONE discovery predicate — search / category / city / free / online / date. Runs over the
@@ -278,7 +293,7 @@ function matchesDiscoveryFilter(raw: Record<string, unknown>, f: {
   if (f.category && (eventType ?? '').toLowerCase() !== f.category) return false
   if (f.city  && cityVal  !== f.city)  return false
   if (f.state && (stateVal ?? '').toLowerCase() !== f.state.toLowerCase()) return false
-  if (f.free !== null)   { const fr = isFree || minPriceOf(pricing, isFree) === 0; if (f.free !== fr) return false }
+  if (f.free !== null)   { const fr = isFree || (minPriceOf(pricing, isFree) === 0 && !hiddenOnlyPaid(pricing, isFree)); if (f.free !== fr) return false }
   // `venue` wins when supplied — it is the only one of the two that can name 'hybrid'.
   if (f.venue)               { if (venueType !== f.venue) return false }
   else if (f.online !== null) { const on = venueType === 'online'; if (f.online !== on) return false }
@@ -447,7 +462,7 @@ function toPublicEventCard(
     const isFreeEvent = pricing?.eventType === 'free'
     const passes = Array.isArray(pricing?.passes) ? (pricing!.passes as Array<Record<string, unknown>>) : []
     const prices  = passes
-      .filter(p => p.status !== 'inactive' && p.name)
+      .filter(isPubliclyListedPass)   // RD-PASS-ACCESS S-3 — hidden passes never set the public price
       .map(p => Number(p.price ?? 0))
       .filter(n => n > 0)
     const minPrice = isFreeEvent ? 0 : (prices.length ? Math.min(...prices) : 0)
@@ -480,6 +495,7 @@ function toPublicEventCard(
       logoUrl:       str(rec(media, 'logo'), 'value'),
       isFreeEvent,
       minPrice,
+      ...(hiddenOnlyPaid(pricing, isFreeEvent) ? { priceOnRequest: true } : {}),
       totalCapacity: typeof raw.totalCapacity === 'number' ? raw.totalCapacity : null,
       totalCount,
       organizerName: str(org, 'name'),

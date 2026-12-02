@@ -230,6 +230,7 @@ describe('every pass-rendering template uses the one shared component', () => {
 import { transformSync } from 'esbuild'
 import { resolveEffectivePriceRupees } from '@/lib/pricing/earlyBird'
 import { passAgeLimits } from '@/lib/passes/passRaceRules'
+import { registrationPagePasses } from '@/lib/passes/passAccess'
 import { resolveMilestoneAlert } from '@/lib/events/milestoneAlerts'
 
 /** Lift `extractPasses` out of the real page and make it callable. */
@@ -249,12 +250,13 @@ function loadRealExtractPasses(): (pricing: Record<string, unknown> | null) => R
   // `resolveEffectivePriceRupees` is the only external it closes over — inject the REAL one,
   // so the price branch behaves exactly as in production rather than being faked away.
   // RD-CE-FIX H2 — the age window now comes from the shared passAgeLimits (a team size is never an age).
+  // RD-PASS-ACCESS S-1 — the projection now filters through the shared registrationPagePasses (also real).
   const factory = new Function(
-    'resolveEffectivePriceRupees', 'passAgeLimits',
+    'resolveEffectivePriceRupees', 'passAgeLimits', 'registrationPagePasses',
     `${js}; return extractPasses;`,
-  ) as (f: typeof resolveEffectivePriceRupees, a: typeof passAgeLimits) => (p: Record<string, unknown> | null) => Record<string, unknown>[]
+  ) as (f: typeof resolveEffectivePriceRupees, a: typeof passAgeLimits, r: typeof registrationPagePasses) => (p: Record<string, unknown> | null) => Record<string, unknown>[]
 
-  return factory(resolveEffectivePriceRupees, passAgeLimits)
+  return factory(resolveEffectivePriceRupees, passAgeLimits, registrationPagePasses)
 }
 
 /** A pass exactly as it is stored on the event document. */

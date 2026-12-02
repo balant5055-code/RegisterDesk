@@ -17,6 +17,10 @@ import {
   getLicenseCoupon, getLicenseCouponsConfig, countOrganizerCouponRedemptions,
   validateLicenseCoupon, normalizeCouponCode, COUPON_USAGE_UNVERIFIED_MESSAGE,
 } from '@/lib/licensing/coupons'
+import { resolveCombinedCoupon } from '@/lib/licensing/coupons/couponQuote'
+import { capacityChargeSnapshot } from '@/lib/licensing/schema'
+import { SERVICE_KINDS, parseServiceSelection, validateServiceQuantity, priceServiceItem, type ServiceChargeItem } from '@/lib/licensing/serviceAllowances'
+import { getServiceAllowancesConfig } from '@/lib/licensing/serviceAllowanceConfig'
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   // RD-CE-FIX M5 · the same gate as the rest of licensing (capacity/*, checkout/confirm): verified
@@ -25,7 +29,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'events')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
 
-  let body: { eventId?: unknown; tier?: unknown; couponCode?: unknown; capacity?: unknown }
+  let body: { eventId?: unknown; tier?: unknown; couponCode?: unknown; capacity?: unknown; services?: unknown }
   try { body = await req.json() } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }) }
 
   const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
@@ -52,9 +56,6 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const quoted = calculateActivationQuote({ capacity: body.capacity, terms: await getEventCommercialTerms(eventId) })
   if (!quoted.ok) return NextResponse.json({ valid: false, message: quoted.message }, { status: 422 })
   const pricePaise = quoted.quote.totalPaise
-  if (pricePaise <= 0) {
-    return NextResponse.json({ valid: false, message: 'This license is already free.' }, { status: 200 })
-  }
 
   let eventType: string | null = null
   const ev = await getEventBySlug(eventId)
@@ -65,6 +66,41 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const draftSnap = await adminDb.doc(`users/${ctx.workspaceUid}/eventDrafts/${eventId}`).get()
     const d = draftSnap.exists ? draftSnap.data() as Record<string, unknown> : null
     eventType = typeof d?.eventType === 'string' ? d.eventType : null
+  }
+
+  // ══ RD-COUPON-COMBINED · a COMBINED coupon is previewed on the WHOLE selection (capacity + services) by the
+  // one engine — including a service-only selection whose capacity is free. An activation-scope coupon falls
+  // through to the unchanged legacy preview below.
+  {
+    const parsed = parseServiceSelection(body.services ?? {})
+    if (!parsed.ok) return NextResponse.json({ valid: false, message: parsed.message }, { status: 400 })
+    const catalog = await getServiceAllowancesConfig()
+    const items: ServiceChargeItem[] = []
+    for (const k of SERVICE_KINDS) {
+      const check = validateServiceQuantity(k, parsed.selection[k], catalog[k])
+      if (!check.ok) return NextResponse.json({ valid: false, failure: 'invalid_services', message: check.message }, { status: 422 })
+      if (check.quantity > 0) items.push(priceServiceItem(k, check.quantity, catalog[k]))
+    }
+    const combined = await resolveCombinedCoupon({
+      rawCode: code, organizerUid: ctx.workspaceUid, eventType, capacity: capacityChargeSnapshot(quoted.quote), items, nowMs: Date.now(),
+    })
+    if (combined.kind === 'refused') {
+      return NextResponse.json({ valid: false, failure: combined.failure, message: combined.message },
+        { status: combined.retryable ? 503 : 200, headers: { 'Cache-Control': 'no-store' } })
+    }
+    if (combined.kind === 'priced') {
+      return NextResponse.json({
+        valid: true, scope: 'combined', couponCode: combined.code,
+        originalPricePaise: combined.totals.listTotalPaise, discountPaise: combined.totals.listTotalPaise - combined.totals.payablePaise,
+        finalPricePaise: combined.totals.payablePaise, campaign: combined.application.terms.campaign,
+        pricing: { lines: combined.lines, totals: combined.totals },
+      }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
+    }
+  }
+
+  // ── Legacy (activation-scope) preview — unchanged ─────────────────────────────────────────────
+  if (pricePaise <= 0) {
+    return NextResponse.json({ valid: false, message: 'This license is already free.' }, { status: 200 })
   }
 
   const [coupon, cfg, usage] = await Promise.all([

@@ -45,6 +45,11 @@ interface CapacityPayment {
   serviceItems?: Array<{ service: string; quantity: number; unitPricePaise: number; basePaise: number; gstRatePercent: number; gstPaise: number; totalPaise: number }>
   couponCode?:    string | null
   discountPaise?: number
+  // RD-COUPON-COMBINED — a combined-coupon (version-2) order: the per-line split as stored on the order.
+  pricingVersion?: number | null
+  pricedLines?:    Array<{ line: string; listTaxablePaise: number; discountPaise: number; netTaxablePaise: number; gstRatePercent: number; netGstPaise: number; netTotalPaise: number; eligible: boolean }> | null
+  pricingTotals?:  { discountTaxablePaise: number; netGstPaise: number; payablePaise: number } | null
+  settlementMode?: string | null
 }
 
 interface CommercialResponse {
@@ -373,8 +378,22 @@ export function AdminEventCommercialPanel({ eventId, getToken }: {
                     {' '}+ GST {i.gstRatePercent}% {formatPaise(i.gstPaise)} = {formatPaise(i.totalPaise)}
                   </p>
                 ))}
-                {pay.couponCode && (
+                {pay.couponCode && pay.pricingVersion !== 2 && (
                   <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">Coupon {pay.couponCode} · −{formatPaise(pay.discountPaise ?? 0)} (activation)</p>
+                )}
+                {/* RD-COUPON-COMBINED — the combined coupon's per-line split (pre-GST discount, then each line's own GST). */}
+                {pay.couponCode && pay.pricingVersion === 2 && (
+                  <div className="mt-1 rounded-md border border-border/60 bg-muted/30 px-2 py-1.5" data-testid="commercial-coupon-split">
+                    <p className="text-[11px] font-medium text-foreground tabular-nums">
+                      Coupon {pay.couponCode} · all services · −{formatPaise(pay.pricingTotals?.discountTaxablePaise ?? 0)} before GST
+                      {pay.settlementMode === 'free_coupon' ? ' · free order' : ''}
+                    </p>
+                    {(pay.pricedLines ?? []).map(l => (
+                      <p key={l.line} className="text-[10.5px] text-muted-foreground tabular-nums">
+                        {l.line} · {formatPaise(l.listTaxablePaise)} − {formatPaise(l.discountPaise)} = {formatPaise(l.netTaxablePaise)} + GST {l.gstRatePercent}% {formatPaise(l.netGstPaise)} = {formatPaise(l.netTotalPaise)}{l.eligible ? '' : ' (not discounted)'}
+                      </p>
+                    ))}
+                  </div>
                 )}
                 {(pay.razorpayOrderId || pay.razorpayPaymentId) && (
                   <p className="mt-0.5 break-all text-[10.5px] text-muted-foreground">{pay.orderId} · {pay.razorpayOrderId ?? '—'} · {pay.razorpayPaymentId ?? 'unpaid'}</p>

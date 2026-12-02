@@ -3,20 +3,20 @@
 // RD-EVENT-COMMERCE-02 / 03 · ONE itemized summary of everything the organizer is buying on the
 // License & Services step, and what is payable NOW.
 //
-// Every number is the SERVER's — the coverage-aware quote from /api/licensing/checkout/quote and,
-// for an activation coupon, /api/licensing/coupons/validate. This component adds nothing up the
-// server did not already add up, except applying the coupon's server-computed discount to the
-// activation line it belongs to. Nothing selected is ever omitted: an item that cannot be priced
+// Every number is the SERVER's — the coverage-aware quote from /api/licensing/checkout/quote, which
+// also prices any coupon code (RD-COUPON-COMBINED: a combined coupon over every eligible line, or a
+// version-1 activation coupon over the activation fee). This component adds nothing up the server
+// did not already add up. Nothing selected is ever omitted: an item that cannot be priced
 // is listed as such and blocks payment rather than being treated as free.
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { Tag, X, Loader2, AlertTriangle, Receipt } from 'lucide-react'
+import { useEffect, type ReactNode } from 'react'
+import { Loader2, AlertTriangle, Receipt } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
-import { auth } from '@/lib/firebase/auth'
 import { formatPaise, type CapacityQuote } from '@/lib/licensing/capacityPricing'
 import { SERVICE_KINDS, SERVICE_LABELS, type ServiceChargeItem, type ServiceKind, type ServiceSelection } from '@/lib/licensing/serviceAllowances'
 import { SALE_STATE_BADGE } from './ServiceQuantitySelector'
 import type { CommunicationCapacityFigures } from '@/lib/communications/capacityFigures'
+import { CouponCodeField, CouponDiscountRows, couponReductionPaise, payableWithCoupon, type CouponQuoteView } from './CouponCodeField'
 
 export interface CatalogEntryDto { purchasable: boolean; missing: string[]; state?: 'available' | 'not_configured' | 'disabled' | 'invalid' | 'unavailable' | 'no_photo_limit'; stateMessage?: string; minQuantity: number; maxQuantity: number | null; presets: number[]; unitPricePaise: number | null; gstRatePercent: number | null; onExhausted: 'block' | 'wallet_payg' | null }
 
@@ -44,6 +44,8 @@ export interface CheckoutQuoteResponse {
    * responses omit it.
    */
   legacyEntitlement?: { tier: string; totalCapacity: number | null } | null
+  /** RD-COUPON-COMBINED — the server's verdict on the requested coupon code (null when none was sent). */
+  coupon?: CouponQuoteView | null
 }
 
 function Row({ label, value, strong, muted, indent }: { label: ReactNode; value: ReactNode; strong?: boolean; muted?: boolean; indent?: boolean }) {
@@ -71,12 +73,13 @@ const Tagline = ({ tone, children }: { tone: 'ok' | 'muted' | 'warn'; children: 
 )
 
 export function LicenseCostSummary({
-  quote, quoting, draftId, capacity, onCouponChange, onPayableAmount,
+  quote, quoting, draftId, couponCode, onCouponChange, onPayableAmount,
 }: {
   quote:    CheckoutQuoteResponse | null
   quoting:  boolean
   draftId:  string | null
-  capacity: number
+  /** The coupon code the page asked the server to price (kept across quantity changes). */
+  couponCode: string | null
   onCouponChange: (code: string | null) => void
   /** Reports the amount payable now (coupon applied), or null when payment is not possible. */
   onPayableAmount: (paise: number | null) => void
@@ -85,39 +88,11 @@ export function LicenseCostSummary({
   const cap = quote?.capacity.ok ? quote.capacity.quote : null
   const payable = quote?.payable ?? null
 
-  // ── Coupon (activation only; the server re-validates on purchase) ──────────────
-  const [code, setCode]       = useState('')
-  const [applied, setApplied] = useState<{ code: string; discountPaise: number } | null>(null)
-  const [validating, setValidating] = useState(false)
-  const [couponError, setCouponError] = useState('')
-  const couponAllowed = !published && payable?.kind === 'activation' && (cap?.totalPaise ?? 0) > 0
-
-  useEffect(() => {
-    const t = setTimeout(() => { setApplied(null); setCode(''); setCouponError(''); onCouponChange(null) }, 0)
-    return () => clearTimeout(t)
-  }, [capacity, onCouponChange])
-
-  const applyCoupon = useCallback(async () => {
-    const c = code.trim().toUpperCase()
-    if (!c || !draftId) return
-    setValidating(true); setCouponError('')
-    try {
-      const token = await auth.currentUser?.getIdToken()
-      const res = await fetch('/api/licensing/coupons/validate', {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-        body:    JSON.stringify({ eventId: draftId, capacity, couponCode: c }),
-      })
-      const j = await res.json() as { valid?: boolean; message?: string; discountPaise?: number }
-      if (!res.ok || !j.valid) { setCouponError(j.message ?? 'This coupon is not valid.'); return }
-      setApplied({ code: c, discountPaise: j.discountPaise ?? 0 }); onCouponChange(c)
-    } catch {
-      setCouponError('Could not validate the coupon. Please try again.')
-    } finally { setValidating(false) }
-  }, [code, draftId, capacity, onCouponChange])
-
-  const discount = applied && couponAllowed ? Math.min(applied.discountPaise, cap?.totalPaise ?? 0) : 0
-  const payNow = payable ? Math.max(0, payable.totalPaise - discount) : null
+  // ── Coupon (RD-COUPON-COMBINED) — on every purchase that has something to pay; the server prices it ──
+  const couponAllowed = !!draftId && !!payable && payable.totalPaise > 0
+  const coupon = couponAllowed ? (quote?.coupon ?? null) : null
+  const reduction = couponReductionPaise(coupon, couponCode)
+  const payNow = payable ? payableWithCoupon(payable.totalPaise, coupon, couponCode) : null
   useEffect(() => { onPayableAmount(payNow) }, [payNow, onPayableAmount])
 
   const capChanged = !!cap && !(published && cap.kind === 'unchanged')
@@ -197,41 +172,22 @@ export function LicenseCostSummary({
             <div className="py-2.5">
               <Row label="Subtotal (excl. GST)" value={formatPaise(quote.totals.basePaise)} />
               <Row label="GST" value={formatPaise(quote.totals.gstPaise)} />
-              {discount > 0 && applied && (
-                <Row label={<span className="inline-flex items-center gap-1.5 text-emerald-700"><Tag className="size-3" aria-hidden />Coupon {applied.code} (activation)</span>}
-                  value={<span className="text-emerald-700">−{formatPaise(discount)}</span>} />
-              )}
-              <Row strong label={published ? 'Total for this purchase' : 'Total for this selection'} value={formatPaise(Math.max(0, quote.totals.totalPaise - discount))} />
+              <CouponDiscountRows coupon={coupon} requested={couponCode} />
+              <Row strong label={published ? 'Total for this purchase' : 'Total for this selection'} value={formatPaise(Math.max(0, quote.totals.totalPaise - reduction))} />
               {paidBefore > 0 && <Row muted label="Already paid for this selection" value={`−${formatPaise(paidBefore)}`} />}
             </div>
           </>
         )}
       </div>
 
-      {couponAllowed && draftId && (
-        <div className="border-t border-border/40 px-5 py-3">
-          {applied ? (
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
-              <span className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold text-emerald-700"><Tag className="size-3.5 shrink-0" aria-hidden /><span className="truncate">{applied.code} applied · −{formatPaise(applied.discountPaise)}</span></span>
-              <button type="button" onClick={() => { setApplied(null); setCode(''); onCouponChange(null) }} aria-label="Remove coupon"
-                className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-emerald-700 hover:bg-emerald-100"><X className="size-3.5" aria-hidden />Remove</button>
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center gap-2">
-                <input value={code} onChange={e => { setCode(e.target.value.toUpperCase()); if (couponError) setCouponError('') }}
-                  onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void applyCoupon() } }}
-                  placeholder="Activation coupon code" aria-label="Activation coupon code"
-                  className="h-9 min-w-0 flex-1 rounded-xl border border-border bg-background px-3 text-[12.5px] font-semibold uppercase tracking-wide text-foreground placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/15" />
-                <button type="button" onClick={() => void applyCoupon()} disabled={!code.trim() || validating}
-                  className="inline-flex h-9 shrink-0 items-center rounded-xl border border-border px-3.5 text-[12.5px] font-semibold text-foreground hover:bg-muted/50 disabled:opacity-50">
-                  {validating ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : 'Apply'}
-                </button>
-              </div>
-              {couponError && <p role="alert" className="mt-1.5 text-[11.5px] text-destructive">{couponError}</p>}
-              <p className="mt-1.5 text-[11px] text-muted-foreground">Coupons apply to the activation fee only, not to prepaid services.</p>
-            </>
-          )}
+      {couponAllowed && (
+        <div className="border-t border-border/40 px-5 py-3" data-testid="license-coupon">
+          <CouponCodeField
+            requested={couponCode} coupon={coupon} checking={quoting}
+            onApply={c => onCouponChange(c)} onRemove={() => onCouponChange(null)}
+            note={coupon?.state === 'applied_legacy'
+              ? 'This activation coupon applies to the activation fee only, not to prepaid services.'
+              : 'A combined coupon discounts capacity and prepaid services before GST. A capacity reduction charge is never discounted.'} />
         </div>
       )}
 

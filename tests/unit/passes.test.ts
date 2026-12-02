@@ -26,7 +26,7 @@ import { resolve } from 'node:path'
 
 import {
   UNAVAILABLE, capacityView, formatPassPrice, passAvailability, passEditRoute,
-  passNoun, passTypeLabel, passesSummary, salesWindowLabel, eventSellsRegistrations,
+  passNoun, passTypeLabel, passesSummary, salesWindowLabel, eventSellsRegistrations, passVisibilityView,
   type PassLike,
 } from '@/lib/passes/passView'
 import type { EventLifecycleStatus } from '@/types/events'
@@ -124,11 +124,24 @@ describe('availability answers the question the page exists for', () => {
     expect(passAvailability(p, NOW, false).kind).toBe('inactive')
   })
 
-  it('a private or invite-only pass explains why it is not listed', () => {
-    expect(passAvailability(pass({ visibility: 'private' }), NOW, false).kind).toBe('hidden')
-    const inv = passAvailability(pass({ visibility: 'invite_only' }), NOW, false)
-    expect(inv.kind).toBe('hidden')
-    expect(inv.label).toBe('Invite only')
+  it('RD-PASS-ACCESS G-2 — visibility is not a sales state: a Private / Invite Only pass reports its real sales state', () => {
+    expect(passAvailability(pass({ visibility: 'private' }), NOW, false).kind).toBe('on-sale')
+    expect(passAvailability(pass({ visibility: 'private', sold: 500, capacity: 500 }), NOW, false).kind).toBe('sold-out')
+    expect(passAvailability(pass({ visibility: 'invite_only', inviteCodeSet: true }), NOW, false).kind).toBe('on-sale')
+    expect(passAvailability(pass({ visibility: 'private', salesEndDate: '2026-08-01' }), NOW, false).kind).toBe('closed')
+  })
+
+  it('RD-PASS-ACCESS — an Invite Only pass with no invite code says nobody can register', () => {
+    const v = passAvailability(pass({ visibility: 'invite_only', inviteCodeSet: false }), NOW, false)
+    expect(v.kind).toBe('needs-invite-code')
+    expect(v.detail).toMatch(/nobody can register/)
+  })
+
+  it('RD-PASS-ACCESS G-2 — the three visibility modes are explained', () => {
+    expect(passVisibilityView('public')).toMatchObject({ mode: 'public', linkMatters: false })
+    expect(passVisibilityView('private').detail).toMatch(/direct registration link/)
+    expect(passVisibilityView('invite_only').detail).toMatch(/invite code/)
+    expect(passVisibilityView(null).mode).toBe('public')
   })
 
   it('a window that has not opened is scheduled, not closed', () => {
@@ -163,13 +176,13 @@ describe('availability answers the question the page exists for', () => {
   it('but a state that does NOT depend on the counter is still answered', () => {
     // Withholding an answer we genuinely have would be its own dishonesty.
     expect(passAvailability(pass({ status: 'inactive' }), NOW, true).kind).toBe('inactive')
-    expect(passAvailability(pass({ visibility: 'private' }), NOW, true).kind).toBe('hidden')
+    expect(passAvailability(pass({ visibility: 'invite_only', inviteCodeSet: false }), NOW, true).kind).toBe('needs-invite-code')
     expect(passAvailability(pass({ salesEndDate: '2026-08-01' }), NOW, true).kind).toBe('closed')
   })
 
   it('every non-selling state explains its consequence', () => {
     for (const p of [
-      pass({ status: 'inactive' }), pass({ visibility: 'private' }),
+      pass({ status: 'inactive' }), pass({ visibility: 'invite_only', inviteCodeSet: false }),
       pass({ salesStartDate: '2026-12-01' }), pass({ salesEndDate: '2026-08-01' }),
       pass({ sold: 500, capacity: 500 }),
     ]) {
@@ -189,7 +202,7 @@ describe('availability answers the question the page exists for', () => {
     // now stronger: three signals, and colour is the one that may be missed.
     expect(TAB).toContain('function StatusBadge')
     expect(TAB).toContain('const STATUS_ICON: Record<PassAvailability, typeof Check>')
-    for (const k of ['on-sale', 'sold-out', 'scheduled', 'closed', 'inactive', 'hidden',
+    for (const k of ['on-sale', 'sold-out', 'scheduled', 'closed', 'inactive', 'needs-invite-code',
                      'event-closed', 'unknown']) {
       expect(TAB, k).toContain(`'${k}':`)
     }

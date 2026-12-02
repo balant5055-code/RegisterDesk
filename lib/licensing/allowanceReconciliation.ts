@@ -99,7 +99,14 @@ export function reconcileAllowance(ledger: ReconLedger | undefined, orders: Reco
     const remaining = Math.max(0, ledgerPurchased + carriedIn - ledgerConsumed - takenOut)
     const lines = paid.flatMap(o => o.serviceItems ?? []).filter(i => i.service === service)
     const qty = lines.reduce((n, i) => n + i.quantity, 0)
-    const avgUnit = qty > 0 ? lines.reduce((n, i) => n + i.basePaise, 0) / qty : 0
+    // RD-COUPON-COMBINED — a paid version-2 order's line is measured at its stored NET taxable value (after the
+    // combined discount); a v1 line keeps its list base. Report only — no money moves here.
+    const baseOf = (o: (typeof paid)[number]) => {
+      const pl = o as unknown as { pricingVersion?: unknown; status?: unknown; pricedLines?: Array<{ line: string; netTaxablePaise: number }> }
+      const net = pl.pricingVersion === 2 && pl.status === 'paid' ? pl.pricedLines?.find(l => l.line === service)?.netTaxablePaise : undefined
+      return typeof net === 'number' ? net : (o.serviceItems ?? []).filter(i => i.service === service).reduce((n, i) => n + i.basePaise, 0)
+    }
+    const avgUnit = qty > 0 ? paid.reduce((n, o) => n + baseOf(o), 0) / qty : 0
     const unusedValueExclGstPaise = service === 'media' ? null : Math.round(remaining * avgUnit)
     return { service, ledgerPurchased, ordersPurchased, ledgerConsumed, usageConsumed, remaining, unusedValueExclGstPaise, issues: lineIssues }
   })

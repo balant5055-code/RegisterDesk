@@ -43,7 +43,7 @@ export type PassAvailability =
   | 'scheduled'      // sales have not opened yet
   | 'closed'         // sales window has passed
   | 'inactive'       // the organizer switched it off
-  | 'hidden'         // not publicly listed (private / invite-only)
+  | 'needs-invite-code' // RD-PASS-ACCESS — Invite Only pass with no invite code: nobody can register
   | 'event-closed'   // the EVENT refuses registrations, whatever the pass says
   | 'unknown'        // we could not read enough to say — never guess
 
@@ -85,6 +85,8 @@ export interface PassLike {
   salesStartDate: string | null
   salesEndDate:   string | null
   visibility?:    string | null
+  /** RD-PASS-ACCESS — whether an Invite Only pass has a usable code (a boolean; the code never travels). */
+  inviteCodeSet?: boolean
 }
 
 /** A `YYYY-MM-DD` (or ISO) boundary, as a UTC instant. Invalid input is not a date. */
@@ -136,12 +138,13 @@ export function passAvailability(
     }
   }
 
-  if (pass.visibility === 'private' || pass.visibility === 'invite_only') {
+  // RD-PASS-ACCESS G-2 — visibility is NOT a sales state any more (passVisibilityView describes it
+  // beside this badge), so a Private pass reports Selling / Sold out / Scheduled like any other. The one
+  // exception is an Invite Only pass with no code: the server refuses every registration for it.
+  if (pass.visibility === 'invite_only' && pass.inviteCodeSet === false) {
     return {
-      kind: 'hidden',
-      label: pass.visibility === 'invite_only' ? 'Invite only' : 'Private',
-      tone: 'neutral',
-      detail: 'Not listed publicly — reachable only by people you invite.',
+      kind: 'needs-invite-code', label: 'Needs invite code', tone: 'critical',
+      detail: 'This Invite Only pass has no invite code, so nobody can register for it. Set a code in the pass editor.',
     }
   }
 
@@ -443,4 +446,25 @@ export function passTypeLabel(type: string | null | undefined): string | null {
     case 'invite_only':   return 'Invite only'
     default:              return null
   }
+}
+
+// ─── RD-PASS-ACCESS G-2 · visibility, described separately from the sales state ───────────────
+export interface PassVisibilityView {
+  mode:   'public' | 'private' | 'invite_only'
+  label:  string
+  detail: string
+  /** A direct registration link is the way to reach this pass (Private / Invite Only). */
+  linkMatters: boolean
+}
+
+export function passVisibilityView(visibility: string | null | undefined): PassVisibilityView {
+  if (visibility === 'private') return {
+    mode: 'private', label: 'Private', linkMatters: true,
+    detail: 'Hidden from public listings. Anyone with the direct registration link can register, subject to the normal event and pass checks.',
+  }
+  if (visibility === 'invite_only') return {
+    mode: 'invite_only', label: 'Invite only', linkMatters: true,
+    detail: "Hidden from public listings. Attendees need the direct link AND this pass's invite code to register.",
+  }
+  return { mode: 'public', label: 'Public', linkMatters: false, detail: 'Anyone can discover and book this pass.' }
 }

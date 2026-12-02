@@ -28,6 +28,7 @@ import {
   isPurchaseEligibleLifecycle, readSoldCount,
 } from '@/lib/licensing/capacityChange'
 import { openCapacityCheckout } from '@/lib/licensing/capacityOrderCheckout'
+import { gateCombinedCouponCode, type GatedCombinedCoupon } from '@/lib/licensing/coupons/couponQuote'
 import { quoteCapacityChange } from '@/lib/licensing/capacityPricing'
 import {
   SERVICE_KINDS, parseServiceSelection, validateServiceQuantity, priceServiceItem, sumServiceItems, withMediaBaseCap,
@@ -50,7 +51,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
   const uid = authz.workspaceUid
 
-  let body: { eventId?: unknown; capacity?: unknown; services?: unknown; expectedTotalPaise?: unknown }
+  let body: { eventId?: unknown; capacity?: unknown; services?: unknown; expectedTotalPaise?: unknown; couponCode?: unknown }
   try { body = await req.json() as typeof body } catch { return fail(400, 'BAD_JSON', 'Invalid JSON body') }
 
   const draftId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
@@ -110,9 +111,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!capacityChanges && selectionIsEmpty(additional)) return fail(400, 'NOTHING_TO_BUY', 'Choose more capacity or additional services to buy.')
 
   const payable = (capacityChanges ? q.quote.totalPaise : 0) + servicesTotal
-  if (body.expectedTotalPaise !== undefined && body.expectedTotalPaise !== null && body.expectedTotalPaise !== payable) {
-    return fail(409, 'QUOTE_CHANGED', 'The price changed since it was shown. Review the updated total and try again — nothing was charged.', { currentTotalPaise: payable })
+  // RD-COUPON-COMBINED — with a coupon the page shows the DISCOUNTED total; each branch below re-prices with the
+  // coupon (the one engine) and refuses a differing total itself, before any Razorpay order exists.
+  const couponCode = typeof body.couponCode === 'string' && body.couponCode.trim() ? body.couponCode : null
+  const eventType = typeof draftSnap.get('eventType') === 'string' ? draftSnap.get('eventType') as string : null
+  const quoteChanged = (currentTotalPaise: number) =>
+    fail(409, 'QUOTE_CHANGED', 'The price changed since it was shown. Review the updated total and try again — nothing was charged.', { currentTotalPaise })
+  if (!couponCode && body.expectedTotalPaise !== undefined && body.expectedTotalPaise !== null && body.expectedTotalPaise !== payable) {
+    return quoteChanged(payable)
   }
+  const couponFail = (r: { couponFailure?: string; message: string; retryable?: boolean }) =>
+    fail(r.retryable ? 503 : 422, 'INVALID_COUPON', r.message, { couponFailure: r.couponFailure })
 
   // ── Services only → add-on order (reuse / supersede handled there) ────────────────────
   if (!capacityChanges) {
@@ -122,14 +131,25 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const addon = await purchaseAddon({
       draftId, organizerUid: uid, tier: defaultLicenseTierForVersion(CURRENT_LICENSE_VERSION),
       capacity: coverage.paidCapacity ?? 0, services: cumulative, catalog, coverage, mediaBaseCap: mediaBase,
+      couponCode, eventType, ...(couponCode ? { expectedTotalPaise: body.expectedTotalPaise } : {}),
     })
     if (addon.kind === 'covered') return fail(400, 'NOTHING_TO_BUY', 'Nothing to buy.')
     if (addon.kind === 'processing') return fail(409, 'PAYMENT_PROCESSING', 'A payment for this event is already being processed. Refresh the status in a moment.')
+    if (addon.kind === 'stale') return quoteChanged(addon.totalPaise)
+    if (addon.kind === 'error' && addon.couponFailure) return couponFail(addon)
     if (addon.kind === 'error') return fail(422, 'INVALID', addon.message)
+    const v2 = addon.order.pricingVersion === 2
+      ? { couponCode: addon.order.couponCode, discountPaise: addon.order.discountPaise, originalPricePaise: addon.order.originalPricePaise,
+          pricing: { lines: addon.order.pricedLines, totals: addon.order.pricingTotals } }
+      : {}
+    if (addon.kind === 'free') {
+      return NextResponse.json({ ok: true, confirmVia: 'checkout', orderId: addon.orderId, reused: false, checkout: null,
+        settlementMode: 'free_coupon', serviceItems: addon.order.serviceItems ?? [], pricePaise: 0, ...v2 }, { headers: noStore })
+    }
     return NextResponse.json({
       ok: true, confirmVia: 'checkout', orderId: addon.orderId, reused: addon.reused,
       checkout: { provider: 'razorpay', razorpayOrderId: addon.razorpayOrderId, amountPaise: addon.amountPaise, currency: 'INR', keyId: RAZORPAY_KEY_ID },
-      serviceItems: addon.order.serviceItems ?? [], pricePaise: addon.amountPaise,
+      serviceItems: addon.order.serviceItems ?? [], pricePaise: addon.amountPaise, ...v2,
     }, { headers: noStore })
   }
 
@@ -138,11 +158,30 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // identical unpaid order is REUSED (double click, retry, or an order the dashboard created); a
   // different one is replaced only after the M3 capture lookup says "none" and the M4 transactional
   // re-check still finds it created, unheld and on the same Razorpay order. Never a second payable order.
+  // RD-COUPON-COMBINED — the combined coupon is gated here (I/O) and priced INSIDE the order transaction on the
+  // capacity read there (the one engine); an activation-scope coupon never applies to a published purchase.
+  let gated: GatedCombinedCoupon | null = null
+  if (couponCode) {
+    const g = await gateCombinedCouponCode({ rawCode: couponCode, organizerUid: uid, eventType, nowMs: Date.now() })
+    if (g.kind === 'legacy') return couponFail({ couponFailure: 'scope_not_applicable', message: 'This coupon applies only to the registration-capacity activation fee of a new event.' })
+    if (g.kind === 'refused') return couponFail({ couponFailure: g.failure, message: g.message, retryable: g.retryable })
+    if (g.kind === 'gated') gated = g.coupon
+  }
   const opened = await openCapacityCheckout({
     eventId: slug, organizerUid: uid, newCapacity: target, serviceItems, draftId,
     notes: { services: String(serviceItems.length) }, logTag: 'published-purchase',
+    coupon: gated, ...(gated ? { expectedTotalPaise: body.expectedTotalPaise } : {}),
   })
-  if (opened.kind === 'fail') return fail(opened.status, opened.code, opened.message)
+  if (opened.kind === 'fail') return fail(opened.status, opened.code, opened.message, opened.extra ?? {})
+  if (opened.kind === 'free_coupon') {
+    const o = (await adminDb.collection('licenseOrders').doc(opened.orderId).get()).data() as Record<string, unknown> | undefined
+    return NextResponse.json({
+      ok: true, confirmVia: 'capacity', orderId: opened.orderId, reused: opened.reused, checkout: null, settlementMode: 'free_coupon',
+      capacityCharge: opened.snapshot, serviceItems, pricePaise: 0,
+      couponCode: o?.couponCode, discountPaise: o?.discountPaise, originalPricePaise: o?.originalPricePaise,
+      pricing: { lines: o?.pricedLines, totals: o?.pricingTotals },
+    }, { headers: noStore })
+  }
 
   if (opened.kind === 'free') {
     // A free capacity change with no service lines: applied now, nothing payable.
@@ -156,9 +195,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const { orderId, razorpayOrderId, razorpayAmountPaise, snapshot, reused } = opened
   console.info(`[published-purchase] order ${orderId} ${reused ? 'reused' : 'created'} · ${snapshot.previousCapacity}→${snapshot.capacity} services=${serviceItems.length} amount=${razorpayAmountPaise}`)
+  let v2: Record<string, unknown> = {}
+  if (gated) {
+    const o = (await adminDb.collection('licenseOrders').doc(orderId).get()).data() as Record<string, unknown> | undefined
+    if (o?.pricingVersion === 2) v2 = { couponCode: o.couponCode, discountPaise: o.discountPaise, originalPricePaise: o.originalPricePaise, pricing: { lines: o.pricedLines, totals: o.pricingTotals } }
+  }
   return NextResponse.json({
     ok: true, confirmVia: 'capacity', orderId, reused,
     checkout: { provider: 'razorpay', razorpayOrderId, amountPaise: razorpayAmountPaise, currency: 'INR', keyId: RAZORPAY_KEY_ID },
-    capacityCharge: snapshot, serviceItems, pricePaise: razorpayAmountPaise,
+    capacityCharge: snapshot, serviceItems, pricePaise: razorpayAmountPaise, ...v2,
   }, { headers: noStore })
 }

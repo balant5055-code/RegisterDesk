@@ -390,6 +390,18 @@ export function LicensingEditor({
               </div>
             </div>
 
+            {/* RD-COUPON-COMBINED · D9 — default OFF. Governs COMBINED coupons only: may one bring a whole order to ₹0
+                (a free-coupon order, settled with no payment)? Off ⇒ such a coupon is refused at checkout and at settlement. */}
+            <div className="flex flex-col gap-1" data-testid="allow-free-order">
+              <span className="text-[11.5px] text-muted-foreground">Allow ₹0 orders (combined coupons)</span>
+              <div className="flex h-8 items-center gap-2">
+                <Toggle checked={coupons.allowFreeOrder === true} onChange={v => setCoupon({ allowFreeOrder: v })} />
+                <span className="text-[12px] text-muted-foreground">
+                  {coupons.allowFreeOrder === true ? 'Allowed' : 'Not allowed (default)'}
+                </span>
+              </div>
+            </div>
+
             <div className="flex flex-col gap-1">
               <span className="text-[11.5px] text-muted-foreground">Allow Coupon Stacking</span>
               <div className="flex h-8 items-center gap-2">

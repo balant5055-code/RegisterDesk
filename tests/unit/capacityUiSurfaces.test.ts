@@ -108,7 +108,9 @@ describe('the organizer capacity panel', () => {
     // Scoped to what is actually POSTed. The response INTERFACE legitimately declares
     // `totalPaise` — it reads the server's figures back to display them — so a naive
     // whole-file search would fail on the type and prove nothing about the request.
-    expect(src).toContain("post('/api/licensing/capacity/order', { eventId, capacity })")
+    // RD-COUPON-COMBINED — plus, only for a code the server accepted, the code and the payable the page SHOWED
+    // (compared, never trusted: the order transaction re-prices and refuses a different total).
+    expect(src).toMatch(/post\('\/api\/licensing\/capacity\/order', \{\r?\n\s+eventId, capacity,\r?\n\s+\.\.\.\(acceptedCoupon && couponPayable !== null \? \{ couponCode: acceptedCoupon, expectedTotalPaise: couponPayable \} : \{\}\),/)
     const bodies = [...src.matchAll(/post\('[^']+',\s*(\{[^}]*\})/g)].map(m => m[1])
     expect(bodies.length, 'no request bodies found to check').toBeGreaterThanOrEqual(2)
     for (const body of bodies) {
@@ -321,7 +323,8 @@ describe('the event builder', () => {
   it('sends the capacity, and no tier, to purchase and confirm', () => {
     // Quantities only: capacity + prepaid service units + an optional coupon code.
     expect(panel).toContain('eventId: draftId, capacity, services,')
-    expect(panel).toContain("...(mode === 'draft' && couponCode ? { couponCode } : {}),")
+    // RD-COUPON-COMBINED — in every mode, and only a code the server accepted on the current quote.
+    expect(panel).toContain('...(couponCode ? { couponCode } : {}),')
     // RD-LICENSE-PAYMENT-01 — no wallet share is sent: activation is paid through Razorpay only.
     expect(panel).toContain('{ eventId: draftId, ...(orderId ? { orderId } : {}), ...(rzp ?? {}) }')
     expect(panel).not.toContain('walletUsePaise')

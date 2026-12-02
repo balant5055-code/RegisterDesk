@@ -24,6 +24,7 @@ import type { ServiceChargeItem } from './serviceAllowances'
 import {
   createCapacityChangeOrder, attachCapacityRazorpayOrder, supersedeCapacityOrder,
 } from './capacityChange'
+import type { GatedCombinedCoupon } from './coupons/couponQuote'
 
 /** RD-M3 — three-state capture lookup for a pending order: a response without `items` is unknown. */
 export async function hasCapturedPayment(razorpayOrderId: string, amountPaise: number): Promise<boolean | 'unknown'> {
@@ -45,7 +46,9 @@ export type OpenCapacityCheckout =
   | { kind: 'free'; quote: CapacityQuote; snapshot: CapacityChargeSnapshot }
   | { kind: 'checkout'; orderId: string; reused: boolean; quote: CapacityQuote; snapshot: CapacityChargeSnapshot
       razorpayOrderId: string; razorpayAmountPaise: number }
-  | { kind: 'fail'; status: number; code: string; message: string }
+  /** RD-COUPON-COMBINED — a ₹0 combined-coupon capacity order: no Razorpay order; confirmed via capacity/confirm (zeroPayable). */
+  | { kind: 'free_coupon'; orderId: string; reused: boolean; quote: CapacityQuote; snapshot: CapacityChargeSnapshot }
+  | { kind: 'fail'; status: number; code: string; message: string; extra?: Record<string, unknown> }
 
 async function awaitStartedOrder(orderId: string): Promise<string | null> {
   for (let i = 0; i < STARTING_WAIT_ATTEMPTS; i++) {
@@ -67,14 +70,19 @@ export async function openCapacityCheckout(input: {
   /** Extra Razorpay order notes (kind/eventId/organizerUid/orderId/operation/capacity are always set here). */
   notes?:        Record<string, string>
   logTag:        string
+  /** RD-COUPON-COMBINED — a combined coupon that already passed its gate; priced inside the order transaction. */
+  coupon?:       GatedCombinedCoupon | null
+  /** RD-COUPON-COMBINED — with a coupon, the total the page showed (a different payable ⇒ QUOTE_CHANGED). */
+  expectedTotalPaise?: unknown
 }): Promise<OpenCapacityCheckout> {
   const processing = { kind: 'fail' as const, status: 409, code: 'PAYMENT_PROCESSING', message: CAPACITY_ORDER_PROCESSING_MESSAGE }
+  const couponArgs = { coupon: input.coupon ?? null, expectedTotalPaise: input.expectedTotalPaise }
 
   // At most TWO decisions: the first, and one more after a successful supersede. Never a loop.
   for (let attempt = 0; attempt < 2; attempt++) {
     const created = await createCapacityChangeOrder({
       eventId: input.eventId, organizerUid: input.organizerUid, newCapacity: input.newCapacity,
-      serviceItems: input.serviceItems, draftId: input.draftId, reuse: true,
+      serviceItems: input.serviceItems, draftId: input.draftId, reuse: true, ...couponArgs,
     })
 
     if (!created.ok) {
@@ -86,7 +94,7 @@ export async function openCapacityCheckout(input: {
         if (!rzp) return processing
         const again = await createCapacityChangeOrder({
           eventId: input.eventId, organizerUid: input.organizerUid, newCapacity: input.newCapacity,
-          serviceItems: input.serviceItems, draftId: input.draftId, reuse: true,
+          serviceItems: input.serviceItems, draftId: input.draftId, reuse: true, ...couponArgs,
         })
         if (again.ok && again.result.reused && again.result.razorpayOrderId) {
           return { kind: 'checkout', orderId: again.result.orderId, reused: true, quote: again.result.quote, snapshot: again.result.snapshot,
@@ -103,12 +111,18 @@ export async function openCapacityCheckout(input: {
         if (!(await supersedeCapacityOrder(created.pending.orderId, created.pending.razorpayOrderId))) return processing
         continue
       }
+      // RD-COUPON-COMBINED — a coupon the selection cannot take, or a page total that no longer matches.
+      const extra = 'extra' in created ? created.extra : undefined
+      if (extra?.quoteChanged) return { kind: 'fail', status: 409, code: 'QUOTE_CHANGED', message: created.message, extra }
+      if (extra?.couponFailure) return { kind: 'fail', status: 422, code: 'INVALID_COUPON', message: created.message, extra }
       const status = created.code === 'FORBIDDEN' ? 403 : created.code === 'EVENT_NOT_FOUND' ? 404 : created.code === 'LICENCE_INACTIVE' ? 409 : 422
       return { kind: 'fail', status, code: created.code, message: created.message }
     }
 
     const r = created.result
     if (!r.orderId) return { kind: 'free', quote: r.quote, snapshot: r.snapshot }
+    // RD-COUPON-COMBINED — ₹0 after the combined coupon: no Razorpay order (a ₹0 order is not payable).
+    if (r.freeCoupon) return { kind: 'free_coupon', orderId: r.orderId, reused: r.reused === true, quote: r.quote, snapshot: r.snapshot }
     if (r.reused && r.razorpayOrderId) {
       return { kind: 'checkout', orderId: r.orderId, reused: true, quote: r.quote, snapshot: r.snapshot,
         razorpayOrderId: r.razorpayOrderId, razorpayAmountPaise: r.razorpayAmountPaise }

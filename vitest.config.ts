@@ -21,5 +21,9 @@ export default defineConfig({
     setupFiles: ['./tests/setup.ts'],
     globals: false,
     clearMocks: true,
+    // F-3 (owner-approved Option 3): at most 4 test files run concurrently. On this 16-CPU machine the default worker
+    // count let cold module imports (e.g. publicCopyConfirmation test 1) exceed the 5 s default timeout under load.
+    // Concurrency only — no timeout, include, isolation or assertion change.
+    maxWorkers: 4,
   },
 })

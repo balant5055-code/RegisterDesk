@@ -38,8 +38,17 @@ import { photoCapacityUsageQuery } from '@/features/media-studio/repositories/as
 import { MAX_EVENT_PHOTO_CAPACITY, maxAdditionalPhotos } from '@/lib/licensing/photoCapacity'
 import { readEventPhotoLedger, checkPhotoSelection, type EventPhotoLedger } from '@/lib/licensing/photoCapacityServer'
 import { readLegacyEntitlement, type LegacyEntitlement } from '@/lib/licensing/legacyEntitlement'
+import { resolveCombinedCoupon, couponQuoteJson, previewLegacyActivationCoupon } from '@/lib/licensing/coupons/couponQuote'
+import { COMBINED_FAILURE_MESSAGES } from '@/lib/licensing/coupons/combinedPricing'
+import { capacityChargeSnapshot, type CapacityChargeSnapshot } from '@/lib/licensing/schema'
 
 export const dynamic = 'force-dynamic'
+
+/** The payable's capacity line as a stored-order snapshot (a live quote carries `kind`, a snapshot `operation`). */
+function asCapacitySnapshot(c: unknown): CapacityChargeSnapshot | null {
+  if (!c || typeof c !== 'object') return null
+  return 'operation' in (c as object) ? c as CapacityChargeSnapshot : capacityChargeSnapshot(c as CapacityQuote)
+}
 const EVENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const noStore = { 'Cache-Control': 'no-store' }
 
@@ -52,7 +61,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'events')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
 
-  let body: { eventId?: unknown; capacity?: unknown; services?: unknown }
+  let body: { eventId?: unknown; capacity?: unknown; services?: unknown; couponCode?: unknown }
   try { body = await req.json() as typeof body } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }) }
 
   const parsed = parseServiceSelection(body.services)
@@ -65,11 +74,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // ── Which event, and in which mode ────────────────────────────────────────────────
   const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
   let ownedDraft = false, submitted = false, uid: string | null = null
+  let eventType: string | null = null
   if (eventId && EVENT_ID_RE.test(eventId)) {
     uid = authz.workspaceUid
     const draft = await adminDb.doc(`users/${uid}/eventDrafts/${eventId}`).get()
     ownedDraft = draft.exists
     submitted  = draft.exists && isSubmittedDraftStatus(draft.get('status'))
+    const et = draft.exists ? draft.get('eventType') : null
+    eventType = typeof et === 'string' ? et : null
   }
 
   // ── Published context (enforced capacity, sold, lifecycle) ────────────────────────
@@ -203,9 +215,34 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
   }
 
+  // ── RD-COUPON-COMBINED · the coupon, priced by the SAME engine the purchase routes use ──────────
+  // A combined coupon applies to whatever this selection makes payable (activation, add-on, published
+  // purchase): its lines + totals are the server's own. An activation-scope (legacy) coupon is previewed
+  // exactly as before, and only on a first activation. Nothing here is authoritative: every purchase route
+  // re-prices from scratch and refuses a total that differs from what the page showed.
+  let coupon: Record<string, unknown> | null = null
+  const rawCode = body.couponCode
+  if (typeof rawCode === 'string' && rawCode.trim() && uid && ownedDraft) {
+    if (!payable || payable.totalPaise <= 0) {
+      coupon = { code: rawCode.trim().toUpperCase(), state: 'refused', failure: 'no_eligible_lines', message: COMBINED_FAILURE_MESSAGES.no_eligible_lines, retryable: false }
+    } else {
+      const capSnap = asCapacitySnapshot(payable.capacityCharge)
+      const resolved = await resolveCombinedCoupon({
+        rawCode, organizerUid: uid, eventType, capacity: capSnap, items: payable.serviceItems, nowMs: Date.now(),
+      })
+      if (resolved.kind === 'legacy') {
+        coupon = payable.kind === 'activation'
+          ? await previewLegacyActivationCoupon({ code: resolved.code, organizerUid: uid, eventType, activationTotalPaise: capSnap?.totalPaise ?? 0, nowMs: Date.now() })
+          : { code: resolved.code, state: 'refused', failure: 'scope_not_applicable', message: 'This coupon applies only to the registration-capacity activation fee of a new event.', retryable: false }
+      } else {
+        coupon = couponQuoteJson(resolved)
+      }
+    }
+  }
+
   return NextResponse.json({
     mode: published ? 'published' : 'draft',
-    terms: published?.terms ?? globalTerms, catalog, capacity, services, totals, payable,
+    terms: published?.terms ?? globalTerms, catalog, capacity, services, totals, payable, coupon,
     coverage: coverage ? {
       activationPaid: coverage.activationPaid, paidCapacity: coverage.paidCapacity,
       purchased: coverage.purchased, consumed: coverage.consumed, remaining: coverage.remaining,

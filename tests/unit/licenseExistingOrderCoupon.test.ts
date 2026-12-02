@@ -137,7 +137,8 @@ describe('route ordering and preserved protections', () => {
 
   it('a superseded order is rewritten even with no coupon, so it cannot keep a stale order id', () => {
     // RD-F2A — same rule; the persist now also reports a racing PAID order ('already_paid').
-    expect(src).toMatch(/if \(\(couponFields \|\| supersededExisting\) && \(await persistCreatedOrder\(null\)\) === 'already_paid'\)/)
+    // RD-COUPON-COMBINED — a ₹0 version-2 (combined-coupon) order is persisted on the same path.
+    expect(src).toMatch(/if \(\(couponFields \|\| v2Fields \|\| supersededExisting\) && \(await persistCreatedOrder\(null\)\) === 'already_paid'\)/)
   })
 
   it('the persisted order carries razorpayOrderId = null on the zero-remainder path', () => {

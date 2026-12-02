@@ -36,6 +36,7 @@ import type {
   RegistrationFormDraft,
 } from '@/components/wizard/registrationFormConfig'
 import { passAgeLimits } from '@/lib/passes/passRaceRules'
+import { registrationPagePasses, passVisibilityMode, passInviteConfigured } from '@/lib/passes/passAccess'
 import { resolveRegistrationMode } from '@/lib/registrations/teamRegistration'
 import { assetDimensions } from '@/lib/media/imageDimensions'
 
@@ -92,12 +93,15 @@ interface PassPublic {
 
 // ─── Pass extraction ──────────────────────────────────────────────────────────
 
-function extractPasses(pricing: Record<string, unknown> | null, tz?: string): PassPublic[] {
+function extractPasses(pricing: Record<string, unknown> | null, tz: string | undefined, selectedPassId: string | null): PassPublic[] {
   if (!pricing) return []
   const raw = Array.isArray(pricing.passes) ? pricing.passes as Record<string, unknown>[] : []
   const now = Date.now()
-  return raw
-    .filter(p => p.status === 'active')
+  // RD-PASS-ACCESS S-1 / G-4 — the picker and the in-form switcher list ONLY publicly listed passes,
+  // plus the one pass the visitor's direct link names. A Private / Invite Only pass never reaches
+  // this page's payload unless its own link was opened. Only an explicit `status: 'inactive'`
+  // switches a pass off (the gate's rule; this page used to require `status === 'active'`).
+  return registrationPagePasses(raw, selectedPassId)
     .map(p => {
       const regularPrice = typeof p.price === 'number' ? p.price : 0
       // Effective price via the shared resolver so the checkout screen shows the
@@ -324,7 +328,11 @@ export default async function RegisterPage({
   const rawInfo     = rawDetails?.info as Record<string, unknown> | null
   const eventName   = typeof rawInfo?.name === 'string' ? rawInfo.name : 'Event'
   const rawPricing  = event.pricing as Record<string, unknown> | null
-  const passes      = extractPasses(rawPricing, eventTimezone(event))
+  const selectedId  = typeof passId === 'string' && passId ? passId : null
+  const passes      = extractPasses(rawPricing, eventTimezone(event), selectedId)
+  const rawSelected = selectedId && Array.isArray(rawPricing?.passes)
+    ? (rawPricing!.passes as Record<string, unknown>[]).find(p => p.id === selectedId) ?? null
+    : null
 
   // No passId → show pass picker
   if (!passId) {
@@ -361,6 +369,14 @@ export default async function RegisterPage({
   const pass = passes.find(p => p.id === passId)
   if (!pass) {
     return <BlockedScreen reason="PASS_NOT_FOUND" eventSlug={slug} />
+  }
+
+  // RD-PASS-ACCESS S-2 — an Invite Only pass asks for its own invite code before the form (the
+  // client only learns THAT a code is needed, never the code). One with no code configured refuses
+  // every public registration (fail closed) — the server routes refuse it too.
+  const passInviteRequired = passVisibilityMode(rawSelected) === 'invite_only'
+  if (passInviteRequired && !passInviteConfigured(rawSelected)) {
+    return <BlockedScreen reason="PASS_INVITE_NOT_CONFIGURED" eventSlug={slug} />
   }
 
   // ── Booking Milestone Alert (informational) ─────────────────────────────────
@@ -507,6 +523,7 @@ export default async function RegisterPage({
         conditionalRules={conditionalRules}
         approvalMode={approvalMode}
         requiresInviteCode={requiresInviteCode}
+        passInvitePassId={passInviteRequired ? pass.id : null}
         termsUrl={termsUrl}
         refundPolicyUrl={refundPolicyUrl}
         // RD-COMMS-WA-CONSENT — offer the WhatsApp-updates opt-in only where WhatsApp is on.

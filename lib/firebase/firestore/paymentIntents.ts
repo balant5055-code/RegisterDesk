@@ -79,6 +79,9 @@ export interface PaymentIntentRecord {
   // verify-payment can re-validate against the live event state (P0-1 defence-in-depth).
   // Undefined for events that do not require an invite code.
   inviteCode?:     string
+  // RD-PASS-ACCESS S-2 — the Invite Only pass's own code, stored by create-order after validation so
+  // settlement re-checks it against the LIVE pass. Absent for passes that need no pass code.
+  passInviteCode?: string
   // RD-PAY-P0-2 — the client's per-attempt idempotency key. Written so an intent can be
   // matched back to the attempt that created it. Absent on every intent written before
   // this feature, and absent whenever the client sends no (or a malformed) key.

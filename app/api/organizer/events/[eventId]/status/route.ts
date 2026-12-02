@@ -54,6 +54,15 @@ export async function POST(
     if (slug) await protectCancelledEvent(slug, { budgetMs: 8_000 }).catch(err => console.error('[events/status] cancellation protection deferred to cron:', err))
   }
 
+  // RD-PASS-ACCESS G-5 — reopening registrations puts the event back on sale: email any Private-pass link not
+  // yet sent (idempotent per pass activation; a link already emailed is never re-sent). Loaded lazily and run
+  // after the response, so it can never affect this transition.
+  if (result.success && action === 'reopen_registrations') {
+    void import('@/lib/notifications/privatePassLink')
+      .then(m => m.schedulePrivatePassLinkSyncForDraft(uid, eventId))
+      .catch(() => undefined)
+  }
+
   return NextResponse.json(
     { success: result.success, lifecycleStatus: result.lifecycleStatus, error: result.error },
     { status: result.statusCode },

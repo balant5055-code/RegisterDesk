@@ -52,6 +52,7 @@ import { CapacitySelector } from '@/components/wizard/CapacitySelector'
 import { ServiceQuantitySelector, SALE_STATE_BADGE } from '@/components/wizard/ServiceQuantitySelector'
 import { LicenseCostSummary, type CheckoutQuoteResponse } from '@/components/wizard/LicenseCostSummary'
 import { ActivationPaymentPanel, type PayOutcome } from '@/components/wizard/ActivationPaymentPanel'
+import { appliedCouponCode, readStoredCoupon, writeStoredCoupon } from '@/components/wizard/CouponCodeField'
 import { BadgeUnitsPurchasePanel } from '@/components/wizard/BadgeUnitsPurchasePanel'
 import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 import { CAPACITY_FIGURE_LABELS, capacityBreakdown } from '@/lib/communications/capacityFigures'
@@ -277,6 +278,14 @@ export function LicenseServicesStep({
   const [refreshKey, setRefreshKey] = useState(0)
   const [lastCurrent, setLastCurrent] = useState<number | null>(null)
   const effectiveCapacity = isSubmitted ? target : capacity
+  // RD-COUPON-COMBINED — the coupon code the organizer asked for. It is sent with every quote (so it survives
+  // quantity changes and is re-priced by the server each time) and remembered for this tab only (D12).
+  const [couponCode, setCouponCodeState] = useState<string | null>(null)
+  useEffect(() => {
+    const t = setTimeout(() => { const c = readStoredCoupon(draftId); if (c) setCouponCodeState(c) }, 0)
+    return () => clearTimeout(t)
+  }, [draftId])
+  const setCouponCode = useCallback((c: string | null) => { setCouponCodeState(c); writeStoredCoupon(draftId, c) }, [draftId])
   useEffect(() => {
     let alive = true
     const t = setTimeout(() => {
@@ -288,7 +297,7 @@ export function LicenseServicesStep({
           const res = await fetch('/api/licensing/checkout/quote', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-            body: JSON.stringify({ eventId: draftId, ...(effectiveCapacity !== null ? { capacity: effectiveCapacity } : {}), services: selection }),
+            body: JSON.stringify({ eventId: draftId, ...(effectiveCapacity !== null ? { capacity: effectiveCapacity } : {}), services: selection, ...(couponCode ? { couponCode } : {}) }),
           })
           const data = await res.json() as CheckoutQuoteResponse & { error?: string }
           if (!alive) return
@@ -299,7 +308,7 @@ export function LicenseServicesStep({
       })()
     }, 250)
     return () => { alive = false; clearTimeout(t) }
-  }, [effectiveCapacity, selection, draftId, refreshKey])
+  }, [effectiveCapacity, selection, draftId, refreshKey, couponCode])
 
   const legacyVerdict = quote && quote.mode === 'draft' ? quote.legacyEntitlement != null : null
   useEffect(() => { if (legacyVerdict !== null) onLegacyEntitlement?.(legacyVerdict) }, [legacyVerdict, onLegacyEntitlement])
@@ -327,7 +336,8 @@ export function LicenseServicesStep({
   const [walletIntent, setWalletIntent] = useState<PurchaseIntent | null>(null)
   const [returnAfterPurchase, setReturnAfterPurchase] = useState<string | null>(null)
   if (grantKey !== null && grantKey !== lastGrantKey) {
-    if (lastGrantKey !== null) { setSelection({ ...EMPTY_SELECTION }); setEditing(false) }
+    // A verified purchase spends the coupon request too (the server recorded the redemption).
+    if (lastGrantKey !== null) { setSelection({ ...EMPTY_SELECTION }); setEditing(false); setCouponCode(null) }
     // A purchase was VERIFIED and applied (the grant changed): back to the same event's Wallet.
     if (lastGrantKey !== null && walletIntent) setReturnAfterPurchase(walletIntent.returnTo)
     setLastGrantKey(grantKey)
@@ -366,8 +376,9 @@ export function LicenseServicesStep({
 
   const quoteMatches = !!quote && quote.capacity.ok && (isSubmitted ? target !== null && quote.capacity.quote.capacity === target : quote.capacity.quote.capacity === capacity)
   const payable = quoteMatches ? quote!.payable : null
-  const [couponCode, setCouponCode]   = useState<string | null>(null)
   const [payNowPaise, setPayNowPaise] = useState<number | null>(null)
+  // Only a code the SERVER accepted for this exact quote is sent to the purchase (which re-prices it anyway).
+  const purchaseCouponCode = quoteMatches && payable && payable.totalPaise > 0 ? appliedCouponCode(quote!.coupon, couponCode) : null
   const blockedReason = networkError
     ?? (quote && !quote.capacity.ok ? quote.capacity.error : null)
     ?? (quote ? (SERVICE_KINDS.map(k => { const r = quote.services[k]; return r.ok ? null : r.error }).find(e => e !== null) ?? null) : null)
@@ -732,7 +743,7 @@ export function LicenseServicesStep({
             quote={quoteMatches ? quote : null}
             quoting={quoting}
             draftId={draftId}
-            capacity={isSubmitted ? (target ?? 0) : capacity}
+            couponCode={couponCode}
             onCouponChange={setCouponCode}
             onPayableAmount={setPayNowPaise}
           />
@@ -744,7 +755,7 @@ export function LicenseServicesStep({
             payable={quoting ? null : payable}
             amountPaise={payNowPaise}
             blockedReason={blockedReason}
-            couponCode={couponCode}
+            couponCode={purchaseCouponCode}
             activationPaid={quote?.coverage?.activationPaid === true}
             onSettle={onSettle}
             onSettled={onSettled}

@@ -46,12 +46,15 @@ export interface InviteGateProps {
   checking:   boolean
   onChange:   (value: string) => void
   onSubmit:   () => void
+  /** RD-PASS-ACCESS S-2 — 'pass': the code is the Invite Only PASS's own code (after any event code). */
+  scope?:     'event' | 'pass'
 }
 
 export function InviteGate({
   eventSlug, eventName, bannerUrl, bannerDims, startDate, startTime, venueName, venueCity, venueType,
-  passName, value, error, checking, onChange, onSubmit,
+  passName, value, error, checking, onChange, onSubmit, scope = 'event',
 }: InviteGateProps) {
+  const fieldId = scope === 'pass' ? 'pass-invite-code' : 'invite-code'
   const date  = formatDate(startDate ?? '')
   const when  = [date, startTime ? formatTime(startTime) : ''].filter(Boolean).join(' · ')
   const venue = venueName.trim()
@@ -138,12 +141,14 @@ export function InviteGate({
                 By invitation only
               </h1>
               <p className="mt-2.5 max-w-sm text-fs-base text-hero-ink-soft leading-relaxed">
-                Registration for this event is private. Enter the invite code you received from the organizer to continue.
+                {scope === 'pass'
+                  ? 'This pass is by invitation only. Enter the invite code you received from the organizer to continue.'
+                  : 'Registration for this event is private. Enter the invite code you received from the organizer to continue.'}
               </p>
 
-              <label htmlFor="invite-code" className={cn(LABEL, 'mt-6 block md:mt-8')}>Invite code</label>
+              <label htmlFor={fieldId} className={cn(LABEL, 'mt-6 block md:mt-8')}>Invite code</label>
               <input
-                id="invite-code"
+                id={fieldId}
                 type="text"
                 autoFocus
                 autoComplete="off"
@@ -153,7 +158,7 @@ export function InviteGate({
                 value={value}
                 onChange={e => onChange(e.target.value)}
                 aria-invalid={!!error}
-                aria-describedby={error ? 'invite-code-error' : undefined}
+                aria-describedby={error ? `${fieldId}-error` : undefined}
                 className={cn(
                   controlCls(!!error),
                   // 6px (--radius-control): a squarer field than the route's rounded-xl default. Written
@@ -163,7 +168,7 @@ export function InviteGate({
                   !error && 'focus:border-action/70 focus:shadow-[0_0_0_4px_rgb(var(--action-rgb)_/_0.12)]',
                 )}
               />
-              {error && <FieldError id="invite-code-error">{error}</FieldError>}
+              {error && <FieldError id={`${fieldId}-error`}>{error}</FieldError>}
 
               <button
                 type="submit"

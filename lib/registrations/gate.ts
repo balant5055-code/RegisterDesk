@@ -256,4 +256,7 @@ export const GATE_REASON_LABELS: Record<RegistrationBlockReason, string> = {
   WAITLIST_AVAILABLE:    'This event is full. You can join the waitlist for a chance to attend.',
   EVENT_UNAVAILABLE:     'This event is no longer available.',
   LICENCE_INACTIVE:      'This event is not accepting registrations right now.',
+  PASS_INVITE_REQUIRED:  'This pass is by invitation only. Enter the invite code you were given.',
+  PASS_INVITE_INVALID:   'That invite code is not valid for this pass.',
+  PASS_INVITE_NOT_CONFIGURED: 'This pass is by invitation only and is not accepting registrations yet.',
 }

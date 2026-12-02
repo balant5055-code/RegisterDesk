@@ -88,6 +88,8 @@ export function CustomRegisterCard({ props, admission }: { props: EventDetailPro
     : admission.kind === 'opens' ? (formatSalesMoment(admission.opensOn) ? `Opens ${formatSalesMoment(admission.opensOn)}` : 'Opens soon')
     : admission.kind === 'soldout' ? 'Sold out'
     : admission.kind === 'soon'    ? 'Opening soon'
+    : admission.kind === 'link_only'   ? 'Registration by direct link'
+    : admission.kind === 'invite_only' ? 'By invitation'
     : 'Registration closed'
 
   const remaining = isOpen && admission.purchasable.length === 1

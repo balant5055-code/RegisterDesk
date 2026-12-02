@@ -22,8 +22,12 @@ import { adminDb }               from '@/lib/firebase/admin'
 import { captureFinancialError } from '@/lib/monitoring/sentry'
 import { recordManualRefundHold, manualRefundHoldDoc } from './manualRefundHold'
 import { readDraftCommerceStage, draftDocRef } from './draftSubmission'
-import { licenseCouponRef, organizerRedemptionCounterRef, organizerPaidRedemptionsQuery } from '@/lib/licensing/coupons'
-import { revalidateCouponAtSettlement, type CouponSettlementRefusal } from '@/lib/licensing/couponSettlement'
+import { type CouponSettlementRefusal } from '@/lib/licensing/couponSettlement'
+import {
+  txnReadCouponRedemption, decideLegacyRedemption, decideCombinedRedemption, txnWriteCouponRedemption,
+  type CouponRedemptionRead, type RedemptionDecision,
+} from '@/lib/licensing/coupons/redemption'
+import { isPricedOrder, verifyPricedOrder } from '@/lib/licensing/coupons/pricedOrder'
 import {
   LICENSE_ORDERS_COLLECTION, LICENSE_HISTORY_COLLECTION,
   licenseOrderConverter, licenseHistoryConverter,
@@ -246,63 +250,39 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
     const persisted: LicenseOrderDoc | null = orderSnap.exists ? (orderSnap.data() ?? null) : input.persisted
     charge = deriveLicenseCharge(persisted, basePricePaise)
     const { finalPricePaise, couponCode, razorpayAmountPaise, underpaid } = charge
-    const couponRef = couponCode ? licenseCouponRef(couponCode) : null
     // RD-EVENT-COMMERCE-02 — prepaid service lines are applied to the event's allowance
     // ledger IN THIS transaction, so "paid" and "allowance granted" can never disagree.
     const serviceItems = persisted?.serviceItems ?? []
     const ledgerSnap = serviceItems.length > 0 ? await txn.get(ledgerRef(eventId)) : null
-    // EA-4 S2 / GA-7B: include the coupon in the read set AND re-check its usage
-    // cap INSIDE the txn, so concurrent confirms can't push currentUses past
-    // usageLimit. The loser of a race for the last use is rejected here (txn rolls
-    // back → no increment, no activation) and its remainder refunded by the caller.
-    // RD-M5 D1 — the per-organizer counter write to make with the activation (null ⇒ none).
-    let organizerCounter: { ref: FirebaseFirestore.DocumentReference; next: number } | null = null
-    if (couponRef && couponCode) {
-      const couponSnap = await txn.get(couponRef)
-      // OP-A3 · LIC-4 — coupons are never deleted (archived instead): a missing coupon is refused, never redeemed (the
-      // increment below would otherwise CREATE a phantom coupon document holding only a counter).
-      if (!couponSnap.exists) { couponRefusal = 'not_found'; return 'coupon_exhausted' }
-      {
-        const c = couponSnap.data() as { usageLimit?: number | null; currentUses?: number; perOrganizerLimit?: number | null }
-        if (c.usageLimit != null && (c.currentUses ?? 0) >= c.usageLimit) {
-          couponRefusal = 'usage_limit_reached'
-          return 'coupon_exhausted'
-        }
-        // ── RD-M5 D1 · perOrganizerLimit enforced HERE, atomically with the redemption ─────────
-        // The counter doc is the contention point: two first-time activations for the same
-        // organizer + coupon both read it (missing) and both write it, so Firestore serialises them
-        // and the loser re-runs with the winner's count. A retry re-reads everything; the write is
-        // an absolute value computed from this transaction's read, so it can never double-count.
-        const limit = typeof c.perOrganizerLimit === 'number' && Number.isFinite(c.perOrganizerLimit) ? c.perOrganizerLimit : null
-        const counterRef  = organizerRedemptionCounterRef(couponCode, uid)
-        const counterSnap = await txn.get(counterRef)
-        const stored = counterSnap.exists ? (counterSnap.data() as { count?: unknown }).count : undefined
-        const storedOk = typeof stored === 'number' && Number.isInteger(stored) && stored >= 0
-        // Only coupons WITH a limit create a counter; an existing one is always kept current.
-        if (limit !== null || counterSnap.exists) {
-          // Legacy / missing / unreadable counter: seed from this organizer's PAID redemptions,
-          // read INSIDE this transaction (never assumed to be 0). The current order is still
-          // `created`, so it is not part of the seed.
-          const used = storedOk ? stored as number : (await txn.get(organizerPaidRedemptionsQuery(couponCode, uid))).size
-          if (limit !== null && used >= limit) { couponRefusal = 'per_organizer_limit_reached'; return 'coupon_exhausted' }
-          organizerCounter = { ref: counterRef, next: used + 1 }
-        }
-        // ── OP-A3 · LIC-4 · the coupon is re-validated AS READ IN THIS TRANSACTION ─────────────────────
-        // The order was priced when it was CREATED; the payment can settle much later (webhook, sweep, a confirm
-        // days on). The coupon must still be redeemable NOW — the same validator the purchase route ran (lifecycle:
-        // paused / archived / expired / disabled / not started; event type; purchase bounds; both usage limits;
-        // business-config caps and switches) — and must still give THIS order's discount on its financial terms.
-        // Any refusal: nothing is written; every caller already holds the captured money (coupon_exhausted ⇒ the
-        // manual-refund hold) and a ₹0 order is simply not activated. A coupon edit that changes nothing financial
-        // (description, campaign tag) never refuses.
-        const draftSnap = await txn.get(draftDocRef(uid, eventId))
-        const refusal = await revalidateCouponAtSettlement({
-          coupon: couponSnap.data() as never, order: persisted, organizerRedemptions: organizerCounter ? organizerCounter.next - 1 : 0,
-          eventType: draftSnap.exists ? (draftSnap.data() as { eventType?: unknown }).eventType : null,
+    // RD-COUPON-COMBINED — a VERSION-2 order (combined coupon) must re-derive EXACTLY from its own
+    // snapshot and frozen terms before anything is granted. It is never re-priced here.
+    const pricedV2 = isPricedOrder(persisted)
+    if (pricedV2 && !verifyPricedOrder(persisted).ok) { couponRefusal = 'pricing_mismatch'; return 'coupon_exhausted' }
+    // EA-4 S2 / GA-7B / RD-M5 D1 / OP-A3 · LIC-4 — the coupon is read and re-checked INSIDE the transaction
+    // (global and per-organizer limits atomically with the redemption; the loser of a race for the last use
+    // is rejected here, nothing is written, and the caller holds its payment). RD-COUPON-COMBINED: the checks
+    // and writes now live in coupons/redemption — v1 orders get exactly the rules they had (missing → not_found,
+    // global limit, per-organizer limit, then the full re-validation of the coupon AS READ against the order's
+    // activation-only terms); v2 orders get D13 (frozen terms honoured; stops and limits refuse).
+    let redemptionRead: CouponRedemptionRead | null = null
+    let redemptionOk: Extract<RedemptionDecision, { ok: true }> | null = null
+    if (couponCode) {
+      redemptionRead = await txnReadCouponRedemption(txn, {
+        code: couponCode, organizerUid: uid, orderId: `lic_${eventId}`,
+        razorpayOrderId: persisted?.razorpayOrderId ?? input.razorpayOrderId, orderCreatedAt: persisted?.createdAt,
+      })
+      let decision: RedemptionDecision
+      if (pricedV2 && persisted) {
+        decision = await decideCombinedRedemption(redemptionRead, { order: persisted })
+      } else {
+        const draftSnap = redemptionRead.coupon ? await txn.get(draftDocRef(uid, eventId)) : null
+        decision = await decideLegacyRedemption(redemptionRead, {
+          order: persisted, eventType: draftSnap?.exists ? (draftSnap.data() as { eventType?: unknown }).eventType : null,
           fallbackListPricePaise: basePricePaise, nowMs: Date.now(),
         })
-        if (refusal) { couponRefusal = refusal; return 'coupon_exhausted' }
       }
+      if (!decision.ok) { couponRefusal = decision.refusal; return 'coupon_exhausted' }
+      redemptionOk = decision
     }
 
     // Razorpay must have been asked for the WHOLE price. A shortfall is never made up
@@ -346,7 +326,11 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
       // ARGUMENT (which the route recomputed server-side from the authoritative terms),
       // falling back to whatever the created order already carried, so a webhook or
       // self-heal replay that has no quote of its own still preserves the record.
-      ...(input.capacitySnapshot ?? persisted?.capacityChange
+      // RD-COUPON-COMBINED — a v2 order's pricing is FROZEN: the capacity snapshot it was priced on is the
+      // one that travels (never a re-quote passed by the caller), so pricedLines and capacityChange agree.
+      ...(pricedV2 && persisted?.capacityChange
+        ? { commercialModel: 'capacity' as const, capacityChange: persisted.capacityChange }
+        : input.capacitySnapshot ?? persisted?.capacityChange
         ? {
             commercialModel: 'capacity' as const,
             capacityChange:  input.capacitySnapshot ?? persisted?.capacityChange,
@@ -355,19 +339,32 @@ export async function activateLicenseOrder(input: ActivateLicenseOrderInput): Pr
       // RD-EVENT-COMMERCE-02 — the service lines and the selection travel onto the paid order.
       ...(serviceItems.length > 0 ? { serviceItems, servicesTotalPaise: persisted?.servicesTotalPaise ?? sumServiceItems(serviceItems) } : {}),
       ...(persisted?.selection ? { selection: persisted.selection } : {}),
+      // RD-COUPON-COMBINED — the version-2 record travels onto the paid order VERBATIM (refunds, emails and
+      // reports read the per-line net values from it; nothing is recomputed from current prices).
+      ...(pricedV2 && persisted ? {
+        pricingVersion: persisted.pricingVersion, couponScope: persisted.couponScope, pricedLines: persisted.pricedLines,
+        pricingTotals: persisted.pricingTotals, couponApplication: persisted.couponApplication,
+        settlementMode: persisted.settlementMode, razorpayAmountPaise: persisted.razorpayAmountPaise,
+      } : {}),
     }
     txn.set(orderRef, orderDoc)
     if (ledgerSnap) {
       txnApplyServiceItems(txn, ledgerSnap, { draftId: eventId, organizerUid: uid, orderId: `lic_${eventId}`, items: serviceItems })
     }
 
-    // EA-4 S2: redeem the coupon (global counter) atomically with activation.
-    if (couponRef) {
-      txn.set(couponRef, { currentUses: FieldValue.increment(1), updatedAt: FieldValue.serverTimestamp() }, { merge: true })
-    }
-    // RD-M5 D1 — the organizer's redemption count, committed with the paid order and the global use.
-    if (organizerCounter) {
-      txn.set(organizerCounter.ref, { count: organizerCounter.next, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    // EA-4 S2 / RD-M5 D1 — redeem the coupon (global use + the organizer's count + the redemption record)
+    // atomically with activation, through the ONE redemption writer.
+    if (redemptionRead && redemptionOk && couponCode) {
+      txnWriteCouponRedemption(txn, redemptionRead, redemptionOk, {
+        orderId: `lic_${eventId}`, orderType: 'lic', code: couponCode,
+        couponVersion: typeof persisted?.couponSnapshot?.version === 'number' ? persisted.couponSnapshot.version : null,
+        scope: pricedV2 ? 'combined' : 'activation', organizerUid: uid, eventId, pricingVersion: pricedV2 ? 2 : 1,
+        discountTaxablePaise: pricedV2 ? (persisted?.pricingTotals?.discountTaxablePaise ?? null) : null,
+        payableReductionPaise: Math.max(0, (persisted?.originalPricePaise ?? basePricePaise) - finalPricePaise),
+        payablePaise: finalPricePaise, settlementMode: finalPricePaise === 0 ? 'free_coupon' : 'razorpay',
+        razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId,
+        settledBy: input.detectedBy ?? (input.razorpayPaymentId ? 'confirm' : 'free_confirm'),
+      })
     }
 
     const historyDoc: LicenseHistoryDoc = {

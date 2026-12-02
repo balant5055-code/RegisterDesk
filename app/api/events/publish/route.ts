@@ -59,6 +59,7 @@ import { REFUND_REQUEST_WINDOW_FIELD, REFUND_WINDOW_CLOSURE_FIELD, REFUND_WINDOW
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
 import { resolveOrganizerEmailIdentity } from '@/lib/organizer/emailIdentity'
+import { schedulePrivatePassLinkSync } from '@/lib/notifications/privatePassLink'
 
 
 /** RD-HIGH-1 — shown when a draft's paid capacity was already applied to its event. */
@@ -968,6 +969,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
     after(() => sendEventReviewEmail({ organizerUid: uid, eventName, kind: 'submitted', eventId: draftId, occurrenceId: submitEntryRef?.id }))
     if (reviewAlert) scheduleOutboxDelivery(reviewAlert.id)
   }
+
+  // RD-PASS-ACCESS G-5 — a LIVE event emails the organizer each Private pass's direct link (after the
+  // response; idempotent per pass activation; never affects this publish).
+  if (terminalStatus === 'published') schedulePrivatePassLinkSync(slug)
 
   console.info(`[publish] success · draftId=${draftId} slug=${slug} lifecycleStatus=${terminalStatus} tier=${resolvedTier}`)
   return NextResponse.json({

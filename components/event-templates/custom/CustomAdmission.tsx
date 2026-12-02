@@ -207,7 +207,7 @@ export function CustomAdmission({ admission, passes, availability, slug, isFreeE
         ? <p className="text-fs-xs text-hero-ink-soft">{attendeePaysFees ? FEES_ADDED_AT_CHECKOUT_NOTE : TAX_INCLUSIVE_NOTE}</p>
         : undefined}
     >
-      {admission.kind === 'closed' || admission.kind === 'soon' ? (
+      {admission.kind === 'closed' || admission.kind === 'soon' || admission.kind === 'link_only' || admission.kind === 'invite_only' ? (
         <div className={cn(LUXE_CARD, 'flex items-center gap-4 p-5 sm:p-6')}>
           <span aria-hidden className="flex size-10 shrink-0 items-center justify-center rounded-full border border-hero-accent-rule/30 bg-surface-3/60">
             {admission.kind === 'closed'
@@ -216,10 +216,16 @@ export function CustomAdmission({ admission, passes, availability, slug, isFreeE
           </span>
           <div>
             <p className="text-fs-md font-medium text-hero-ink">
-              {admission.kind === 'closed' ? 'Registration is closed' : 'Registration opens soon'}
+              {admission.kind === 'closed' ? 'Registration is closed'
+                : admission.kind === 'link_only' ? 'Registration is by direct link'
+                : admission.kind === 'invite_only' ? 'Registration is by invitation'
+                : 'Registration opens soon'}
             </p>
             <p className="mt-0.5 text-fs-sm text-hero-ink-soft">
-              {admission.kind === 'closed' ? admission.message : 'Passes for this event will be published shortly.'}
+              {admission.kind === 'closed' ? admission.message
+                : admission.kind === 'link_only' ? 'Passes for this event are shared privately. Use the registration link you received from the organizer.'
+                : admission.kind === 'invite_only' ? 'Passes for this event require an invitation. Use the link and invite code you received from the organizer.'
+                : 'Passes for this event will be published shortly.'}
             </p>
           </div>
         </div>

@@ -10,6 +10,7 @@ import { adminAuth, adminDb }          from '@/lib/firebase/admin'
 import { getEventBySlug }              from '@/lib/firebase/firestore/events'
 import { checkRegistrationGate, WAITLIST_ENABLED } from '@/lib/registrations/gate'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
+import { checkPassInvite }             from '@/lib/passes/passAccess'
 import { sendWaitlistJoinedEmail }     from '@/lib/waitlist/sendWaitlistJoinedEmail'
 import { resolveWaitlistSettings, type WaitlistSettingSource } from '@/lib/waitlist/waitlistSettings'
 import type { WaitlistDocument }       from '@/lib/waitlist/types'
@@ -22,6 +23,8 @@ interface JoinBody {
   name:    string
   email:   string
   phone:   string
+  /** RD-PASS-ACCESS S-2 — required for an Invite Only pass. */
+  passInviteCode?: string
 }
 
 export interface JoinWaitlistResponse {
@@ -149,6 +152,13 @@ export async function POST(
     ? (rawPricing!.passes as Record<string, unknown>[]) : []
   const pass        = passes.find(p => p.id === passId)
   const passName    = typeof pass?.name === 'string' ? pass.name : 'Pass'
+
+  // RD-PASS-ACCESS S-2 — an Invite Only pass's waitlist is for invited people only (the pass id
+  // alone never grants access; an unconfigured Invite Only pass fails closed).
+  const passInvite = checkPassInvite(pass, body.passInviteCode)
+  if (!passInvite.ok) {
+    return NextResponse.json({ success: false, reason: passInvite.reason, error: passInvite.error }, { status: 403 })
+  }
 
   // Write waitlist entry
   const docRef = adminDb.collection('waitlists').doc()

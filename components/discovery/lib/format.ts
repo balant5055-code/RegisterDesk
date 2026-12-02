@@ -48,6 +48,8 @@ export function multiDaySpan(event: PublicEventCard): number | null {
 }
 
 export function priceLabel(event: PublicEventCard): { text: string; free: boolean } {
+  // RD-PASS-ACCESS S-3 — only hidden (Private / Invite Only) passes: no public price, never "Free".
+  if (event.priceOnRequest && !event.isFreeEvent) return { text: 'Private pricing', free: false }
   if (event.isFreeEvent || event.minPrice === 0) return { text: 'Free', free: true }
   return { text: `₹${event.minPrice.toLocaleString('en-IN')}`, free: false }
 }

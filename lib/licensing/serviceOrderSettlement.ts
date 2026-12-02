@@ -52,7 +52,7 @@ import {
   recordLicensePaymentReview, type LicensePaymentReviewReason, resolveOrderHoldPayment,
 } from './manualRefundHold'
 import { applyCapacityChange, holdStaleCapacityRemainder } from './capacityChange'
-import { activateAddonOrder, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE, resolveCapacityAfterPublishHold, ADDON_CAPACITY_AFTER_PUBLISH_HOLD_REASON, ADDON_EVENT_DELETED, ADDON_EVENT_DELETED_HOLD_REASON } from './draftCommerce'
+import { activateAddonOrder, ORDER_COUPON_REFUSED, holdLicenceInactiveAddon, ADDON_LICENCE_INACTIVE, resolveCapacityAfterPublishHold, ADDON_CAPACITY_AFTER_PUBLISH_HOLD_REASON, ADDON_EVENT_DELETED, ADDON_EVENT_DELETED_HOLD_REASON } from './draftCommerce'
 
 // ─── Outcomes ─────────────────────────────────────────────────────────────────
 
@@ -301,6 +301,17 @@ export async function settleCapturedCapacityPayment(input: CapturedPaymentInput)
     }, { rethrow: true })   // RD-F3 — a failed hold write ⇒ throw ⇒ retry, never a silent 200
     return { kind: 'held', reason: applied.kind === 'stale' ? 'capacity_stale' : 'lifecycle_ineligible', holdId: `license_hold_${order.orderId}`, created: true }
   }
+  // RD-COUPON-COMBINED — the order's combined coupon could no longer be redeemed: terminal in the apply transaction;
+  // record THE hold for the captured payment (same writer as a stale order, reason coupon_exhausted).
+  if (applied.kind === 'coupon_refused') {
+    if (razorpayAmountPaise <= 0) return { kind: 'no_action', reason: 'free_order_refused' }
+    const fd = (await adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(order.orderId).get().catch(() => null))?.get('failDetail')
+    await holdStaleCapacityRemainder({
+      orderId: order.orderId, eventId: order.eventId, paymentId: input.paymentId, remainderPaise: razorpayAmountPaise,
+      reason: 'coupon_exhausted', ...(typeof fd === 'string' && fd.startsWith('coupon_') ? { couponRefusal: fd.slice(7) } : {}),
+    }, { rethrow: true })
+    return { kind: 'held', reason: 'coupon_exhausted', holdId: `license_hold_${order.orderId}`, created: true }
+  }
   if (applied.kind === 'ineligible') {
     // RD-L6 D2 — `created` when the caller read it, not when the apply transaction ran.
     return settleOnLatestCapacityState(input, razorpayAmountPaise)
@@ -325,7 +336,7 @@ async function settleOnLatestCapacityState(input: CapturedPaymentInput, amountPa
   const latest = snap.exists ? snap.data() as LicenseOrderDoc & Record<string, unknown> : undefined
   const failReason = latest?.failReason
   if (latest && latest.status === 'failed' && latest.manualRefundHoldId == null
-      && (failReason === 'capacity_stale' || failReason === 'lifecycle_ineligible')) {
+      && (failReason === 'capacity_stale' || failReason === 'lifecycle_ineligible' || failReason === 'coupon_exhausted')) {
     // RD-F3 / RD-L6 — terminal without its hold (an earlier hold write failed): complete THE hold.
     const held = await recordManualRefundHold({
       orderDocId: latest.orderId, razorpayOrderId: input.razorpayOrderId, paymentId: input.paymentId, amountPaise,
@@ -413,6 +424,18 @@ export async function settleCapturedAddonPayment(input: CapturedPaymentInput): P
     return held.duplicate
       ? { kind: 'held', reason: 'duplicate_payment', holdId: held.holdId, created: held.created }
       : { kind: 'held', reason: ADDON_EVENT_DELETED_HOLD_REASON, holdId: held.holdId, created: true }
+  }
+  // RD-COUPON-COMBINED — the order's combined coupon could no longer be redeemed: nothing granted; the order was
+  // failed and THE hold written in that transaction. This payment ⇒ that hold; a different payment ⇒ its duplicate.
+  if (r === 'coupon_refused') {
+    const held = await resolveOrderHoldPayment({
+      orderId: order.orderId, razorpayOrderId: input.razorpayOrderId, paymentId: input.paymentId, amountPaise: razorpayAmountPaise,
+      eventId: order.eventId, organizerUid: order.organizerUid, detectedBy: input.source === 'self_heal' ? 'confirm' : input.source,
+      failReason: ORDER_COUPON_REFUSED, reason: 'coupon_exhausted', purpose: 'addon',
+    })
+    return held.duplicate
+      ? { kind: 'held', reason: 'duplicate_payment', holdId: held.holdId, created: held.created }
+      : { kind: 'held', reason: 'coupon_exhausted', holdId: held.holdId, created: true }
   }
   if (r === 'inconsistent') {
     // The order's own lines do not add up (or the Razorpay amount is not the order total). It can never

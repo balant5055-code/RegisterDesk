@@ -8,6 +8,23 @@ import type { AnyEventLicenseTier } from '@/lib/licensing/eventLicense'
 
 export type LicenseCouponType = 'percentage' | 'fixed' | 'free'
 
+/**
+ * RD-COUPON-COMBINED · what a coupon discounts.
+ *   activation — the original licence coupon: the registration-capacity ACTIVATION fee only (GST-inclusive
+ *                price), first-activation orders only. Every coupon written before this change has NO
+ *                `scope` field and is treated as `activation` — its behaviour is unchanged (D2).
+ *   combined   — one discount across the pre-GST subtotal of every eligible line of ANY licence/service
+ *                purchase (capacity, WhatsApp, certificates, photos), priced by coupons/combinedPricing (D3).
+ * Set when the coupon is created and never edited; converting means cloning into a new coupon.
+ */
+export type LicenseCouponScope = 'activation' | 'combined'
+export const LICENSE_COUPON_SCOPES: readonly LicenseCouponScope[] = ['activation', 'combined']
+
+/** The scope a stored coupon has — a missing (pre-existing) field means `activation`. */
+export function couponScopeOf(c: { scope?: unknown } | null | undefined): LicenseCouponScope {
+  return c?.scope === 'combined' ? 'combined' : 'activation'
+}
+
 // Never permanently deleted — archived instead. Lifecycle is DERIVED from the
 // flags + dates (see deriveCouponLifecycle), so there is a single source of truth.
 export type LicenseCouponLifecycle =
@@ -31,6 +48,8 @@ export interface LicenseCouponRestrictions {
  */
 export interface LicenseCouponDoc {
   code:              string
+  /** RD-COUPON-COMBINED — absent on every coupon created before the change (⇒ 'activation'). */
+  scope?:            LicenseCouponScope
   description:       string
   type:              LicenseCouponType
   value:             number             // percentage: 0–100 | fixed: paise | free: unused
@@ -69,6 +88,8 @@ export interface LicenseCouponSnapshot {
   description: string
   campaign:    string
   version:     number
+  /** RD-COUPON-COMBINED — present (= 'combined') only on orders priced by a combined coupon. */
+  scope?:      LicenseCouponScope
 }
 
 export type LicenseCouponFailure =
@@ -76,6 +97,9 @@ export type LicenseCouponFailure =
   | 'tier_not_allowed' | 'event_type_not_allowed' | 'usage_limit_reached'
   | 'per_organizer_limit_reached' | 'below_minimum' | 'above_maximum'
   | 'free_not_allowed' | 'no_discount'
+  // RD-COUPON-COMBINED — the coupon's scope does not cover this purchase (an activation coupon on an
+  // add-on / capacity-change / published purchase, or a combined coupon on the legacy activation path).
+  | 'scope_not_applicable'
 
 export type LicenseCouponValidation =
   | { ok: true; discountPaise: number; finalPricePaise: number; snapshot: LicenseCouponSnapshot }
