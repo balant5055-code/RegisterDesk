@@ -50,7 +50,8 @@ describe('A · safeRedirectUrl', () => {
   })
   it('the success page reads the destination from the EVENT, never the query string', () => {
     const page = code('app/events/[slug]/register/success/page.tsx')
-    expect(page).toContain('searchParams: Promise<{ id?: string; fresh?: string }>')
+    // `token` (Team Registration 2.0 · B2) is the booking token for a member-model booking's access — never a destination.
+    expect(page).toContain('searchParams: Promise<{ id?: string; fresh?: string; token?: string }>')
     expect(page).toContain('redirectTarget = registrationRedirectFor(')
     expect(page).toContain("redirectUrl={shouldRedirectAfterRegistration({ status, fresh: fresh === '1', redirectUrl: redirectTarget }) ? redirectTarget : null}")
     expect(page).not.toMatch(/searchParams[^\n]*redirect/i)

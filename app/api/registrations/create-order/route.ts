@@ -58,6 +58,7 @@ import { builderFeeModelToEngine, SUPPORTED_FEE_MODEL } from '@/lib/events/build
 import { explicitFeeModel } from '@/lib/fees/explicitFeeModel'
 import { resolveEventFeeConfig, PRICING_UNAVAILABLE } from '@/lib/fees/resolveEventFeeConfig'
 import { isCheckoutFeeInputs, type FeeConfig, type FeeBreakdownRecord, type CheckoutFeeInputs } from '@/lib/fees/types'
+import { bookingTokenForRegistration } from '@/lib/tickets/bookingAccess'
 
 // ─── Request / response shapes ────────────────────────────────────────────────
 
@@ -610,10 +611,14 @@ export async function POST(
           // Already registered: nothing will be paid, so no checkout handoff is fetched —
           // asking Cashfree for a session for an order nobody may pay would be a pointless
           // network call on the duplicate path.
+          // Team Registration 2.0 · B2 — THIS attempt (its idempotency key) finished: a member-model booking's token rides
+          // along so its holder reaches their ticket. Absent for every other booking.
+          const bookingToken = await bookingTokenForRegistration(decision.registrationId)
           return NextResponse.json({
             orderId: claim.orderId, amount: existing.amount, currency: 'INR',
             provider: existing.provider,
             alreadyRegistered: true, registrationId: decision.registrationId,
+            ...(bookingToken ? { bookingToken } : {}),
           })
         }
 

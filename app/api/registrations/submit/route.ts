@@ -39,6 +39,7 @@ import { resolveServerEligibility }  from '@/lib/registrations/ageEligibility'
 import { resolveAttendeeIdentity }   from '@/lib/registrations/attendeeIdentity'
 import { validateTeamSubmission } from '@/lib/registrations/teamRegistration'
 import { bookingPrice } from '@/lib/registrations/teamPricing'
+import { bookingTokenForRegistration } from '@/lib/tickets/bookingAccess'
 import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 import type { IdentityField }        from '@/lib/registrations/attendeeIdentity'
 import type { RegistrationRules } from '@/components/wizard/registrationFormConfig'
@@ -160,7 +161,10 @@ export async function POST(
   // although it exists. Nothing is written here; a new attempt (a new key) is validated in full.
   const priorAttempt = await findIdempotentRegistration(slug, idempotencyKey)
   if (priorAttempt) {
-    return NextResponse.json({ success: true, registrationId: priorAttempt.registrationId, ticketCode: priorAttempt.ticketCode })
+    // Team Registration 2.0 · B2 — the same attempt (its idempotency key) gets its booking token back, so a member-model
+    // holder can open their success page and ticket. Absent for every other booking (response unchanged).
+    const bookingToken = await bookingTokenForRegistration(priorAttempt.registrationId)
+    return NextResponse.json({ success: true, registrationId: priorAttempt.registrationId, ticketCode: priorAttempt.ticketCode, ...(bookingToken ? { bookingToken } : {}) })
   }
 
   // Mandatory Terms & Conditions consent — enforced HERE, before createRegistration().
@@ -523,6 +527,8 @@ export async function POST(
       }
     }
 
+    // Team Registration 2.0 · B2 — the browser that created this booking receives its booking token (member-model only).
+    const bookingToken = await bookingTokenForRegistration(result.registrationId)
     return NextResponse.json({
       success:        true,
       registrationId: result.registrationId,
@@ -531,15 +537,18 @@ export async function POST(
       passName,
       selectedSessions,
       sessionsError,
+      ...(bookingToken ? { bookingToken } : {}),
     })
   } catch (err) {
     if (err instanceof IdempotencyHitError) {
+      const bookingToken = await bookingTokenForRegistration(err.registrationId)
       return NextResponse.json({
         success:        true,
         registrationId: err.registrationId,
         ticketCode:     err.ticketCode,
         eventName,
         passName,
+        ...(bookingToken ? { bookingToken } : {}),
       })
     }
     if (err instanceof WaiverNotAcceptedError) {

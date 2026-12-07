@@ -42,6 +42,8 @@ export interface SuccessClientProps {
   isPending:      boolean
   qrSvg:          string
   ticketPdfUrl:   string
+  /** The "View full ticket" link, built on the server (B2: carries the booking token for a team booking). */
+  ticketPageUrl:  string
   receiptUrl:     string | null
   eventSlug:      string
   calendarData?:  CalendarData
@@ -112,7 +114,7 @@ function StatusMark({ variant, reduce }: { variant: 'confirmed' | 'pending' | 'p
 export function SuccessClient(props: SuccessClientProps) {
   const {
     registrationId, ticketCode, eventName, passName, attendeeName, attendeeEmail,
-    status, qrSvg, ticketPdfUrl, receiptUrl, eventSlug, calendarData,
+    status, qrSvg, ticketPdfUrl, ticketPageUrl, receiptUrl, eventSlug, calendarData,
     dateLabel, timeLabel,
     directionsUrl, organizerEmail, organizerPhone, shareUrl, faqUrl, redirectUrl,
   } = props
@@ -314,7 +316,7 @@ export function SuccessClient(props: SuccessClientProps) {
                   </div>
                   <p className="mt-2 text-fs-xs text-hero-ink-soft">Show this QR at the entrance. It works offline once downloaded.</p>
                   <Link
-                    href={`/tickets/${registrationId}?success=1`}
+                    href={ticketPageUrl}
                     className="mt-3 inline-flex items-center gap-1.5 text-fs-sm font-medium text-action underline-offset-4 hover:underline"
                   >
                     View full ticket

@@ -239,7 +239,8 @@ describe('8–11 · webhook and client callback are idempotent in any order', ()
     // success envelope as a fresh settlement — so a client arriving after the webhook is
     // handed the registration that already exists rather than creating another.
     expect(verify).toMatch(/settleCapturedRegistration\(\{[\s\S]{0,260}source:\s*'verify'/)
-    expect(verify).toMatch(/outcome\.kind === 'settled' \|\| outcome\.kind === 'already_settled'[\s\S]{0,140}registrationId: outcome\.registrationId/)
+    // (Window widened for the Team Registration 2.0 · B2 booking-token lookup that now precedes the same answer.)
+    expect(verify).toMatch(/outcome\.kind === 'settled' \|\| outcome\.kind === 'already_settled'[\s\S]{0,500}registrationId: outcome\.registrationId/)
     expect(settle).toMatch(/return \{ kind: 'already_settled', registrationId: intent\.registrationId \}/)
   })
 

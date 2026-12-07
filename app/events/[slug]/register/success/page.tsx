@@ -17,6 +17,7 @@ import { SuccessClient, type CalendarData } from './SuccessClient'
 import type { Metadata } from 'next'
 import { buildMetadata } from '@/lib/marketing/seo'
 import { registrationRedirectFor, shouldRedirectAfterRegistration } from '@/lib/registrations/redirectUrl'
+import { bookingAccessAllowed, successTicketPageHref } from '@/lib/tickets/bookingAccess'
 
 // RD-LAUNCH-07 — noIndex: the URL carries a registration id and the page shows one
 // attendee's ticket code and QR. It must never be indexed.
@@ -52,15 +53,24 @@ export default async function RegistrationSuccessPage({
   searchParams,
 }: {
   params:       Promise<{ slug: string }>
-  searchParams: Promise<{ id?: string; fresh?: string }>
+  searchParams: Promise<{ id?: string; fresh?: string; token?: string }>
 }) {
   const { slug } = await params
-  const { id, fresh } = await searchParams
+  const { id, fresh, token } = await searchParams
 
   if (!id) notFound()
 
   const registration = await getRegistration(id)
   if (!registration || registration.eventSlug !== slug) notFound()
+
+  // Team Registration 2.0 · final-audit B2 — this page shows the booking's FULL ticket set (admitting QR, code, PDF,
+  // receipt), so a member-model booking needs its signed booking token here exactly as on /tickets/{id}: every member's
+  // own QR and link carry the booking id, and the id alone must not open the lead's ticket. The registering browser
+  // received the token in its own registration answer. Without it: a neutral confirmation that names nobody and mints
+  // no token. Every other booking is unchanged.
+  if (!bookingAccessAllowed(id, registration as { memberModel?: unknown }, token)) {
+    return <LockedTeamSuccess eventName={typeof registration.eventName === 'string' && registration.eventName ? registration.eventName : 'this event'} />
+  }
 
   const { ticketCode, eventName, passName, attendee, status, amount, paymentStatus } = registration
 
@@ -176,6 +186,8 @@ export default async function RegistrationSuccessPage({
           isPending={isPending}
           qrSvg={qrSvg}
           ticketPdfUrl={ticketPdfUrl}
+          // B2 — the booking token travels with a member-model booking's "View full ticket" link; plain otherwise.
+          ticketPageUrl={successTicketPageHref(id, registration as { memberModel?: unknown })}
           receiptUrl={receiptUrl}
           eventSlug={slug}
           calendarData={calendarData}
@@ -191,6 +203,26 @@ export default async function RegistrationSuccessPage({
           redirectUrl={shouldRedirectAfterRegistration({ status, fresh: fresh === '1', redirectUrl: redirectTarget }) ? redirectTarget : null}
         />
       </ToastProvider>
+    </EventUtilityLayout>
+  )
+}
+
+/**
+ * Team Registration 2.0 · B2 — a member-model booking opened WITHOUT its booking token (e.g. by a teammate holding the
+ * booking id from their own ticket). Confirms nothing about anyone: no name, email, QR, code, PDF or receipt, and no
+ * token is minted. The holder's own link (confirmation email, attendee portal) carries the token.
+ */
+function LockedTeamSuccess({ eventName }: { eventName: string }) {
+  return (
+    <EventUtilityLayout>
+      <section data-testid="team-success-locked" className="mx-auto flex max-w-lg flex-col gap-3 px-4 py-16 text-center">
+        <h1 className="text-fs-xl font-semibold text-foreground">Team registration for {eventName}</h1>
+        <p className="text-fs-sm text-muted-foreground">
+          This team booking&rsquo;s tickets open from the link in the booking confirmation email, or from the attendee
+          portal after signing in with the email used to register. Each team member can open their own ticket from
+          their own ticket link.
+        </p>
+      </section>
     </EventUtilityLayout>
   )
 }

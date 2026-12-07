@@ -33,6 +33,7 @@ import { settleCapturedRegistration, parkRefundedAtGateway, type SettlementOutco
 import { judgeVerifiedCapture, CAPTURE_LOOKUP_TIMEOUT_MS, type CaptureVerdict } from '@/lib/payments/verifiedCapture'
 import type { NormalizedPayment } from '@/lib/payments/providers/types'
 import type { SettlementSession } from '@/lib/payments/settlementIdentity'
+import { bookingTokenForRegistration } from '@/lib/tickets/bookingAccess'
 
 // ─── Request / response shapes ────────────────────────────────────────────────
 
@@ -310,7 +311,10 @@ export async function POST(
   })
 
   if (outcome.kind === 'settled' || outcome.kind === 'already_settled') {
-    return NextResponse.json({ success: true, registrationId: outcome.registrationId })
+    // Team Registration 2.0 · B2 — the payer (proven by the gateway's payment signature) gets the booking token of a
+    // member-model booking for their success page / ticket. Absent for every other booking (response unchanged).
+    const bookingToken = await bookingTokenForRegistration(outcome.registrationId)
+    return NextResponse.json({ success: true, registrationId: outcome.registrationId, ...(bookingToken ? { bookingToken } : {}) })
   }
 
   // PL-A2 · P1-02 — a recovery the settlement refused (a settlement / duplicate hold, refund

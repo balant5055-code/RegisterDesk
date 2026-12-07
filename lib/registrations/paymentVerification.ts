@@ -28,8 +28,8 @@
 
 /** What the client is allowed to do next. */
 export type VerifyOutcome =
-  /** Registration exists. Nothing more to do. */
-  | { kind: 'confirmed'; registrationId: string }
+  /** Registration exists. Nothing more to do. `bookingToken`: only for a team (member-model) booking — see bookingAccess. */
+  | { kind: 'confirmed'; registrationId: string; bookingToken?: string }
   /**
    * The server decided and refused. `error` is its own copy — verify-payment already
    * explains the refund where one was issued. A new payment attempt is permitted.
@@ -44,6 +44,8 @@ export type VerifyOutcome =
 export interface VerifyResponseLike {
   success?:        boolean
   registrationId?: string
+  /** Team Registration 2.0 · B2 — the member-model booking's holder token (absent for every other booking). */
+  bookingToken?:   string
   error?:          string
   reason?:         string
 }
@@ -105,7 +107,10 @@ export function classifyVerifyOutcome(input: {
   // Success is the ONLY path that needs both flags — a 200 without a registrationId has
   // not created anything and must not be treated as done.
   if (status === 200 && body?.success === true && body.registrationId) {
-    return { kind: 'confirmed', registrationId: body.registrationId }
+    return {
+      kind: 'confirmed', registrationId: body.registrationId,
+      ...(typeof body.bookingToken === 'string' && body.bookingToken ? { bookingToken: body.bookingToken } : {}),
+    }
   }
 
   if (isTransientVerifyStatus(status)) return { kind: 'transient', error: TRANSIENT_MESSAGE }

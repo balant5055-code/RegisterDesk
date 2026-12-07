@@ -25,6 +25,7 @@ import {
   classifyCreateOrderOutcome, CREATE_ORDER_TIMEOUT_MS,
   type VerifyOutcome, type VerifyResponseLike,
 } from '@/lib/registrations/paymentVerification'
+import { registrationSuccessHref } from '@/lib/registrations/successHref'
 import { TAX_INCLUSIVE_NOTE, FEES_ADDED_AT_CHECKOUT_NOTE } from '@/lib/pricing/copy'
 import type { FeeBreakdownRecord } from '@/lib/fees/types'
 import { buildAttendeeFeeBreakdown, formatPaise, type AttendeeFeeBreakdown } from '@/lib/fees/attendeeBreakdown'
@@ -1347,7 +1348,7 @@ export function RegisterClient({
       if (outcome.kind === 'confirmed') {
         rememberPayment(null)
         clearSavedForm()
-        router.push(`/events/${eventSlug}/register/success?fresh=1&id=${outcome.registrationId}`)
+        router.push(registrationSuccessHref(eventSlug, outcome.registrationId, outcome.bookingToken))
         return
       }
       if (outcome.kind === 'final') {
@@ -1383,7 +1384,7 @@ export function RegisterClient({
       // with the webhook as the real backstop for anything slower.
       for (let attempt = 0; attempt < 25; attempt++) {
         await new Promise(r => setTimeout(r, attempt === 0 ? 1500 : 3000))
-        type StatusBody = { state?: string; registrationId?: string }
+        type StatusBody = { state?: string; registrationId?: string; bookingToken?: string }
         let json: StatusBody | null = null
         try {
           const res = await fetch('/api/registrations/payment-status', {
@@ -1396,7 +1397,7 @@ export function RegisterClient({
         if (json?.state === 'confirmed' && json.registrationId) {
           rememberPayment(null)
           clearSavedForm()
-          router.push(`/events/${eventSlug}/register/success?fresh=1&id=${json.registrationId}`)
+          router.push(registrationSuccessHref(eventSlug, json.registrationId, json.bookingToken))
           return
         }
         if (json?.state === 'failed') {
@@ -1443,7 +1444,7 @@ export function RegisterClient({
           : { idempotencyKey: p.attemptKey, slug: eventSlug }),
       })
       const json = await res.json() as {
-        state?: string; registrationId?: string; canRetry?: boolean; reason?: string
+        state?: string; registrationId?: string; bookingToken?: string; canRetry?: boolean; reason?: string
       }
 
       // RD-PAY-P0-5 — the attempt never claimed an order, so the browser never received one
@@ -1458,7 +1459,7 @@ export function RegisterClient({
       if (json.state === 'confirmed' && json.registrationId) {
         rememberPayment(null)
         clearSavedForm()
-        router.push(`/events/${eventSlug}/register/success?fresh=1&id=${json.registrationId}`)
+        router.push(registrationSuccessHref(eventSlug, json.registrationId, json.bookingToken))
         return
       }
       if (json.state === 'failed') {
@@ -1860,12 +1861,12 @@ export function RegisterClient({
         method: 'POST', headers, body: JSON.stringify(requestBody),
       })
       const json = await res.json() as {
-        success: boolean; registrationId?: string; error?: string; reason?: string
+        success: boolean; registrationId?: string; bookingToken?: string; error?: string; reason?: string
       }
       if (json.reason === 'WAIVER_CHANGED') announceStaleWaiver()
       if (json.success && json.registrationId) {
         clearSavedForm()
-        router.push(`/events/${eventSlug}/register/success?fresh=1&id=${json.registrationId}`)
+        router.push(registrationSuccessHref(eventSlug, json.registrationId, json.bookingToken))
         return
       }
       setSubmitError(json.error ?? 'Registration failed. Please try again.')
@@ -1889,7 +1890,7 @@ export function RegisterClient({
           checkout?: CheckoutHandoff
           keyId?: string
           reason?: string; reused?: boolean
-          alreadyRegistered?: boolean; registrationId?: string
+          alreadyRegistered?: boolean; registrationId?: string; bookingToken?: string
           financials?: FeeBreakdownRecord
           /** RD-B4 Task 6 — the server priced this at ₹0 (a coupon): no order exists, nothing to pay. */
           isCouponFree?: boolean
@@ -1961,7 +1962,7 @@ export function RegisterClient({
         if (orderJson.alreadyRegistered && orderJson.registrationId) {
           rememberPayment(null)
           clearSavedForm()
-          router.push(`/events/${eventSlug}/register/success?fresh=1&id=${orderJson.registrationId}`)
+          router.push(registrationSuccessHref(eventSlug, orderJson.registrationId, orderJson.bookingToken))
           return
         }
 

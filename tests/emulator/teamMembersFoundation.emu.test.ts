@@ -147,17 +147,18 @@ describeEmu('Team Registration 2.0 · Phase 1 — member data foundation', () =>
   }
   async function order(teamRec: ReturnType<typeof team>) {
     const k = ++n
+    // The exact request body, returned too so a test can REPLAY the same attempt (same idempotency key).
+    const body = { slug: PAID_EV, passId: 'p-team', attendee: { name: `Payer ${k}`, email: `payer${k}.${P}@test.dev` }, formResponses: {},
+      idempotencyKey: `tmk${P}x${k}AAAAAAAAAAAA`, termsAccepted: true, registrationType: 'team', team: teamRec }
     const o = await json(await createOrder(new NextRequest('http://x/api/registrations/create-order', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slug: PAID_EV, passId: 'p-team', attendee: { name: `Payer ${k}`, email: `payer${k}.${P}@test.dev` }, formResponses: {},
-        idempotencyKey: `tmk${P}x${k}AAAAAAAAAAAA`, termsAccepted: true, registrationType: 'team', team: teamRec }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     })))
     expect(o.status, JSON.stringify(o.body)).toBe(200)
     const orderId = o.body.orderId as string
     const amount  = (await db.doc(`paymentIntents/${orderId}`).get()).data()!.amount as number
     const payId = `pay_tm_${P}_${k}`
     h.payments.set(orderId, [{ id: payId, order_id: orderId, status: 'captured', amount, currency: 'INR' }])
-    return { orderId, payId, amount }
+    return { orderId, payId, amount, body }
   }
   const verifyCall = (orderId: string, payId: string) => verify(new NextRequest('http://x/api/registrations/verify-payment', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -384,6 +385,124 @@ describeEmu('Team Registration 2.0 · Phase 1 — member data foundation', () =>
     expect(r).not.toHaveProperty('memberModel')
     expect(r).not.toHaveProperty('registrationType')
     expect(await membersOf(out.registrationId)).toHaveLength(0)
+  }, T)
+
+  // ── Final-audit B2 follow-up — the registration SUCCESS page and its "View full ticket" link ────────────────────
+  // The REAL server components are called (no rendering): what they decide is visible in the element tree they return.
+  type El = { type?: unknown; props?: Record<string, unknown> }
+  const findEl = (node: unknown, pred: (e: El) => boolean): El | null => {
+    if (!node || typeof node !== 'object') return null
+    if (Array.isArray(node)) { for (const c of node) { const f = findEl(c, pred); if (f) return f } return null }
+    const e = node as El
+    if (pred(e)) return e
+    return findEl(e.props?.children, pred)
+  }
+  const nameOf = (e: El) => (typeof e.type === 'function' ? (e.type as { name?: string }).name : undefined)
+  const successPage = async (id: string, slug: string, token?: string) => {
+    const { default: Page } = await import('@/app/events/[slug]/register/success/page')
+    return Page({ params: Promise.resolve({ slug }), searchParams: Promise.resolve({ id, fresh: '1', ...(token !== undefined ? { token } : {}) }) })
+  }
+  const successClientOf = (tree: unknown) => findEl(tree, e => nameOf(e) === 'SuccessClient')
+  const lockedOf = (tree: unknown) => findEl(tree, e => nameOf(e) === 'LockedTeamSuccess')
+  const ticketTitle = async (id: string, token?: string) => {
+    const { generateMetadata } = await import('@/app/tickets/[registrationId]/page')
+    const m = await generateMetadata({ params: Promise.resolve({ registrationId: id }), searchParams: Promise.resolve(token ? { token } : {}) } as never)
+    return String(m.title ?? '')
+  }
+  const memberPage = async (id: string, memberId: string, token?: string) => {
+    const { default: Page } = await import('@/app/tickets/[registrationId]/members/[memberId]/page')
+    return Page({ params: Promise.resolve({ registrationId: id, memberId }), searchParams: Promise.resolve(token ? { token } : {}) })
+  }
+
+  it('B2 success · a TEAM booking: the success page needs the holder token; its link opens the team ticket; members keep their own', async () => {
+    h.flag = 'on'
+    const { signTicketToken, verifyTicketToken } = await import('@/lib/tickets/generate')
+    const { signMemberTicketToken } = await import('@/lib/tickets/memberTickets')
+    const out = await free(team('Vegas', 2))
+    const id = out.registrationId
+    expect((await reg(id)).memberModel).toBe('v2')
+    const ms = await membersOf(id)
+    const other = (await free(team('Other', 2))).registrationId
+
+    // Without a token, with another booking's token, or with a MEMBER's own token: locked — no SuccessClient (no QR,
+    // code, PDF, receipt or token) for anyone holding only the booking id.
+    for (const tok of [undefined, '', 'garbage', signTicketToken(other), signMemberTicketToken(ms[1].id)]) {
+      const tree = await successPage(id, FREE_EV, tok)
+      expect(lockedOf(tree), String(tok)).not.toBeNull()
+      expect(successClientOf(tree), String(tok)).toBeNull()
+    }
+
+    // The holder's token (what the registration API returns to the registering browser): the full page, and the
+    // "View full ticket" link carries a token valid for THIS booking only.
+    const tree = await successPage(id, FREE_EV, signTicketToken(id))
+    expect(lockedOf(tree)).toBeNull()
+    const sc = successClientOf(tree)!.props!
+    expect(sc.registrationId).toBe(id)
+    expect(String(sc.qrSvg)).toContain('<svg')
+    const href = String(sc.ticketPageUrl)
+    expect(href).toMatch(new RegExp(`^/tickets/${id}\\?token=[^&]+&success=1$`))
+    const linkToken = new URL(href, 'http://x').searchParams.get('token')!
+    expect(verifyTicketToken(id, linkToken)).toBe(true)
+    expect(verifyTicketToken(other, linkToken)).toBe(false)
+
+    // The ticket page itself: opened by that link; without it, the neutral team stub.
+    expect(await ticketTitle(id, linkToken)).toMatch(/^Ticket – /)
+    expect(await ticketTitle(id)).toBe('Team ticket – RegisterDesk')
+    expect(await ticketTitle(id, signMemberTicketToken(ms[1].id))).toBe('Team ticket – RegisterDesk')
+
+    // Members: each opens their OWN ticket with their own token; never with no token or a teammate's token. The holder's
+    // booking token opens any member's page (the leader holds the whole booking).
+    await expect(memberPage(id, ms[1].id, signMemberTicketToken(ms[1].id))).resolves.toBeTruthy()
+    await expect(memberPage(id, ms[1].id)).rejects.toThrow()
+    await expect(memberPage(id, ms[1].id, signMemberTicketToken(ms[2].id))).rejects.toThrow()
+    await expect(memberPage(id, ms[2].id, linkToken)).resolves.toBeTruthy()
+  }, T)
+
+  it('B2 success · an INDIVIDUAL booking is unchanged: no token needed, the plain link, the ticket page as before', async () => {
+    for (const flag of ['on', 'off'] as const) {
+      h.flag = flag
+      const out = await free(null)
+      const id = out.registrationId
+      expect((await reg(id)).memberModel).toBeUndefined()
+      const tree = await successPage(id, FREE_EV)
+      expect(lockedOf(tree), flag).toBeNull()
+      const sc = successClientOf(tree)!.props!
+      expect(sc.ticketPageUrl, flag).toBe(`/tickets/${id}?success=1`)
+      expect(String(sc.qrSvg)).toContain('<svg')
+      expect(await ticketTitle(id), flag).toMatch(/^Ticket – /)
+    }
+  }, T)
+
+  it('B2 success · verify-payment, payment-status and a replayed create-order hand the PAYER the booking token (team only)', async () => {
+    const { verifyTicketToken } = await import('@/lib/tickets/generate')
+    const { POST: paymentStatus } = await import('@/app/api/registrations/payment-status/route')
+    const status = (b: Record<string, unknown>) => paymentStatus(new NextRequest('http://x/api/registrations/payment-status', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })).then(json)
+    const replay = (b: Record<string, unknown>) => createOrder(new NextRequest('http://x/api/registrations/create-order', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })).then(json)
+
+    h.flag = 'on'
+    const o = await order(team('Hawks', 2))
+    const v = await verifyCall(o.orderId, o.payId)
+    expect(v.status, JSON.stringify(v.body)).toBe(200)
+    const id = v.body.registrationId as string
+    const tok = v.body.bookingToken as string
+    expect(typeof tok).toBe('string')
+    expect(verifyTicketToken(id, tok)).toBe(true)
+    // payment-status (the caller holds the gateway order id) and the SAME attempt replayed: the same token.
+    const s = await status({ orderId: o.orderId })
+    expect(s.body).toMatchObject({ state: 'confirmed', registrationId: id, bookingToken: tok })
+    const r = await replay(o.body)
+    expect(r.body).toMatchObject({ alreadyRegistered: true, registrationId: id, bookingToken: tok })
+
+    // Flag OFF: a team is a legacy booking (no member model) — every answer is exactly as before, with no token.
+    h.flag = 'off'
+    const o2 = await order(team('Owls', 2))
+    const v2 = await verifyCall(o2.orderId, o2.payId)
+    expect(v2.status).toBe(200)
+    expect(v2.body).not.toHaveProperty('bookingToken')
+    expect((await status({ orderId: o2.orderId })).body).not.toHaveProperty('bookingToken')
+    expect((await replay(o2.body)).body).not.toHaveProperty('bookingToken')
   }, T)
 
   it('an EXISTING team booking (written before the flag) is never back-filled or given invented members', async () => {

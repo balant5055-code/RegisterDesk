@@ -23,6 +23,7 @@ import { resolvePaymentProvider } from '@/lib/payments/providers'
 import { getClientIp }      from '@/lib/rateLimit'
 import { checkDistributedRateLimit } from '@/lib/rateLimit/redis'
 import { captureFinancialError }     from '@/lib/monitoring/sentry'
+import { bookingTokenForRegistration } from '@/lib/tickets/bookingAccess'
 
 export type PaymentStatusState =
   /** Settled. A registration exists for this order. */
@@ -111,7 +112,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<PaymentStatus
   if (!intent) return NextResponse.json({ state: 'unknown', canRetry: false })
 
   if (intent.status === 'paid' && intent.registrationId) {
-    return NextResponse.json({ state: 'confirmed', registrationId: intent.registrationId, canRetry: false })
+    // Team Registration 2.0 · B2 — the caller holds this attempt's gateway order id (issued only to the browser that created
+    // it): a member-model booking's token rides along for the success page. Absent for every other booking.
+    const bookingToken = await bookingTokenForRegistration(intent.registrationId)
+    return NextResponse.json({ state: 'confirmed', registrationId: intent.registrationId, canRetry: false, ...(bookingToken ? { bookingToken } : {}) })
   }
 
   // Terminal: verify-payment and the webhook both refund BEFORE marking an intent failed,

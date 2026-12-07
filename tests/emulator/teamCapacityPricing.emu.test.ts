@@ -325,6 +325,39 @@ describeEmu('Team Registration 2.0 · Phase 9 — capacity counting and team pri
     expect([reg.discountAmount, reg.originalAmount]).toEqual([150000, 150000])
   }, T)
 
+  // Final-audit B2 follow-up — the REAL submit route hands the registering browser its team booking's token (for the
+  // success page / ticket link), returns it again on the same attempt's replay, and gives every other booking none.
+  it('B2 success · submit: a team booking’s holder gets its booking token (also on replay); individuals and flag-OFF teams get none', async () => {
+    const { verifyTicketToken } = await import('@/lib/tickets/generate')
+    const s = await ev('b2tok')
+    const lead = () => ({ name: 'Lead', email: `b2.${P}.${++n}@test.dev` })
+    const teamBody = () => ({ registrationType: 'team', team: { name: `B${++n}`, members: [{ name: 'A' }, { name: 'B' }] } })
+
+    h.flag = true
+    const key = `${P}b2key${String(++n).padStart(14, '0')}`
+    const body = { slug: s, passId: 'p-free', attendee: lead(), formResponses: {}, termsAccepted: true, idempotencyKey: key, ...teamBody() }
+    const t = await post('submit', body)
+    expect(t.status, JSON.stringify(t.body)).toBeLessThan(300)
+    const id = t.body.registrationId as string
+    expect((await db.doc(`registrations/${id}`).get()).get('memberModel')).toBe('v2')
+    expect(typeof t.body.bookingToken).toBe('string')
+    expect(verifyTicketToken(id, t.body.bookingToken as string)).toBe(true)
+    const again = await post('submit', body)                       // the same attempt (idempotency key) replayed
+    expect(again.body).toMatchObject({ success: true, registrationId: id, bookingToken: t.body.bookingToken })
+
+    const ind = await post('submit', { slug: s, passId: 'p-free', attendee: lead(), formResponses: {}, termsAccepted: true })
+    expect(ind.status, JSON.stringify(ind.body)).toBeLessThan(300)
+    expect(ind.body).not.toHaveProperty('bookingToken')
+
+    h.flag = false
+    try {
+      const legacy = await post('submit', { slug: s, passId: 'p-free', attendee: lead(), formResponses: {}, termsAccepted: true, ...teamBody() })
+      expect(legacy.status, JSON.stringify(legacy.body)).toBeLessThan(300)
+      expect((await db.doc(`registrations/${legacy.body.registrationId as string}`).get()).get('memberModel')).toBeUndefined()
+      expect(legacy.body).not.toHaveProperty('bookingToken')
+    } finally { h.flag = true }
+  }, T)
+
   it('WALK-IN team: the desk collects pass price × team; complimentary needs its reason and records ₹0', async () => {
     const s = await ev('walkin', { capacityUnit: 'person' }, { capacityUnit: 'person' })
     h.uid = OWNER
