@@ -434,14 +434,33 @@ async function recoverUnattributed(
   // only be reached when a paymentIntents read fails, which has not been observed.
   const withOrder = candidates.filter(r => !!r.gatewayOrderId)
   let failed = false
+  // The attribution test itself — byte-for-byte the same conditions as before.
+  const admit = (
+    r: RegistrationRefundDocument, snap: { exists: boolean; data(): unknown } | undefined,
+  ): RegistrationRefundDocument | null => {
+    if (!snap) return null
+    if (!snap.exists) return null
+    const intent = snap.data() as { organizerUid?: unknown; eventSlug?: unknown }
+    if (intent.organizerUid !== organizerUid) return null
+    if (eventSlug && intent.eventSlug !== eventSlug) return null
+    return r
+  }
+  // F6 · ONE getAll for the (deduplicated) intents instead of one round trip each. Same
+  // documents, same test. getAll is all-or-nothing, so if it fails the per-intent reads below
+  // run instead — keeping the isolated "every candidate that resolved" behaviour.
+  const orderIds = Array.from(new Set(withOrder.map(r => r.gatewayOrderId!)))
+  if (orderIds.length > 0) {
+    const snaps = await adminDb.getAll(...orderIds.map(id => adminDb.collection('paymentIntents').doc(id)))
+      .catch(() => null)
+    if (snaps) {
+      const byId = new Map(orderIds.map((id, i) => [id, snaps[i]] as const))
+      return { records: withOrder.filter(r => admit(r, byId.get(r.gatewayOrderId!)) !== null), complete: true }
+    }
+  }
   const checked = await Promise.all(withOrder.map(async r => {
     try {
       const snap = await adminDb.collection('paymentIntents').doc(r.gatewayOrderId!).get()
-      if (!snap.exists) return null
-      const intent = snap.data() as { organizerUid?: unknown; eventSlug?: unknown }
-      if (intent.organizerUid !== organizerUid) return null
-      if (eventSlug && intent.eventSlug !== eventSlug) return null
-      return r
+      return admit(r, snap)
     } catch { failed = true; return null }
   }))
   const out = checked.filter((r): r is RegistrationRefundDocument => r !== null)

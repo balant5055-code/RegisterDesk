@@ -91,7 +91,8 @@ describe('2 — the hub no longer averages over a capped sample', () => {
   })
 
   it('event scope is resolved by the SERVER, not by filtering arrays', () => {
-    expect(HUB).toContain('`/api/organizer/dashboard?eventId=${encodeURIComponent(selectedEventId)}`')
+    // F2/F6 · the id is the resolved request target (never fetched before the selection is certain).
+    expect(HUB).toContain('`${REPORT_ENDPOINT}?eventId=${encodeURIComponent(reqEvent)}`')
     // The old page filtered its two fetched arrays instead.
     expect(HUB).not.toMatch(/registrations\.filter\(r => r\.eventSlug/)
   })

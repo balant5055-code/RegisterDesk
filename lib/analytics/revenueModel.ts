@@ -15,7 +15,10 @@
 // Five money figures reach this module and NONE of them is interchangeable:
 //
 //   confirmedRevenue  Σ ticket `amount` over CONFIRMED registrations. Refund-STABLE.
-//   netRevenue        the above, less COMPLETED refunds. A different question.
+//   netRevenue        the above, less completed refunds ON REGISTRATIONS STILL CONFIRMED
+//                     (RD-FIN-02). A refund that cancelled/refunded its registration already
+//                     left confirmed revenue and is never subtracted a second time — so
+//                     net ≠ confirmed − refunds whenever such refunds exist. A different question.
 //   grossCollected    what the payment GATEWAY captured. A different population.
 //   netSettlement     the gateway's own net, after its fees.
 //   refunds           money actually returned, from the refund ledger.
@@ -84,10 +87,10 @@ export function revenueHeadlines(r: RevenueAnalytics): MoneyRow[] {
       definition: 'Ticket value of confirmed registrations, all time',
       money: r.confirmedRevenue, tone: 'primary' },
     { key: 'refunds', label: 'Completed refunds',
-      definition: 'Money returned, from the refund ledger',
+      definition: 'All money returned, from the refund ledger — including refunds on registrations no longer confirmed',
       money: r.refunds, tone: 'danger' },
     { key: 'net', label: 'Net revenue',
-      definition: 'Confirmed revenue less completed refunds',
+      definition: 'Confirmed revenue less refunds on registrations still confirmed — fully refunded or cancelled registrations are already outside confirmed revenue',
       money: r.netRevenue, tone: 'positive' },
   ]
 }

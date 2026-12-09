@@ -923,7 +923,9 @@ describe('no test/demo event is hidden, because nothing authoritative says which
   it('eligibility is the EXISTING product rule, applied in the route', () => {
     // published (has a publishedAt) AND not filed under the Archived tab AND has a slug.
     // The same set every other workspace aggregate uses — not a second definition.
-    expect(ROUTE_SRC).toContain("const dashboardDrafts = drafts.filter(d => d.publishedAt && !isArchivedTabEvent(d))")
+    // F2 · the live branch is unchanged; ?scope=reporting (Reports only) uses the shared reporting predicate.
+    expect(ROUTE_SRC).toContain(": drafts.filter(d => d.publishedAt && !isArchivedTabEvent(d))")
+    expect(ROUTE_SRC).toContain("? drafts.filter(d => d.publishedAt && inReportingScope(d, includeArchived))")
     expect(ROUTE_SRC).toContain('const slugList = Array.from(new Set(')
   })
 

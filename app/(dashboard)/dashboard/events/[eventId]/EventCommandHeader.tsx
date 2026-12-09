@@ -212,7 +212,8 @@ export default function EventCommandHeader({
               { label: 'registered',   metric: registrationsMetric(event) },
               { label: 'checked in',   metric: checkedInMetric(event) },
               ...(event.isFreeEvent ? [] : [{ label: 'revenue', metric: revenueMetric(event) }]),
-              { label: 'capacity',     metric: capacityMetric },
+              // F5 · the EVENT-level (licensed, gate-enforced) capacity — not any pass's limit.
+              { label: 'event capacity', metric: capacityMetric },
             ]}
           />
         </div>

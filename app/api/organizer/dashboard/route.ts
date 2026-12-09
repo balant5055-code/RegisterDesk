@@ -5,12 +5,18 @@
 // Called once on page load; the page derives all sections from this response.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { COLLECTIONS as CERT_COLLECTIONS } from '@/lib/certificates/constants'
+import { getFeatureFlags } from '@/lib/config/resolveFeatureFlags'
+import {
+  CERTIFICATE_PROMPT_TITLE, certificatesTabHref, settingsNameATemplate, shouldPromptCertificateSetup,
+  type CertificateSettingsLike,
+} from '@/lib/dashboard/certificateSetup'
 import { adminDb }                   from '@/lib/firebase/admin'
-import { authorizeAnyWorkspace }     from '@/lib/team/workspace'
+import { authorizeAnyWorkspace, callerProfileSnapshot } from '@/lib/team/workspace'
 import { ensureOrganizerProfile }    from '@/lib/organizer/ensureProfile'
 import { deriveLifecycleStatus } from '@/lib/events/lifecycle'
 import { presentEventStatus } from '@/lib/events/eventContext'
-import { isArchivedTabEvent } from '@/lib/events/listingTabs'
+import { isArchivedTabEvent, inReportingScope } from '@/lib/events/listingTabs'
 import { revenueStateFromCounterMap, toConfirmedRevenueFields } from '@/lib/finance/revenueState'
 import {
   readActivityPage, ACTIVITY_PAGE_SIZE,
@@ -140,7 +146,7 @@ function tsToDate(ts: unknown): Date | null {
 
 export interface DashboardAlert {
   type:      'nearly_full' | 'comm_payment_pending' | 'cert_missing' | 'reg_closing_soon'
-  severity:  'critical' | 'warning'
+  severity:  'critical' | 'warning' | 'info'
   title:     string
   meta:      string
   eventSlug: string | null
@@ -667,6 +673,8 @@ export interface DashboardData {
   waitlistUnavailable: boolean
   /** Every status total, so the card can show counts AND percentages from one source. */
   registrationTotals: RegistrationTotals
+  /** F2 · present only for `?scope=reporting` (the Reports page): what the aggregate set includes. */
+  reporting?: { includeArchived: boolean } | null
   /** True when at least one event's counts could not be read. The client must NOT render
    *  these two charts as authoritative zeros when this is set. */
   analyticsUnavailable?: boolean
@@ -775,6 +783,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeAnyWorkspace(req)
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
   const uid = authz.workspaceUid
+  const reusableProfile = authz.callerUid === uid
+    ? (callerProfileSnapshot(authz) as { exists: boolean; data(): Record<string, unknown> | undefined } | null)
+    : null
   // The same permission /api/organizer/finance requires, so the two endpoints agree about
   // who may see money. Declared here because it now gates the finance READS themselves —
   // an unauthorized caller must not cost the workspace those queries either.
@@ -831,6 +842,23 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // can have happened. `eventPublished: false` travels with the payload so the UI states
   // WHY it is empty instead of presenting "0 registrations" as a business result.
   const requestedEventId = req.nextUrl.searchParams.get('eventId')?.trim() || null
+  // ═══ F2 · THE REPORTING SCOPE (Reports page only) ═══════════════════════════
+  // The live dashboard answers "what needs me now" and excludes everything filed under the
+  // Archived TAB (completed, cancelled, archived, unpublished). Reports answers "what did my
+  // events do", and reused that rule — so a finished event's registrations and revenue
+  // vanished from the workspace report the moment it completed.
+  //
+  // `?scope=reporting` changes ONLY the workspace aggregate set and the event list:
+  //   • registrations / revenue: every event that was ever published — published,
+  //     registration_closed, completed, cancelled, unpublished — and archived only with
+  //     `includeArchived=1` (the Reports toggle);
+  //   • the event list (counts, status breakdown): every lifecycle, drafts included, with
+  //     archived again opt-in.
+  // Without the parameter nothing changes: the live dashboard, welcome page, activity feed
+  // and alerts keep `isArchivedTabEvent`. Authorization and ownership are unchanged — the set
+  // is still this workspace's own drafts, and an `eventId` selection still wins.
+  const reportingScope  = req.nextUrl.searchParams.get('scope') === 'reporting'
+  const includeArchived = reportingScope && req.nextUrl.searchParams.get('includeArchived') === '1'
   let selectedSlug: string | null = null
   let selectedName: string | null = null
   /** True when the selection is an event that has never been published (no public slug). */
@@ -928,7 +956,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     // by lib/dashboard/activityFeed, which fetches ONE page — so the dashboard no longer
     // transfers 60 registration documents on every load to render ten rows, and the paging
     // endpoint cannot drift from page 1 in its scope, window or tie-break.
-    adminDb.collection('users').doc(uid).get(),
+    // F6 · the owner's own profile was already read by authorization in THIS request
+    // (classification → moderation); reuse that snapshot. A member viewing someone else's
+    // workspace, or a caller whose classification read nothing, reads it here as before.
+    reusableProfile ?? adminDb.collection('users').doc(uid).get(),
     // ═══ RD-DASH-06 · COMMUNICATION USAGE ══════════════════════════════════
     // THREE aggregates became ONE call to a dedicated reader, and the reason is that all
     // three were reporting zeros that were not zeros:
@@ -950,7 +981,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     // usage read above, so the two communication cards can never disagree about which
     // event they are describing.
     readBroadcastActivity(uid, { scoped, slug: selectedSlug }),
-    getWalletBalance(uid),
+    // F6 · the balance is returned ONLY inside the finance block below, so a caller without
+    // `transactions` no longer pays for reading it.
+    financeAllowed ? getWalletBalance(uid) : Promise.resolve(0),
     // RD-DASH-13 §3A · the `walletTransactions` read is GONE. It fetched 12 documents on
     // every load to populate `recentTransactions`, which a repo-wide search found is
     // rendered by nothing — not by /dashboard, not by /welcome (the only other consumer
@@ -1064,7 +1097,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // NOT the same question as `isArchivedEvent`, which means the genuine permanent archived
   // state and gates permanent DELETION. An unpublished event is excluded from the dashboard
   // yet stays editable, restorable, and NOT permanently deletable.
-  const dashboardDrafts = drafts.filter(d => d.publishedAt && !isArchivedTabEvent(d))
+  const dashboardDrafts = reportingScope
+    ? drafts.filter(d => d.publishedAt && inReportingScope(d, includeArchived))   // F2 · Reports only
+    : drafts.filter(d => d.publishedAt && !isArchivedTabEvent(d))
   const slugList = Array.from(new Set(
     dashboardDrafts.map(slugOfDraft).filter((s): s is string => !!s),
   ))
@@ -1123,6 +1158,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const counterRefs = lookupSlugs.map(s  => adminDb.collection('registrationCounters').doc(s))
   const certDraftIds = Array.from(new Set([...draftIdList, ...lookupDrafts.map(d => d.id as string)]))
   const certRefs    = certDraftIds.map(id => adminDb.collection('certificateTemplates').doc(id))
+  // F7 · the CURRENT template model: certificateSettings/{draftId}.activeTemplateId and
+  // assignmentRules[].templateId. The legacy design doc above is only one of three signals.
+  const certSettingsRefs = certDraftIds.map(id => adminDb.collection(CERT_COLLECTIONS.SETTINGS).doc(id))
   // eventLicenses is keyed by event SLUG, so the scoped set addresses it directly: ONE
   // document in event mode, N in all-events mode — the same ids already in hand.
   const licenseSlugs = scoped ? scopedSlugs : slugList
@@ -1142,10 +1180,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // reads beside it degrade individually and do not take the page down: a missing
   // certificate template only suppresses an alert, and a missing licence document is
   // already handled as "no licence yet".
-  const [counterSnapsResult, certSnaps, licenseSnaps] = await Promise.all([
+  const [counterSnapsResult, certSnaps, licenseSnaps, certSettingsSnaps, certificatesFlag] = await Promise.all([
     counterRefs.length ? adminDb.getAll(...counterRefs).catch(() => null) : Promise.resolve([]),
     certRefs.length    ? adminDb.getAll(...certRefs).catch(() => [])      : Promise.resolve([]),
     licenseRefs.length ? adminDb.getAll(...licenseRefs).catch(() => [])   : Promise.resolve([]),
+    // F7 · both degrade to "unknown", which keeps the (informational) prompt — never an error.
+    certSettingsRefs.length ? adminDb.getAll(...certSettingsRefs).catch(() => null) : Promise.resolve([]),
+    getFeatureFlags().then(f => f.certificates !== false).catch(() => null),
   ])
   if (counterSnapsResult === null) {
     return NextResponse.json(
@@ -1189,7 +1230,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // Self-healing fallback: confirmed-revenue aggregate for any event whose stats
   // doc predates the backfill. One indexed sum per event, no document transfer;
   // empty in steady state (after reconciliation stamps statsVersion).
-  if (revenueFallbackSlugs.length) {
+  //
+  // F6 · money only — every reader of these sums is behind `financeAllowed` (the revenue KPI, the
+  // per-event revenue state, the finance block), so an unauthorized caller does not issue them.
+  if (financeAllowed && revenueFallbackSlugs.length) {
     // RD-FIN-02 B5 · the ONE ticket-revenue definition (Σ amount − Σ attendee fees) — the same helper
     // Analytics, the Events list, Finance and reconciliation use. An unreadable sum stays null (unknown).
     const sums = await Promise.all(revenueFallbackSlugs.map(slug =>
@@ -1201,6 +1245,25 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   certSnaps.forEach((snap, i) => {
     if (snap.exists) certTemplateSet.add(certDraftIds[i])
   })
+  // F7 · settings that name an active template (or a program template) count as configured.
+  const certSettingsById = new Map<string, CertificateSettingsLike | null>()
+  ;(certSettingsSnaps ?? []).forEach((snap, i) => {
+    certSettingsById.set(certDraftIds[i], snap.exists ? (snap.data() as CertificateSettingsLike) : null)
+  })
+  // F7 · issued certificates suppress the prompt. Counted ONLY for live events that would
+  // otherwise be prompted (count aggregations, run in parallel, each failure → unknown).
+  const certCandidates = certificatesFlag === false ? [] : lookupDrafts
+    .filter(d => deriveLifecycleStatus(d) === 'published')
+    .map(d => d.id as string)
+    .filter(id => !certTemplateSet.has(id) && !settingsNameATemplate(certSettingsById.get(id) ?? null))
+  const issuedCounts = new Map<string, number | null>()
+  if (certCandidates.length) {
+    const counts = await Promise.all(certCandidates.map(id =>
+      adminDb.collection(CERT_COLLECTIONS.CERTIFICATES)
+        .where('eventId', '==', id).where('organizerUid', '==', uid)
+        .count().get().then(s => s.data().count).catch(() => null)))
+    certCandidates.forEach((id, i) => issuedCounts.set(id, counts[i]))
+  }
 
   // ── Overview ───────────────────────────────────────────────────────────────
 
@@ -1287,12 +1350,17 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       }
     }
 
-    // Certificate template missing
-    if (!certTemplateSet.has(draftId)) {
+    // F7 · no certificate template yet — informational, and only when it is actually true.
+    if (shouldPromptCertificateSetup({
+      legacyTemplateExists: certTemplateSet.has(draftId),
+      settings:             certSettingsById.get(draftId) ?? null,
+      issuedCount:          issuedCounts.get(draftId) ?? null,
+      featureEnabled:       certificatesFlag,
+    })) {
       alerts.push({
-        type: 'cert_missing', severity: 'warning',
-        title: 'Certificate template missing',
-        meta:  `Set up certificates for ${name}`,
+        type: 'cert_missing', severity: 'info',
+        title: CERTIFICATE_PROMPT_TITLE,
+        meta:  `Add one in ${name}'s Certificates tab if you plan to issue certificates`,
         eventSlug: slug, eventDraftId: draftId,
       })
     }
@@ -1350,11 +1418,51 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // and the materialised wallet stores only the two combined. Cost is one count + one sum,
   // no documents transferred, on an index that already exists.
   // from/to null ⇒ the WHOLE lifetime, matching the KPI's all-time basis.
-  const ledger = await getLedgerTotals({
+  //
+  // ═══ F6 · ONE WAVE, NOT FOUR ═══════════════════════════════════════════════
+  // The ledger, the two remaining finance readers and the activity feed each depend only on
+  // values already resolved above (uid, scope, the slug sets) — never on each other — yet they
+  // were awaited one after another. They now start together and are awaited where they were
+  // used. Every one keeps its own `.catch`, so none can reject the wave, and each still
+  // degrades to its own "unavailable" exactly as before. Bounded: four reads in flight.
+  const ledgerP = getLedgerTotals({
     organizerUid: uid,
     eventSlug:    scoped ? selectedSlug : null,
     from: null, to: null,
   }).catch(() => null)
+  const settlementSlugs = scoped ? scopedSlugs : Array.from(new Set(ownedSlugs.values()))
+  const financeReadsP = Promise.all([
+    financeAllowed && settlementSlugs.length > 0
+      ? getAttendeePaid(settlementSlugs, ATTENDEE_PAID_STATUSES).catch(() => null)
+      : Promise.resolve(null),
+    financeAllowed
+      ? getRefundTotals({
+          organizerUid: uid,
+          eventSlug:    scoped ? selectedSlug : null,
+          from: null, to: null,
+        }).catch(() => null)
+      : Promise.resolve(null),
+  ])
+  const activityP: Promise<ActivityPage> = readActivityPage({
+    organizerUid:   uid,
+    eventSlug:      scoped ? selectedSlug : null,
+    dashboardSlugs: slugList,
+    since:          cutoff90,
+    // RD-ANALYTICS-12-17 · the union that already grants attendee names in this product:
+    // `registrations` (registration lists and exports) or `transactions` (payment issues).
+    // Neither ⇒ the name is not read and not returned. See ActivityScope for the reasoning.
+    canReadAttendeeName: authz.permissions.includes('registrations')
+                      || authz.permissions.includes('transactions'),
+    // ═══ RD-DASH-15 · A FAILED FEED IS NOT A QUIET ONE ══════════════════════════
+    // This resolved to an empty page, and the card rendered "No recent activity yet." —
+    // indistinguishable from an event where genuinely nobody has registered yet. The
+    // reader is defensive enough that this catch is close to unreachable; that is a reason
+    // to make it honest, not a reason to leave it lying.
+  }, { pageSize: ACTIVITY_PAGE_SIZE }).catch(() => ({
+    items: [], pageSize: ACTIVITY_PAGE_SIZE, hasMore: false, nextCursor: null, skipped: 0,
+    exact: true, unavailable: true,
+  }))
+  const ledger = await ledgerP
   // MaybeMoney is a discriminated union: `ok: false` means "could not measure", which must
   // never be read as zero. Unwrapping to null keeps that distinction intact.
   const ledgerMoney = (m: MaybeMoney | null | undefined): number | null =>
@@ -1393,19 +1501,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // cover the WORKSPACE LIFETIME ledger (archived events included — the wallet's population, and what
   // /dashboard/finance "All events" shows), while Attendee paid used to cover only the non-archived
   // dashboard set. It now follows the same population; the card says so (scope below).
-  const settlementSlugs = scoped ? scopedSlugs : Array.from(new Set(ownedSlugs.values()))
-  const [attendeePaidRead, refundRead] = await Promise.all([
-    financeAllowed && settlementSlugs.length > 0
-      ? getAttendeePaid(settlementSlugs, ATTENDEE_PAID_STATUSES).catch(() => null)
-      : Promise.resolve(null),
-    financeAllowed
-      ? getRefundTotals({
-          organizerUid: uid,
-          eventSlug:    scoped ? selectedSlug : null,
-          from: null, to: null,
-        }).catch(() => null)
-      : Promise.resolve(null),
-  ])
+  // (F6 · started in the wave above.)
+  const [attendeePaidRead, refundRead] = await financeReadsP
 
   // ── Activity Feed ──────────────────────────────────────────────────────────
   //
@@ -1413,25 +1510,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // endpoint uses. It used to be built inline here — two queries, a merge and a sort — and
   // the page-2 endpoint would have been a second copy of all three, free to drift in its
   // scope rules, its window and its tie-break. Page 1 and page 2 now differ only by cursor.
-  const activityPageResult: ActivityPage = await readActivityPage({
-    organizerUid:   uid,
-    eventSlug:      scoped ? selectedSlug : null,
-    dashboardSlugs: slugList,
-    since:          cutoff90,
-    // RD-ANALYTICS-12-17 · the union that already grants attendee names in this product:
-    // `registrations` (registration lists and exports) or `transactions` (payment issues).
-    // Neither ⇒ the name is not read and not returned. See ActivityScope for the reasoning.
-    canReadAttendeeName: authz.permissions.includes('registrations')
-                      || authz.permissions.includes('transactions'),
-    // ═══ RD-DASH-15 · A FAILED FEED IS NOT A QUIET ONE ══════════════════════════
-    // This resolved to an empty page, and the card rendered "No recent activity yet." —
-    // indistinguishable from an event where genuinely nobody has registered yet. The
-    // reader is defensive enough that this catch is close to unreachable; that is a reason
-    // to make it honest, not a reason to leave it lying.
-  }, { pageSize: ACTIVITY_PAGE_SIZE }).catch(() => ({
-    items: [], pageSize: ACTIVITY_PAGE_SIZE, hasMore: false, nextCursor: null, skipped: 0,
-    exact: true, unavailable: true,
-  }))
+  // (F6 · started in the wave above, with the ledger and the finance readers.)
+  const activityPageResult: ActivityPage = await activityP
 
   const activity: DashboardActivity[] = activityPageResult.items
   const activitySkipped = activityPageResult.skipped
@@ -1442,7 +1522,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // because a deliberately selected event must describe itself even when the workspace
   // aggregate would exclude it.
   const events: DashboardEvent[] = (scoped ? (selectedDraft ? [selectedDraft] : []) : drafts)
-    .filter(d => scoped || (visibleStatuses.has(deriveLifecycleStatus(d)) && !isArchivedTabEvent(d)))
+    .filter(d => scoped || (reportingScope
+      ? inReportingScope(d, includeArchived)                       // F2 · every lifecycle, archived opt-in
+      : (visibleStatuses.has(deriveLifecycleStatus(d)) && !isArchivedTabEvent(d))))
     .map(d => {
       const details  = (d.eventDetails as Record<string, unknown>) ?? {}
       const info     = (details.info    as Record<string, unknown>) ?? {}
@@ -1550,6 +1632,17 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
     passNamesBySlug.set(slug, names)
   })
+
+  // F6 · coupon performance needs only `scopedSlugs` and the names resolved just above, so it
+  // starts HERE and runs alongside the status/waitlist aggregates below instead of after them.
+  const couponPerformanceP = getOrganizerCouponPerformance(
+    uid,
+    scopedSlugs.map(slug => ({ slug, name: eventNameBySlug.get(slug) ?? 'Untitled Event' })),
+    // RD-DASH-07 — the discount aggregate now follows the SAME scope as the rows above it.
+    // RD-DASH-12 · and the same permission gate. The discount total is money.
+    { scoped, slug: selectedSlug, financeAllowed },
+    // RD-DASH-15 · a failed resolver is not an empty workspace — see the await below.
+  ).catch(() => ({ ...EMPTY_ORGANIZER_COUPON_PERFORMANCE, unavailable: true }))
 
   // ── Organizer-wide, ALL-TIME status + pass distribution ───────────────────────
   //
@@ -1745,22 +1838,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // (capped inside the helper) plus ONE sum() aggregate for the whole organizer — never a
   // registration scan, never a query per coupon. A failure degrades to an empty card rather
   // than taking the dashboard down.
-  const couponPerformance = await getOrganizerCouponPerformance(
-    uid,
-    scopedSlugs.map(slug => ({ slug, name: eventNameBySlug.get(slug) ?? 'Untitled Event' })),
-    // RD-DASH-07 — the discount aggregate now follows the SAME scope as the rows above it.
-    // It had no event filter at all, so in event mode it would have printed the workspace
-    // discount total beneath one event's coupons.
-    // RD-DASH-12 · and the same permission gate. The discount total is money, and it was
-    // reaching finance-restricted roles in full.
-    { scoped, slug: selectedSlug, financeAllowed },
-    // ═══ RD-DASH-15 · A FAILED RESOLVER IS NOT AN EMPTY WORKSPACE ═══════════
-    // `EMPTY_ORGANIZER_COUPON_PERFORMANCE` carries `unavailable: false`, because it is
-    // also the honest answer for an organizer with no events to look in. Handed to the
-    // card after a THROW it said "No coupons created yet" — a statement about the
-    // workspace made on the strength of a failed call. The flag is set here, at the one
-    // place that knows the difference.
-  ).catch(() => ({ ...EMPTY_ORGANIZER_COUPON_PERFORMANCE, unavailable: true }))
+  // F6 · started earlier (see couponPerformanceP), alongside the status aggregates.
+  // RD-DASH-15 · A FAILED RESOLVER IS NOT AN EMPTY WORKSPACE: `EMPTY_ORGANIZER_COUPON_PERFORMANCE`
+  // carries `unavailable: false` (the honest answer for an organizer with no events); after a
+  // THROW the flag is set, at the one place that knows the difference.
+  const couponPerformance = await couponPerformanceP
 
   // ═══ RD-DASH-11A · CHECK-IN PROGRESS ══════════════════════════════════════
   // ONE counter read + ONE attendanceShards fold, and ONLY when an event is selected.
@@ -2125,14 +2207,15 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       .filter(a => !scoped || a.eventDraftId === requestedEventId)
       .map((a, i): AttentionSignal => ({
         id:          `legacy:${a.type}:${i}`,
-        severity:    a.severity === 'critical' ? 'critical' : 'warning',
+        severity:    a.severity === 'critical' ? 'critical' : a.severity === 'info' ? 'info' : 'warning',
         title:       a.title,
         detail:      a.meta,
         eventId:     null,
-        actionHref:  a.type === 'cert_missing'
-          ? '/dashboard/communications/certificates'
+        // F7 · the event's own Certificates tab, not the workspace-wide page.
+        actionHref:  a.type === 'cert_missing' && a.eventDraftId
+          ? certificatesTabHref(a.eventDraftId)
           : '/dashboard/events',
-        actionLabel: a.type === 'cert_missing' ? 'Set up' : 'Open',
+        actionLabel: a.type === 'cert_missing' ? 'Open certificates' : 'Open',
       })),
   ].sort((a, b) => {
     const rank = { critical: 0, warning: 1, info: 2 } as const
@@ -2276,6 +2359,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     // OTHER status stays a measured count — see EventStatusCounts.
     waitlistUnavailable:      analytics.waitlistUnavailable,
     registrationTotals:       analytics.totals,
+    reporting:                reportingScope ? { includeArchived } : null,
     // ═══ THE CROSS-EVENT EXCEPTION ═══════════════════════════════════════════
     // Event Performance compares the organizer's events against each other, so it is
     // built from the FULL slug set even when the dashboard is scoped to one event.

@@ -11,6 +11,7 @@
 // transparently scopes to the owner's data — gated by the permission check.
 
 import { verifyCaller, requirePermission, activeMemberships, type AccessResult } from '@/lib/team/access'
+import { verifiedProfileSnapshot } from '@/lib/team/verifiedProfile'
 import { adminDb } from '@/lib/firebase/admin'
 import { permissionsForRole, isCheckinOnlyRole, isEventInScope, type TeamRole, type TeamPermission } from '@/lib/team/types'
 import { isModerated, MODERATION_DENIAL_MESSAGE } from '@/lib/admin/organizerStatus'
@@ -212,6 +213,20 @@ export interface WorkspaceAuthz extends WorkspaceContext {
 // A denial carries no identity. `isStaffCredential: true` is the safe value for the
 // placeholder: should a caller ever read scope off a denied context, an empty
 // assignment must not read as unrestricted.
+// F6 · the caller's profile snapshot for a SUCCESSFUL authorization, held OUTSIDE the result
+// object (a WeakMap) so it can never be spread into a response or serialized by accident.
+const CALLER_PROFILE = new WeakMap<WorkspaceAuthz, unknown>()
+
+/** The users/{uid} snapshot of the caller, if this request already read it; else null. */
+export function callerProfileSnapshot(authz: WorkspaceAuthz): unknown | null {
+  return CALLER_PROFILE.get(authz) ?? null
+}
+
+function withCallerProfile(authz: WorkspaceAuthz, snap: unknown): WorkspaceAuthz {
+  if (snap !== undefined && snap !== null) CALLER_PROFILE.set(authz, snap)
+  return authz
+}
+
 const denied = (status: number, error: string): WorkspaceAuthz => ({
   ok: false, status, error, callerUid: '', workspaceUid: '', role: 'owner', permissions: [], isOwner: false,
   eventIds: [], isStaffCredential: true,
@@ -251,7 +266,7 @@ const denied = (status: number, error: string): WorkspaceAuthz => ({
  *  platform refuses a moderated organizer in the same words. */
 const MODERATION_ERROR = MODERATION_DENIAL_MESSAGE
 
-async function moderationBlocked(ctx: WorkspaceContext): Promise<boolean> {
+async function moderationBlocked(ctx: WorkspaceContext, callerProfile?: unknown): Promise<boolean> {
   // BOTH subjects, still checked here rather than deferred to verifyCaller:
   //   • workspaceUid — suspending an owner must freeze the whole workspace, including
   //     members they invited. A token identifies the caller, never the workspace, so
@@ -262,7 +277,11 @@ async function moderationBlocked(ctx: WorkspaceContext): Promise<boolean> {
     ? [ctx.workspaceUid, ctx.callerUid]
     : [ctx.workspaceUid]
 
-  return (await Promise.all(uids.map(isModerated))).some(Boolean)
+  // F6 · the caller's own users/{uid} snapshot, already read by verifyCaller's classification
+  // in THIS request, is reused for the caller's check (isModerated accepts a preloaded snapshot
+  // and reads itself when given none). The workspace owner, when someone else, is still read.
+  return (await Promise.all(uids.map(u =>
+    isModerated(u, u === ctx.callerUid ? callerProfile : undefined)))).some(Boolean)
 }
 
 /**
@@ -277,7 +296,7 @@ export async function authorizeWorkspace(req: Request, permission: TeamPermissio
   const caller = await verifyCaller(req, { skipModeration: true })
   if (!caller) return denied(401, 'Unauthorized')
   const ctx = await resolveWorkspaceUid(caller.uid, caller.email)
-  if (await moderationBlocked(ctx)) {
+  if (await moderationBlocked(ctx, verifiedProfileSnapshot(caller))) {
     return { ...ctx, ok: false, status: 403, error: MODERATION_ERROR }
   }
   // RD-STAFF-PW-01 — the organizer-issued temporary password is a HANDOVER, not a credential
@@ -292,7 +311,7 @@ export async function authorizeWorkspace(req: Request, permission: TeamPermissio
   if (!ctx.permissions.includes(permission)) {
     return { ...ctx, ok: false, status: 403, error: `Missing required permission: ${permission}.` }
   }
-  return { ...ctx, ok: true, status: 200, error: '' }
+  return withCallerProfile({ ...ctx, ok: true, status: 200, error: '' }, verifiedProfileSnapshot(caller))
 }
 
 export const PASSWORD_CHANGE_REQUIRED_ERROR =
@@ -320,13 +339,13 @@ export async function authorizeAnyWorkspace(req: Request): Promise<WorkspaceAuth
   const caller = await verifyCaller(req, { skipModeration: true })
   if (!caller) return denied(401, 'Unauthorized')
   const ctx = await resolveWorkspaceUid(caller.uid, caller.email)
-  if (await moderationBlocked(ctx)) {
+  if (await moderationBlocked(ctx, verifiedProfileSnapshot(caller))) {
     return { ...ctx, ok: false, status: 403, error: MODERATION_ERROR }
   }
   if (!ctx.isOwner && isCheckinOnlyRole(ctx.role)) {
     return { ...ctx, ok: false, status: 403, error: 'This account is limited to event check-in.' }
   }
-  return { ...ctx, ok: true, status: 200, error: '' }
+  return withCallerProfile({ ...ctx, ok: true, status: 200, error: '' }, verifiedProfileSnapshot(caller))
 }
 
 /**

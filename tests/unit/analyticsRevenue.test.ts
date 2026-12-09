@@ -139,7 +139,8 @@ describe('RD-ANALYTICS-09 · refunds', () => {
   })
 
   it('7 · a pending refund is never subtracted from revenue', () => {
-    // netRevenue uses `refunds` (completed) only. 4 pending refunds change nothing.
+    // netRevenue nets COMPLETED refunds on still-confirmed registrations only (RD-FIN-02).
+    // 4 pending refunds change nothing.
     expect(run().revenue!.netRevenue).toEqual(m(480_000))
   })
 

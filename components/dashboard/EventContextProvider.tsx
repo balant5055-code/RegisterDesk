@@ -35,7 +35,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useAuth } from '@/components/auth/AuthProvider'
 import {
   EVENT_PARAM, EVENT_STORAGE_KEY, eventIdFromPathname, selectionRewritesUrl,
-  resolveSelectedEvent, withEventParam, ALL_EVENTS_SELECTION, isAllEventsSelection,
+  resolveSelectedEvent, withEventParam, ALL_EVENTS_SELECTION, isAllEventsSelection, predictSelectionBeforeList,
   isSelectorEligible, selectorEvents, actionRequiredCount,
   type EventSummary,
 } from '@/lib/events/eventContext'
@@ -82,6 +82,13 @@ export interface EventContextValue {
   error:           string | null
   /** True when the URL named an event this caller cannot reach. */
   urlEventMissing: boolean
+  /**
+   * F6 · while `loading`, the selection already certain from the URL / page / remembered choice
+   * (see predictSelectionBeforeList); undefined when only the list can decide. Once loaded it
+   * equals `selectedEventId` (or undefined when the URL event is missing). Lets a page START its
+   * request in parallel with the list. Never use it to DISPLAY data — display still waits.
+   */
+  provisionalEventId: string | null | undefined
   /**
    * Select an event and reflect it in the URL.
    *
@@ -207,6 +214,8 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
             lifecycleStatus:    e.lifecycleStatus,
             startDate:          e.startDate,
             endDate:            e.endDate,
+            endTime:            e.endTime ?? null,
+            timezone:           e.timezone ?? null,
             totalRegistrations: e.totalRegistrations,
             totalCapacity:      e.totalCapacity,
             updatedAt:          e.updatedAt,
@@ -257,6 +266,9 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
   }, [urlEventId, pageEventId, chosenEventId, events, mountedAt])
 
   const selectedEventId = selection.eventId
+  const provisionalEventId: string | null | undefined = loading
+    ? predictSelectionBeforeList({ urlEventId, pageEventId, storedEventId: chosenEventId })
+    : (selection.urlEventMissing ? undefined : selectedEventId)
   const isAllEvents     = selection.source === 'all'
   const selectedEvent   = useMemo(
     () => events.find(e => e.draftId === selectedEventId) ?? null,
@@ -352,12 +364,13 @@ export function EventContextProvider({ children }: { children: React.ReactNode }
     loading,
     error,
     urlEventMissing: selection.urlEventMissing,
+    provisionalEventId,
     selectEvent,
     refresh,
     setPageEvent,
     generation,
     now: mountedAt,
-  }), [events, offered, actionCount, selectedEventId, isAllEvents, selectedEvent, loading, error, selection.urlEventMissing, selectEvent, refresh, setPageEvent, generation, mountedAt])
+  }), [events, offered, actionCount, selectedEventId, isAllEvents, selectedEvent, loading, error, selection.urlEventMissing, provisionalEventId, selectEvent, refresh, setPageEvent, generation, mountedAt])
 
   return <EventCtx.Provider value={value}>{children}</EventCtx.Provider>
 }

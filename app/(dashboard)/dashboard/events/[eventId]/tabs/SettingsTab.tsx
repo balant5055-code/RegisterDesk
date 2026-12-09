@@ -39,6 +39,8 @@ import { countGallery, GALLERY_URL_MAX, GALLERY_UPLOAD_MAX } from '@/lib/events/
 import { eventEditorPath, type EditorSection } from '@/lib/events/editorPath'
 import { contentEditLock, editLockMessage } from '@/lib/events/editing/editEligibility'
 import { editorHref, eventSpecificTabTitle } from '@/lib/eventSetup/editorLinks'
+import { formatPassPrice } from '@/lib/passes/passView'
+import { ENDED_AWAITING_COMPLETION, isEndedAwaitingCompletion } from '@/lib/events/eventTiming'
 
 // ─── Shared display components ────────────────────────────────────────────────
 
@@ -320,6 +322,18 @@ const LIFECYCLE_LABEL: Record<string, string> = {
   completed: 'Completed', cancelled: 'Cancelled', archived: 'Archived', unpublished: 'Unpublished',
 }
 
+/**
+ * F3 · the lifecycle row, honest about the clock. A published event whose end has passed used
+ * to read "Live · registrations open" — the booking gate already refuses it, and nothing
+ * auto-completes it. The stored lifecycle is unchanged; only the description follows the date.
+ */
+function lifecycleLabel(event: EventDetailResponse, now: number): string {
+  if (isEndedAwaitingCompletion(event.lifecycleStatus, event, now)) {
+    return `${ENDED_AWAITING_COMPLETION} · registrations closed`
+  }
+  return LIFECYCLE_LABEL[event.lifecycleStatus] ?? event.lifecycleStatus
+}
+
 const joinParts = (...p: (string | null | undefined)[]) => p.filter(Boolean).join(' · ') || null
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -335,6 +349,9 @@ type EditingSection = 'passes' | 'content' | null
 
 export default function SettingsTab({ event, eventId, token, onSuccess }: SettingsTabProps) {
   const hasRegistrations = event.totalRegistrations > 0
+  // F3 · a stable clock for the ended-event label: a lazy initializer (pure under React 19), not a
+  // render-time Date.now(), and not the event-context provider (whose auth import chain this tab avoids).
+  const [now] = useState<number>(() => Date.now())
   // RD-EDIT-04 — the SAME rule PATCH /edit enforces (lib/events/editing/editEligibility): completed,
   // cancelled, archived and closed-in-review events are read-only.
   const editLock = contentEditLock({ lifecycleStatus: event.lifecycleStatus })
@@ -470,7 +487,7 @@ export default function SettingsTab({ event, eventId, token, onSuccess }: Settin
             )}
           </div>
         }>
-        <Field label="Lifecycle" value={LIFECYCLE_LABEL[event.lifecycleStatus] ?? event.lifecycleStatus} />
+        <Field label="Lifecycle" value={lifecycleLabel(event, now)} />
         {/* Moderation is shown as moderation — never mixed into configuration. */}
         {event.reviewStatus === 'changes_requested' && <Field label="Reviewer's request" value={event.changesComment ?? 'Changes requested'} />}
         {event.reviewStatus === 'rejected' && <Field label="Review outcome" value={event.rejectionReason ? `Not approved — ${event.rejectionReason}` : 'Not approved'} />}
@@ -546,10 +563,10 @@ export default function SettingsTab({ event, eventId, token, onSuccess }: Settin
               </div>
               <div className="shrink-0 text-right">
                 <p className="text-[15px] font-semibold text-foreground">
-                  {p.price === 0 ? 'Free' : `₹${(p.price / 100).toLocaleString('en-IN')}`}
+                  {formatPassPrice(p.price)}
                 </p>
                 <p className="text-[13px] text-muted-foreground">
-                  {p.unlimited ? 'Unlimited' : `${p.capacity} seats`}
+                  {p.unlimited ? 'No pass limit' : `${p.capacity} seats`}
                 </p>
               </div>
             </div>

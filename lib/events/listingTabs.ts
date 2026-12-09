@@ -190,3 +190,16 @@ export const DASHBOARD_EXCLUDED_LIFECYCLES: ReadonlySet<EventLifecycleStatus> =
 export function isArchivedTabEvent(d: Record<string, unknown>): boolean {
   return DASHBOARD_EXCLUDED_LIFECYCLES.has(effectiveLifecycleStatus(d))
 }
+
+// ─── F2 · the REPORTING scope (Reports page only) ─────────────────────────────
+//
+// Reports answers "what did my events do", so finished, cancelled and unpublished events
+// still count. Only the genuine archived state is left out by default (the Reports toggle
+// brings it back). Uses `effectiveLifecycleStatus`, so an event archived before
+// `lifecycleStatus` existed is recognised exactly as the listing tabs recognise it.
+// The live dashboard keeps `isArchivedTabEvent`; nothing above changes.
+
+/** True when this event belongs in the Reports workspace set. */
+export function inReportingScope(d: Record<string, unknown>, includeArchived: boolean): boolean {
+  return includeArchived || effectiveLifecycleStatus(d) !== 'archived'
+}

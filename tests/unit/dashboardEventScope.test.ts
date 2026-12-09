@@ -77,14 +77,39 @@ describe('1 · the global Event Selector decides the scope', () => {
     expect(PAGE).toMatch(/\/api\/organizer\/dashboard\?eventId=\$\{encodeURIComponent\(reqEvent\)\}/)
   })
 
-  it('the fetch waits for the selector to resolve, so one open is ONE dashboard read', () => {
-    // Firing before the selection settles issues an unscoped request and then
+  it('the fetch never guesses: one open is ONE dashboard read', () => {
+    // Firing before the selection settles used to issue an unscoped request and then
     // immediately a scoped one: two full dashboard reads, and a visible flash of
     // workspace numbers under an event heading in between.
-    expect(PAGE).toMatch(/if \(eventsLoading \|\| !user\) return/)
-    expect(PAGE).toMatch(/\}, \[attempt, selectedEventId, eventsLoading, user, getToken, urlEventMissing\]\)/)
-    // RD-B1 — a link naming an unavailable event makes NO request (it would read workspace totals).
-    expect(PAGE).toMatch(/if \(urlEventMissing\) return/)
+    //
+    // F6 · the request now starts in PARALLEL with the event list — but only when the
+    // selection is already CERTAIN (provisionalEventId); otherwise it still waits. The effect
+    // is keyed on the target alone, so the list confirming the same selection does not
+    // re-request.
+    expect(PAGE).toMatch(/const target: string \| null \| undefined = eventsLoading\s*\?\s*provisionalEventId\s*:\s*\(urlEventMissing \? undefined : selectedEventId\)/)
+    expect(PAGE).toMatch(/if \(!user \|\| fetchKey === null\) return/)
+    expect(PAGE).toMatch(/\}, \[attempt, fetchKey, user, getToken\]\)/)
+    expect(PAGE).not.toMatch(/\}, \[attempt, selectedEventId, eventsLoading/)
+    // Display still requires the list AND a matching event stamp — never a stale selection.
+    expect(PAGE).toMatch(/const current\s+= settled !== null && settled\.attempt === attempt && settled\.eventId === selectedEventId/)
+    expect(PAGE).toMatch(/const loading\s+= !current \|\| eventsLoading/)
+  })
+
+  it('the provisional selection is only what is already certain', async () => {
+    const { predictSelectionBeforeList, ALL_EVENTS_SELECTION } = await import('@/lib/events/eventContext')
+    expect(predictSelectionBeforeList({ urlEventId: 'd1', storedEventId: 'd2' })).toBe('d1')
+    expect(predictSelectionBeforeList({ urlEventId: ALL_EVENTS_SELECTION, storedEventId: 'd2' })).toBeNull()
+    expect(predictSelectionBeforeList({ urlEventId: null, pageEventId: 'p1', storedEventId: 'd2' })).toBe('p1')
+    expect(predictSelectionBeforeList({ urlEventId: null, storedEventId: ALL_EVENTS_SELECTION })).toBeNull()
+    expect(predictSelectionBeforeList({ urlEventId: null, storedEventId: 'd2' })).toBe('d2')
+    // Only the default ranking can decide — which needs the list. Wait.
+    expect(predictSelectionBeforeList({ urlEventId: null, storedEventId: null })).toBeUndefined()
+  })
+
+  it('RD-B1 — a link naming an unavailable event makes NO request once resolved', () => {
+    const CTX = fs.readFileSync(path.resolve(process.cwd(), 'components/dashboard/EventContextProvider.tsx'), 'utf8')
+    expect(CTX).toMatch(/: \(selection\.urlEventMissing \? undefined : selectedEventId\)/)
+    expect(PAGE).toMatch(/urlEventMissing \? undefined : selectedEventId/)
   })
 })
 

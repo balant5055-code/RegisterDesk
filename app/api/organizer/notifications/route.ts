@@ -83,8 +83,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
     return n
   }
+  // F6 · ONE unread scan per request, started as soon as the request is valid so it runs IN
+  // PARALLEL with the page scan instead of after it. Memoised: every path awaits the same
+  // promise, and a failure still surfaces exactly where it did before (at the await).
+  let unreadP: Promise<number> | null = null
+  const unread = (): Promise<number> => (unreadP ??= unreadCount())
   const empty = async (): Promise<NextResponse> =>
-    NextResponse.json({ notifications: [], nextCursor: null, unreadCount: await unreadCount(), visibleCategories: visible } satisfies NotificationFeedResponse)
+    NextResponse.json({ notifications: [], nextCursor: null, unreadCount: await unread(), visibleCategories: visible } satisfies NotificationFeedResponse)
 
   // Phase 7.5 (L-4) — a MALFORMED category is a controlled validation error (never a 500, never a silent "all").
   if (categoryQ !== null && !isWellFormedCategoryParam(categoryQ)) {
@@ -93,6 +98,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // NC-4 — a category the caller may not see (or an unknown one) matches nothing.
   if (categoryQ && !(isNotificationCategory(categoryQ) && allowed.has(categoryQ))) return empty()
   const categoryFilter = categoryQ as NotificationDoc['category'] | null
+  void unread().catch(() => {})   // F6 · start now; awaited (and its error surfaced) below
 
   // NC-9 — the cursor must be a usable id of a document that still exists; otherwise the feed has nothing further.
   let query = base
@@ -140,5 +146,5 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const nextCursor = more && lastExamined ? lastExamined.id : null
   const scanLimited = more && notifications.length < pageSize
 
-  return NextResponse.json({ notifications, nextCursor, unreadCount: await unreadCount(), visibleCategories: visible, scanLimited } satisfies NotificationFeedResponse)
+  return NextResponse.json({ notifications, nextCursor, unreadCount: await unread(), visibleCategories: visible, scanLimited } satisfies NotificationFeedResponse)
 }

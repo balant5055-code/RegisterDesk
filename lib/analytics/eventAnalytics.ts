@@ -833,16 +833,35 @@ export async function getEventAnalytics(
     dashboard hit this exact trap and fixed it the same way (`route.ts`, the organizer
     coupon read); this is the same one-line correction at the Analytics call site.
   */
-  const couponPerformance = includeFinancial
-    ? await getCouponPerformance(eventId, organizerUid)
+  //
+  // F6 · the four financial reads of this stage — coupons (above), confirmed revenue (A), the
+  // refund source (C) and per-pass value (D) — depend on none of each other, yet were awaited
+  // one after another. They now start together; each keeps its own `.catch` and its own
+  // permission gate (`includeFinancial` — nothing financial is requested without it), and each
+  // is consumed exactly where it was before.
+  const couponPerformanceP = includeFinancial
+    ? getCouponPerformance(eventId, organizerUid)
         .catch(() => ({ ...EMPTY_COUPON_PERFORMANCE, discountUnavailable: true }))
-    : null
+    : Promise.resolve(null)
+  const confirmedRevenueP = includeFinancial
+    ? sumConfirmedRevenueFromLedgerChecked(eventId).catch(() => ({ value: 0, ok: false }))
+    : Promise.resolve(null)
+  const refundSourceP = includeFinancial
+    ? readRefundSource({ organizerUid, eventSlug: eventId }).catch(() => null)
+    : Promise.resolve(null)
+  const passValueP: Promise<{ values: Record<string, unknown>; complete: boolean }> = includeFinancial && passIds.length > 0
+    ? aggregateValueByPass(organizerUid, eventId, passIds, { remaining: PASS_VALUE_BUDGET })
+        .catch(() => ({ values: {}, complete: false }))
+    : Promise.resolve({ values: {}, complete: true })
+  // All four are already in flight; awaiting them in turn costs only the slowest.
+  const couponPerformance = await couponPerformanceP
+  const confirmedRevenue  = await confirmedRevenueP
+  const refundSource = includeFinancial ? await refundSourceP : null
+  const passValue         = await passValueP
 
   // A · the canonical confirmed ticket revenue, through the ONE helper Dashboard, Events and
   // Finance already read. One count/sum aggregate — zero documents transferred.
-  const confirmedRevenue = includeFinancial
-    ? await sumConfirmedRevenueFromLedgerChecked(eventId).catch(() => ({ value: 0, ok: false }))
-    : null
+  // (F6 · `confirmedRevenue` is read in the wave above.)
 
   /*
     C · completed refunds, from the refund LEDGER — lifetime, inside the window, and inside
@@ -864,9 +883,7 @@ export async function getEventAnalytics(
     This is a request-local variable, not a cache: it is created and discarded inside this
     call, after the caller's authorization, and is never shared across requests.
   */
-  const refundSource = includeFinancial
-    ? await readRefundSource({ organizerUid, eventSlug: eventId }).catch(() => null)
-    : null
+  // (F6 · `refundSource` is read in the wave above.)
   const refundTotals = refundSource
     ? refundTotalsFromRead(refundSource, { organizerUid, eventSlug: eventId, from: null, to: null })
     : null
@@ -884,10 +901,7 @@ export async function getEventAnalytics(
   // D · per-pass ticket VALUE. Two sum() aggregates per pass under a shared budget — the
   // same helper and the same budget discipline the dashboard's pass panel uses. Financial,
   // so it is not even requested without the permission.
-  const passValue = includeFinancial && passIds.length > 0
-    ? await aggregateValueByPass(organizerUid, eventId, passIds, { remaining: PASS_VALUE_BUDGET })
-        .catch(() => ({ values: {}, complete: false }))
-    : { values: {}, complete: true }
+  // (F6 · `passValue` is read in the wave above.)
 
   const passRev = new Map<string, number>()
   if (passValue.complete) {
@@ -1023,7 +1037,7 @@ export async function getEventAnalytics(
   try {
     const logs = spendAnswered
       ? null
-      : await adminDb.collection('emailLogs').where('eventId', '==', eventId).limit(CAP + 1).get()
+      : await adminDb.collection('emailLogs').where('eventId', '==', eventId).limit(CAP + 1).select('costPaise').get()   // F6 · the one field summed below
     // A null page means the aggregate answered and nothing needs folding; the flag stays
     // "complete" because no page was attempted, let alone truncated.
     if (logs !== null) {
@@ -1064,7 +1078,7 @@ export async function getEventAnalytics(
   let remComplete = true
   try {
     const REM_PAGE = 500
-    const rem = await adminDb.collection('scheduledReminders').where('eventId', '==', eventId).limit(REM_PAGE + 1).get()
+    const rem = await adminDb.collection('scheduledReminders').where('eventId', '==', eventId).limit(REM_PAGE + 1).select('counts.recipients').get()   // F6 · the one field summed below
     if (rem.docs.length > REM_PAGE) {
       remComplete = false
       remRecipients = null

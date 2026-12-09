@@ -99,10 +99,25 @@ export function foldAttendanceShards(
  * (callers treat null as all-zero). Backward-compatible: an event with no shards
  * reads exactly as before.
  */
+export interface CounterReadOptions {
+  /**
+   * F6 · false skips the attendanceShards query (one subcollection read per event) for callers
+   * that never read check-in figures — the events list. The returned counter then carries the
+   * base document's check-in fields only, unfolded; every other field is identical. Default
+   * true: every existing caller is unchanged.
+   */
+  attendance?: boolean
+}
+
 export async function getRegistrationCounter(
   eventSlug: string,
+  opts: CounterReadOptions = {},
 ): Promise<RegistrationCounter | null> {
   const baseRef = col().doc(eventSlug)
+  if (opts.attendance === false) {
+    const snap = await baseRef.get()
+    return snap.exists ? (snap.data() as RegistrationCounter) : null
+  }
   const [snap, shards] = await Promise.all([baseRef.get(), getAttendanceShardSums(eventSlug)])
   if (!snap.exists) {
     // No base doc: only surface a value if shards somehow exist (defensive).
@@ -123,8 +138,9 @@ export async function getRegistrationCounter(
  */
 export async function getEventStats(
   eventSlug: string,
+  opts: CounterReadOptions = {},
 ): Promise<{ counter: RegistrationCounter | null; complete: boolean }> {
-  const counter = await getRegistrationCounter(eventSlug)
+  const counter = await getRegistrationCounter(eventSlug, opts)
   const complete = !!counter && (counter.statsVersion ?? 0) >= EVENT_STATS_VERSION
   return { counter, complete }
 }

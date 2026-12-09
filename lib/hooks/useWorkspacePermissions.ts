@@ -74,25 +74,46 @@ async function authHeaders(): Promise<Record<string, string> | null> {
 // Keyed by uid so signing in as a different account cannot serve the previous
 // account's role — the failure that would turn a caching optimisation into an
 // authorization-shaped bug.
-let cached: { uid: string; data: WorkspaceInfoResponse } | null = null
-let inflight: { uid: string; promise: Promise<WorkspaceInfoResponse | null> } | null = null
+//
+// F6 · the gate-operator guard (CheckinStaffGuard) used to fire its OWN identical request beside
+// this one. It now shares it too, through `fetchWorkspaceOutcome`, which reports WHY a lookup
+// did not answer so the guard keeps its retry rule: a stale token (401), a server moment (5xx)
+// or a transport failure is worth another attempt; any other refusal is final. Only a success
+// is cached, so a retry always reaches the network.
+export type WorkspaceFetchOutcome =
+  | { kind: 'ok'; data: WorkspaceInfoResponse }
+  | { kind: 'retry' }
+  | { kind: 'refused' }
 
-async function fetchWorkspace(uid: string): Promise<WorkspaceInfoResponse | null> {
-  if (cached?.uid === uid) return cached.data
+let cached: { uid: string; data: WorkspaceInfoResponse } | null = null
+let inflight: { uid: string; promise: Promise<WorkspaceFetchOutcome> } | null = null
+
+export async function fetchWorkspaceOutcome(uid: string): Promise<WorkspaceFetchOutcome> {
+  if (cached?.uid === uid) return { kind: 'ok', data: cached.data }
   if (inflight?.uid === uid) return inflight.promise
 
-  const promise = (async () => {
-    const headers = await authHeaders()
-    if (!headers) return null
-    const res = await fetch('/api/organizer/workspace', { headers, cache: 'no-store' })
-    if (!res.ok) return null
-    const data = await res.json() as WorkspaceInfoResponse
-    cached = { uid, data }
-    return data
+  const promise = (async (): Promise<WorkspaceFetchOutcome> => {
+    try {
+      const headers = await authHeaders()
+      if (!headers) return { kind: 'retry' }                 // token not minted yet
+      const res = await fetch('/api/organizer/workspace', { headers, cache: 'no-store' })
+      if (res.status === 401 || res.status >= 500) return { kind: 'retry' }
+      if (!res.ok) return { kind: 'refused' }
+      const data = await res.json() as WorkspaceInfoResponse
+      cached = { uid, data }
+      return { kind: 'ok', data }
+    } catch {
+      return { kind: 'retry' }                                // transport
+    }
   })().finally(() => { if (inflight?.uid === uid) inflight = null })
 
   inflight = { uid, promise }
   return promise
+}
+
+async function fetchWorkspace(uid: string): Promise<WorkspaceInfoResponse | null> {
+  const outcome = await fetchWorkspaceOutcome(uid)
+  return outcome.kind === 'ok' ? outcome.data : null
 }
 
 /**

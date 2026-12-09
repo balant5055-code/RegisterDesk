@@ -113,7 +113,9 @@ describe('Task 1 · provider, wizard and dashboard wiring', () => {
   })
   it('/dashboard with an unavailable ?eventId= shows an explicit state and requests nothing', () => {
     const D = code('app/(dashboard)/dashboard/page.tsx')
-    expect(D).toMatch(/if \(urlEventMissing\) return/)
+    // F6 · the request is keyed on its target; a missing URL event has NO target, so nothing is fetched.
+    expect(D).toMatch(/\(urlEventMissing \? undefined : selectedEventId\)/)
+    expect(D).toMatch(/if \(!user \|\| fetchKey === null\) return/)
     expect(D).toMatch(/if \(!eventsLoading && urlEventMissing\) \{\n\s+return \(\n\s+<StateBlock/)
     expect(D).toContain('title="Event not available"')
   })

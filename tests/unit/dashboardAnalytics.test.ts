@@ -289,7 +289,9 @@ describe('the dashboard route uses ONE canonical, archive-free event set', () =>
     // and the dashboard cannot drift. It covers archived | completed | cancelled |
     // unpublished — the last of which was the Preview leak: those events sat under the
     // Archived tab while every archived-ONLY rule correctly ignored them.
-    expect(src).toMatch(/const dashboardDrafts = drafts\.filter\(d => d\.publishedAt && !isArchivedTabEvent\(d\)\)/)
+    // F2 · two branches: the LIVE dashboard rule (unchanged, verbatim) and, only for
+    // ?scope=reporting (the Reports page), the shared reporting predicate.
+    expect(src).toMatch(/const dashboardDrafts = reportingScope\s*\?\s*drafts\.filter\(d => d\.publishedAt && inReportingScope\(d, includeArchived\)\)[^\n]*\n\s*:\s*drafts\.filter\(d => d\.publishedAt && !isArchivedTabEvent\(d\)\)/)
     expect(src).not.toMatch(/deriveLifecycleStatus\(d\) !== 'archived'/)
   })
 
@@ -320,7 +322,7 @@ describe('the dashboard route uses ONE canonical, archive-free event set', () =>
     // so they are excluded from this check by name; nothing else may use `drafts.` directly.
     const offenders = [...src.matchAll(/drafts\.(filter|reduce|forEach)\(/g)]
       .map(m => src.slice(Math.max(0, m.index - 90), m.index + 40))
-      .filter(s => !/dashboardDrafts|publishedDrafts|pendingApproval|changesRequested|published:|rejected:/.test(s))
+      .filter(s => !/dashboardDrafts|publishedDrafts|pendingApproval|changesRequested|published:|rejected:|inReportingScope/.test(s))
     expect(offenders, offenders.join('\n---\n')).toHaveLength(0)
   })
 })

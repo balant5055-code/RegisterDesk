@@ -519,7 +519,9 @@ describe('12 — the dashboard redirect is a hint, never the control', () => {
 
   it('renders nothing and blocks nothing — a thrown fetch must not break the dashboard', () => {
     expect(guard).toContain('return null')
-    expect(guard).toMatch(/catch\s*\{/)
+    // F6 · the shared lookup the guard now uses turns a thrown fetch into a retry, never a throw.
+    expect(code(read('lib/hooks/useWorkspacePermissions.ts'))).toMatch(/catch\s*\{\s*return \{ kind: 'retry' \}/)
+    expect(guard).toContain('fetchWorkspaceOutcome(user.uid)')
   })
 
   it('the real containment is still server-side, independent of this component', () => {

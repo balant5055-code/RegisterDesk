@@ -23,16 +23,26 @@ export const UNAVAILABLE = '—'
 // ─── Money ────────────────────────────────────────────────────────────────────
 
 /**
- * Paise → "₹1,500", or "Free".
+ * A stored pass price → "₹1,500", "₹499.50", or "Free".
+ *
+ * UNIT: `pricing.passes[].price` / `earlyBirdPrice` are stored in RUPEES (the pass editor's
+ * "Price (₹)" field, `lib/events/eventValueRules.ts` MAX_PRICE_RUPEES, two decimals allowed).
+ * Paise exist only downstream of the price — `resolveEffectivePassPricePaise` converts for
+ * checkout, and registrations / ledger / analytics carry paise. This formatter used to divide
+ * by 100 (treating the value as paise), so a ₹500 pass rendered as "₹5" and a ₹1 pass as "₹0".
  *
  * Never abbreviated. "₹1.2L" loses the digits an organizer reconciles against, which is
  * the same reason RD-EVENT-05 removed the abbreviation from the command header.
+ * Whole rupees show no decimals; fractional rupees show exactly two ("₹499.50").
  */
-export function formatPassPrice(paise: number): string {
-  if (paise <= 0) return 'Free'
+export function formatPassPrice(rupees: number): string {
+  if (!Number.isFinite(rupees) || rupees <= 0) return 'Free'
+  const whole = Number.isInteger(rupees)
   return new Intl.NumberFormat('en-IN', {
-    style: 'currency', currency: 'INR', maximumFractionDigits: 0,
-  }).format(paise / 100)
+    style: 'currency', currency: 'INR',
+    minimumFractionDigits: whole ? 0 : 2,
+    maximumFractionDigits: whole ? 0 : 2,
+  }).format(rupees)
 }
 
 // ─── The one question a pass page must answer ─────────────────────────────────
@@ -115,7 +125,20 @@ export function passAvailability(
   now: number,
   statsUnavailable: boolean,
   lifecycleStatus?: string | null,
+  /**
+   * F3 · the EVENT has ended (lib/events/eventTiming — the booking gate's own rule). Nothing
+   * auto-completes a published event, so its lifecycle alone still "sells"; the gate refuses
+   * it by date. Optional: callers that do not supply it (the public JSON-LD, which reads the
+   * gate's resolver separately) are unchanged.
+   */
+  eventEnded?: boolean,
 ): PassAvailabilityView {
+  if (eventEnded === true && lifecycleStatus === 'published') {
+    return {
+      kind: 'event-closed', label: 'Not selling', tone: 'critical',
+      detail: 'This event has ended, so nothing can be booked. Mark it complete when you are ready.',
+    }
+  }
   // The EVENT outranks the pass. A perfectly configured pass on an archived event is
   // not on sale, and saying otherwise is the page contradicting the booking gate.
   // `undefined` means the caller did not supply a lifecycle — the pass is then
@@ -266,8 +289,9 @@ export function passesSummary(
   now: number,
   statsUnavailable: boolean,
   lifecycleStatus?: string | null,
+  eventEnded?: boolean,
 ): PassesSummary {
-  const onSale = passes.filter(p => passAvailability(p, now, statsUnavailable, lifecycleStatus).kind === 'on-sale').length
+  const onSale = passes.filter(p => passAvailability(p, now, statsUnavailable, lifecycleStatus, eventEnded).kind === 'on-sale').length
 
   if (statsUnavailable) {
     return {

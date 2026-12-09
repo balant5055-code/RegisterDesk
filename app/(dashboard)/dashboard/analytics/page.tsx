@@ -16,6 +16,8 @@ import { DashboardCard } from '@/components/dashboard/DashboardCard'
 import { Widget } from '@/components/dashboard/Widget'
 import { Bars, HBars, Donut, Funnel } from '@/components/analytics/Charts'
 import { AnalyticsModuleNav } from '@/components/analytics/AnalyticsModuleNav'
+import { EventSelector } from '@/components/dashboard/EventSelector'
+import { useEventContext } from '@/components/dashboard/EventContextProvider'
 import type { EventAnalytics } from '@/lib/analytics/eventAnalytics'
 import type { MaybeMoney } from '@/lib/finance/financeAnalytics'
 
@@ -53,35 +55,18 @@ async function getToken(): Promise<string> {
   return u.getIdToken()
 }
 
-interface EventOpt { slug: string; name: string }
-
 export default function AnalyticsPage() {
-  const [events, setEvents]   = useState<EventOpt[]>([])
-  const [eventId, setEventId] = useState('')
+  // F13 — the page follows the ONE workspace event selection (the header switcher), like every
+  // Analytics module (useAnalyticsScope). It used to keep its own picker seeded from
+  // `/api/organizer/licenses`, an UNORDERED query, and select `opts[0]` — so it opened on
+  // whichever licence sorted first ("Lorem") while the header showed a different event.
+  // The producer is addressed by SLUG; an event without one has never been published.
+  const { selectedEvent, isAllEvents, loading: loadingEvents, urlEventMissing } = useEventContext()
+  const eventId = !loadingEvents && !isAllEvents ? (selectedEvent?.slug ?? '') : ''
   const [data, setData]       = useState<EventAnalytics | null>(null)
-  const [loadingEvents, setLoadingEvents] = useState(true)
   const [loading, setLoading] = useState(false)
   const [error, setError]     = useState<string | null>(null)
   const [exporting, setExporting] = useState<string | null>(null)
-
-  // Load the workspace's events (reuses the licenses endpoint).
-  useEffect(() => {
-    let alive = true
-    void (async () => {
-      try {
-        const token = await getToken()
-        const res = await fetch('/api/organizer/licenses', { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' })
-        if (res.ok && alive) {
-          const d = await res.json() as { licenses: { slug: string; eventName: string }[] }
-          const opts = d.licenses.map(l => ({ slug: l.slug, name: l.eventName }))
-          setEvents(opts)
-          if (opts.length > 0) setEventId(opts[0].slug)
-        }
-      } catch (e) { if (alive) setError(e instanceof Error ? e.message : 'Failed to load events') }
-      finally { if (alive) setLoadingEvents(false) }
-    })()
-    return () => { alive = false }
-  }, [])
 
   // Load analytics for the selected event. State updates run inside a deferred
   // task (setTimeout) so no setState fires synchronously in the effect body.
@@ -89,7 +74,8 @@ export default function AnalyticsPage() {
     if (!eventId) return
     let alive = true
     const t = setTimeout(() => { void (async () => {
-      setLoading(true); setError(null)
+      // A new selection never shows the previous event's figures while it loads.
+      setData(null); setLoading(true); setError(null)
       try {
         const token = await getToken()
         const res = await fetch(`/api/organizer/analytics/${eventId}`, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' })
@@ -136,10 +122,7 @@ export default function AnalyticsPage() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <select value={eventId} onChange={e => setEventId(e.target.value)} className="rounded-lg border border-border bg-background px-3 py-2 text-[13px]">
-            {events.length === 0 && <option value="">No published events</option>}
-            {events.map(ev => <option key={ev.slug} value={ev.slug}>{ev.name}</option>)}
-          </select>
+          <EventSelector />
           {(['csv', 'xlsx', 'pdf'] as const).map(f => (
             <button key={f} onClick={() => exportAs(f)} disabled={!eventId || exporting !== null}
               className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-[12.5px] font-medium text-foreground hover:bg-muted disabled:opacity-50">
@@ -173,7 +156,7 @@ export default function AnalyticsPage() {
         themselves. Communications, reminders and certificates already render their own
         unavailable states, so only the two that would otherwise pass unnoticed are listed.
       */}
-      {data && (() => {
+      {eventId && data && (() => {
         const partial = [
           !data.limits.ledger    && 'payment ledger',
           !data.limits.passValue && 'per-pass revenue',
@@ -192,8 +175,16 @@ export default function AnalyticsPage() {
         )
       })()}
 
-      {events.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-border py-16 text-center text-muted-foreground">Publish an event to see analytics.</div>
+      {urlEventMissing ? (
+        <div role="status" className="rounded-2xl border border-dashed border-border py-16 text-center text-muted-foreground">
+          This event is not available in your workspace. Choose an event from the selector above.
+        </div>
+      ) : !eventId ? (
+        <div className="rounded-2xl border border-dashed border-border py-16 text-center text-muted-foreground">
+          {isAllEvents || !selectedEvent
+            ? 'Select a single event to see its analytics. Workspace totals are on the Reports page.'
+            : 'This event has not been published yet, so it has no analytics. Publish it, or select another event.'}
+        </div>
       ) : loading || !data ? (
         <div className="flex justify-center py-20"><Loader2 className="size-6 animate-spin text-muted-foreground" /></div>
       ) : (

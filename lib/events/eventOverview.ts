@@ -6,6 +6,7 @@
 
 import { accent, capacityTone, type AccentTone } from '@/lib/dashboard/accents'
 import { presentEventStatus } from '@/lib/events/eventContext'
+import { ENDED_AWAITING_COMPLETION, isEndedAwaitingCompletion } from '@/lib/events/eventTiming'
 import { eventLifecycleMeta } from '@/lib/ui/statusColors'
 import type { EventDetailResponse, EventSetupIssue } from '@/app/api/organizer/events/[eventId]/route'
 import type { EventLifecycleStatus } from '@/types/events'
@@ -49,12 +50,18 @@ const TONE: Record<EventLifecycleStatus, AccentTone> = {
 export function overviewStatus(event: EventDetailResponse, now: number): OverviewStatus {
   const ls = event.lifecycleStatus
 
+  // F3 · a running event whose end has passed reads "Ended · awaiting completion", not "Live".
+  if (isEndedAwaitingCompletion(ls, event, now)) {
+    return { label: ENDED_AWAITING_COMPLETION, tone: 'pending' }
+  }
+
   if (ls === 'published') {
     // Live vs Upcoming is a clock question; only this resolver answers it.
     const presented = presentEventStatus({
       draftId: event.draftId, name: event.name, slug: event.slug,
       status: event.status, lifecycleStatus: ls,
       startDate: event.startDate, endDate: event.endDate,
+      endTime: event.endTime, timezone: event.timezone,
       totalRegistrations: event.totalRegistrations,
       totalCapacity: event.totalCapacity,
       updatedAt: event.updatedAt,

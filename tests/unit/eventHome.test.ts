@@ -185,13 +185,17 @@ describe('readiness agrees with the Setup Center', () => {
     expect(CC).not.toContain('SETUP_MODULES,')
   })
 
+  // Publish readiness is a pre-publication question, so these cases use a DRAFT. The fixture
+  // used to be a published event, which pinned the F4 defect ("Ready to publish" on a live event).
+  const draft = (over: Partial<EventDetailResponse> = {}) => ev({ lifecycleStatus: 'draft', ...over })
+
   it('reports ready only when every critical check passes', () => {
-    expect(homeReadiness(ev()).canPublish).toBe(true)
-    expect(homeReadiness(ev()).headline).toBe('Ready to publish')
+    expect(homeReadiness(draft()).canPublish).toBe(true)
+    expect(homeReadiness(draft()).headline).toBe('Ready to publish')
   })
 
   it('a failing critical check blocks and is counted', () => {
-    const blocked = ev({ publishChecks: CHECKS.map(c => c.id === 'passes' ? { ...c, passed: false } : c) })
+    const blocked = draft({ publishChecks: CHECKS.map(c => c.id === 'passes' ? { ...c, passed: false } : c) })
     const r = homeReadiness(blocked)
     expect(r.canPublish).toBe(false)
     expect(r.headline).toBe('1 item blocks publishing')
@@ -206,9 +210,43 @@ describe('readiness agrees with the Setup Center', () => {
   })
 
   it('a warning never blocks publishing', () => {
-    const warn = ev({ publishChecks: CHECKS.map(c => c.id === 'event_cover' ? { ...c, passed: false } : c) })
+    const warn = draft({ publishChecks: CHECKS.map(c => c.id === 'event_cover' ? { ...c, passed: false } : c) })
     expect(homeReadiness(warn).canPublish).toBe(true)
     expect(homeReadiness(warn).detail).toContain('1 recommended open')
+  })
+
+  // F4 — the headline follows the lifecycle, reusing the Setup page's copy (setupStatus).
+  it.each(['draft', 'unpublished', 'pending_review', 'changes_requested'] as const)(
+    '%s still asks the publish question', (lifecycleStatus) => {
+      expect(homeReadiness(ev({ lifecycleStatus })).headline).toBe('Ready to publish')
+    })
+
+  it('a live event never says "Ready to publish"', () => {
+    const r = homeReadiness(ev({ lifecycleStatus: 'published' }))
+    expect(r.headline).toBe('Your event is live.')
+    expect(r.headline).not.toMatch(/publish/i)
+    expect(r.known).toBe(true)
+  })
+
+  it('a live event with closed registrations says so', () => {
+    expect(homeReadiness(ev({ lifecycleStatus: 'registration_closed' })).headline)
+      .toBe('Your event is live · registrations are closed.')
+  })
+
+  it('a live event with a failing check names it as an improvement, not a publish blocker', () => {
+    const r = homeReadiness(ev({ publishChecks: CHECKS.map(c => c.id === 'passes' ? { ...c, passed: false } : c) }))
+    expect(r.headline).toBe('Your event is live.')
+    expect(r.detail).toMatch(/none blocks the live event/)
+  })
+
+  it.each([
+    ['completed', 'This event has finished.'],
+    ['cancelled', 'This event is cancelled.'],
+    ['archived',  'This event is archived.'],
+  ] as const)('%s → %s', (lifecycleStatus, headline) => {
+    const r = homeReadiness(ev({ lifecycleStatus }))
+    expect(r.headline).toBe(headline)
+    expect(r.headline).not.toMatch(/publish/i)
   })
 })
 

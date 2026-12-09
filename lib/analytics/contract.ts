@@ -158,7 +158,11 @@ export interface RevenueAnalytics {
   /** Σ amount over CONFIRMED — the canonical, refund-stable ticket revenue. */
   confirmedRevenue: MaybeMoney
   /**
-   * RD-ANALYTICS-09 · confirmed revenue LESS completed refunds.
+   * RD-ANALYTICS-09 · confirmed revenue LESS completed refunds on registrations that are
+   * STILL confirmed (RD-FIN-02). Refunds that cancelled or refunded their registration are
+   * not subtracted: that registration's value already left `confirmedRevenue`, so
+   * subtracting the refund too would count it twice. Hence `netRevenue` is generally NOT
+   * `confirmedRevenue − refunds` — `refunds` (below) is every completed refund.
    *
    * A separate field, not a redefinition: `confirmedRevenue` is refund-stable by design and
    * answers "what did this event sell"; this answers "what did it keep". Present only when

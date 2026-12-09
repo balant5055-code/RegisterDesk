@@ -18,6 +18,8 @@
 // authorized event list. A stale localStorage entry from a workspace the caller has
 // since been removed from resolves to null, not to that event.
 
+import { ENDED_AWAITING_COMPLETION, eventHasEnded } from './eventTiming'
+
 /**
  * The lightweight shape the shell needs to render the selector, the breadcrumbs and
  * the overview header.
@@ -35,6 +37,13 @@ export interface EventSummary {
   lifecycleStatus:    string
   startDate:          string | null
   endDate:            string | null
+  /**
+   * F3 · the end time and the event's IANA timezone, so "has this event ended?" is answered
+   * with the booking gate's own rule (lib/events/eventTiming). Optional: older payloads and
+   * callers that do not supply them fall back to a date-only end in UTC.
+   */
+  endTime?:           string | null
+  timezone?:          string | null
   totalRegistrations: number
   totalCapacity:      number | null
   updatedAt:          string
@@ -154,9 +163,11 @@ export function rankEventsForDefault(events: EventSummary[], now: number): Event
   const bucket = (e: EventSummary): number => {
     if (DORMANT_LIFECYCLE.has(e.lifecycleStatus)) return 4
     const s = startMs(e)
-    const end = e.endDate ? Date.parse(e.endDate) : Number.NaN
+    // F3 · "not yet finished" uses the gate's rule. `Date.parse('YYYY-MM-DD')` is UTC MIDNIGHT
+    // at the START of the last day, so an event used to count as finished for its whole final day.
+    const finished = eventHasEnded(e, now)
     const active = isActiveEvent(e)
-    if (active && !Number.isNaN(s) && s <= now && (Number.isNaN(end) || end >= now)) return 0
+    if (active && !Number.isNaN(s) && s <= now && !finished) return 0
     if (active && !Number.isNaN(s) && s > now) return 1
     if (active) return 2
     return 3
@@ -303,6 +314,32 @@ export function resolveSelectedEvent(input: EventSelectionInput): EventSelection
     : { eventId: null, source: 'none', urlEventMissing: false }
 }
 
+/**
+ * F6 · the selection that is ALREADY certain before the event list arrives — or undefined.
+ *
+ * The dashboard used to wait for the whole event list before requesting its data, so the two
+ * slowest requests on the page ran one after the other. When the URL, the page hint or the
+ * remembered choice already names the selection, that wait buys nothing: the request can start
+ * now, keyed on this id. If the list later resolves to something else (a remembered event that
+ * is no longer offered, a URL id outside the workspace), the caller's key changes and the early
+ * response is discarded by its event stamp — it is never displayed.
+ *
+ * undefined ⇒ only the default ranking can decide, which needs the list: the caller must wait.
+ * null      ⇒ the all-events view.
+ */
+export function predictSelectionBeforeList(input: {
+  urlEventId: string | null
+  pageEventId?: string | null
+  storedEventId: string | null
+}): string | null | undefined {
+  const { urlEventId, storedEventId } = input
+  if (urlEventId) return isAllEventsSelection(urlEventId) ? null : urlEventId
+  if (input.pageEventId) return input.pageEventId
+  if (isAllEventsSelection(storedEventId)) return null
+  if (storedEventId) return storedEventId
+  return undefined
+}
+
 // ─── URL helpers ──────────────────────────────────────────────────────────────
 
 /**
@@ -379,13 +416,18 @@ export function presentEventStatus(e: EventSummary, now: number): EventStatusPre
     case 'cancelled': return { label: 'Cancelled', tone: 'stopped' }
     case 'archived':  return { label: 'Archived',  tone: 'stopped' }
     case 'completed': return { label: 'Completed', tone: 'done' }
-    case 'registration_closed': return { label: 'Registration closed', tone: 'closed' }
+    // F3 · a running lifecycle whose end has passed is not "Live" — nothing auto-completes, and the
+    // booking gate already refuses it. Callers without end data (endDate null) are unaffected.
+    case 'registration_closed':
+      if (eventHasEnded(e, now)) return { label: ENDED_AWAITING_COMPLETION, tone: 'done' }
+      return { label: 'Registration closed', tone: 'closed' }
     // Same states the Events list names (lib/ui/statusColors.ts eventLifecycleMeta) — never
     // "Draft" for an event waiting on RegisterDesk or returned to the organizer.
     case 'pending_review':      return { label: 'Pending approval',  tone: 'review' }
     case 'changes_requested':   return { label: 'Changes requested', tone: 'attention' }
     case 'unpublished':         return { label: 'Unpublished',       tone: 'stopped' }
     case 'published': {
+      if (eventHasEnded(e, now)) return { label: ENDED_AWAITING_COMPLETION, tone: 'done' }
       const s = startMs(e)
       if (!Number.isNaN(s) && s > now) return { label: 'Upcoming', tone: 'upcoming' }
       return { label: 'Live', tone: 'live' }

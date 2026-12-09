@@ -310,10 +310,27 @@ function EventRow({ event, rank }: { event: DashboardEvent; rank: number }) {
   )
 }
 
+// ─── Reporting scope (F2) ─────────────────────────────────────────────────────
+
+/** The aggregate endpoint Reports reads (the dashboard's, with an event or reporting scope). */
+const REPORT_ENDPOINT = '/api/organizer/dashboard'
+
+/** Lifecycles that have not been published yet. */
+const PRE_PUBLICATION = new Set<string>(['draft', 'pending_review', 'changes_requested'])
+/** Lifecycles whose capacity can still fill — the only ones in the workspace fill rate. */
+const LIVE_LIFECYCLES = new Set<string>(['published', 'registration_closed'])
+const STATUS_BREAKDOWN = [
+  'draft', 'pending_review', 'changes_requested', 'published', 'registration_closed',
+  'completed', 'cancelled', 'unpublished', 'archived',
+] as const
+
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function ReportsHubPage() {
-  const [data,          setData]          = useState<DashboardData | null>(null)
+  // F6 · the payload is STAMPED with the scope it was fetched for and shown only while that
+  // scope is still the one on screen — so switching events (or the archived toggle) shows the
+  // loading state, never the previous selection's figures under the new heading.
+  const [stamped,       setStamped]       = useState<{ key: string; payload: DashboardData } | null>(null)
   /**
    * The selector's option list, captured from the UNSCOPED load.
    *
@@ -326,7 +343,20 @@ export default function ReportsHubPage() {
   const [error,         setError]         = useState<string | null>(null)
   const [refreshKey,    setRefreshKey]    = useState(0)
   const [refreshing,    setRefreshing]    = useState(false)
-  const { selectedEventId, selectedEvent } = useEventContext()
+  // F2 · archived events are left out of the workspace report unless asked for.
+  const [includeArchived, setIncludeArchived] = useState(false)
+  const { selectedEventId, selectedEvent, loading: eventsLoading, urlEventMissing, provisionalEventId } = useEventContext()
+  // F6 · WHAT to fetch, as one key (the dashboard's pattern). While the event list loads,
+  // `selectedEventId` reads null — which used to fire a WORKSPACE-WIDE request first and the
+  // event's own request a moment later. Now: start early only when the selection is already
+  // certain, otherwise wait; a missing URL event fetches nothing.
+  const reportTarget: string | null | undefined = eventsLoading
+    ? provisionalEventId
+    : (urlEventMissing ? undefined : selectedEventId)
+  const reportKey = reportTarget === undefined ? null : (reportTarget ?? '__all__')
+  const scopeKey  = (key: string | null) => (key === null ? null : `${key}|${includeArchived ? 1 : 0}`)
+  const viewKey   = eventsLoading ? null : scopeKey(reportKey)
+  const data      = stamped !== null && viewKey !== null && stamped.key === viewKey ? stamped.payload : null
   const [dateRange,     setDateRange]     = useState<DateRange>('30d')
   // Plan gate — advanced reports is a Pro+ feature. null = unknown (loading).
   // RD-CAPACITY-02 · the `advancedReports` entitlement flag is gone. Analytics is included for
@@ -335,11 +365,13 @@ export default function ReportsHubPage() {
   const { user, getToken } = useAuth()
 
   useEffect(() => {
-    if (user === undefined) return
+    if (user === undefined || (user && reportKey === null)) return
     let cancelled = false
+    const reqEvent = reportKey === '__all__' ? null : reportKey
+    const reqKey   = scopeKey(reportKey)
     const run = async () => {
-      // Show full loading spinner only on first load; not on explicit refresh
-      if (!data) setLoading(true)
+      // The spinner shows only while nothing for THIS scope is on screen (see `data`).
+      setLoading(true)
       setError(null)
 
       if (!user) { setLoading(false); return }
@@ -352,16 +384,20 @@ export default function ReportsHubPage() {
         // path — so a scoped view narrows this organizer's own data and can never widen.
         // The page used to filter the fetched arrays instead, which meant a scoped view
         // was a subset of an already-wrong sample.
+        //
+        // F2 · the workspace view asks for the REPORTING scope: finished, cancelled and
+        // unpublished events still count toward what this workspace did; drafts appear in the
+        // counts; archived events only with the toggle. The live dashboard does not send this.
         const res = await fetch(
-          selectedEventId
-            ? `/api/organizer/dashboard?eventId=${encodeURIComponent(selectedEventId)}`
-            : '/api/organizer/dashboard',
+          reqEvent
+            ? `${REPORT_ENDPOINT}?eventId=${encodeURIComponent(reqEvent)}`
+            : `${REPORT_ENDPOINT}?scope=reporting${includeArchived ? '&includeArchived=1' : ''}`,
           { headers, cache: 'no-store' },
         )
         if (!res.ok) throw new Error('Failed to load analytics')
         const payload = await res.json() as DashboardData
         if (cancelled) return
-        setData(payload)
+        if (reqKey !== null) setStamped({ key: reqKey, payload })
         // Only an unscoped response carries every event, so only it may refresh the picker.
         // The picker's options are the context's concern now — nothing to capture here.
       } catch (e) {
@@ -373,7 +409,7 @@ export default function ReportsHubPage() {
     run()
     return () => { cancelled = true }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, getToken, refreshKey, selectedEventId])
+  }, [user, getToken, refreshKey, reportKey, includeArchived])
 
   function handleRefresh() {
     setRefreshing(true)
@@ -393,9 +429,10 @@ export default function ReportsHubPage() {
 
   const summary = useMemo(() => {
     const totals = data?.registrationTotals ?? null
-    // A published event is one that left draft. `lifecycleStatus` is archive-accurate,
-    // unlike the legacy `status` field, which reports archived events as drafts forever.
-    const published = scopedEvents.filter(e => e.lifecycleStatus !== 'draft').length
+    // A published event is one that left the pre-publication states. `lifecycleStatus` is
+    // archive-accurate, unlike the legacy `status` field, which reports archived events as
+    // drafts forever. F2 · pending_review and changes_requested have not been published either.
+    const published = scopedEvents.filter(e => !PRE_PUBLICATION.has(e.lifecycleStatus)).length
 
     // Revenue is `number | null` per event, where null means the caller holds no finance
     // permission. One null makes the SUM unknowable, so the card shows "—" rather than a
@@ -413,7 +450,11 @@ export default function ReportsHubPage() {
     // Fill rate over every event that HAS a capacity. (The former rule excluded free
     // events on the belief that they carried a dummy capacity of 100; they do not — the
     // events API computes real capacity and returns null when a pass is unlimited.)
-    const withCap = scopedEvents.filter(e => e.capacity !== null && e.capacity > 0)
+    //
+    // F2 · in the workspace view, LIVE events only: a finished event's capacity is no longer
+    // fillable, and averaging it in would read as "the workspace is half empty".
+    const withCap = scopedEvents.filter(e => e.capacity !== null && e.capacity > 0
+      && (selectedEventId !== null || LIVE_LIFECYCLES.has(e.lifecycleStatus)))
     const cap     = withCap.reduce((s, e) => s + (e.capacity ?? 0), 0)
     const regs    = withCap.reduce((s, e) => s + e.registered, 0)
 
@@ -426,7 +467,7 @@ export default function ReportsHubPage() {
       fillRate:      cap > 0 ? Math.round((regs / cap) * 100) : null,
       topEvents:     [...scopedEvents].sort((a, b) => b.registered - a.registered).slice(0, 10),
     }
-  }, [data, scopedEvents])
+  }, [data, scopedEvents, selectedEventId])
 
   // Both charts are a SLICE of the server's daily rollups — exact at any event size.
   const { regTrend, revTrend, revVisible } = useMemo(() => {
@@ -473,8 +514,19 @@ export default function ReportsHubPage() {
   // ── Header slot ───────────────────────────────────────────────────────────
 
   const headerAction = (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <EventSelector />
+      {!selectedEventId && (
+        <label className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-2 text-[13px] font-medium text-muted-foreground shadow-sm">
+          <input
+            type="checkbox"
+            checked={includeArchived}
+            onChange={e => setIncludeArchived(e.target.checked)}
+            className="size-3.5 accent-primary"
+          />
+          Include archived events
+        </label>
+      )}
       <button
         onClick={handleRefresh}
         disabled={loading || refreshing}
@@ -501,7 +553,16 @@ export default function ReportsHubPage() {
       />
 
       {/* ── Initial loading ── */}
-      {loading && !data && (
+      {/* A link naming an event outside this workspace: nothing is fetched (it would show
+          workspace totals under that link) — say so instead of spinning. */}
+      {!eventsLoading && urlEventMissing && (
+        <div className="flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-3 text-[13px] text-muted-foreground">
+          <AlertCircle className="size-4 shrink-0" />
+          This event is not available in your workspace. Choose another event above.
+        </div>
+      )}
+
+      {loading && !data && !(!eventsLoading && urlEventMissing) && (
         <div className="flex items-center justify-center py-16">
           <Loader2 className="size-6 animate-spin text-muted-foreground" />
         </div>
@@ -529,7 +590,7 @@ export default function ReportsHubPage() {
           {/* ── Revenue hero ── */}
           <RevenueHeroCard
             paise={summary.totalRevPaise}
-            eventCount={summary.total}
+            eventCount={summary.published}
           />
 
           {/* ── Summary stat cards ── */}
@@ -551,7 +612,9 @@ export default function ReportsHubPage() {
             <StatCard
               label="Fill Rate"
               value={summary.fillRate !== null ? `${summary.fillRate}%` : '—'}
-              sub={summary.fillRate !== null ? 'across events with capacity' : 'no events with capacity'}
+              sub={selectedEventId
+                ? (summary.fillRate !== null ? 'of this event\u2019s capacity' : 'no capacity set')
+                : (summary.fillRate !== null ? 'across live events with capacity' : 'no live events with capacity')}
               icon={TrendingUp}
               color="bg-amber-100"
             />
@@ -562,6 +625,15 @@ export default function ReportsHubPage() {
               color="bg-sky-100"
             />
           </div>
+
+          {/* F2 · how these totals relate to the Registrations page. */}
+          {!selectedEventId && (
+            <p className="text-[12px] leading-relaxed text-muted-foreground">
+              Totals cover every event that has been published — including completed, cancelled and
+              unpublished events{includeArchived ? ' and archived events' : '; archived events are excluded unless you include them'}.
+              Total registrations also count waitlisted registrations, which the Registrations page total does not.
+            </p>
+          )}
 
           {/* ── Trend charts ── */}
           <div className="rounded-xl border border-border bg-card p-5">
@@ -669,15 +741,19 @@ export default function ReportsHubPage() {
           {!selectedEventId && (
             <div>
               <h2 className="mb-3 text-[18px] font-semibold text-foreground">Event Status Breakdown</h2>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                {(['draft', 'published', 'registration_closed', 'completed', 'cancelled', 'archived'] as const).map(s => {
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                {/* F2 · every lifecycle the workspace can hold; archived only when included. */}
+                {STATUS_BREAKDOWN.filter(s => includeArchived || s !== 'archived').map(s => {
                   const count  = scopedEvents.filter(e => e.lifecycleStatus === s).length
                   const labels: Record<string, string> = {
                     draft:               'Draft',
+                    pending_review:      'In review',
+                    changes_requested:   'Changes requested',
                     published:           'Published',
                     registration_closed: 'Reg. Closed',
                     completed:           'Completed',
                     cancelled:           'Cancelled',
+                    unpublished:         'Unpublished',
                     archived:            'Archived',
                   }
                   return (

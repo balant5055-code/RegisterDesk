@@ -195,6 +195,9 @@ describe('CheckinStaffGuard: never guesses which event', () => {
 
 describe('CheckinStaffGuard: a transient failure is not permanent', () => {
   const GUARD = strip(read('components/dashboard/CheckinStaffGuard.tsx'))
+  // F6 · the request itself now lives in the SHARED workspace lookup (one GET per load instead
+  // of two). The classification of failures moved with it, so it is asserted there.
+  const HOOK  = strip(read('lib/hooks/useWorkspacePermissions.ts'))
 
   it('does not latch before awaiting anything', () => {
     // The defect: `checked.current = true` sat on the line after the early return, so the
@@ -207,7 +210,7 @@ describe('CheckinStaffGuard: a transient failure is not permanent', () => {
     // reports -1 as though the latch were missing. The statement boundary is what
     // matters, so it is matched as one.
     const latch = GUARD.search(/resolved\.current = true\r?\n/)
-    const parse = GUARD.indexOf('await res.json()')
+    const parse = GUARD.indexOf('await fetchWorkspaceOutcome(user.uid)')
     expect(latch).toBeGreaterThan(-1)
     expect(parse).toBeGreaterThan(-1)
     expect(latch).toBeGreaterThan(parse)
@@ -222,13 +225,15 @@ describe('CheckinStaffGuard: a transient failure is not permanent', () => {
   })
 
   it('retries the failures that are actually transient', () => {
-    expect(GUARD).toContain('res.status === 401 || res.status >= 500')
-    expect(GUARD).toContain('if (!token) continue')
-    expect(GUARD).toMatch(/catch \{\s*continue/)
+    expect(HOOK).toContain("if (res.status === 401 || res.status >= 500) return { kind: 'retry' }")
+    expect(HOOK).toContain("if (!headers) return { kind: 'retry' }")
+    expect(HOOK).toMatch(/catch \{\s*return \{ kind: 'retry' \}/)
+    expect(GUARD).toContain("if (outcome.kind === 'retry') continue")
   })
 
   it('still respects a genuine refusal instead of hammering it', () => {
-    expect(GUARD).toMatch(/if \(!res\.ok\) \{ resolved\.current = true; return \}/)
+    expect(HOOK).toContain("if (!res.ok) return { kind: 'refused' }")
+    expect(GUARD).toMatch(/if \(outcome\.kind === 'refused'\) \{ resolved\.current = true; return \}/)
   })
 
   it('is still only a routing hint — it grants nothing', () => {

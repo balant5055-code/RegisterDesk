@@ -25,6 +25,7 @@ import { isModerated } from '@/lib/admin/organizerStatus'
 // Phase 1B-1 classification (attendee refusal since Attendee Auth Batch A) — imports adminDb,
 // staff/types, organizer/identity, serverKeys and the pure principalClaim leaf: no cycle back to lib/team.
 import { classifyPrincipal, logPrincipalOutcome, type Principal } from '@/lib/auth/principal'
+import { rememberVerifiedProfile } from '@/lib/team/verifiedProfile'
 
 /**
  * A verified caller. `principal` (Phase 1B-1) is OPTIONAL and informational: verifyCaller never
@@ -36,6 +37,7 @@ export interface VerifiedCaller {
   email:      string | null
   principal?: Principal
 }
+
 
 export interface CallerAccess {
   role:        TeamRole
@@ -146,7 +148,9 @@ export async function verifyCaller(
     if (!opts.skipModeration && await isModerated(decoded.uid, profileSnap)) return null
 
     logPrincipalOutcome(principal, decoded.uid, req)   // never throws
-    return { uid: decoded.uid, email: decoded.email ?? null, principal }
+    const caller: VerifiedCaller = { uid: decoded.uid, email: decoded.email ?? null, principal }
+    rememberVerifiedProfile(caller, profileSnap)   // F6 · see lib/team/verifiedProfile
+    return caller
   } catch {
     return null
   }

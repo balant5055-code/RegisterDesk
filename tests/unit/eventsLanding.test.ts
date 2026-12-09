@@ -438,7 +438,8 @@ describe('licence reads are batched', () => {
   })
 
   it('the counter wave and the licence wave share one round trip', () => {
-    expect(ROUTE).toContain('await Promise.all([loadCounters(), loadLicenses()])')
+    // F6 · the team-capacity flag now joins the same round trip instead of preceding it.
+    expect(ROUTE).toContain('await Promise.all([teamsOnP, loadCounters(), loadLicenses()])')
   })
 
   it('the bounded list query is unchanged', () => {

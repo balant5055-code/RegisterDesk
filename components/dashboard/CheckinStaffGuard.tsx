@@ -19,6 +19,7 @@ import { useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { useAuth } from '@/components/auth/AuthProvider'
 import type { WorkspaceInfoResponse } from '@/app/api/organizer/workspace/route'
+import { fetchWorkspaceOutcome } from '@/lib/hooks/useWorkspacePermissions'
 
 /**
  * Attempt schedule for the workspace lookup.
@@ -32,7 +33,7 @@ import type { WorkspaceInfoResponse } from '@/app/api/organizer/workspace/route'
 const RETRY_DELAYS_MS = [0, 400, 1200] as const
 
 export function CheckinStaffGuard() {
-  const { user, getToken } = useAuth()
+  const { user } = useAuth()
   const router = useRouter()
 
   /**
@@ -53,22 +54,15 @@ export function CheckinStaffGuard() {
         if (delay > 0) await new Promise(r => setTimeout(r, delay))
         if (!active) return
 
-        let info: WorkspaceInfoResponse
-        try {
-          const token = await getToken()
-          if (!token) continue                                  // not minted yet — retry
-          const res = await fetch('/api/organizer/workspace', {
-            headers: { Authorization: `Bearer ${token}` },
-            cache: 'no-store',
-          })
-          // 401 = the token went stale between mint and arrival; 5xx = the server had a
-          // moment. Both are worth another attempt.
-          if (res.status === 401 || res.status >= 500) continue
-          if (!res.ok) { resolved.current = true; return }      // a real refusal — respect it
-          info = await res.json() as WorkspaceInfoResponse
-        } catch {
-          continue                                              // transport — retry
-        }
+        // F6 · the SHARED workspace lookup (lib/hooks/useWorkspacePermissions) — the sidebar
+        // already requests it on every load, so this no longer fires a second identical
+        // GET /api/organizer/workspace. Same rule as before: a token not yet minted, a stale
+        // token (401), a server moment (5xx) or a transport failure is retried; any other
+        // refusal is respected.
+        const outcome = await fetchWorkspaceOutcome(user.uid)
+        if (outcome.kind === 'retry') continue
+        if (outcome.kind === 'refused') { resolved.current = true; return }
+        const info: WorkspaceInfoResponse = outcome.data
 
         if (!active) return
         resolved.current = true
@@ -96,7 +90,7 @@ export function CheckinStaffGuard() {
     })()
 
     return () => { active = false }
-  }, [user, getToken, router])
+  }, [user, router])
 
   return null
 }

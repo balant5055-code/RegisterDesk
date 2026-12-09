@@ -19,7 +19,7 @@
 // Pure — no React, no Firebase, no DOM.
 
 import { accent, type AccentTone } from '@/lib/dashboard/accents'
-import { readiness } from '@/lib/eventSetup/readiness'
+import { readiness, setupStatus, publishChecksApply } from '@/lib/eventSetup/readiness'
 import { eventHasWaitlist } from './eventCapabilities'
 import { eventEditorPath } from './editorPath'
 import type { EventDetailResponse } from '@/app/api/organizer/events/[eventId]/route'
@@ -125,6 +125,26 @@ export function homeReadiness(event: EventDetailResponse): HomeReadiness {
       known: false, canPublish: false, tone: 'neutral',
       headline: 'Setup status unknown',
       detail: "Setup checks couldn't be run, so readiness is not claimed either way.",
+    }
+  }
+  // F4 — publish readiness is only a question while the event can still be published.
+  // A live event used to read "Ready to publish" here. Past publication, the headline comes
+  // from the SAME lifecycle-aware copy the Setup page already uses (setupStatus); the
+  // check counts and `canPublish` are unchanged so the progress bar keeps its meaning.
+  if (!publishChecksApply(event)) {
+    const tally = `${r.criticalPassed} of ${r.criticalTotal} required checks ready`
+    switch (event.lifecycleStatus) {
+      case 'published':
+      case 'registration_closed': {
+        const s = setupStatus(event, null)
+        return { known: true, canPublish: r.canPublish, tone: 'verify', headline: s.headline, detail: s.detail }
+      }
+      case 'completed':
+        return { known: true, canPublish: r.canPublish, tone: 'neutral', headline: 'This event has finished.', detail: tally }
+      case 'cancelled':
+        return { known: true, canPublish: r.canPublish, tone: 'neutral', headline: 'This event is cancelled.', detail: tally }
+      case 'archived':
+        return { known: true, canPublish: r.canPublish, tone: 'neutral', headline: 'This event is archived.', detail: tally }
     }
   }
   if (r.canPublish) {

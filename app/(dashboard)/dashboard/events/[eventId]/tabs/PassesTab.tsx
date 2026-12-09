@@ -21,7 +21,6 @@
 // Anything that looks like a statistic here is either authoritative or says it is not.
 
 import Link from 'next/link'
-import { useState } from 'react'
 import {
   AlertTriangle, ArrowRight, CalendarClock, Check, CircleSlash, Clock, Copy, EyeOff, Globe, Info,
   KeyRound, Layers, Lock, Package, Share2, Shield, ShoppingCart, Sparkles, Star, Tag, Ticket, TrendingUp, Users,
@@ -36,6 +35,9 @@ import {
   passFillComparison, passNoun, passTypeLabel, passesSummary, salesWindowLabel, passVisibilityView,
   type PassAvailability,
 } from '@/lib/passes/passView'
+import { useCanNativeShare, useShareLink } from '@/lib/ui/shareLink'
+import { eventHasEnded } from '@/lib/events/eventTiming'
+import { capacityView as eventCapacityView } from '@/lib/events/eventOverview'
 
 // ─── Status vocabulary ────────────────────────────────────────────────────────
 
@@ -144,50 +146,53 @@ function OverviewMetric({ icon: Icon, tone, value, label, sub, unavailable }: {
 // Built from the event's own slug and this pass's own id, both from the event the shell loaded
 // (GET /api/organizer/events/[eventId], owner-authorised) — never from anything typed here. The
 // link is canonical (buildRegisterHref) and absolute on this origin. No request, no effect.
+//
+// F9 · sharing goes through lib/ui/shareLink: the native share sheet is OFFERED only on a
+// touch-first device that can share the link (desktop gets Copy, which already exists); one
+// attempt at a time (the buttons disable while pending); a dismissed sheet is silent; any other
+// share failure falls back to copying; every outcome is announced in the live region below.
+const LINK_BUTTON = 'inline-flex h-8 items-center gap-1.5 rounded-control border border-border bg-card px-2.5 text-fs-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60'
+
 function PassLinkActions({ slug, pass }: { slug: string; pass: PassDetail }) {
-  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const { pending, outcome, share, copy } = useShareLink()
+  const canNativeShare = useCanNativeShare()
   const path = buildRegisterHref(slug, pass.id)
   const url  = () => `${window.location.origin}${path}`
-  const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function'
 
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(url())
-      setState('copied')
-    } catch {
-      setState('failed')
-    }
-    setTimeout(() => setState('idle'), 2500)
-  }
-  async function share() {
-    try { await navigator.share({ title: pass.name, url: url() }) } catch { /* dismissed — nothing to do */ }
-  }
+  const message =
+    outcome === 'copied' ? 'Link copied.'
+    : outcome === 'shared' ? 'Link shared.'
+    : outcome === 'failed' ? 'Couldn’t copy — select the link below instead.'
+    : ''
 
   return (
     <div className="flex flex-wrap items-center gap-2">
       <button
         type="button"
-        onClick={() => void copy()}
+        onClick={() => void copy(url())}
+        disabled={pending}
         aria-label={`Copy the registration link for ${pass.name}`}
-        className="inline-flex h-8 items-center gap-1.5 rounded-control border border-border bg-card px-2.5 text-fs-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className={LINK_BUTTON}
       >
-        {state === 'copied' ? <Check className="size-3.5" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
-        {state === 'copied' ? 'Link copied' : 'Copy registration link'}
+        {outcome === 'copied' ? <Check className="size-3.5" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+        {outcome === 'copied' ? 'Link copied' : 'Copy registration link'}
       </button>
-      {canShare && (
+      {canNativeShare && (
         <button
           type="button"
-          onClick={() => void share()}
+          onClick={() => void share({ title: pass.name, url: url() })}
+          disabled={pending}
+          aria-busy={pending}
           aria-label={`Share the registration link for ${pass.name}`}
-          className="inline-flex h-8 items-center gap-1.5 rounded-control border border-border bg-card px-2.5 text-fs-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className={LINK_BUTTON}
         >
-          <Share2 className="size-3.5" aria-hidden /> Share
+          <Share2 className="size-3.5" aria-hidden /> {pending ? 'Sharing…' : 'Share'}
         </button>
       )}
       <span role="status" aria-live="polite" className="text-fs-2xs text-muted-foreground">
-        {state === 'failed' ? 'Couldn’t copy — select the link below instead.' : ''}
+        {message}
       </span>
-      {state === 'failed' && (
+      {outcome === 'failed' && (
         <code className="block w-full select-all break-all rounded-control bg-muted px-2 py-1 text-fs-2xs text-foreground">{url()}</code>
       )}
     </div>
@@ -198,7 +203,7 @@ const VISIBILITY_ICON = { public: Globe, private: Lock, invite_only: Shield } as
 
 // ─── One pass ─────────────────────────────────────────────────────────────────
 
-function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus, slug }: {
+function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus, slug, eventEnded }: {
   pass: PassDetail
   now: number
   statsUnavailable: boolean
@@ -206,10 +211,12 @@ function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus, sl
   lifecycleStatus: string | null
   /** The live event's slug — null until the event is published (no link exists yet). */
   slug: string | null
+  /** F3 · the event's end has passed (the booking gate's rule) — its passes are not selling. */
+  eventEnded: boolean
 }) {
   const vis = passVisibilityView(pass.visibility)
   const VisIcon = VISIBILITY_ICON[vis.mode]
-  const avail = passAvailability(pass, now, statsUnavailable, lifecycleStatus)
+  const avail = passAvailability(pass, now, statsUnavailable, lifecycleStatus, eventEnded)
   const cap   = capacityView(pass, statsUnavailable)
   const window = salesWindowLabel(pass.salesStartDate, pass.salesEndDate, timeZone)
   const typeLabel = passTypeLabel(pass.type)
@@ -306,8 +313,9 @@ function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus, sl
                   {cap.unavailable
                     ? <><span aria-hidden>{cap.remainingText}</span><span className="sr-only">Unavailable</span></>
                     : cap.unlimited
-                      // Never "∞": a glyph announces as nothing.
-                      ? <span className="text-fs-sm font-medium">Unlimited</span>
+                      // Never "∞": a glyph announces as nothing. F5 · and never "Unlimited":
+                      // the PASS has no limit of its own, but the event's capacity still applies.
+                      ? <span className="text-fs-sm font-medium">No pass limit</span>
                       : cap.remainingText}
                 </dd>
                 <dt className="mt-1 text-fs-2xs text-muted-foreground">
@@ -332,7 +340,7 @@ function PassModule({ pass, now, statsUnavailable, timeZone, lifecycleStatus, sl
             {cap.percent === null && (
               <p className="mt-1.5 text-fs-2xs text-muted-foreground">
                 {cap.unavailable ? 'Unable to determine'
-                  : cap.unlimited ? 'No capacity limit'
+                  : cap.unlimited ? 'No per-pass limit — the event capacity applies'
                   : 'No capacity set'}
               </p>
             )}
@@ -385,8 +393,14 @@ export default function PassesTab({ event }: { event: EventDetailResponse }) {
   const statsUnavailable = event.statsUnavailable === true
   const noun    = passNoun(event.eventType)
   const route   = passEditRoute(event.lifecycleStatus, event.draftId, event.draftId)
-  const summary = passesSummary(passes, now, statsUnavailable, event.lifecycleStatus)
+  // F3 · the gate's own "has it ended" rule, in the event's timezone.
+  const ended   = eventHasEnded(event, now)
+  const summary = passesSummary(passes, now, statsUnavailable, event.lifecycleStatus, ended)
   const fills   = passFillComparison(passes, statsUnavailable)
+  // F5 · the EVENT-level capacity (licence-derived, enforced by the booking gate) — the same
+  // figure and resolver as the header. "Unlimited" passes are bounded by it, so the page must
+  // never say "no capacity limit" when this exists.
+  const eventCap = eventCapacityView(event)
 
   // The page-level capacity proportion, drawn only when every pass is bounded and every
   // counter readable — otherwise there is no denominator and no honest bar.
@@ -461,14 +475,16 @@ export default function PassesTab({ event }: { event: EventDetailResponse }) {
             <OverviewMetric
               icon={Layers} tone="neutral"
               value={
-                summary.remainingReason === 'unlimited' ? 'Unlimited'
+                summary.remainingReason === 'unlimited'
+                  ? (eventCap ? `${eventCap.pct}%` : 'Unlimited')
                 : totalCapacity === null ? UNAVAILABLE
                 : totalCapacity.toLocaleString('en-IN')
               }
               unavailable={summary.remainingReason === 'unavailable'}
-              label="Capacity"
+              label={summary.remainingReason === 'unlimited' && eventCap ? 'Event capacity' : 'Capacity'}
               sub={
-                summary.remainingReason === 'unlimited' ? 'At least one has no limit'
+                summary.remainingReason === 'unlimited'
+                  ? (eventCap ? `No per-${noun.one} limit · ${eventCap.remaining.toLocaleString('en-IN')} places left` : `No per-${noun.one} or event limit`)
                 : summary.remainingTotal !== null ? `${summary.remainingTotal.toLocaleString('en-IN')} still available`
                 : 'Unable to determine'
               }
@@ -480,12 +496,16 @@ export default function PassesTab({ event }: { event: EventDetailResponse }) {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <p className="text-fs-xs font-medium text-foreground">
-                  {summary.remainingReason === 'unlimited' ? 'Unlimited capacity'
+                  {summary.remainingReason === 'unlimited'
+                    ? (eventCap ? 'Event capacity used' : `No per-${noun.one} limit`)
                     : usedPercent === null ? 'Capacity'
                     : 'Capacity used'}
                 </p>
                 {usedPercent !== null && (
                   <p className="text-fs-xs font-semibold tabular-nums text-foreground">{usedPercent}%</p>
+                )}
+                {usedPercent === null && summary.remainingReason === 'unlimited' && eventCap && (
+                  <p className="text-fs-xs font-semibold tabular-nums text-foreground">{eventCap.pct}%</p>
                 )}
               </div>
 
@@ -506,7 +526,9 @@ export default function PassesTab({ event }: { event: EventDetailResponse }) {
 
               <p className="mt-1.5 text-fs-2xs text-muted-foreground">
                 {summary.remainingReason === 'unlimited'
-                  ? `No capacity limit — at least one ${noun.one} accepts any number.`
+                  ? (eventCap
+                      ? `No per-${noun.one} limit — capped by event capacity (${eventCap.pct}% used · ${eventCap.remaining.toLocaleString('en-IN')} places left).`
+                      : `No per-${noun.one} or event capacity limit — at least one ${noun.one} accepts any number.`)
                   : summary.remainingReason === 'unavailable'
                     ? 'Unable to determine — registration figures could not be read.'
                     : summary.soldTotal !== null && summary.remainingTotal !== null
@@ -592,6 +614,7 @@ export default function PassesTab({ event }: { event: EventDetailResponse }) {
               timeZone={event.timezone}
               lifecycleStatus={event.lifecycleStatus}
               slug={event.slug}
+              eventEnded={ended}
             />
           ))}
         </ul>

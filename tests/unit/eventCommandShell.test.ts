@@ -84,7 +84,8 @@ describe('the four large KPI cards are replaced by a compact strip', () => {
 
   it('every figure survives in the strip', () => {
     expect(HEADER).toContain('function MetricStrip')
-    for (const label of ["'registered'", "'checked in'", "'revenue'", "'capacity'"]) {
+    // F5 · the header names the EVENT-level capacity.
+    for (const label of ["'registered'", "'checked in'", "'revenue'", "'event capacity'"]) {
       expect(HEADER, label).toContain(label)
     }
   })

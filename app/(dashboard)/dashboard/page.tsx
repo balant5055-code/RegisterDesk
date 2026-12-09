@@ -229,6 +229,7 @@ export default function DashboardPage() {
     selectedEvent,
     loading: eventsLoading,
     urlEventMissing,
+    provisionalEventId,
   } = useEventContext()
 
   const { visible, toggle, reset } = useSectionVisibility(user?.uid ?? null)
@@ -254,17 +255,24 @@ export default function DashboardPage() {
 
   const reload = useCallback(() => setAttempt(a => a + 1), [])
 
+  // F6 · WHAT to fetch, as one key. While the event list loads, the selection is often already
+  // certain (URL, page, remembered choice) — `provisionalEventId` — so the dashboard request
+  // starts IN PARALLEL with the list instead of after it. When the list confirms the same
+  // selection the key does not change, so the request is not repeated. When it resolves to
+  // something else the key changes, the early request is cancelled and its result — stamped with
+  // its own event — can never be displayed (see `current` below). Undefined ⇒ wait: only the
+  // list can decide (default ranking), or the URL names an event outside this workspace — in
+  // which case requesting would fetch workspace totals and paint them under that link.
+  const target: string | null | undefined = eventsLoading
+    ? provisionalEventId
+    : (urlEventMissing ? undefined : selectedEventId)
+  const fetchKey = target === undefined ? null : (target ?? '__all__')
+
   useEffect(() => {
-    // Wait for the selector to resolve. Firing now would issue an unscoped request and
-    // then immediately a scoped one — two full dashboard reads, and a visible flash of
-    // workspace numbers under an event heading in between.
-    if (eventsLoading || !user) return
-    // A link naming an event this workspace cannot see resolves to NO selection — requesting now
-    // would fetch workspace totals and paint them under that link. The page says so instead.
-    if (urlEventMissing) return
+    if (!user || fetchKey === null) return
 
     let cancelled = false
-    const reqEvent = selectedEventId
+    const reqEvent = fetchKey === '__all__' ? null : fetchKey
 
     void (async () => {
       const req = attempt
@@ -311,7 +319,7 @@ export default function DashboardPage() {
     })()
 
     return () => { cancelled = true }
-  }, [attempt, selectedEventId, eventsLoading, user, getToken, urlEventMissing])
+  }, [attempt, fetchKey, user, getToken])
 
   // `current` requires BOTH stamps to match. The event stamp is what makes an event
   // switch show a loading state instead of the previous event's figures.

@@ -56,7 +56,7 @@ import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
 export interface EventPassSummary {
   id:       string
   name:     string
-  price:    number       // paise; 0 = free
+  price:    number       // RUPEES (as stored in pricing.passes[].price); 0 = free
   capacity: number | null
   sold:     number
 }
@@ -70,6 +70,9 @@ export interface EventListItem {
   tagline:            string | null
   startDate:          string | null
   endDate:            string | null
+  /** F3 · additive — with `timezone`, lets the UI apply the booking gate's "has it ended" rule. */
+  endTime?:           string | null
+  timezone?:          string | null
   bannerUrl:          string | null
   eventType:          string | null
   /** RD-MEDIA-02: already stored on the draft; projected so consumers can resolve an
@@ -319,7 +322,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // Σ(pass.price × pass.sold) estimate is gone, so Events, Event Details, Dashboard
   // and Finance report one revenue truth.
   const counterMap = new Map<string, { totalCount: number; passCounts: Record<string, number>; passTeamExtraCounts: Record<string, number> }>()
-  const teamsOn = await isTeamMembersV2Enabled()   // Phase 9 — whether an event's capacity method is in effect
+  // F6 · started now, awaited with the counter wave below — it used to hold every read behind it.
+  const teamsOnP = isTeamMembersV2Enabled()   // Phase 9 — whether an event's capacity method is in effect
   const revBySlug  = new Map<string, number>()
   // RD-EVENT-02 (H1/H2) · which slugs could NOT be read. A slug in one of these sets
   // has no trustworthy number, which is a different fact from "its number is zero".
@@ -334,7 +338,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const loadCounters = async () => {
     if (slugList.length === 0) return
     const statsList = await Promise.all(
-      slugList.map(s => getEventStats(s).then(
+      // F6 · { attendance: false }: this list never reads check-in figures, so the per-event
+      // attendanceShards query getEventStats would otherwise fold in is not issued.
+      slugList.map(s => getEventStats(s, { attendance: false }).then(
         value => ({ ok: true as const, value }),
         ()    => ({ ok: false as const, value: null }),
       )),
@@ -412,7 +418,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   // The counter wave and the licence wave read disjoint collections and neither
   // depends on the other, so they share one round trip instead of queueing.
-  await Promise.all([loadCounters(), loadLicenses()])
+  const [teamsOn] = await Promise.all([teamsOnP, loadCounters(), loadLicenses()])
 
   // ── Build response ─────────────────────────────────────────────────────────
   const events: EventListItem[] = pageDocs.map(doc => {
@@ -482,6 +488,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       tagline:            typeof info.tagline  === 'string' ? info.tagline : null,
       startDate:          typeof sched.startDate === 'string' ? sched.startDate : null,
       endDate:            typeof sched.endDate   === 'string' ? sched.endDate   : null,
+      endTime:            typeof sched.endTime   === 'string' ? sched.endTime   : null,
+      timezone:           typeof sched.timezone  === 'string' ? sched.timezone  : null,
       // coverBanner is a MediaAsset { source, value } — read .value like the
       // dashboard + single-event routes do (a bare-string read is always null).
       bannerUrl:          typeof (media.coverBanner as Record<string, unknown> | undefined)?.value === 'string'

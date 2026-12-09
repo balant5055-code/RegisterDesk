@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { cn }                    from '@/lib/utils/cn'
 import type { EventsListResponse, EventListItem } from '@/app/api/organizer/events/route'
+import { ENDED_AWAITING_COMPLETION, eventHasEnded } from '@/lib/events/eventTiming'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -20,7 +21,9 @@ function fmtDate(dateStr: string | null): string {
   })
 }
 
-function lifecycleLabel(s: string): { label: string; cls: string } {
+function lifecycleLabel(s: string, ended = false): { label: string; cls: string } {
+  // F3 · a running event whose end has passed is not "Live" (the booking gate already refuses it).
+  if (ended && (s === 'published' || s === 'registration_closed')) return { label: ENDED_AWAITING_COMPLETION, cls: 'bg-sky-100 text-sky-700' }
   switch (s) {
     case 'published':           return { label: 'Live',         cls: 'bg-emerald-100 text-emerald-700' }
     case 'registration_closed': return { label: 'Reg. Closed',  cls: 'bg-amber-100 text-amber-700'    }
@@ -33,8 +36,8 @@ function lifecycleLabel(s: string): { label: string; cls: string } {
 
 // ─── Event check-in card ──────────────────────────────────────────────────────
 
-function EventCheckinCard({ event }: { event: EventListItem }) {
-  const { label, cls } = lifecycleLabel(event.lifecycleStatus)
+function EventCheckinCard({ event, now }: { event: EventListItem; now: number }) {
+  const { label, cls } = lifecycleLabel(event.lifecycleStatus, eventHasEnded(event, now))
   const capacity = event.totalCapacity ?? null
   const pct = capacity ? Math.round((event.totalRegistrations / capacity) * 100) : null
 
@@ -111,6 +114,8 @@ export default function CheckInHubPage() {
   const [events,  setEvents]  = useState<EventListItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error,   setError]   = useState<string | null>(null)
+  // F3 · one clock for the page (a lazy initializer is pure; Date.now() during render is not).
+  const [now] = useState<number>(() => Date.now())
 
   const { user, getToken } = useAuth()
 
@@ -220,7 +225,7 @@ export default function CheckInHubPage() {
         {!loading && !error && eligible.length > 0 && (
           <div className="space-y-3">
             {eligible.map(event => (
-              <EventCheckinCard key={event.draftId} event={event} />
+              <EventCheckinCard key={event.draftId} event={event} now={now} />
             ))}
           </div>
         )}

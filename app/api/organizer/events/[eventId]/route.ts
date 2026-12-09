@@ -61,7 +61,7 @@ export interface PassDetail {
   id:            string
   name:          string
   description:   string | null
-  price:         number        // paise; 0 = free
+  price:         number        // RUPEES (as stored in pricing.passes[].price); 0 = free. Checkout converts to paise.
   unlimited:     boolean
   capacity:      number | null
   sold:          number
@@ -92,7 +92,7 @@ export interface PassDetail {
   /** Per-order limits, when the organizer set them away from the defaults. */
   minPurchase:   number | null
   maxPurchase:   number | null
-  /** Early-bird pricing, when configured. `price` remains the standard price. */
+  /** Early-bird pricing in RUPEES, when configured. `price` remains the standard price. */
   earlyBirdPrice:   number | null
   earlyBirdEndDate: string | null
   /** How many inclusions this pass lists — the detail itself lives in the builder. */

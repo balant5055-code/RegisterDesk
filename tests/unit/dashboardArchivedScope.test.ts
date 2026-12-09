@@ -145,7 +145,9 @@ describe('every event list in the route is archive-guarded', () => {
   })
 
   it('guards ALL THREE event lists — canonical scope, publishedDrafts, and the event cards', () => {
-    expect(src).toMatch(/const dashboardDrafts = drafts\.filter\(d => d\.publishedAt && !isArchivedTabEvent\(d\)\)/)
+    // F2 · two branches: the LIVE dashboard rule (unchanged, verbatim) and, only for
+    // ?scope=reporting (the Reports page), the shared reporting predicate.
+    expect(src).toMatch(/const dashboardDrafts = reportingScope\s*\?\s*drafts\.filter\(d => d\.publishedAt && inReportingScope\(d, includeArchived\)\)[^\n]*\n\s*:\s*drafts\.filter\(d => d\.publishedAt && !isArchivedTabEvent\(d\)\)/)
     expect(src).toMatch(/const publishedDrafts = drafts\.filter\(d => d\.status === 'published' && !isArchivedTabEvent\(d\)\)/)
     expect(src).toMatch(/visibleStatuses\.has\(deriveLifecycleStatus\(d\)\) && !isArchivedTabEvent\(d\)/)
   })
@@ -153,7 +155,7 @@ describe('every event list in the route is archive-guarded', () => {
   it('no aggregation reads the raw draft list', () => {
     const offenders = [...src.matchAll(/drafts\.(filter|reduce|forEach)\(/g)]
       .map(m => src.slice(Math.max(0, m.index - 90), m.index + 40))
-      .filter(s => !/dashboardDrafts|publishedDrafts|pendingApproval|changesRequested|published:|rejected:/.test(s))
+      .filter(s => !/dashboardDrafts|publishedDrafts|pendingApproval|changesRequested|published:|rejected:|inReportingScope/.test(s))
     expect(offenders, offenders.join('\n---\n')).toHaveLength(0)
   })
 })
@@ -415,7 +417,9 @@ describe('the dashboard applies the scope once, at the data boundary', () => {
     .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
 
   it('all three event lists use the canonical predicate', () => {
-    expect(src).toMatch(/const dashboardDrafts = drafts\.filter\(d => d\.publishedAt && !isArchivedTabEvent\(d\)\)/)
+    // F2 · two branches: the LIVE dashboard rule (unchanged, verbatim) and, only for
+    // ?scope=reporting (the Reports page), the shared reporting predicate.
+    expect(src).toMatch(/const dashboardDrafts = reportingScope\s*\?\s*drafts\.filter\(d => d\.publishedAt && inReportingScope\(d, includeArchived\)\)[^\n]*\n\s*:\s*drafts\.filter\(d => d\.publishedAt && !isArchivedTabEvent\(d\)\)/)
     expect(src).toMatch(/const publishedDrafts = drafts\.filter\(d => d\.status === 'published' && !isArchivedTabEvent\(d\)\)/)
     expect(src).toMatch(/visibleStatuses\.has\(deriveLifecycleStatus\(d\)\) && !isArchivedTabEvent\(d\)/)
   })
@@ -427,7 +431,7 @@ describe('the dashboard applies the scope once, at the data boundary', () => {
   it('no aggregation reads the unscoped draft list', () => {
     const offenders = [...src.matchAll(/drafts\.(filter|reduce|forEach)\(/g)]
       .map(m => src.slice(Math.max(0, m.index - 90), m.index + 40))
-      .filter(s => !/dashboardDrafts|publishedDrafts|pendingApproval|changesRequested|published:|rejected:/.test(s))
+      .filter(s => !/dashboardDrafts|publishedDrafts|pendingApproval|changesRequested|published:|rejected:|inReportingScope/.test(s))
     expect(offenders, offenders.join('\n---\n')).toHaveLength(0)
   })
 

@@ -45,7 +45,7 @@ const NOW = new Date('2026-08-29T12:00:00Z').getTime()
 
 function pass(over: Partial<PassLike> = {}): PassLike {
   return {
-    price: 150000, unlimited: false, capacity: 500, sold: 120,
+    price: 1500, unlimited: false, capacity: 500, sold: 120,
     status: 'active', salesStartDate: null, salesEndDate: null, visibility: 'public',
     ...over,
   }
@@ -270,9 +270,9 @@ describe('a pass cannot be on sale when the event is not selling', () => {
   })
 
   it('the tab passes the lifecycle down to every row', () => {
-    expect(TAB).toContain('passAvailability(pass, now, statsUnavailable, lifecycleStatus)')
+    expect(TAB).toContain('passAvailability(pass, now, statsUnavailable, lifecycleStatus, eventEnded)')
     expect(TAB).toContain('lifecycleStatus={event.lifecycleStatus}')
-    expect(TAB).toContain('passesSummary(passes, now, statsUnavailable, event.lifecycleStatus)')
+    expect(TAB).toContain('passesSummary(passes, now, statsUnavailable, event.lifecycleStatus, ended)')
   })
 })
 
@@ -321,9 +321,10 @@ describe('price', () => {
     expect(formatPassPrice(-1)).toBe('Free')
   })
   it('is rendered in full', () => {
-    expect(formatPassPrice(150000)).toContain('1,500')
-    expect(formatPassPrice(98765432100)).toContain('98,76,54,321')
-    expect(formatPassPrice(150000)).not.toMatch(/[LKM]\b/)
+    // The stored pass price is RUPEES (see passPriceUnit.test.ts) — 1500 is ₹1,500.
+    expect(formatPassPrice(1500)).toContain('1,500')
+    expect(formatPassPrice(987654321)).toContain('98,76,54,321')
+    expect(formatPassPrice(1500)).not.toMatch(/[LKM]\b/)
   })
 })
 
@@ -412,7 +413,7 @@ describe('the organizer can see what they configured', () => {
 
   it('the tab renders the sales window and the state', () => {
     expect(TAB).toContain('salesWindowLabel(pass.salesStartDate, pass.salesEndDate')
-    expect(TAB).toContain('passAvailability(pass, now, statsUnavailable, lifecycleStatus)')
+    expect(TAB).toContain('passAvailability(pass, now, statsUnavailable, lifecycleStatus, eventEnded)')
   })
 
   it('a trait is shown only when the organizer actually set it', () => {

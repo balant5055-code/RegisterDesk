@@ -203,7 +203,8 @@ describe('RD-ANALYTICS-12-32 · producer wiring', () => {
   })
 
   it('13 · an unauthorized financial request acquires no refund source and derives nothing', () => {
-    expect(ENGINE).toMatch(/const refundSource = includeFinancial\s*\?\s*await readRefundSource/)
+    // F6 · the read now starts in the stage's parallel wave — still behind the same gate.
+    expect(ENGINE).toMatch(/const refundSourceP = includeFinancial\s*\?\s*readRefundSource\([^)]*\)\.catch\(\(\) => null\)\s*:\s*Promise\.resolve\(null\)/)
     expect(ENGINE).toMatch(/const refundTotals = refundSource\s*\?/)
     expect(ENGINE).toMatch(/const refundsPeriod = refundSource\s*\?/)
     expect(ENGINE).toMatch(/const refundsBaseline = refundSource && priorRange && !baselineOutsideCoverage/)
@@ -215,7 +216,8 @@ describe('RD-ANALYTICS-12-32 · producer wiring', () => {
 describe('RD-ANALYTICS-12-32 · emailLogs spend fallback', () => {
   it('14 · the page is skipped ONLY when the sum() aggregate answered (`ok: true`)', () => {
     expect(ENGINE).toContain('const spendAnswered = commSpend?.ok === true')
-    expect(ENGINE).toMatch(/const logs = spendAnswered\s*\?\s*null\s*:\s*await adminDb\.collection\('emailLogs'\)\.where\('eventId', '==', eventId\)\.limit\(CAP \+ 1\)\.get\(\)/)
+    // F6 · the page now transfers only the summed field (\`.select('costPaise')\`); same query, same cap.
+    expect(ENGINE).toMatch(/const logs = spendAnswered\s*\?\s*null\s*:\s*await adminDb\.collection\('emailLogs'\)\.where\('eventId', '==', eventId\)\.limit\(CAP \+ 1\)\.select\('costPaise'\)\.get\(\)/)
   })
 
   it('15 · a failed, unavailable or unattempted aggregate keeps the fallback, its overflow detection and its money rule', () => {
