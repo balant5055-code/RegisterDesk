@@ -117,6 +117,8 @@ describeEmu('F-10 · settlement release schedule consistency', () => {
   // ═══ B · repeated runs ═══════════════════════════════════════════════════════════════════════════════════
   it('B.1 the hourly route run twice (and concurrently) releases each row exactly once', async () => {
     const uid = org()
+    // RD-FIN-AUTOREL — the code default is fail-closed (false): automatic release is opted into explicitly
+    cfg.setRuntimeOverride('settlements', { autoRelease: true })
     const ids = [await row(uid, Date.now() - 50 * HOUR), await row(uid, Date.now() - 49 * HOUR)]
     const [a, b] = await Promise.all([cron(), cron()])
     const c = await cron()
@@ -143,7 +145,7 @@ describeEmu('F-10 · settlement release schedule consistency', () => {
     const { h, alerts } = await health()
     expect(h.financial.releaseEngine).toMatchObject({ state: 'auto_release_disabled' })
     expect(alerts).toContain('settlement_auto_release_disabled')
-    cfg.clearRuntimeOverrides()
+    cfg.setRuntimeOverride('settlements', { autoRelease: true })   // RD-FIN-AUTOREL — switched back ON explicitly
     expect((await cron()).body).toMatchObject({ processed: 1 })
     expect(await releaseHealth()).toMatchObject({ lastState: 'released', consecutiveDisabledRuns: 0 })
     expect((await health()).alerts).not.toContain('settlement_auto_release_disabled')

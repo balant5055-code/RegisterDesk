@@ -291,7 +291,11 @@ describeEmu('Phase 3.10C · release time budget + confirmed-release evidence swe
     await db.doc('reconciliationCursors/recon:release-evidence-sweep').set({ after: null }, { merge: true })
     const { NextRequest } = await import('next/server')
     const cron = await import('@/app/api/cron/release-funds/route')
-    const res = await cron.GET(new NextRequest('http://localhost/api/cron/release-funds', { method: 'GET' }))
+    // RD-FIN-AUTOREL — the code default is fail-closed (false): the automatic release is opted into explicitly
+    const { businessConfig } = await import('@/lib/config/businessConfigService')
+    businessConfig.setRuntimeOverride('settlements', { autoRelease: true })
+    let res: Response
+    try { res = await cron.GET(new NextRequest('http://localhost/api/cron/release-funds', { method: 'GET' })) } finally { businessConfig.clearRuntimeOverrides() }
     expect(res.status).toBe(200)
     expect(await row(fresh)).toMatchObject({ releaseStatus: 'released' })
     expect(await attempt(id)).toMatchObject({ status: 'resolved', resolution: 'confirmed_release' })

@@ -335,7 +335,10 @@ describeEmu('RD-PHASE4-S4 · financial controls & audit logging on real Firestor
     await seedTx(`p4s4-ptx-b-${P}`)
     const since = Timestamp.now()
     const cron = await import('@/app/api/cron/release-funds/route')
-    expect((await cron.GET(req(undefined, 'GET'))).status).toBe(200)
+    // RD-FIN-AUTOREL — the code default is fail-closed (false): the automatic release is opted into explicitly
+    const { businessConfig } = await import('@/lib/config/businessConfigService')
+    businessConfig.setRuntimeOverride('settlements', { autoRelease: true })
+    try { expect((await cron.GET(req(undefined, 'GET'))).status).toBe(200) } finally { businessConfig.clearRuntimeOverrides() }
     expect((await adminDb.doc(`platformTransactions/p4s4-ptx-b-${P}`).get()).data()!.releaseStatus).toBe('released')
     const auto = (await adminDb.collection('adminAuditLogs').where('action', '==', 'finance.auto_release').where('createdAt', '>=', since).get()).docs
     expect(auto.length).toBeGreaterThanOrEqual(1)

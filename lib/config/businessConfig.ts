@@ -347,7 +347,7 @@ export type SettlementChargebackHandling = 'deduct_from_balance' | 'manual'
 export interface SettlementsConfig {
   enabled:                      boolean
   holdHours:                    number   // T+N hold before pending → available
-  autoRelease:                  boolean  // cron auto-releases held funds
+  autoRelease:                  boolean  // cron auto-releases held funds — default false (fail-closed; RD-FIN-AUTOREL)
   manualApprovalRequired:       boolean
   minimumSettlementAmountPaise: number
   maximumSettlementAmountPaise: number   // 0 = no cap
@@ -856,7 +856,12 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
   settlements: {
     enabled:                      true,
     holdHours:                    48,
-    autoRelease:                  true,
+    // RD-FIN-AUTOREL — FAIL-CLOSED. This default is what a MISSING config document, an UNREADABLE one (read
+    // error), a missing settlements section / field, or an INVALID settlements section resolves to
+    // (resolveSection falls back to code defaults; settlements is not groupwise). None of those may switch the
+    // hourly release cron on: automatic release runs only when autoRelease: true is STORED and valid.
+    // The manual Super Admin release never reads this flag and is unaffected.
+    autoRelease:                  false,
     manualApprovalRequired:       false,
     minimumSettlementAmountPaise: 0,
     maximumSettlementAmountPaise: 0,
