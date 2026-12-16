@@ -3,7 +3,7 @@
 The registration WhatsApp carries the attendee's entry QR as an image, in place of the text-only confirmation.
 It is closed by two locks, and both must be open before anything changes for attendees:
 
-1. `EVENT_TICKET_QR.metaStatus` in `lib/whatsapp/registry.ts` (`in_review` in code; `active` after Meta approves).
+1. `EVENT_TICKET_QR.metaStatus` in `lib/whatsapp/registry.ts` (`active` since 2026-12-17, after Meta approved it).
 2. The `whatsappTicketQr` switch in Admin, Business Configuration (default off).
 
 **No step marked [APPROVAL] may be done without the owner's explicit approval for that step.**

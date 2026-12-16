@@ -238,8 +238,8 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
   //
   // The registration WhatsApp with the entry QR as its image header. Sent in place of the text
   // confirmation by lib/registrations/whatsappTicketQr, and only while its feature flag is on.
-  // 'in_review' until a person confirms the approval — and the exact name and language — in
-  // WhatsApp Manager; then change metaStatus to 'active' here.
+  // 'active' since 2026-12-17: scripts/verify-wa-ticket-template.ts compared this entry with Meta's
+  // approved template and found an exact match. The feature flag (default off) still decides.
   EVENT_TICKET_QR: {
     templateName:      'registerdesk_event_ticket',
     language:          'en',
@@ -247,7 +247,7 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
     channels:          ['whatsapp'],
     requiredVariables: ['attendeeName', 'eventName'],
     headerMedia:       'image',
-    metaStatus:        'in_review',
+    metaStatus:        'active',
     category:          'utility',
     version:           1,
   },

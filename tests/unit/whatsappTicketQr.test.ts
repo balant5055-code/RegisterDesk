@@ -35,6 +35,7 @@ const REG = (o: Record<string, unknown> = {}) => ({
   eventSlug: SLUG, status: 'confirmed', paymentStatus: 'not_required', ticketCode: CODE, ticket: { qrValue: QR }, attendee: { name: 'Test Attendee' }, ...o,
 }) as unknown as RegistrationDocument
 const entry = WHATSAPP_TEMPLATE_REGISTRY.EVENT_TICKET_QR as { metaStatus: string }
+const SHIPPED_STATUS = entry.metaStatus   // what production runs, before any test changes it
 
 const uploads: { bytes: Uint8Array; mimeType: string }[] = []
 let uploadResult: () => Promise<unknown>
@@ -47,7 +48,7 @@ beforeEach(() => {
   entry.metaStatus = 'active'
   vi.spyOn(console, 'warn').mockImplementation(() => {}); vi.spyOn(console, 'error').mockImplementation(() => {})
 })
-afterEach(() => { entry.metaStatus = 'in_review'; vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => { entry.metaStatus = SHIPPED_STATUS; vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 describe('QR ticket PNG', () => {
   it('is a 1080×1080 8-bit PNG well under Meta’s 5 MB limit', async () => {
@@ -172,10 +173,13 @@ describe('team members', () => {
   })
 })
 
-describe('both locks are closed by default', () => {
-  it('the template ships in review and the flag ships false', () => {
+describe('the feature flag is the remaining lock, and is off by default', () => {
+  it('the template ships active; the QR flag and teamMembersV2 ship false', () => {
+    expect(SHIPPED_STATUS).toBe('active')
+    expect(BUSINESS_CONFIG_DEFAULTS.featureFlags).toMatchObject({ whatsappTicketQr: false, teamMembersV2: false })
+  })
+  it('a template back in review cannot be sent', () => {
     entry.metaStatus = 'in_review'
-    expect(BUSINESS_CONFIG_DEFAULTS.featureFlags.whatsappTicketQr).toBe(false)
     expect(resolveWhatsAppTemplate('EVENT_TICKET_QR', '919800000000', { attendeeName: 'A', eventName: 'E' }, { headerImageId: 'M' })).toMatchObject({ ok: false })
   })
   it('flag ON but template in review ⇒ off: no config read, no upload', async () => {
