@@ -72,7 +72,7 @@ async function claim(regRef: FirebaseFirestore.DocumentReference, recoverInterru
   })
 }
 
-export async function sendApprovalWhatsApp(registrationId: string, opts: { recoverInterrupted?: boolean } = {}): Promise<void> {
+export async function sendApprovalWhatsApp(registrationId: string, opts: { recoverInterrupted?: boolean; deadlineMs?: number } = {}): Promise<void> {
   try {
     const regRef = adminDb.collection('registrations').doc(registrationId)
     const { claim: c, reg } = await claim(regRef, opts.recoverInterrupted === true)
@@ -85,7 +85,7 @@ export async function sendApprovalWhatsApp(registrationId: string, opts: { recov
       eventName:    reg.eventName,
       ticketCode:   reg.ticketCode,
     }
-    const outcome = await sendWhatsAppConfirmation(args)
+    const outcome = await sendWhatsAppConfirmation(args, { teamDeadlineMs: opts.deadlineMs })
     // Recovering an interrupted attempt that had already reserved the credit: delivery is UNKNOWN. The
     // registration status AND the deterministic comm-log row are written together (the same rule the
     // Meta-timeout path uses — never over an accepted 'sent'), so the organizer can confirm delivery and
@@ -105,7 +105,7 @@ export async function sendApprovalWhatsAppBatch(registrationIds: string[], deadl
   let attempted = 0
   for (const id of registrationIds) {
     if (Date.now() >= deadlineMs) break
-    await sendApprovalWhatsApp(id)
+    await sendApprovalWhatsApp(id, { deadlineMs })
     attempted++
   }
   return { attempted, deferred: registrationIds.length - attempted }
@@ -136,9 +136,9 @@ export async function drainApprovalWhatsApp(opts: { deadlineMs: number; limit?: 
       const d = doc.data() as RegistrationDocument
       const at = atMillis(d.approvalWhatsAppAt)
       if (d.approvalWhatsAppState === 'queued' && now - at >= APPROVAL_WA_QUEUE_GRACE_MS) {
-        await sendApprovalWhatsApp(doc.id); queued++
+        await sendApprovalWhatsApp(doc.id, { deadlineMs: opts.deadlineMs }); queued++
       } else if (d.approvalWhatsAppState === 'sending' && now - at >= APPROVAL_WA_STALE_SENDING_MS) {
-        await sendApprovalWhatsApp(doc.id, { recoverInterrupted: true }); recovered++
+        await sendApprovalWhatsApp(doc.id, { recoverInterrupted: true, deadlineMs: opts.deadlineMs }); recovered++
       }
     }
     if (snap.size < pageSize) break

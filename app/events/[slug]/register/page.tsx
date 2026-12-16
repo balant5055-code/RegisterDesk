@@ -36,10 +36,11 @@ import type {
   RegistrationFormDraft,
 } from '@/components/wizard/registrationFormConfig'
 import { passAgeLimits } from '@/lib/passes/passRaceRules'
-import { registrationPagePasses, passVisibilityMode, passInviteConfigured } from '@/lib/passes/passAccess'
+import { registrationPagePasses, passVisibilityMode, passInviteConfigured, hiddenPassesNotice, HIDDEN_PASS_NOTICES, type HiddenPassesNotice } from '@/lib/passes/passAccess'
 import { resolveRegistrationMode } from '@/lib/registrations/teamRegistration'
 import { assetDimensions } from '@/lib/media/imageDimensions'
 import { isTeamMembersV2Enabled } from '@/lib/registrations/teamMembers'
+import { portableImageSrc } from '@/lib/utils/imageUrl'
 
 // RD-LAUNCH-07 — registration links are shared constantly (WhatsApp, Slack, DMs) and
 // previously produced a preview with no title, description or image at all. Built from
@@ -150,13 +151,18 @@ function extractPasses(pricing: Record<string, unknown> | null, tz: string | und
 function BlockedScreen({
   reason,
   eventSlug,
+  notice,
 }: {
   reason: string | undefined
   eventSlug: string
+  /** RD-REGLINK-01 — the event's passes are all hidden: say how to register instead of "not found". */
+  notice?: HiddenPassesNotice | null
 }) {
-  const label = reason && reason in GATE_REASON_LABELS
+  const label = notice ? HIDDEN_PASS_NOTICES[notice].body
+    : reason && reason in GATE_REASON_LABELS
     ? GATE_REASON_LABELS[reason as keyof typeof GATE_REASON_LABELS]
     : 'Registration is not available'
+  const title = notice ? HIDDEN_PASS_NOTICES[notice].title : 'Registration Unavailable'
 
   return (
     <div style={CANVAS_STYLE} className={`flex min-h-screen flex-col ${CANVAS}`}>
@@ -166,7 +172,7 @@ function BlockedScreen({
           <div className="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl bg-muted text-muted-foreground">
             <CalendarX2 className="size-6" aria-hidden />
           </div>
-          <h1 className="text-fs-lg font-bold tracking-tight text-foreground">Registration Unavailable</h1>
+          <h1 className="text-fs-lg font-bold tracking-tight text-foreground">{title}</h1>
           <p className="mx-auto mt-2 max-w-sm text-fs-base leading-relaxed text-muted-foreground">{label}</p>
           <Link
             href={`/events/${eventSlug}`}
@@ -191,14 +197,19 @@ function PassSelectionScreen({
   passes,
   eventSlug,
   eventName,
+  hiddenNotice,
 }: {
   passes:    PassPublic[]
   eventSlug: string
   eventName: string
+  /** RD-REGLINK-01 — set when no pass is listed because every active pass is Private / Invite Only. */
+  hiddenNotice: HiddenPassesNotice | null
 }) {
   if (passes.length === 0) {
+    // RD-REGLINK-01 — "This ticket type could not be found" was shown here for an event whose
+    // passes all exist but are hidden. Name the real state; a genuinely pass-less event keeps it.
     return (
-      <BlockedScreen reason="PASS_NOT_FOUND" eventSlug={eventSlug} />
+      <BlockedScreen reason="PASS_NOT_FOUND" eventSlug={eventSlug} notice={hiddenNotice} />
     )
   }
 
@@ -342,6 +353,7 @@ export default async function RegisterPage({
         passes={passes}
         eventSlug={slug}
         eventName={eventName}
+        hiddenNotice={hiddenPassesNotice(Array.isArray(rawPricing?.passes) ? rawPricing!.passes as Record<string, unknown>[] : [])}
       />
     )
   }
@@ -453,10 +465,11 @@ export default async function RegisterPage({
   // media.bannerUrl, so for current events the poster never reached the invite screen or
   // the summary ticket. Read the canonical field first; keep the legacy one as fallback.
   const rawCover  = rawMedia?.coverBanner as Record<string, unknown> | null | undefined
-  const bannerUrl = (typeof rawCover?.value === 'string' && rawCover.value.trim())
-    || (typeof rawMedia?.bannerUrl === 'string' ? rawMedia.bannerUrl : '')
+  // RD-POSTER-01 — only a loadable source (no blob: / file: / malformed value), as on the event page.
+  const coverSrc  = portableImageSrc(rawCover?.value)
+  const bannerUrl = coverSrc || portableImageSrc(rawMedia?.bannerUrl)
   // RD-SEO-8F.2 · SEO-32 — the stored size of the CURRENT poster only (never the legacy field's); null when absent or malformed.
-  const bannerDims = typeof rawCover?.value === 'string' && rawCover.value.trim() ? assetDimensions(rawCover) : null
+  const bannerDims = coverSrc ? assetDimensions(rawCover) : null
 
   const rawVenue    = rawDetails?.venue as Record<string, unknown> | null
   const venueType   = typeof rawVenue?.type === 'string' ? rawVenue.type : 'physical'

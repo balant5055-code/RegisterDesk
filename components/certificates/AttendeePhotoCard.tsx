@@ -162,7 +162,7 @@ export function AttendeePhotoCard({
       }
       await reload()
     } catch (err) {
-      setError(messageFor(err instanceof Error ? err.message : 'upload_failed'))
+      setError(messageFor(err instanceof Error ? err.message : 'upload_failed', !!grant))
       setStatus('idle')
     }
   }
@@ -180,7 +180,7 @@ export function AttendeePhotoCard({
       setPhotoUrl(null)
     } catch (err) {
       const code = err instanceof Error ? err.message : 'remove_failed'
-      setError(code === 'remove_failed' ? 'Could not remove the photo. Please try again.' : messageFor(code))
+      setError(code === 'remove_failed' ? 'Could not remove the photo. Please try again.' : messageFor(code, !!grant))
     } finally {
       setStatus('idle')
     }
@@ -256,7 +256,7 @@ export function AttendeePhotoCard({
             <button
               type="button"
               disabled={busy}
-              onClick={onContinue}
+              onClick={() => { setError(null); onContinue() }}
               className="inline-flex h-11 w-full items-center justify-center rounded-xl px-4 text-fs-sm font-semibold text-primary underline-offset-4 hover:underline disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
             >
               {photoUrl ? 'Continue' : 'Continue without photo'}
@@ -327,15 +327,19 @@ async function encodeAsJpeg(source: File): Promise<File> {
 }
 
 /** Server error codes → something an attendee can act on. */
-function messageFor(code: string): string {
+function messageFor(code: string, certificateCenter: boolean): string {
   switch (code) {
     case 'too_large':        return 'That image is too large. Please choose a smaller one.'
     case 'unsupported_type': return 'That file type is not supported. Use a JPEG, PNG or WebP image.'
     case 'forbidden':        return 'You are not signed in as the owner of this registration.'
-    case 'unauthorized':     return 'Please sign in again to update your photo.'
-    // RD-CERT-SEC-01 — a photo change now needs the attendee's own verified sign-in.
+    case 'unauthorized':     return certificateCenter
+      ? 'This page has been open for a while. Search for your certificate again, then enter your ticket code.'
+      : 'Please sign in again to update your photo.'
+    case 'invalid_image':    return 'That picture could not be used. Please choose a different JPEG or PNG photo.'
+    case 'too_many_changes': return 'This photo has been changed too many times today. Please try again tomorrow.'
+    // The attendee was signed in when the photo part opened, and is not any more.
     case 'verification_required':
-      return 'To add or change your photo, sign in to your attendee account with the code sent to your email, then try again.'
+      return 'You are no longer signed in. Search for your certificate again, then enter your ticket code or sign in. You do not need either to download your certificate without a photo.'
     case 'not_found':        return 'We could not find that registration.'
     default:                 return 'Could not save the photo. Please try again.'
   }

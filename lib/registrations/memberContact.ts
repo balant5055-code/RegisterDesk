@@ -11,6 +11,10 @@
 // WhatsApp: no flow verifies a member's phone number, so a member is never sent WhatsApp directly. (Nothing here
 // creates a charge: member email is free, and member WhatsApp is not sent.) Everything a member needs still reaches
 // the team LEADER, who holds the booking.
+//
+// ONE EXCEPTION (owner decision 2026-12-17): the event ticket QR on WhatsApp. Every attendee must receive their own
+// QR, so while that feature is on a member's ticket goes to the number given for them at registration
+// (lib/whatsapp/memberTicketQr.memberTicketRecipient). STOP still suppresses it, and nothing else may use that number.
 
 import type { RegistrationMemberDoc } from './teamMembers'
 

@@ -74,3 +74,44 @@ export function isValidImageUrl(url: unknown): url is string {
 export function safeImageUrl(url: unknown, fallback: string | null = null): string | null {
   return isValidImageUrl(url) ? url : fallback
 }
+
+/**
+ * RD-POSTER-01 — true for an image source that ANY browser can load, for a plain <img> (no host
+ * allow-list — that is isValidImageUrl above, for next/Image):
+ *   • an absolute http(s) URL,
+ *   • a same-origin path ("/images/…", not protocol-relative "//…"),
+ *   • an inline data:image/… URL (stored by older uploads).
+ * Everything else is rejected — above all `blob:` object URLs, which exist only inside the browser tab
+ * that created them (an organizer once pasted "blob:https://web.whatsapp.com/…" as an event poster: it
+ * loaded nowhere), plus file:, javascript: and malformed values. Never throws.
+ */
+export function isPortableImageSrc(url: unknown): url is string {
+  if (typeof url !== 'string') return false
+  const s = url.trim()
+  if (!s) return false
+  if (s.startsWith('/')) return !s.startsWith('//')
+  if (s.toLowerCase().startsWith('data:image/')) return true
+  try {
+    const u = new URL(s)
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname
+  } catch {
+    return false
+  }
+}
+
+/** `url` trimmed when it is a portable image source (isPortableImageSrc), otherwise ''. */
+export function portableImageSrc(url: unknown): string {
+  return isPortableImageSrc(url) ? url.trim() : ''
+}
+
+/**
+ * RD-POSTER-01 — why a pasted image link cannot be saved (null = it can). A blob: link (e.g. copied
+ * from an image open in WhatsApp Web) exists only in the tab it came from: it was saved as an event
+ * poster once and loaded for nobody. Such a value is refused instead of being stored.
+ */
+export function imageLinkProblem(url: string): string | null {
+  const v = url.trim()
+  if (!v || isPortableImageSrc(v)) return null
+  if (/^blob:/i.test(v)) return 'This link only works in the browser tab it was copied from. Save the image to your device and upload it instead.'
+  return 'Enter a direct image link that starts with https://, or upload the image instead.'
+}

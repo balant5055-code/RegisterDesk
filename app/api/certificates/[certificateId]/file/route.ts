@@ -12,6 +12,8 @@
 //       enabled:false           → 403 (downloads disabled)
 //       allowAttendee:false     → 403 (only the organizer may download)
 //       requireVerification:true→ require ?token == the certificate's verificationToken
+//   - A stored PDF that was issued with the attendee's photo is served only to someone who may see that photo
+//     (lib/certificates/photoAccess.ts). Everyone else gets the same certificate without it.
 //   - Absent settings default to { enabled:true, requireVerification:false,
 //     allowAttendee:true } so existing behavior is preserved.
 //
@@ -22,7 +24,12 @@ import { NextRequest, NextResponse } from 'next/server'
 import { adminAuth }                 from '@/lib/firebase/admin'
 import { getCertificate, incrementCertificateDownload, getSettings } from '@/lib/certificates/firestore'
 import { defaultCertificateSettings } from '@/lib/certificates/types'
-import { looksLikeDownloadCapability, verifyCertificateDownloadCapability } from '@/lib/certificates/downloadCapability'
+import {
+  looksLikeDownloadCapability, verifyCertificateDownloadCapability,
+  looksLikePhotoDownloadCapability, verifyPhotoDownloadCapability,
+} from '@/lib/certificates/downloadCapability'
+import { issuedWithPhoto, mayDownloadWithPhoto } from '@/lib/certificates/photoAccess'
+import { photoFreeCertificate }      from '@/lib/certificates/photoFreeFile'
 import { isValidCertificateId }      from '@/lib/certificates/id'
 import { safeFetchBytes, validateGeneratedCertificateUrl } from '@/lib/certificates/urlGuard'
 import { signCertificateArtifact, certificateArtifactExists } from '@/lib/certificates/artifact'
@@ -86,6 +93,8 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     } catch { /* ignore — treat as public */ }
   }
 
+  const token = req.nextUrl.searchParams.get('token') ?? ''
+
   // Attendee-facing gating (organizer bypasses).
   if (!isOrganizer) {
     const download = (await getSettings(cert.eventId))?.download ?? defaultCertificateSettings().download
@@ -96,9 +105,12 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     if (!download.allowAttendee) {
       return certificateFileError(req, 'downloads_restricted')
     }
+    const viaPhoto = verifyPhotoDownloadCapability(cert.certificateId, cert.eventSlug, token)
+    // Say so, rather than quietly hand over a certificate without the photo the attendee expects.
+    if (!viaPhoto && looksLikePhotoDownloadCapability(token)) {
+      return certificateFileError(req, 'photo_access_expired')
+    }
     if (download.requireVerification) {
-      const token = req.nextUrl.searchParams.get('token') ?? ''
-
       // TWO accepted credentials, never a bypass:
       //   • the PERMANENT verificationToken — the emailed link, unchanged below
       //   • a SHORT-LIVED capability minted by the Event Day Certificate Center, which
@@ -113,10 +125,26 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
 
       const viaPermanent = !!cert.verificationToken && timingSafeEqualStr(token, cert.verificationToken)
 
-      if (!viaCapability && !viaPermanent) {
+      if (!viaPhoto && !viaCapability && !viaPermanent) {
         return certificateFileError(req, 'verification_required')
       }
     }
+  }
+
+  // ═══ ISSUED WITH A PHOTO, AND THE CALLER HAS NOT SHOWN IT IS THEIRS ══════════
+  if (!isOrganizer && (cert.fileKey || cert.fileUrl) && issuedWithPhoto(cert) && !(await mayDownloadWithPhoto(cert, token))) {
+    const file = await photoFreeCertificate(cert)
+    if (!file) return certificateFileError(req, 'storage_unavailable')   // never the copy that has the photo
+    void incrementCertificateDownload(certificateId).catch(() => {})
+    if ('url' in file) return NextResponse.redirect(new URL(file.url), { status: 302, headers: { 'Cache-Control': 'no-store' } })
+    return new NextResponse(Buffer.from(file.bytes), {
+      status: 200,
+      headers: {
+        'Content-Type':        'application/pdf',
+        'Content-Disposition': `attachment; filename="certificate-${certificateId}.pdf"`,
+        'Cache-Control':       'no-store',
+      },
+    })
   }
 
   // ═══ RD-CERT-ARTIFACT-01 · THE CANONICAL ARTIFACT, BY REDIRECT ══════════════

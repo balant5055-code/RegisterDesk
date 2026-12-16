@@ -97,7 +97,8 @@ describe('navigation (owner choice: header dropdowns, footer unchanged)', () => 
 describe('upcoming primary, Recently Completed secondary, on / and /events', () => {
   it('the homepage renders Upcoming, then Recently Completed — the completed reads are best-effort', () => {
     const home = read('app/page.tsx')
-    expect(home).toContain('<UpcomingEvents events={data.events} />')
+    // RD-VIS-F2 — Upcoming is fed by the scanned upcoming pool (listUpcomingPublicEvents), not the hero's first page.
+    expect(home).toContain('<UpcomingEvents events={upcoming} />')
     expect(home).toContain('<RecentlyCompleted events={completed} destinations={completedLinks} />')
     expect(home.indexOf('<UpcomingEvents')).toBeLessThan(home.indexOf('<RecentlyCompleted'))
     expect(home).toContain('const COMPLETED_CARDS = 4')
@@ -105,8 +106,11 @@ describe('upcoming primary, Recently Completed secondary, on / and /events', () 
     // each completed read has its own catch that LOGS and does not rethrow — the hero query alone rethrows
     expect(home).toContain("console.error('[/] recently-completed query failed (section omitted):', err)")
     expect(home).toContain("console.error('[/] completed destination lookup failed (details links only):', err)")
-    expect(home.match(/throw err/g)).toHaveLength(1)
-    expect(home).toMatch(/withoutShown\(completed, data\.events\.filter\(e => isUpcoming\(e\)\), COMPLETED_CARDS\)/)
+    // RD-VIS-F2 — exactly the two PRIMARY reads rethrow (hero page + scanned Upcoming pool); completed reads never do.
+    expect(home.match(/throw err/g)).toHaveLength(2)
+    expect(home).toContain("console.error('[/] discovery query failed:', err)")
+    expect(home).toContain("console.error('[/] upcoming query failed:', err)")
+    expect(home).toMatch(/withoutShown\(completed, upcoming, COMPLETED_CARDS\)/)
   })
   it('/events: upcoming is the primary list and the ONLY thing counted, indexed or put in the ItemList', () => {
     const page = read('app/events/page.tsx')

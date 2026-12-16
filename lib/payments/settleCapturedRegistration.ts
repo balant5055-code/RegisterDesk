@@ -58,7 +58,7 @@ import {
   CouponExhaustedError,
 } from '@/lib/firebase/firestore/registrations'
 import type { CouponDocument }       from '@/lib/coupons/types'
-import { validateInviteCode }        from '@/app/api/registrations/validate-invite-code/route'
+import { readInviteUse, stageInviteUse, InviteCodeRefusedError } from '@/lib/registrations/inviteCodeUse'
 import type { PaymentIntentRecord } from '@/lib/firebase/firestore/paymentIntents'
 import { paymentIntentFromData } from '@/lib/firebase/firestore/paymentIntents'
 import { checkPassInvite } from '@/lib/passes/passAccess'
@@ -604,8 +604,9 @@ export async function settleCapturedRegistration(args: {
         // P0-1: re-validate the invite code against LIVE accessControl. The code was stored
         // on the intent by create-order after its own validation, so this is a server-side
         // snapshot, never a client value. Returns valid for events that need no code.
-        const inviteValidation = validateInviteCode(eventData?.accessControl, intentData.inviteCode ?? '')
-        if (!inviteValidation.valid) throw new InviteCodeError('INVITE_CODE_INVALID')
+        // RD-PRIVREG-01 — with its maximum uses and one use per email, read in THIS transaction: the loser of a
+        // race for the last use is refused and, like every invite refusal, held for review.
+        const inviteUse = await readInviteUse(txn, intent.eventSlug, eventData, normEmail, intentData.inviteCode ?? '')
 
         const regForm  = eventData?.registrationForm as Record<string, unknown> | undefined
         const regRules = regForm?.registrationRules as { limitPerEmail?: boolean; limitPerMobile?: boolean } | undefined
@@ -734,6 +735,7 @@ export async function settleCapturedRegistration(args: {
         })
 
         stageAttach(txn, registrationId, attachedDocs)
+        stageInviteUse(txn, inviteUse, registrationId)
 
         // Consume the coupon atomically with the registration. Reached only once per
         // intent, because the intent read above is the gate for this whole block.
@@ -914,6 +916,7 @@ export async function settleCapturedRegistration(args: {
       if (err instanceof EventDeletionInProgressError) return holdForReview(err.reason)
       if (err instanceof CouponExhaustedError)        return holdForReview('COUPON_EXHAUSTED')
       if (err instanceof InviteCodeError)             return holdForReview(err.reason)
+      if (err instanceof InviteCodeRefusedError)      return holdForReview('INVITE_CODE_INVALID')
 
       // ═══ P0 · TRANSIENT FAILURE — DEFER, NEVER TERMINAL ═════════════════════
       // This branch used to refund for 'verify' and 'webhook', on the reasoning that both

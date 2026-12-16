@@ -49,7 +49,13 @@ vi.mock('@/lib/certificates/generate', () => ({
 vi.mock('@/lib/certificates/downloadCapability', () => ({
   looksLikeDownloadCapability: (t: string) => t.includes('.'),
   verifyCertificateDownloadCapability: () => capabilityValid,
+  looksLikePhotoDownloadCapability: () => false,
+  verifyPhotoDownloadCapability: () => false,
 }))
+// Who may see the photo is its own rule, tested with the real routes in certificatePublicDownload.test.ts. Here: allowed,
+// unless a test says otherwise.
+let photoAllowed = true
+vi.mock('@/lib/certificates/photoAccess', () => ({ mayDownloadWithPhoto: async () => photoAllowed }))
 vi.mock('@/lib/monitoring/sentry', () => ({ captureError: () => {} }))
 vi.mock('@/lib/rateLimit', () => ({ getClientIp: () => '1.2.3.4' }))
 vi.mock('@/lib/rateLimit/policies', () => ({
@@ -63,6 +69,7 @@ beforeEach(async () => {
   renderCalls = []
   downloadIncrements = []
   capabilityValid = true
+  photoAllowed = true
   renderResult = { ok: true, bytes: new Uint8Array([1, 2, 3]), filename: `certificate-${CERT_ID}.pdf` }
   certificate = {
     certificateId: CERT_ID, eventSlug: SLUG, eventId: 'draft-1', organizerUid: 'org-1',
@@ -117,6 +124,14 @@ describe('certificates that cannot be personalized still download', () => {
     expect(renderCalls).toHaveLength(0)          // no wasted render for a photo-less cert
     // The fallback must not double-count: /file does its own counting on arrival.
     expect(downloadIncrements).toEqual([])
+  })
+
+  it('a caller who may not see the photo gets the ordinary file, and no render', async () => {
+    photoAllowed = false
+    const res = await call(CERT_ID, '?token=123.abc')
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toContain(`/api/certificates/${CERT_ID}/file?token=123.abc`)
+    expect(renderCalls).toHaveLength(0)
   })
 
   it('the fallback preserves the caller’s token', async () => {

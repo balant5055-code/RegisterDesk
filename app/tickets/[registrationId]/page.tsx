@@ -28,6 +28,7 @@ import { loadTeamTickets }   from '@/lib/tickets/memberTickets'
 import { bookingAccessAllowed } from '@/lib/tickets/bookingAccess'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 import type { EventDetailsDraft }    from '@/components/wizard/eventDetailsConfig'
+import { portableImageSrc } from '@/lib/utils/imageUrl'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -150,7 +151,7 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
   const event = isValidDocId(reg.eventSlug) ? await getEventBySlug(reg.eventSlug) : null
   const ed    = event?.eventDetails as EventDetailsDraft | undefined
 
-  const bannerUrl  = ed?.media?.coverBanner?.value?.trim() ?? ''
+  const bannerUrl  = portableImageSrc(ed?.media?.coverBanner?.value)   // RD-POSTER-01 — never a blob: / malformed source
   const startDate  = ed?.schedule?.startDate ?? ''
   const startTime  = ed?.schedule?.startTime ?? ''
   const endTime    = ed?.schedule?.endTime   ?? ''

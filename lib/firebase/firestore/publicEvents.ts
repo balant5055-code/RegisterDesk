@@ -8,6 +8,7 @@ import { isArchivedEvent } from '@/lib/events/lifecycleStateMachine'
 import { isPubliclyListedPass, isHiddenPass } from '@/lib/passes/passAccess'
 import type { ModerationStatus } from '@/lib/admin/moderation'
 import { isIndexableLiveEvent, lastDayOf, todayInZone } from '@/lib/events/eventIndexability'
+import { isUpcoming, todayISO } from '@/components/discovery/lib/collection'
 
 // ─── Exported types (safe to `import type` from client components) ────────────
 
@@ -504,6 +505,63 @@ function toPublicEventCard(
       publishedAt,
     }
   }
+}
+
+// ─── RD-VIS-F2 · the homepage's Upcoming pool ─────────────────────────────────
+//
+// The homepage used to take the 24 NEWEST `published` documents and only then drop private, archived,
+// taken-down and ended ones — so 24 newer non-listable documents left the Upcoming section EMPTY while
+// eligible upcoming public events existed further down (audit 2026-12-09, reproduced over the emulator).
+// This scans the SAME query in the SAME order (lifecycleStatus == 'published', publishedAt desc — the
+// existing composite index) and keeps reading until `take` ELIGIBLE events are collected, the set is
+// exhausted, or MAX_UPCOMING_SCAN documents have been read. Eligible = isPubliclyDiscoverable (the one
+// listing predicate) AND dated AND not ended — exactly the rule the Upcoming section's upcomingSoonest
+// applies, so the section's own sort/slice is unchanged; only its candidate pool is no longer starved.
+
+/** Documents read per scan step: small, because the common case is satisfied by the first step. */
+const UPCOMING_SCAN_BATCH = 50
+/** Hard ceiling on documents one homepage render reads for the Upcoming pool. */
+const MAX_UPCOMING_SCAN   = 600
+
+export async function listUpcomingPublicEvents(
+  opts: { take?: number; today?: string } = {},
+): Promise<PublicEventCard[]> {
+  const take  = Math.min(Math.max(opts.take ?? 24, 1), 100)
+  const today = opts.today ?? todayISO()
+  const base  = adminDb.collection('events').where('lifecycleStatus', '==', 'published').orderBy('publishedAt', 'desc')
+
+  const kept: PublicEventCard[] = []
+  let cursor: FirebaseFirestore.DocumentSnapshot | null = null
+  let scanned = 0
+
+  for (;;) {
+    let q = base.limit(UPCOMING_SCAN_BATCH)
+    if (cursor) q = q.startAfter(cursor)
+    const batch = await q.get()
+    if (batch.empty) break
+
+    for (const doc of batch.docs) {
+      if (!isPubliclyDiscoverable(doc.data() as Record<string, unknown>)) continue
+      const card = toPublicEventCard(doc, 0)
+      if (!card.startDate || !isUpcoming(card, today)) continue
+      kept.push(card)
+      if (kept.length >= take) break
+    }
+
+    scanned += batch.size
+    if (kept.length >= take || batch.size < UPCOMING_SCAN_BATCH || scanned >= MAX_UPCOMING_SCAN) break
+    cursor = batch.docs[batch.docs.length - 1]
+  }
+
+  if (kept.length === 0) return []
+
+  // Counters only for the cards that will be returned — the same join the other listings use.
+  const counterSnaps = await adminDb.getAll(...kept.map(c => adminDb.collection('registrationCounters').doc(c.slug)))
+  const counts = new Map<string, number>()
+  for (const cs of counterSnaps) {
+    if (cs.exists) counts.set(cs.id, ((cs.data() as Record<string, unknown>).totalCount as number | undefined) ?? 0)
+  }
+  return kept.map(c => ({ ...c, totalCount: counts.get(c.slug) ?? 0 }))
 }
 
 /**

@@ -46,6 +46,11 @@ export interface WhatsAppTemplateDefinition {
   requiredVariables:  readonly string[]
   category:           WhatsAppTemplateCategory
   /**
+   * The approved template has a media header, so every send must supply the file (opts.headerImageId). The
+   * resolver refuses without it: Meta would reject the message.
+   */
+  headerMedia?:       'image'
+  /**
    * The template's state in Meta WhatsApp Manager, as VERIFIED BY A HUMAN and recorded
    * here by hand. Nothing synchronises this — there is no Meta template API in this
    * codebase — so it is a manual fact, not a live value, and it is only ever as fresh as
@@ -229,6 +234,23 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
     category:          'utility',
     version:           2,
   },
+  // ── The attendee's event ticket QR ─────────────────────────────────────────
+  //
+  // The registration WhatsApp with the entry QR as its image header. Sent in place of the text
+  // confirmation by lib/registrations/whatsappTicketQr, and only while its feature flag is on.
+  // 'in_review' until a person confirms the approval — and the exact name and language — in
+  // WhatsApp Manager; then change metaStatus to 'active' here.
+  EVENT_TICKET_QR: {
+    templateName:      'registerdesk_event_ticket',
+    language:          'en',
+    languages:         ['en'],
+    channels:          ['whatsapp'],
+    requiredVariables: ['attendeeName', 'eventName'],
+    headerMedia:       'image',
+    metaStatus:        'in_review',
+    category:          'utility',
+    version:           1,
+  },
   // ── Operational broadcasts (RD-WA-BROADCAST-02) ────────────────────────────
   //
   // Both are organizer-composed broadcasts: `attendeeName` and `eventName` are filled
@@ -401,7 +423,7 @@ export function resolveWhatsAppTemplate<T extends WhatsAppTemplateType>(
   type: T,
   to: string,
   variables: TemplateVariables<T>,
-  opts?: { languageCode?: string },
+  opts?: { languageCode?: string; headerImageId?: string },
 ): ResolveTemplateResult {
   return resolveWhatsAppTemplateByType(type, to, variables as Record<string, string>, opts)
 }
@@ -417,7 +439,7 @@ export function resolveWhatsAppTemplateByType(
   type: WhatsAppTemplateType,
   to: string,
   variables: Record<string, string>,
-  opts?: { languageCode?: string },
+  opts?: { languageCode?: string; headerImageId?: string },
 ): ResolveTemplateResult {
   const entry = getWhatsAppTemplate(type)
 
@@ -451,6 +473,10 @@ export function resolveWhatsAppTemplateByType(
     return { ok: false, error: `Language "${languageCode}" is not available for "${type}"` }
   }
 
+  if (entry.headerMedia && !opts?.headerImageId) {
+    return { ok: false, error: `The WhatsApp template for "${type}" needs an image header` }
+  }
+
   const vars = variables as Record<string, string>
   const missing = entry.requiredVariables.filter((k) => {
     const v = vars[k]
@@ -472,6 +498,7 @@ export function resolveWhatsAppTemplateByType(
       to,
       templateName: entry.templateName,
       languageCode,
+      ...(entry.headerMedia && opts?.headerImageId ? { headerParameters: [{ type: 'image' as const, image: { id: opts.headerImageId } }] } : {}),
       bodyParameters,
     },
   }

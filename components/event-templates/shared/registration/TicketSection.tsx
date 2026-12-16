@@ -11,11 +11,12 @@ import { formatINR, formatDateShort, passDisplayPrice } from '@/components/event
 import { organizerFeaturedPassId } from '@/components/event-templates/shared/utils/featuredPass'
 import { TAX_INCLUSIVE_NOTE, FEES_ADDED_AT_CHECKOUT_NOTE } from '@/lib/pricing/copy'
 import { MilestoneNotice } from './MilestoneNotice'
+import { hiddenPassNotice, type HiddenPasses } from './hiddenPassNotice'
 import { formatBenefits } from './benefitLabels'
 import { DownloadTicketLink } from './DownloadTicketLink'
 import type { ResolvedMilestoneAlert } from '@/lib/events/milestoneAlerts'
 
-export function TicketSection({ passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage }: {
+export function TicketSection({ passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, hiddenPasses }: {
   passes:           PassPublic[]
   isFreeEvent:      boolean
   /** RD-CUSTOM-PUBLIC-01 · fees are added at checkout (server-resolved). Absent ⇒ false. */
@@ -26,12 +27,15 @@ export function TicketSection({ passes, isFreeEvent, attendeePaysFees = false, s
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
   closedMessage:    string
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
 }) {
   const visiblePasses = passes.filter(p => {
     if (p.status === 'inactive') return false
     if (p.hideWhenSoldOut && availability[p.id]?.status === 'sold_out') return false
     return true
   })
+  const notice = hiddenPassNotice(passes, hiddenPasses)
   // 03B.3: highlight the organizer's explicit featured pass; else the first pass (prior default).
   const flaggedId = organizerFeaturedPassId(visiblePasses)
 
@@ -58,8 +62,8 @@ export function TicketSection({ passes, isFreeEvent, attendeePaysFees = false, s
       ) : visiblePasses.length === 0 ? (
         <div className="rounded-xl bg-muted/40 py-10 text-center">
           <Ticket className="mx-auto mb-2 size-8 text-muted-foreground/30" aria-hidden />
-          <p className="text-sm font-bold text-foreground">Registration Coming Soon</p>
-          <p className="mt-0.5 text-xs text-muted-foreground">Tickets will be available shortly.</p>
+          <p className="text-sm font-bold text-foreground">{notice?.title ?? 'Registration Coming Soon'}</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">{notice?.body ?? 'Tickets will be available shortly.'}</p>
         </div>
       ) : (
         <>

@@ -19,8 +19,10 @@
 //
 // A certificate photo GRANT is deliberately NOT accepted here. A grant is the WRITE
 // credential for a photo and is minted straight after a public lookup; it is not, and must
-// not become, a way to download a PDF (see photo/session/route.ts). The only credentials
-// this route knows are the ones `/file` already honours.
+// not become, a way to download a PDF (see photo/session/route.ts).
+//
+// It is NARROWER than `/file` in one way: the render contains a person's photo, so it goes only to a caller who
+// may see it (lib/certificates/photoAccess.ts). A lookup alone is sent to `/file`, which has no photo.
 //
 // ═══ THE CANONICAL ARTIFACT IS NEVER TOUCHED ═════════════════════════════════
 // `renderCertificateOnDemand` writes no certificate field. `fileKey`, `fileSize`, the
@@ -46,7 +48,12 @@ import { NextRequest, NextResponse } from 'next/server'
 import { adminAuth }                 from '@/lib/firebase/admin'
 import { getCertificate, incrementCertificateDownload, getSettings } from '@/lib/certificates/firestore'
 import { defaultCertificateSettings } from '@/lib/certificates/types'
-import { looksLikeDownloadCapability, verifyCertificateDownloadCapability } from '@/lib/certificates/downloadCapability'
+import {
+  looksLikeDownloadCapability, verifyCertificateDownloadCapability,
+  looksLikePhotoDownloadCapability, verifyPhotoDownloadCapability,
+} from '@/lib/certificates/downloadCapability'
+import { mayDownloadWithPhoto }      from '@/lib/certificates/photoAccess'
+import { CERTIFICATE_FILE_ERRORS }   from '@/lib/certificates/fileErrorResponse'
 import { isValidCertificateId }      from '@/lib/certificates/id'
 import { renderCertificateOnDemand } from '@/lib/certificates/generate'
 import { storage, buildObjectKey }   from '@/features/platform-storage'
@@ -149,6 +156,8 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     } catch { /* ignore — treat as public */ }
   }
 
+  const token = req.nextUrl.searchParams.get('token') ?? ''
+
   // Attendee-facing gating (organizer bypasses) — the same three settings, read from the
   // same document, with the same defaults as `/file`.
   if (!isOrganizer) {
@@ -160,9 +169,12 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     if (!download.allowAttendee) {
       return NextResponse.json({ error: 'Downloads are restricted by the organizer.' }, { status: 403 })
     }
+    const viaPhoto = verifyPhotoDownloadCapability(cert.certificateId, cert.eventSlug, token)
+    if (!viaPhoto && looksLikePhotoDownloadCapability(token)) {
+      const { json, status } = CERTIFICATE_FILE_ERRORS.photo_access_expired
+      return NextResponse.json({ error: json }, { status, headers: { 'Cache-Control': 'no-store' } })
+    }
     if (download.requireVerification) {
-      const token = req.nextUrl.searchParams.get('token') ?? ''
-
       // The shapes are disjoint (capability = "<expiry>.<64 hex>", permanent = bare 64 hex),
       // so exactly one comparison runs — a capability can never be tried against, or
       // substituted for, the permanent token.
@@ -171,7 +183,7 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
 
       const viaPermanent = !!cert.verificationToken && timingSafeEqualStr(token, cert.verificationToken)
 
-      if (!viaCapability && !viaPermanent) {
+      if (!viaPhoto && !viaCapability && !viaPermanent) {
         return NextResponse.json({ error: 'Verification required to download this certificate.' }, { status: 403 })
       }
     }
@@ -182,6 +194,9 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
   // path a stale client takes (it believed a photo existed, or the photo was removed after
   // the page loaded), so it must be ordinary, not an error.
   if (!cert.attendeePhotoKey) return toStoredArtifact(req, certificateId)
+
+  // Not shown to be theirs: the certificate, without the photo.
+  if (!isOrganizer && !(await mayDownloadWithPhoto(cert, token))) return toStoredArtifact(req, certificateId)
 
   // The key comes from the certificate record loaded above — NEVER from the request. A
   // caller cannot name the bytes that get embedded, only the certificate they have already

@@ -634,7 +634,8 @@ export type OnDemandRender =
  */
 export async function renderCertificateOnDemand(
   certificateId: string,
-  opts?: { attendeePhotoKeyOverride?: string },
+  /** `withoutPhoto` wins over everything: the photo is neither read nor drawn. */
+  opts?: { attendeePhotoKeyOverride?: string; withoutPhoto?: boolean },
 ): Promise<OnDemandRender> {
   const existing = await getCertificate(certificateId)
   if (!existing) return { ok: false, error: 'not_found' }
@@ -658,7 +659,7 @@ export async function renderCertificateOnDemand(
     const snapshotKey = typeof existing.data?.attendeePhotoKey === 'string' ? existing.data.attendeePhotoKey : undefined
     const attendeePhoto = await loadAttendeePhotoBytes(
       template.layout,
-      opts?.attendeePhotoKeyOverride || snapshotKey,
+      opts?.withoutPhoto ? undefined : opts?.attendeePhotoKeyOverride || snapshotKey,
     )
     const bytes = await renderCertificatePdf({
       templateBytes,

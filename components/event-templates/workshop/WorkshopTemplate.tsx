@@ -84,6 +84,7 @@ export function WorkshopTemplate(props: EventDetailProps) {
         registrationOpen={registrationOpen}
         isFreeEvent={isFreeEvent}
         passes={passes}
+        hiddenPasses={props.hiddenPasses}
         slug={slug}
         leadInstructor={leadInstructor}
         batchSize={td?.batchSize}
@@ -203,6 +204,7 @@ export function WorkshopTemplate(props: EventDetailProps) {
         eventMilestoneAlert={eventMilestoneAlert}
         registrationOpen={registrationOpen}
         closedMessage={regClosedMessage}
+        hiddenPasses={props.hiddenPasses}
       />
 
       {/* ── 10. Organiser ───────────────────────────────────────────────────── */}

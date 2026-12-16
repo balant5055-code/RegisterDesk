@@ -35,6 +35,7 @@ const TEMPLATE_KEY_LABELS: Record<string, string> = {
   certificate_ready:         'Certificate Ready',
   broadcast:                 'Broadcast',
   event_cancelled:           'Event Cancellation',
+  event_ticket_qr:           'Event Ticket QR',
 }
 
 /**

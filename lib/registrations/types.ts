@@ -163,6 +163,8 @@ export interface RegistrationDocument {
   whatsappSentAt?:        unknown  // Firestore Timestamp — set when successfully sent
   whatsappMessageId?:     string   // Meta wamid when sent
   whatsappFailureReason?: string   // normalized reason when failed / skipped
+  /** Which form the latest registration WhatsApp took while QR tickets are on; `reason` says why the QR was not used. */
+  whatsappTicketQr?:      { format: 'qr' | 'text'; reason?: string; at: unknown }
   /** RD-B11 R1 — a paid registration awaiting approval HOLDS a seat (registrationCounters.reservedCount). */
   capacityReserved?:      boolean
   /** RD-B11 D2 — the approval WhatsApp: queued with the approval, 'sending' while dispatched, then 'done'. */

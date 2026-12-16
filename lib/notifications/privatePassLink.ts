@@ -36,6 +36,7 @@ import { checkRegistrationGate } from '@/lib/registrations/gate'
 import { buildRegisterHref } from '@/lib/events/registerHref'
 import { emailUrl } from '@/lib/email/appUrl'
 import { passVisibilityMode, isPassActive } from '@/lib/passes/passAccess'
+import { eventRequiresInviteCode } from '@/lib/registrations/inviteCode'
 import { after } from 'next/server'
 import { stageOutboxMessage, deliverOutboxMessage, type OutboxMessageInput } from './outbox'
 import { idPart } from './organizerNotice'
@@ -80,6 +81,8 @@ export function decidePrivatePassLink(event: Rec, pass: Rec | null, gate: { allo
 export function privatePassLinkMessage(a: {
   slug: string; passId: string; episode: number; organizerUid: string
   eventName: string; passName: string; opensOn: string | null
+  /** RD-PRIVREG-01 — the event also asks for its invite code. Says so; the code itself is never passed in. */
+  inviteCodeRequired?: boolean
 }): OutboxMessageInput {
   const path = buildRegisterHref(a.slug, a.passId)
   let link = path
@@ -91,13 +94,18 @@ export function privatePassLinkMessage(a: {
     subject: `Private registration link: ${a.passName} — ${a.eventName}`.slice(0, 200),
     heading: 'Your private pass registration link',
     intro: `"${a.passName}" is a Private pass, so it is not listed on your public event page or in event search. ` +
-      `Anyone who has the link below can register for it, subject to the pass's sales window and capacity.${opening} ` +
+      (a.inviteCodeRequired
+        ? 'Your event also requires an invite code: participants need BOTH the direct link below and your event\'s invite code to register, ' +
+          `subject to the pass's sales window and capacity.${opening} ` +
+          'For security the code is not included in this email — send it to participants yourself, together with the link. '
+        : `Anyone who has the link below can register for it, subject to the pass's sales window and capacity.${opening} `) +
       'Share the link only with the people you want to register — for example in an email or a private message. ' +
       'You can copy it again at any time from the Passes tab of your event.',
     facts: [
       { label: 'Event', value: a.eventName },
       { label: 'Pass', value: a.passName },
       { label: 'Registration link', value: link },
+      ...(a.inviteCodeRequired ? [{ label: 'Invite code', value: 'Required — share it together with the link' }] : []),
       ...(a.opensOn ? [{ label: 'Registration opens', value: a.opensOn }] : []),
     ],
     path,
@@ -154,6 +162,7 @@ export async function syncPrivatePassLinkNotices(slug: string): Promise<PrivateP
         const episode = (typeof ld.episode === 'number' ? ld.episode : 0) + 1
         const msg = privatePassLinkMessage({
           slug, passId, episode, organizerUid, eventName, passName: str(pass!.name), opensOn: decision.opensOn,
+          inviteCodeRequired: eventRequiresInviteCode(event),
         })
         txn.set(ledgerRef, {
           slug, passId, notified: true, episode, outboxId: msg.id, notifiedAt: FieldValue.serverTimestamp(),

@@ -2,24 +2,15 @@
 //
 // RD-CERT-PHOTO-03 — the PUBLIC Certificate Center's photo.
 //
-// RD-CERT-SEC-01 · CORRECTION: POST/DELETE below change the certificate's PERSISTED
-// `attendeePhotoKey` (steps 2-4), not only a temporary object. Writes therefore require, in
-// addition to the photo grant, an OTP-verified attendee session that owns the certificate's
-// registration (see context()). A lookup-derived grant alone can no longer change any photo.
-// Reads are unchanged (grant or the certificate's download capability).
+// ─── Who may call it ─────────────────────────────────────────────────────────
+// Every verb needs a photo grant for THIS certificate, and the grant must rest on a proof of ownership
+// (lib/certificates/photoAccess.ts): the ticket code was checked when it was minted, or the caller is signed in right now
+// as the registration's owner. A public lookup, its download capability, and a grant minted before proofs existed
+// open nothing here — not even viewing the photo.
 //
-// ─── Why this no longer touches the registration ─────────────────────────────
-// This route used to call setAttendeePhoto(), writing `registration.attendeePhotoKey`
-// permanently. That was defensible while a grant required an emailed OTP. It is not
-// defensible now: the grant is minted straight after a public lookup, and a lookup only
-// proves knowledge of a mobile number. Anyone who knew a family's number could have
-// permanently replaced a stranger's stored photo.
-//
-// So the public flow writes a TEMPORARY object instead, keyed under its own certificate
-// (`events/{slug}/certificate-photos-tmp/{certificateId}/{objectId}`), referenced from the
-// grant, and gone when the grant expires or is replaced. The authenticated attendee portal
-// (/api/attendee/photo) keeps the permanent flow, unchanged — the two are deliberately
-// separate and must not be merged.
+// ─── Why this does not touch the registration ────────────────────────────────
+// The photo belongs to the certificate. The attendee portal (/api/attendee/photo) owns
+// `registration.attendeePhotoKey`; the two are deliberately separate and must not be merged.
 //
 // ─── What the browser may and may not decide ─────────────────────────────────
 // It supplies the certificateId (checked against the grant) and the image bytes. It does
@@ -35,12 +26,11 @@ import {
 } from '@/lib/certificates/photoGrant'
 import { isValidCertificateId }        from '@/lib/certificates/id'
 import { getCertificate }              from '@/lib/certificates/firestore'
-import { COLLECTIONS }                 from '@/lib/certificates/constants'
-import { adminDb }                     from '@/lib/firebase/admin'
-import { FieldValue }                  from 'firebase-admin/firestore'
-import { verifyCertificateDownloadCapability } from '@/lib/certificates/downloadCapability'
-import { sniffImageMime, ATTENDEE_PHOTO_MAX_BYTES, loadOwnedRegistration } from '@/lib/registrations/attendeePhoto'
-import { requireAttendee }          from '@/lib/attendee/auth'
+import { attendeeOwnsCertificate, consumePhotoChange } from '@/lib/certificates/photoAccess'
+import { changeCertificatePhoto }      from '@/lib/certificates/photoChange'
+import { cleanCertificatePhoto }       from '@/lib/certificates/photoImage'
+import type { PhotoProof }             from '@/lib/certificates/photoGrant'
+import { sniffImageMime, ATTENDEE_PHOTO_MAX_BYTES } from '@/lib/registrations/attendeePhoto'
 import { getClientIp }              from '@/lib/rateLimit'
 import { RATE_POLICY, checkPolicy } from '@/lib/rateLimit/policies'
 
@@ -51,7 +41,7 @@ type Params = { params: Promise<{ slug: string }> }
 
 const STATUS: Record<string, number> = {
   unauthorized: 401, verification_required: 401, forbidden: 403, not_found: 404,
-  too_large: 413, unsupported_type: 415, empty: 400,
+  too_large: 413, unsupported_type: 415, invalid_image: 415, empty: 400, too_many_changes: 429,
 }
 function fail(error: string): NextResponse {
   return NextResponse.json({ error }, { status: STATUS[error] ?? 400 })
@@ -61,8 +51,8 @@ type RouteContext =
   | { error: NextResponse }
   | {
       error?:         undefined
-      /** Present only when a photo GRANT authorised this call — writes require one. */
-      token?:         string
+      token:          string
+      proof:          PhotoProof
       certificateId:  string
       eventSlug:      string
       /** The grant's TEMPORARY photo, when a grant is in play. */
@@ -79,7 +69,10 @@ type RouteContext =
  * another, nor the same certificate reached through a different event's URL.
  */
 async function context(req: NextRequest, slug: string, opts: { write: boolean }): Promise<RouteContext> {
-  const rl = checkPolicy(getClientIp(req), RATE_POLICY.certificatePhotoWrite)
+  const certificateId = req.nextUrl.searchParams.get('certificateId') ?? ''
+  if (!isValidCertificateId(certificateId)) return { error: fail('unauthorized') }
+
+  const rl = checkPolicy(`${getClientIp(req)}|${certificateId}`, opts.write ? RATE_POLICY.certificatePhotoWrite : RATE_POLICY.certificatePhotoRead)
   if (rl.limited) {
     return { error: NextResponse.json(
       { error: 'Too many requests. Please try again shortly.' },
@@ -87,62 +80,32 @@ async function context(req: NextRequest, slug: string, opts: { write: boolean })
     ) }
   }
 
-  const certificateId = req.nextUrl.searchParams.get('certificateId') ?? ''
-  if (!isValidCertificateId(certificateId)) return { error: fail('unauthorized') }
-
-  const token      = req.headers.get('x-certificate-grant') ?? ''
-  const capability = req.nextUrl.searchParams.get('token') ?? ''
-
-  // A grant is the WRITE credential. Both verbs re-check the certificate below, so a grant
-  // for one certificate can never act on another.
+  const token = req.headers.get('x-certificate-grant') ?? ''
   const grant = token ? await verifyCertificatePhotoGrant(token, certificateId, slug) : null
-
-  // RD-CERT-PHOTO-04 — READ may also present the certificate's download capability.
-  //
-  // WHY THAT IS ACCEPTABLE HERE: the capability is already HMAC-scoped to
-  // eventSlug + certificateId and already authorises downloading THIS certificate's PDF.
-  // The photo exists only to personalise that same PDF, so it grants no audience anything
-  // it could not already obtain. It is deliberately NOT accepted for writes.
-  const viaCapability = !opts.write && !!capability &&
-    verifyCertificateDownloadCapability(certificateId, slug, capability)
-
-  if (!grant && !viaCapability) return { error: fail('unauthorized') }
+  if (!grant) return { error: fail('unauthorized') }
 
   // The certificate is the ownership boundary — loaded server-side, every time.
   const cert = await getCertificate(certificateId)
   if (!cert || cert.eventSlug !== slug) return { error: fail('unauthorized') }
   if (cert.status === 'revoked' || cert.revokedAt) return { error: fail('forbidden') }
 
-  // RD-CERT-SEC-01 — a WRITE changes the certificate's PERSISTED photo (rendered into every later
-  // download). A grant proves only a completed public lookup (an email, mobile, registration id
-  // or bib — all guessable), so it can no longer authorise that on its own. The caller must ALSO
-  // hold an OTP-verified attendee session whose email owns this certificate's registration —
-  // the same proof the attendee portal (/api/attendee/photo) requires. The grant still binds the
-  // write to exactly this certificate and event; the session proves who is making it.
-  if (opts.write) {
-    const session = await requireAttendee()
-    if (!session) return { error: fail('verification_required') }
-    const registrationId = grant?.registrationId ?? (typeof cert.registrationId === 'string' ? cert.registrationId : '')
-    if (!registrationId || registrationId !== cert.registrationId) return { error: fail('forbidden') }
-    const owned = await loadOwnedRegistration(registrationId, session.normalizedEmail)
-    if (!owned.ok) return { error: fail('forbidden') }
+  if (grant.registrationId !== cert.registrationId) return { error: fail('forbidden') }
+
+  // The ticket code was checked when the grant was minted. A grant from a sign-in is worth nothing without that sign-in:
+  // it is re-checked on every call, so signing out, or a shared browser, ends the access at once.
+  if (grant.proof !== 'ticket_code') {
+    const who = await attendeeOwnsCertificate(cert)
+    if (who !== 'owner') return { error: fail(who === 'signed_out' ? 'verification_required' : 'forbidden') }
   }
 
   return {
-    ...(grant ? { token } : {}),
+    token,
+    proof: grant.proof ?? 'owner_session',
     certificateId,
     eventSlug: slug,
-    ...(grant?.photoKey ? { grantPhotoKey: grant.photoKey } : {}),
+    ...(grant.photoKey ? { grantPhotoKey: grant.photoKey } : {}),
     ...(cert.attendeePhotoKey ? { photoKey: cert.attendeePhotoKey } : {}),
   }
-}
-
-/** Writes the persisted key onto the CERTIFICATE — never onto a registration. */
-async function setCertificatePhotoKey(certificateId: string, key: string | null): Promise<void> {
-  await adminDb.collection(COLLECTIONS.CERTIFICATES).doc(certificateId).update({
-    attendeePhotoKey: key === null ? FieldValue.delete() : key,
-    updatedAt: FieldValue.serverTimestamp(),
-  })
 }
 
 /** The PERSISTED certificate photo, as a short-lived signed URL. */
@@ -175,7 +138,6 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const { slug } = await params
   const ctx = await context(req, slug, { write: true })
   if (ctx.error) return ctx.error
-  if (!ctx.token) return fail('unauthorized')     // a capability may not write
   // RD-B5 Task 7 — the platform File Uploads switch, read fresh (fails closed). Viewing the existing photo is unaffected.
   const uploadsOff = await uploadsRefusal()
   if (uploadsOff) return uploadsOff
@@ -183,13 +145,18 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const declared = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
   if (Number(req.headers.get('content-length') ?? '0') > ATTENDEE_PHOTO_MAX_BYTES) return fail('too_large')
 
-  const bytes = new Uint8Array(await req.arrayBuffer())
-  if (bytes.byteLength === 0) return fail('empty')
-  if (bytes.byteLength > ATTENDEE_PHOTO_MAX_BYTES) return fail('too_large')
+  const received = new Uint8Array(await req.arrayBuffer())
+  if (received.byteLength === 0) return fail('empty')
+  if (received.byteLength > ATTENDEE_PHOTO_MAX_BYTES) return fail('too_large')
 
-  // The bytes must BE what the request says they are — same check the portal path applies.
-  const sniffed = sniffImageMime(bytes)
+  // The bytes must BE what the request says they are — same check the portal path applies — and then a whole, reasonably
+  // sized picture. What is stored is the cleaned copy: no location data, no hidden content.
+  const sniffed = sniffImageMime(received)
   if (!sniffed || sniffed !== declared) return fail('unsupported_type')
+  const bytes = cleanCertificatePhoto(received, sniffed)
+  if (!bytes) return fail('invalid_image')
+
+  if (!(await consumePhotoChange(ctx)).allowed) return fail('too_many_changes')
 
   // 1. Land it in the temporary namespace first, so a rejected or abandoned upload never
   //    occupies the persistent one.
@@ -214,19 +181,18 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   }
 
   // 3. Commit the reference. Until this succeeds nothing is deleted.
-  const previousKey = ctx.photoKey
   try {
-    await setCertificatePhotoKey(ctx.certificateId, permKey)
+    await changeCertificatePhoto({ certificateId: ctx.certificateId, eventSlug: slug, photoKey: permKey, via: ctx.proof })
   } catch {
-    // Roll the new object back; the old photo and its reference are untouched.
-    await storage.delete(permKey).catch(() => {})
+    // The old photo and its reference are untouched. Roll the new object back — unless the commit did land and only its
+    // answer was lost, or that cannot be told: an unused object is harmless, a missing one is not.
+    const now = await getCertificate(ctx.certificateId).catch(() => null)
+    if (now && now.attendeePhotoKey !== permKey) await storage.delete(permKey).catch(() => {})
     await storage.delete(tmpKey).catch(() => {})
     return fail('upload_failed')
   }
 
-  // 4. Committed. Cleanup is best-effort from here — a leaked object is recoverable,
-  //    a dangling reference is not.
-  if (previousKey && previousKey !== permKey) await storage.delete(previousKey).catch(() => {})
+  // 4. Committed. The photo it replaced is kept for a while (photoChange.ts); only the temporary copy goes now.
   await storage.delete(tmpKey).catch(() => {})
   await clearCertificatePhotoGrantKey(ctx.token, ctx.certificateId, slug).catch(() => null)
 
@@ -238,13 +204,11 @@ export async function DELETE(req: NextRequest, { params }: Params): Promise<Next
   const { slug } = await params
   const ctx = await context(req, slug, { write: true })
   if (ctx.error) return ctx.error
-  if (!ctx.token) return fail('unauthorized')
 
-  // Server-side key only — the browser never names what gets deleted.
-  const key = ctx.photoKey
-  if (key) {
-    await setCertificatePhotoKey(ctx.certificateId, null)
-    await storage.delete(key).catch(() => { /* orphan; the reference is already gone */ })
+  // Server-side key only — the browser never names what gets removed.
+  if (ctx.photoKey) {
+    if (!(await consumePhotoChange(ctx)).allowed) return fail('too_many_changes')
+    await changeCertificatePhoto({ certificateId: ctx.certificateId, eventSlug: slug, photoKey: null, via: ctx.proof })
   }
   if (ctx.grantPhotoKey) {
     await storage.delete(ctx.grantPhotoKey).catch(() => {})

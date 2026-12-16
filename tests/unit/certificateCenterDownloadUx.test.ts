@@ -137,7 +137,7 @@ describe('the signed R2 URL is still protected', () => {
   })
 
   it('the capability token is carried to the server and never placed in the address bar', () => {
-    expect(SRC).toContain('token=${encodeURIComponent(r.downloadCapability)}')
+    expect(SRC).toContain('token=${encodeURIComponent(downloadToken)}')
     // It reaches the server only through fetch — nothing assigns it to a location.
     expect(FN).not.toContain('location')
   })

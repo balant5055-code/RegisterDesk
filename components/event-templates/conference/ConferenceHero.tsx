@@ -11,6 +11,7 @@ import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { ArrowRight, CalendarDays, ChevronRight, MapPin, MonitorPlay, Ticket } from 'lucide-react'
 import { buildEventBreadcrumbs } from '@/lib/events/breadcrumbs'
 import { cn } from '@/lib/utils/cn'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
 import { AddToCalendarButton } from '@/components/event-templates/shared/ui/AddToCalendarButton'
@@ -78,6 +79,8 @@ export interface ConferenceHeroProps {
   registrationOpen: boolean
   isFreeEvent:      boolean
   passes:           PassPublic[]
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
   speakers:         Speaker[]
   agenda:           AgendaSession[]
   tracks:           ConferenceTrack[]
@@ -91,7 +94,7 @@ export function ConferenceHero({
   eventType, title, tagline, eventSubtype, bannerUrl,
   startDate, startTime, endDate, endTime, doorsOpenTime, description, slug,
   venueName, venueType, physical,
-  registrationOpen, isFreeEvent, passes,
+  registrationOpen, isFreeEvent, passes, hiddenPasses,
   speakers, agenda, tracks,
   totalAttendees, showAttendeeCount,
 }: ConferenceHeroProps) {
@@ -215,7 +218,7 @@ export function ConferenceHero({
               </Link>
             ) : (
               <span className="inline-flex h-12 items-center rounded-full border border-white/20 px-6 text-fs-sm font-semibold text-ink-on-media/80">
-                Registration closed
+                {(registrationOpen && hiddenPassNotice(passes, hiddenPasses)?.title) || 'Registration closed'}
               </span>
             )}
             <a href="#schedule" className="inline-flex h-12 items-center rounded-full border border-white/20 bg-white/[0.04] px-6 text-fs-sm font-semibold text-ink-on-media transition-colors hover:border-white/45 hover:bg-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">

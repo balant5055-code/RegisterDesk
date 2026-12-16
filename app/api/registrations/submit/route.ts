@@ -25,7 +25,8 @@ import {
 import { setRegistrationSessions } from '@/lib/sessions/service'
 import { SessionError }            from '@/lib/sessions/types'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
-import { validateInviteCode }       from '@/app/api/registrations/validate-invite-code/route'
+import { validateInviteCode }       from '@/lib/registrations/inviteCode'
+import { InviteCodeRefusedError }   from '@/lib/registrations/inviteCodeUse'
 import { checkPassInvite }          from '@/lib/passes/passAccess'
 import { validateTermsConsent }     from '@/lib/legal/platformTerms'
 import { resolveEventWaiver, checkWaiverAcceptance } from '@/lib/registrations/waiver'
@@ -225,8 +226,9 @@ export async function POST(
     : typeof pass.quantity === 'number' ? pass.quantity : null
 
   // ── 5b. Server-side invite code enforcement ───────────────────────────────
-  // This check runs on every submission regardless of client-side pre-validation.
-  const acCheck = validateInviteCode(event.accessControl, inviteCode?.trim() ?? '')
+  // This check runs on every submission regardless of client-side pre-validation. The registration
+  // transaction repeats it and enforces the use limits (inviteAccess below).
+  const acCheck = validateInviteCode(event, inviteCode?.trim() ?? '')
   if (!acCheck.valid) {
     return NextResponse.json(
       { success: false, reason: 'INVITE_CODE_INVALID', error: acCheck.error ?? 'Invalid invite code.' },
@@ -480,6 +482,8 @@ export async function POST(
       termsAccepted: true,
       termsVersion:  termsCheck.version!,
       whatsappBroadcastOptIn: body.whatsappBroadcastOptIn === true,
+      // RD-PRIVREG-01 · the code, its expiry, maximum uses and one use per email — decided in the transaction.
+      inviteAccess: { code: inviteCode?.trim() ?? '' },
       // RD-WAIVER-01 · validated above; re-checked inside the transaction against the read event.
       enforceWaiver:    true,
       waiverAcceptance,
@@ -550,6 +554,10 @@ export async function POST(
         passName,
         ...(bookingToken ? { bookingToken } : {}),
       })
+    }
+    if (err instanceof InviteCodeRefusedError) {
+      const { reason, error, status } = err.refusal
+      return NextResponse.json({ success: false, reason, error }, { status })
     }
     if (err instanceof WaiverNotAcceptedError) {
       // The wording changed (or the waiver was switched on) between the check above and the write.

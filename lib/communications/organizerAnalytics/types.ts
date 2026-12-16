@@ -82,6 +82,7 @@ const KNOWN_KEYS: Record<string, { label: string; category: TypeCategory }> = {
   registration_approved:     { label: 'Registration approved',     category: 'registration' },
   registration_rejected:     { label: 'Registration rejected',     category: 'registration' },
   registration_cancelled:    { label: 'Registration cancelled',    category: 'registration' },
+  event_ticket_qr:           { label: 'Event ticket QR',           category: 'registration' },
   refund_confirmed:          { label: 'Refund confirmation',       category: 'refunds' },
   waitlist_joined:           { label: 'Waitlist joined',           category: 'waitlist' },
   spot_available:            { label: 'Waitlist spot available',   category: 'waitlist' },

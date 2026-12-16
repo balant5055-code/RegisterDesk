@@ -22,6 +22,7 @@ import { passNotes } from '@/components/event-templates/shared/registration/chal
 import { MilestoneNotice } from '@/components/event-templates/shared/registration/MilestoneNotice'
 import { LuxeBlock, LUXE_CARD, formatSalesMoment } from './luxe'
 import { visibleAdmissionPasses, type AdmissionState } from './admissionModel'
+import { HIDDEN_PASS_NOTICES } from '@/lib/passes/passAccess'
 
 /**
  * A description pasted from a document keeps that document's hard line breaks, which break
@@ -217,14 +218,14 @@ export function CustomAdmission({ admission, passes, availability, slug, isFreeE
           <div>
             <p className="text-fs-md font-medium text-hero-ink">
               {admission.kind === 'closed' ? 'Registration is closed'
-                : admission.kind === 'link_only' ? 'Registration is by direct link'
-                : admission.kind === 'invite_only' ? 'Registration is by invitation'
+                : admission.kind === 'link_only' ? HIDDEN_PASS_NOTICES.link_only.title
+                : admission.kind === 'invite_only' ? HIDDEN_PASS_NOTICES.invite_only.title
                 : 'Registration opens soon'}
             </p>
             <p className="mt-0.5 text-fs-sm text-hero-ink-soft">
               {admission.kind === 'closed' ? admission.message
-                : admission.kind === 'link_only' ? 'Passes for this event are shared privately. Use the registration link you received from the organizer.'
-                : admission.kind === 'invite_only' ? 'Passes for this event require an invitation. Use the link and invite code you received from the organizer.'
+                : admission.kind === 'link_only' ? HIDDEN_PASS_NOTICES.link_only.body
+                : admission.kind === 'invite_only' ? HIDDEN_PASS_NOTICES.invite_only.body
                 : 'Passes for this event will be published shortly.'}
             </p>
           </div>

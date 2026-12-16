@@ -97,6 +97,12 @@ export async function reconcileWhatsAppAcceptance(event: WhatsAppStatusEvent): P
     return recoverEventCancellationAcceptance(ref, event.wamid)
   }
 
+  // One team member's ticket QR: settled against that member's own hold; the registration's status is the lead's.
+  if (ref.kind === 'member_ticket') {
+    const { recoverMemberTicketAcceptance } = await import('./memberTicketQr')
+    return recoverMemberTicketAcceptance(ref, event.wamid)
+  }
+
   const registrationId = ref.registrationId
   const regSnap = await adminDb.collection('registrations').doc(registrationId).get()
   if (!regSnap.exists) return 'missing'

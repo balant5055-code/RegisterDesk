@@ -17,6 +17,7 @@ import { Check, Clock, Users, Lock, ArrowRight, ShieldCheck, Plus, Minus } from 
 import { cn } from '@/lib/utils/cn'
 import type { PassAvailability } from '@/lib/registrations/types'
 import type { PassPublic } from '@/components/event-templates/types'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import { AvailabilityBadge } from '@/components/event-templates/shared/registration/AvailabilityBadge'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
 import { organizerFeaturedPassId } from '@/components/event-templates/shared/utils/featuredPass'
@@ -56,6 +57,8 @@ interface ConferenceTicketsProps {
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
   closedMessage:    string
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
   index?:           number
   tone?:            Tone
 }
@@ -63,13 +66,15 @@ interface ConferenceTicketsProps {
 // ─── Component ─────────────────────────────────────────────────────────────────
 
 export function ConferenceTickets({
-  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, index, tone = 'paper',
+  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, hiddenPasses, index, tone = 'paper',
 }: ConferenceTicketsProps) {
   const visible = passes.filter(p => {
     if (p.status === 'inactive') return false
     if (p.hideWhenSoldOut && availability[p.id]?.status === 'sold_out') return false
     return true
   })
+
+  const notice = hiddenPassNotice(passes, hiddenPasses)
 
   // 03B.3: honour the organizer's explicit featured pass; else the prior positional default.
   const flaggedId   = organizerFeaturedPassId(visible)
@@ -123,8 +128,8 @@ export function ConferenceTickets({
         </div>
       ) : visible.length === 0 ? (
         <div className="mt-10 flex flex-col items-center gap-2 rounded-panel border border-border/70 bg-card px-6 py-14 text-center">
-          <p className="text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">Passes coming soon</p>
-          <p className="text-fs-sm text-muted-foreground">Check back shortly — passes will be available soon.</p>
+          <p className="text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">{notice?.title ?? 'Passes coming soon'}</p>
+          <p className="text-fs-sm text-muted-foreground">{notice?.body ?? 'Check back shortly — passes will be available soon.'}</p>
         </div>
       ) : (
         <>

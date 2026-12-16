@@ -703,6 +703,7 @@ export function EventDetailClient(props: EventDetailProps) {
                   eventMilestoneAlert={eventMilestoneAlert}
                   registrationOpen={registrationOpen}
                   closedMessage={regClosedMessage}
+                  hiddenPasses={props.hiddenPasses}
                 />
 
                 {/* Linked donation campaign — event_plus_donation only */}
@@ -800,6 +801,7 @@ export function EventDetailClient(props: EventDetailProps) {
                   availability={availability}
                   registrationOpen={registrationOpen}
                   closedMessage={regClosedMessage}
+                  hiddenPasses={props.hiddenPasses}
                   registrationEndDate=""
                   saved={saved}
                   onSave={() => setSaved(s => !s)}

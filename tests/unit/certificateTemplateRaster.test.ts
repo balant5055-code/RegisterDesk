@@ -223,7 +223,7 @@ describe('Download is gated on resolved photo state', () => {
   })
 
   it('a template with no photo area is ready immediately — no needless wait', () => {
-    expect(src).toMatch(/readiness:\s+body\.photoSupported \? 'resolving' : 'ready'/)
+    expect(src).toMatch(/readiness:\s+verified && photoSupported \? 'resolving' : 'ready'/)
   })
 
   it('re-resolves while the attendee finishes with the card', () => {

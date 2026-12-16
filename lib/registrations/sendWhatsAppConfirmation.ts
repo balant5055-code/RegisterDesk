@@ -38,6 +38,7 @@ import { reserveWhatsAppFunding, releaseWhatsAppFunding, confirmationHoldLedgerI
 import { acceptConfirmation } from './whatsappConfirmationAcceptance'
 import { callbackDataFor, unknownLogId } from '@/lib/whatsapp/acceptance'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
+import { isWhatsAppTicketQrEnabled, prepareTicketQrMessage, recordTicketQrFormat } from './whatsappTicketQr'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 
 export interface WhatsAppConfirmationArgs {
@@ -165,8 +166,25 @@ export async function recordUnknownOutcome(
  * registration already holds the prepaid unit (a concurrent send, or one interrupted between the
  * hold and the Meta call) and NOTHING was sent now. Every other outcome is recorded on the
  * registration / comm log as before and returns undefined.
+ *
+ * A team booking with member tickets also sends each other member their own QR, while that feature is on
+ * (lib/whatsapp/memberTicketQr). Those messages are queued BEFORE the lead's own is sent, so an interruption loses
+ * none of them, and they do not depend on its outcome. `teamDeadlineMs`: start no member message after this time.
  */
-export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): Promise<'already_held' | undefined> {
+export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs, opts: { teamDeadlineMs?: number } = {}): Promise<'already_held' | undefined> {
+  // Closed ⇒ not even loaded: exactly the single message below, as before the feature existed.
+  if (!await isWhatsAppTicketQrEnabled()) return sendBookingConfirmation(args)
+  const { stageTeamMemberTicketQrs, deliverTeamMemberTicketQrs, MEMBER_QR_INLINE_BUDGET_MS } = await import('@/lib/whatsapp/memberTicketQr')
+  const deadlineMs = opts.teamDeadlineMs ?? Date.now() + MEMBER_QR_INLINE_BUDGET_MS
+  const members = await stageTeamMemberTicketQrs(args.registrationId)
+  const outcome = await sendBookingConfirmation(args)
+  if (members.length) {
+    await deliverTeamMemberTicketQrs(members, deadlineMs).catch(err => console.error(`[whatsapp-qr] team delivery error for ${args.registrationId}:`, err))
+  }
+  return outcome
+}
+
+async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<'already_held' | undefined> {
   // Set once a prepaid unit is reserved, so an unexpected error can hand it back.
   let releaseOnError: () => Promise<unknown> = async () => undefined
   try {
@@ -268,6 +286,11 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
       return
     }
 
+    // 4a. The same message with the entry QR as its image header, when that feature is on. Anything that goes
+    // wrong here happens before a message exists, so the text confirmation above is sent instead.
+    const ticketQr = await prepareTicketQrMessage({ provider, reg, registrationId: args.registrationId, to: normalizedPhone, attendeeName: args.attendeeName, eventName: args.eventName })
+    const message  = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
+
     // 4b. Phase 5B — STOP re-read IMMEDIATELY before the Meta call (a STOP may have landed while the
     // hold was being taken). Opted out ⇒ the hold this attempt just took is handed back and nothing is
     // sent. (A read failure throws → the catch hands the hold back via releaseOnError.)
@@ -280,7 +303,7 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
     // 5. Send via the Meta provider.
     console.info(
       `[wa-trace][REGISTRATION_CONFIRMATION] STEP 6 POST /messages → Meta` +
-      ` · Template=${resolved.message.templateName} · Original=${phone} · Normalized=${normalizedPhone}`,
+      ` · Template=${message.templateName} · Original=${phone} · Normalized=${normalizedPhone}`,
     )
     const startedAt = Date.now()
     // From the provider call on, the outcome may be "accepted": nothing may hand the hold back
@@ -288,9 +311,10 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
     releaseOnError = async () => undefined
     // RD-CLOSE — the callback data lets Meta's status webhook recover this acceptance (and its
     // charge) if anything after the provider call fails, including a transport timeout.
-    const result = await provider.sendTemplate({ ...resolved.message, callbackData: callbackDataFor({ kind: 'registration', registrationId: args.registrationId, unitKey }) })
+    const result = await provider.sendTemplate({ ...message, callbackData: callbackDataFor({ kind: 'registration', registrationId: args.registrationId, unitKey }) })
       .catch((err: unknown) => ({ success: false as const, error: err instanceof Error ? err.message : 'transport failure', httpStatus: undefined, code: undefined, providerMessage: undefined, messageId: undefined }))
     const durationMs = Date.now() - startedAt
+    await recordTicketQrFormat(args.registrationId, ticketQr)
     // ═══ OBSERVABILITY ═════════════════════════════════════════════════════════
     // One structured line per attempt so a timeout is diagnosable after the fact: how long we
     // waited before aborting, and whether Meta answered at all. Deliberately carries NO
@@ -309,7 +333,7 @@ export async function sendWhatsAppConfirmation(args: WhatsAppConfirmationArgs): 
         `[wa-trace][REGISTRATION_CONFIRMATION] Meta response ERROR ✗` +
         ` · httpStatus=${result.httpStatus ?? '-'} · metaErrorCode=${result.code ?? '-'}` +
         ` · metaErrorMessage="${result.error ?? '-'}" · metaRawMessage="${result.providerMessage ?? '-'}"` +
-        ` · template=${resolved.message.templateName} · registrationId=${args.registrationId}`,
+        ` · template=${message.templateName} · registrationId=${args.registrationId}`,
       )
       const providerResponse = `HTTP ${result.httpStatus ?? '-'} · code ${result.code ?? '-'} · ${result.providerMessage ?? result.error ?? 'unknown'}`
 

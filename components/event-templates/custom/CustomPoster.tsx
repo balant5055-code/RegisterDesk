@@ -8,15 +8,41 @@
 // (ESC / click-out, focus trap, scroll lock) the other templates use — from a click anywhere on
 // it or from the "Enlarge" pill. Shown whole, never cropped.
 
-import { useState } from 'react'
-import { Maximize2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ImageOff, Maximize2 } from 'lucide-react'
 import { ImageLightbox } from '@/components/event-templates/shared/ui/ImageLightbox'
 // RD-SEO-8F.2 · SEO-32 — a known size reserves the poster's box before it loads; unknown renders exactly as before.
 import { imageDimensionAttrs, type ImageDimensions } from '@/lib/media/imageDimensions'
 
 export function CustomPoster({ src, title, dims }: { src: string; title: string; dims?: ImageDimensions | null }) {
   const [open, setOpen] = useState(false)
+  // RD-POSTER-01 — a poster URL that is well-formed but does not load (deleted / moved object, host down)
+  // used to leave a broken image showing only its alt text. It now shows a labelled "Poster unavailable"
+  // plate in the same frame. The error is not swallowed: it is said on the page and logged once.
+  const [failed, setFailed] = useState(false)
+  const imgRef = useRef<HTMLImageElement>(null)
   const alt = `${title} — event poster`
+
+  // The server-rendered <img> can fail BEFORE hydration attaches onError; catch that on mount.
+  useEffect(() => {
+    const img = imgRef.current
+    if (img && img.complete && img.naturalWidth === 0) setFailed(true)
+  }, [src])
+  useEffect(() => {
+    if (failed) console.warn('[CustomPoster] event poster failed to load', { src: src.slice(0, 200) })
+  }, [failed, src])
+
+  if (failed) {
+    return (
+      <div role="img" aria-label={`${title} — poster unavailable`} className="rounded-surface border border-hero-accent-rule/25 bg-gradient-to-b from-surface-3/80 to-surface-3/30 p-2 sm:p-2.5">
+        <div className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-3 rounded-control border border-border/60 bg-card px-8 text-center">
+          <ImageOff aria-hidden className="size-6 text-hero-accent-rule" />
+          <span className="font-display text-fs-md text-hero-ink">{title}</span>
+          <span className="text-fs-xs text-muted-foreground">Poster unavailable</span>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <>
@@ -33,7 +59,9 @@ export function CustomPoster({ src, title, dims }: { src: string; title: string;
           <span className="relative block overflow-hidden rounded-control bg-surface-3/40 ring-1 ring-inset ring-border/50">
             {/* eslint-disable-next-line @next/next/no-img-element -- organizer artwork of arbitrary aspect; shown whole */}
             <img
+              ref={imgRef}
               src={src}
+              onError={() => setFailed(true)}
               alt={alt}
               {...imageDimensionAttrs(dims)}
               className="mx-auto block h-auto max-h-[26rem] w-full object-contain transition-transform duration-700 ease-out group-hover:scale-[1.015] motion-reduce:transition-none"

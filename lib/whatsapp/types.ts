@@ -10,7 +10,7 @@ export type WhatsAppParameter =
   | { type: 'text';      text: string }
   | { type: 'currency';  currency: { fallbackValue: string; code: string; amount1000: number } }
   | { type: 'date_time'; dateTime: { fallbackValue: string } }
-  | { type: 'image';     image: { link: string } }
+  | { type: 'image';     image: { link: string } | { id: string } }   // id = uploaded media (provider.uploadMedia)
   | { type: 'document';  document: { link: string; filename?: string } }
   | { type: 'video';     video: { link: string } }
 

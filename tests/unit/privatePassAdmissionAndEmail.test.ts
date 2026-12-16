@@ -49,9 +49,13 @@ describe('G-3 · public admission states', () => {
     const s = src('lib/events/eventPageProps.ts')
     expect(s).toMatch(/linkOnly:\s+hiddenOnSale\.some\(/)
     expect(s).toMatch(/inviteOnly:\s+hiddenOnSale\.some\(/)
+    // RD-REGLINK-01 — the wording now lives in ONE place (passAccess) shared with the register page.
     const a = src('components/event-templates/custom/CustomAdmission.tsx')
-    expect(a).toContain('Registration is by direct link')
-    expect(a).toContain('Registration is by invitation')
+    expect(a).toContain('HIDDEN_PASS_NOTICES.link_only.title')
+    expect(a).toContain('HIDDEN_PASS_NOTICES.invite_only.title')
+    const copy = src('lib/passes/passAccess.ts')
+    expect(copy).toContain("title: 'Registration is by direct link'")
+    expect(copy).toContain("title: 'Registration is by invitation'")
   })
 })
 

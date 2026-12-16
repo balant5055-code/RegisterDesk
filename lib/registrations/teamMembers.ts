@@ -96,6 +96,8 @@ export interface RegistrationMemberDoc {
   contactConsent?: { email?: import('./memberContact').MemberEmailConsent }
   /** Phase 7 — when the member's own ticket email was accepted by the provider. */
   ticketEmailSentAt?: unknown
+  /** The member's own WhatsApp QR ticket: last outcome, and whose number it went to (lib/whatsapp/memberTicketQr). */
+  whatsappTicket?: { status: 'sent' | 'failed' | 'unknown' | 'skipped'; via?: 'member' | 'lead'; reason?: string; messageId?: string; at: unknown }
   /** Phase 10 — who cancelled the member, when and why. */
   cancellation?:   { at: unknown; by: string; workspaceUid: string; reason: string }
   /** Phase 10 — set on a 'replaced' member: the NEW member that took the place. */

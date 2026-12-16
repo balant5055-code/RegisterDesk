@@ -500,10 +500,13 @@ export type CertificateInput = Pick<Certificate,
   | 'fileUrl' | 'fileKey' | 'fileSize' | 'source' | 'data' | 'jobId' | 'memberId'
 >
 
-/** Serialized for API responses (Timestamps → ISO strings). */
+/**
+ * Serialized for API responses (Timestamps → ISO strings). WITHOUT `verificationToken`: it is the attendee's permanent
+ * download key and never expires, so a team member who received it would keep access after leaving the team.
+ */
 export interface SerializedCertificate
   extends Omit<Certificate,
-    'generatedAt' | 'emailedAt' | 'revokedAt' | 'lastDownloadedAt' | 'emailLeaseExpiresAt'> {
+    'verificationToken' | 'generatedAt' | 'emailedAt' | 'revokedAt' | 'lastDownloadedAt' | 'emailLeaseExpiresAt'> {
   generatedAt:      string | null
   emailedAt:        string | null
   revokedAt:        string | null
@@ -782,8 +785,10 @@ export function certificateEmailSkipReason(c: { emailStatus?: unknown; emailHist
 }
 
 export function serializeCertificate(c: Certificate): SerializedCertificate {
+  const { verificationToken: _permanentKey, ...record } = c
+  void _permanentKey
   return {
-    ...c,
+    ...record,
     generatedAt:      toIsoString(c.generatedAt),
     emailedAt:        toIsoString(c.emailedAt),
     revokedAt:        toIsoString(c.revokedAt),

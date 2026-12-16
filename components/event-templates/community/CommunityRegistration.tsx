@@ -12,6 +12,7 @@ import { formatINR, formatDateShort, passDisplayPrice } from '@/components/event
 import { organizerFeaturedPassId } from '@/components/event-templates/shared/utils/featuredPass'
 import { MilestoneNotice } from '@/components/event-templates/shared/registration/MilestoneNotice'
 import { formatBenefits } from '@/components/event-templates/shared/registration/benefitLabels'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { ResolvedMilestoneAlert } from '@/lib/events/milestoneAlerts'
 import { FEES_ADDED_AT_CHECKOUT_NOTE, TAX_INCLUSIVE_NOTE } from '@/lib/pricing/copy'
 
@@ -23,7 +24,7 @@ const PASS_ACCENTS = [
 ]
 
 export function CommunityRegistration({
-  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage,
+  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, hiddenPasses,
 }: {
   passes:           PassPublic[]
   isFreeEvent:      boolean
@@ -35,12 +36,15 @@ export function CommunityRegistration({
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
   closedMessage:    string
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
 }) {
   const visiblePasses = passes.filter(p => {
     if (p.status === 'inactive') return false
     if (p.hideWhenSoldOut && availability[p.id]?.status === 'sold_out') return false
     return true
   })
+  const notice = hiddenPassNotice(passes, hiddenPasses)
   // 03B.3: honour the organizer's explicit featured pass; else the prior positional default.
   const flaggedId = organizerFeaturedPassId(visiblePasses)
 
@@ -101,8 +105,8 @@ export function CommunityRegistration({
             className="flex flex-col items-center rounded-2xl bg-white px-8 py-10 text-center ring-1 ring-black/5"
           >
             <Sparkles className="mb-3 size-8 text-gray-200" aria-hidden />
-            <h3 className="text-[1rem] font-black text-gray-900">Opening Soon</h3>
-            <p className="mt-2 text-[0.875rem] text-gray-500">Passes will be available shortly.</p>
+            <h3 className="text-[1rem] font-black text-gray-900">{notice?.title ?? 'Opening Soon'}</h3>
+            <p className="mt-2 text-[0.875rem] text-gray-500">{notice?.body ?? 'Passes will be available shortly.'}</p>
           </motion.div>
         )}
 

@@ -56,6 +56,8 @@ export type AcceptanceRef =
    * hold's unit key is DERIVED server-side from these (with the registration's own event slug), never carried here.
    */
   | { kind: 'event_cancel'; registrationId: string; cancelledAtMs: number }
+  /** One team member's own ticket QR; the hold's unit key is derived server-side from the member id. */
+  | { kind: 'member_ticket'; registrationId: string; memberId: string }
 
 /** Phase 5A.1 — every organizer WhatsApp log row id starts with this; the callback must name one. */
 export const ORGANIZER_WA_LOG_PREFIX = 'waorg_'
@@ -69,6 +71,7 @@ export function callbackDataFor(ref: AcceptanceRef): string {
     case 'certificate':  return `rd1:cert:${ref.certificateId}:${ref.registrationId}`
     case 'organizer':    return `rd1:org:${ref.logId}`
     case 'event_cancel': return `rd1:evc:${ref.registrationId}:${ref.cancelledAtMs}`
+    case 'member_ticket': return `rd1:mem:${ref.registrationId}:${ref.memberId}`
   }
 }
 
@@ -82,6 +85,7 @@ export function parseCallbackData(raw: unknown): AcceptanceRef | null {
   }
   if (p[1] === 'cert' && p.length === 4 && SAFE.test(p[2]) && SAFE.test(p[3])) return { kind: 'certificate', certificateId: p[2], registrationId: p[3] }
   if (p[1] === 'org' && p.length === 3 && SAFE.test(p[2]) && p[2].startsWith(ORGANIZER_WA_LOG_PREFIX)) return { kind: 'organizer', logId: p[2] }
+  if (p[1] === 'mem' && p.length === 4 && SAFE.test(p[2]) && SAFE.test(p[3])) return { kind: 'member_ticket', registrationId: p[2], memberId: p[3] }
   if (p[1] === 'evc' && p.length === 4 && SAFE.test(p[2]) && /^[1-9][0-9]{0,15}$/.test(p[3]) && Number.isSafeInteger(Number(p[3]))) {
     return { kind: 'event_cancel', registrationId: p[2], cancelledAtMs: Number(p[3]) }
   }
@@ -114,7 +118,7 @@ export interface MessageAcceptanceInput {
   eventSlug:    string
   eventName:    string
   wamid:        string
-  templateKey:  'registration_confirmation' | 'certificate_ready' | 'event_cancelled'
+  templateKey:  'registration_confirmation' | 'certificate_ready' | 'event_cancelled' | 'event_ticket_qr'
   /**
    * RD-COMMS-P2-A — the send attempt's FUNDING HOLD (lib/whatsapp/funding.ts): the prepaid unit
    * `usage/{unitKey}` on the event's ledger (`draftId`), or the legacy debit `holdLedgerId`. The

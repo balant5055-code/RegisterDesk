@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { Calendar, MapPin, ArrowRight, Sparkles } from 'lucide-react'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
 import type { PhysicalVenueConfig } from '@/components/wizard/eventDetailsConfig'
@@ -43,6 +44,8 @@ export interface CulturalHeroProps {
   registrationOpen:  boolean
   isFreeEvent:       boolean
   passes:            PassPublic[]
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:     HiddenPasses
   slug:              string
   performerCount:    number
   // M4: whether the #lineup section actually renders, so the no-passes fallback CTA
@@ -55,7 +58,7 @@ export interface CulturalHeroProps {
 export function CulturalHero({
   title, tagline, eventSubtype, bannerUrl,
   startDate, startTime, endDate, venueName, physical,
-  registrationOpen, isFreeEvent, passes, slug,
+  registrationOpen, isFreeEvent, passes, hiddenPasses, slug,
   performerCount, hasLineup = false,
 }: CulturalHeroProps) {
   const active   = passes.filter(p => p.status !== 'inactive')
@@ -178,7 +181,7 @@ export function CulturalHero({
             </Link>
           ) : (
             <span className="inline-flex items-center rounded-full border border-white/20 bg-white/10 px-6 py-3 text-sm font-semibold text-white/60 backdrop-blur-sm">
-              Tickets opening soon
+              {(registrationOpen && hiddenPassNotice(passes, hiddenPasses)?.title) || 'Tickets opening soon'}
             </span>
           )}
         </HeroIn>

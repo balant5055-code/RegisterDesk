@@ -102,6 +102,7 @@ export const EMAIL_DISPATCHERS: { [T in NotificationType]: EmailDispatcher<T> } 
   //
   // The LIVE REGISTRATION_CONFIRMATION dispatcher above is untouched.
   REGISTRATION_CONFIRMATION_V2: NO_EMAIL_TRANSPORT,
+  EVENT_TICKET_QR:           NO_EMAIL_TRANSPORT,
   KIT_COLLECTION:            NO_EMAIL_TRANSPORT,
   EVENT_LOCATION:            NO_EMAIL_TRANSPORT,
 }

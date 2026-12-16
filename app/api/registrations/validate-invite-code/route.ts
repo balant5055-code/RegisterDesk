@@ -9,6 +9,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getEventBySlug }            from '@/lib/firebase/firestore/events'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import { checkPassInvite, passVisibilityMode, PASS_INVITE_MESSAGES } from '@/lib/passes/passAccess'
+import { validateInviteCode }        from '@/lib/registrations/inviteCode'
+import { inviteCodeExhausted }       from '@/lib/registrations/inviteCodeUse'
 
 export interface ValidateInviteCodeResponse {
   valid:   boolean
@@ -59,59 +61,13 @@ export async function POST(
     return NextResponse.json({ valid: false, error: 'Event not found' }, { status: 404 })
   }
 
-  const result = validateInviteCode(event.accessControl, inviteCode.trim())
+  const result = validateInviteCode(event, inviteCode.trim())
   if (!result.valid) {
     return NextResponse.json({ valid: false, error: result.error }, { status: 200 })
   }
+  // Told here only to someone who already has the right code; the registration transaction decides.
+  const exhausted = await inviteCodeExhausted(slug, event)
+  if (exhausted) return NextResponse.json({ valid: false, error: exhausted.error }, { status: 200 })
 
   return NextResponse.json({ valid: true })
-}
-
-// ─── Shared validation logic ──────────────────────────────────────────────────
-// Exported so the submit route can reuse it without duplicating the logic.
-
-interface InviteCodeConfig {
-  code:             string
-  caseSensitive:    boolean
-  expiresAt?:       string   // ISO date string or ''
-  expireAfterStart?: boolean
-}
-
-interface AccessControl {
-  type?:       string
-  inviteCode?: InviteCodeConfig | null
-}
-
-export function validateInviteCode(
-  accessControl: unknown,
-  providedCode:  string,
-): { valid: true } | { valid: false; error: string } {
-  const ac = accessControl as AccessControl | null | undefined
-  if (!ac || ac.type !== 'invite_code') {
-    // No invite code required — always valid
-    return { valid: true }
-  }
-
-  const cfg = ac.inviteCode
-  if (!cfg?.code) {
-    // Configured as invite_code but no code stored — block registration
-    return { valid: false, error: 'This event is not accepting registrations.' }
-  }
-
-  const storedCode  = cfg.caseSensitive ? cfg.code : cfg.code.toLowerCase()
-  const submittedCode = cfg.caseSensitive ? providedCode : providedCode.toLowerCase()
-
-  if (storedCode !== submittedCode) {
-    return { valid: false, error: 'Invalid invite code. Please check and try again.' }
-  }
-
-  // Expiry check
-  if (cfg.expiresAt) {
-    const expiry = new Date(cfg.expiresAt)
-    if (!isNaN(expiry.getTime()) && new Date() > expiry) {
-      return { valid: false, error: 'This invite code has expired.' }
-    }
-  }
-
-  return { valid: true }
 }

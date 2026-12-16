@@ -198,6 +198,7 @@ function ComposedBody({
         eventMilestoneAlert={eventMilestoneAlert}
         registrationOpen={registrationOpen}
         closedMessage={regClosedMessage}
+        hiddenPasses={props.hiddenPasses}
       />
 
       {props.linkedCampaign && (

@@ -186,6 +186,10 @@ export const NotificationType = {
   // and REGISTRATION_CONFIRMATION above remains the live path.
   REGISTRATION_CONFIRMATION_V2: 'REGISTRATION_CONFIRMATION_V2',
 
+  // The registration WhatsApp carrying the attendee's entry QR (lib/registrations/whatsappTicketQr). WhatsApp-only;
+  // off until Meta approves the template and the `whatsappTicketQr` flag is turned on.
+  EVENT_TICKET_QR:          'EVENT_TICKET_QR',
+
   // Organizer → attendee OPERATIONAL broadcasts (RD-WA-BROADCAST-02). WhatsApp-only:
   // they exist to give the broadcast composer an approved-template contract, and have
   // no email counterpart — see the payload note below.
@@ -240,6 +244,12 @@ export type NotificationType =
 // template variables — the field NAMES below must match that registry's
 // `requiredVariables`, which is what the broadcast composer renders inputs from.
 
+/** The WhatsApp ticket message; its QR image travels as the template header, not as a variable. */
+export interface EventTicketQrParams {
+  attendeeName: string
+  eventName:    string
+}
+
 /** Where and when an attendee collects their kit / race t-shirt. */
 export interface KitCollectionParams {
   attendeeName:       string
@@ -285,6 +295,7 @@ export type NotificationPayloadMap = {
   WAITLIST_SPOT_AVAILABLE:   SpotAvailableEmailParams
   CERTIFICATE_READY:         CertificateEmailParams
   REGISTRATION_CONFIRMATION_V2: RegistrationEmailParams
+  EVENT_TICKET_QR:           EventTicketQrParams
   KIT_COLLECTION:            KitCollectionParams
   EVENT_LOCATION:            EventLocationParams
 
@@ -347,6 +358,7 @@ export const NOTIFICATION_META: Record<NotificationType, NotificationMeta> = {
   WAITLIST_SPOT_AVAILABLE:   ATTENDEE(),
   CERTIFICATE_READY:         ATTENDEE(),
   REGISTRATION_CONFIRMATION_V2: ATTENDEE(),
+  EVENT_TICKET_QR:           ATTENDEE(),
   KIT_COLLECTION:            ATTENDEE(),
   EVENT_LOCATION:            ATTENDEE(),
   DONATION_RECEIPT:          ATTENDEE(),

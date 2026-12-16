@@ -112,7 +112,7 @@ describe('the Certificate Center mounts AttendeePhotoCard', () => {
   it('creates the photo session against the documented endpoint and body', () => {
     expect(src).toMatch(/\/api\/events\/\$\{encodeURIComponent\(slug\)\}\/certificates\/photo\/session/)
     // RD-SEC-01 · the lookup's download capability travels with the mint request.
-    expect(src).toMatch(/JSON\.stringify\(\{ certificateId, capability \}\)/)
+    expect(src).toMatch(/JSON\.stringify\(\{ certificateId, capability, \.\.\.\(ticketCode \? \{ ticketCode \} : \{\}\) \}\)/)
     expect(src).toMatch(/open\(r\.certificateId, r\.downloadCapability\)/)
   })
 })
@@ -152,11 +152,13 @@ describe('the download button switches only when a photo exists', () => {
   const src = code(read(CENTER))
 
   it('uses the personalized endpoint when the certificate has a photo', () => {
-    expect(src).toMatch(/p\?\.hasPhoto[\s\S]{0,160}\/file\/personalized\?token=\$\{encodeURIComponent\(r\.downloadCapability\)\}/)
+    expect(src).toMatch(/p\?\.hasPhoto[\s\S]{0,160}\/file\/personalized\?token=\$\{encodeURIComponent\(downloadToken\)\}/)
+    // The lookup's own capability unless the ticket code (or sign-in) earned the photo one.
+    expect(src).toMatch(/const downloadToken = p\?\.photoCapability \|\| r\.downloadCapability/)
   })
 
   it('keeps the ORIGINAL endpoint and token mechanism otherwise', () => {
-    expect(src).toMatch(/\/api\/certificates\/\$\{encodeURIComponent\(r\.certificateId\)\}\/file\?token=\$\{encodeURIComponent\(r\.downloadCapability\)\}/)
+    expect(src).toMatch(/\/api\/certificates\/\$\{encodeURIComponent\(r\.certificateId\)\}\/file\?token=\$\{encodeURIComponent\(downloadToken\)\}/)
   })
 
   it('leaves the verification route as the View target', () => {
@@ -185,7 +187,8 @@ describe('the session tells the client whether a photo can appear at all', () =>
   })
 
   it('returns photoSupported alongside the grant', () => {
-    expect(src).toMatch(/\{ grant, expiresInMs: GRANT_TTL_MS, participantName: cert\.attendeeName \?\? '', photoSupported \}/)
+    expect(src).toMatch(/\{ verified: false, photoSupported, ticketCodeAllowed, \.\.\.extra \}/)
+    expect(src).toMatch(/grant: await createCertificatePhotoGrant\(/)
   })
 
   it('defaults to false rather than throwing', () => {
@@ -196,7 +199,7 @@ describe('the session tells the client whether a photo can appear at all', () =>
   it('still resolves registrationId SERVER-side and never returns it', () => {
     expect(src).toMatch(/const registrationId = typeof cert\.registrationId === 'string'/)
     // The RESPONSE object must not carry it — the grant binds it server-side instead.
-    const response = src.slice(src.lastIndexOf('return NextResponse.json'))
+    const response = src.slice(src.indexOf('const answer ='), src.indexOf('const ticketCode ='))
     expect(response).not.toMatch(/registrationId/)
   })
 
@@ -206,7 +209,9 @@ describe('the session tells the client whether a photo can appear at all', () =>
     // happen is the browser being HANDED one. So this pins the two response shapes the
     // client reads, rather than the mere presence of the word.
     const center = code(read(CENTER))
-    expect(center).toMatch(/as \{ grant\?: string; photoSupported\?: boolean \}/)
+    const answer = center.slice(center.indexOf('interface SessionAnswer'), center.indexOf('async function openPhotoSession'))
+    expect(answer).toMatch(/grant\?: string/)
+    expect(answer).not.toMatch(/registrationId/)
     expect(center).toMatch(/as \{ hasPhoto\?: boolean \}/)
     // The lookup result type the client models has no such field either.
     const resultType = center.slice(center.indexOf('interface Result'), center.indexOf('interface PhotoState'))

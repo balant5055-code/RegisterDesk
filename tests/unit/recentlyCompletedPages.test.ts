@@ -45,6 +45,9 @@ vi.mock('@/lib/firebase/firestore/publicEvents', () => ({
     return data.completed.slice(0, opts.take ?? 4)
   }),
   listPublicEventIndex: vi.fn(async () => data.index),
+  // RD-VIS-F2 — the homepage's Upcoming pool. The stand-in returns the same fixtures; the section's own
+  // upcomingSoonest still applies the date rule and the 8-card slice in the real component.
+  listUpcomingPublicEvents: vi.fn(async () => data.published),
 }))
 vi.mock('@/lib/firebase/firestore/completedEventDestinations', () => ({
   resolveCompletedDestinations: vi.fn(async (slugs: string[]) => {

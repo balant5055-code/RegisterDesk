@@ -53,7 +53,6 @@ export function AwardsTemplate(props: EventDetailProps) {
   // RD-PEOPLE-01 Phase 2 · the jury is the JUDGES list only. It used to be `props.speakers` — the
   // merged speakers + trainers + artists + judges list — so any speaker was presented as a judge.
   const judges         = resolveTypeDetailsPeople(typeDetails).judges
-  const activePasses   = passes.filter(p => p.status !== 'inactive')
 
   const hasNominees    = !!(td?.nominationRules?.trim() || td?.judgingProcess?.trim())
   const hasSchedule    = showAgenda && agenda.length > 0
@@ -227,17 +226,16 @@ export function AwardsTemplate(props: EventDetailProps) {
       />
 
       {/* ── 9. Tickets ──────────────────────────────────────────────────────── */}
-      {activePasses.length > 0 && (
-        <AwardsTickets
-          passes={passes}
-          isFreeEvent={isFreeEvent}
-          slug={slug}
-          availability={availability}
-          eventMilestoneAlert={eventMilestoneAlert}
-          registrationOpen={registrationOpen}
-          closedMessage={regClosedMessage}
-        />
-      )}
+      <AwardsTickets
+        passes={passes}
+        isFreeEvent={isFreeEvent}
+        slug={slug}
+        availability={availability}
+        eventMilestoneAlert={eventMilestoneAlert}
+        registrationOpen={registrationOpen}
+        closedMessage={regClosedMessage}
+        hiddenPasses={props.hiddenPasses}
+      />
 
       {/* ── 10. Sponsors ────────────────────────────────────────────────────── */}
       {showSponsors && sponsors.length > 0 && (

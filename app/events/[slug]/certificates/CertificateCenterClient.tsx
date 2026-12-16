@@ -19,6 +19,7 @@ import { Dialog } from '@/components/ui/Dialog'
 import type { CertificateVerifyResponse } from '@/app/api/verify/certificate/[certificateId]/route'
 import { marketingButton } from '@/lib/marketing/theme'
 import { AttendeePhotoCard } from '@/components/certificates/AttendeePhotoCard'
+import { PhotoTicketCheck } from '@/components/certificates/PhotoTicketCheck'
 import { applyPhotoBusy } from '@/lib/certificates/photoBusyState'
 import { PAGE_TITLE } from '@/lib/marketing/pageTitle'
 
@@ -76,13 +77,22 @@ interface Result {
  *   'resolving'  — session in flight, or a photo write is in progress: the correct download
  *                  target is not yet known
  *   'ready'      — the target is known and correct (with or without a photo)
- *   'unavailable'— the session failed; the ordinary artifact is still offered
+ *   'unavailable'— the photo service did not answer. The download is STILL offered: it never depends on
+ *                  the photo. Whether a photo is stored is unknown, so the personalized URL is used, which
+ *                  falls back to the stored certificate when there is none
  */
 type Readiness = 'resolving' | 'ready' | 'unavailable'
 
 interface PhotoState {
-  /** Write credential for THIS certificate's photo. Scoped to one certificateId + event. */
+  /** The caller showed this certificate is theirs (ticket code, or signed in as its owner). Until then the photo part
+   *  is closed and the download is the certificate without a photo. */
+  verified:       boolean
+  /** May the ticket code be used as the proof? Server-resolved: not when the design prints it. */
+  ticketCodeAllowed: boolean
+  /** Credential for THIS certificate's photo. Empty until verified. Scoped to one certificateId + event. */
   grant:          string
+  /** Downloads the PDF that contains the photo. Empty until verified. */
+  photoCapability: string
   /** Does the template actually have somewhere to put a photo? Server-resolved. */
   photoSupported: boolean
   /** Is a photo currently stored on this certificate? Decides which download URL is used. */
@@ -90,6 +100,52 @@ interface PhotoState {
   /** Whether `hasPhoto` — and therefore the download target — can be trusted right now. */
   readiness:      Readiness
 }
+
+/** A photo check that has not answered by then is treated as unavailable, so it cannot hold the download. */
+const PHOTO_CHECK_TIMEOUT_MS = 8_000
+
+const NO_PHOTO: PhotoState = {
+  verified: false, ticketCodeAllowed: false, grant: '', photoCapability: '', photoSupported: false, hasPhoto: false, readiness: 'ready',
+}
+
+interface SessionAnswer {
+  verified?: boolean; photoSupported?: boolean; ticketCodeAllowed?: boolean; grant?: string; photoCapability?: string; error?: string
+}
+
+/**
+ * Opens the photo part of one certificate, with the ticket code when there is one. null ⇒ the service did not answer.
+ * A refused code still says whether the design has a photo area, so it comes back as an answer with `error` set.
+ */
+async function openPhotoSession(slug: string, certificateId: string, capability: string, ticketCode?: string): Promise<SessionAnswer | null> {
+  try {
+    const res = await fetch(`/api/events/${encodeURIComponent(slug)}/certificates/photo/session`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // RD-SEC-01 · the lookup's capability proves this caller found the certificate.
+      body:    JSON.stringify({ certificateId, capability, ...(ticketCode ? { ticketCode } : {}) }),
+      signal:  AbortSignal.timeout(PHOTO_CHECK_TIMEOUT_MS),
+    })
+    if (res.status === 400) return { error: EXPIRED }
+    const body = await res.json() as SessionAnswer
+    return res.ok || typeof body.photoSupported === 'boolean' ? body : null
+  } catch {
+    return null
+  }
+}
+
+function entryFrom(body: SessionAnswer): PhotoState {
+  const verified = !!body.verified && !!body.grant
+  const photoSupported = !!body.photoSupported
+  return {
+    verified, photoSupported, ticketCodeAllowed: !!body.ticketCodeAllowed, hasPhoto: false,
+    grant: verified ? body.grant! : '', photoCapability: verified ? body.photoCapability ?? '' : '',
+    // Only a verified caller may ask whether there is a photo, so for anyone else the download target is already known.
+    readiness: verified && photoSupported ? 'resolving' : 'ready',
+  }
+}
+
+/** The lookup's own credential lasts 15 minutes, so the way forward is to search again. */
+const EXPIRED = 'This page has been open for a while. Search for your certificate again, then enter your ticket code.'
 
 /** The photo endpoint for one certificate. The card never builds this itself, so it can
  *  only ever address the certificate this page selected. */
@@ -102,18 +158,19 @@ function photoEndpoint(slug: string, certificateId: string): string {
  * than something inferred from the card: the photo is persisted on the certificate, so a
  * returning attendee already has one before any upload happens in this session.
  *
- * Never throws — a failed probe reads as "no photo", which selects the ordinary download.
+ * Never throws — a failed probe reads as null ("unknown"), which is not the same as "no photo".
  */
-async function readHasPhoto(slug: string, certificateId: string, grant: string): Promise<boolean> {
+async function readHasPhoto(slug: string, certificateId: string, grant: string): Promise<boolean | null> {
   try {
     const res = await fetch(photoEndpoint(slug, certificateId), {
       headers: { 'X-Certificate-Grant': grant },
+      signal:  AbortSignal.timeout(PHOTO_CHECK_TIMEOUT_MS),
     })
-    if (!res.ok) return false
+    if (!res.ok) return null
     const body = await res.json() as { hasPhoto?: boolean }
     return !!body.hasPhoto
   } catch {
-    return false
+    return null
   }
 }
 
@@ -164,6 +221,8 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
   // "requested but not yet answered" — which is exactly when a re-render would fire a
   // duplicate POST.
   const sessions = useRef<Set<string>>(new Set())
+  /** The ticket code this search was made with, so an attendee who already typed it is not asked again. */
+  const searchedCode = useRef('')
   /** Certificate ids with a download in flight. Synchronous twin of `action` — see downloadPdf. */
   const downloading = useRef<Set<string>>(new Set())
 
@@ -178,6 +237,7 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
     // photo answers no longer describe anything on screen. Cleared together with the
     // results they belonged to.
     setPhoto({}); sessions.current.clear()
+    searchedCode.current = mode === 'ticketCode' ? q : ''
     try {
       // Exactly one mode, and never the slug — the API derives the event from the URL,
       // which is what makes cross-event lookup impossible from the client.
@@ -204,14 +264,14 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
 
   // ── Photo sessions, one per certificate in the current results ──────────────
   //
-  // A grant is minted per certificate because `photoSupported` and the write credential BOTH
-  // come from that mint — the client cannot know whether to offer an upload until the server
-  // has resolved this certificate's template. The registrationId the grant is bound to is
-  // resolved server-side from the certificate record and never sent here.
+  // Asked per certificate, because only the server can resolve this certificate's template. A lookup alone learns whether
+  // there is a photo area and no more; the photo itself opens after the ticket code (PhotoTicketCheck) or for an attendee
+  // who is already signed in as the owner.
   //
-  // Everything is per-certificate and failure-isolated: a rejected mint leaves that one card
+  // Everything is per-certificate and failure-isolated: a rejected request leaves that one card
   // without a photo section and changes nothing else on the page. The lookup results, the
-  // download links and the verify links do not depend on any of this.
+  // download links and the verify links do not depend on any of this. When it is refused or does not
+  // answer, that certificate is marked 'unavailable' and stays downloadable. Leaving it without an entry kept the button disabled forever.
   //
   // The async work lives INSIDE the effect, matching AttendeePhotoCard and the rest of the
   // repo: every setState lands after an await, on a later tick.
@@ -222,38 +282,34 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
     const open = async (certificateId: string, capability: string) => {
       if (sessions.current.has(certificateId)) return
       sessions.current.add(certificateId)
+      const unavailable = () => {
+        if (cancelled) return
+        setPhoto(prev => ({
+          ...prev,
+          [certificateId]: { ...(prev[certificateId] ?? NO_PHOTO), readiness: 'unavailable' },
+        }))
+      }
       try {
-        const res = await fetch(`/api/events/${encodeURIComponent(slug)}/certificates/photo/session`, {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
-          // RD-SEC-01 · the lookup's capability proves this caller found the certificate.
-          body:    JSON.stringify({ certificateId, capability }),
-        })
-        if (!res.ok) return
-        const body = await res.json() as { grant?: string; photoSupported?: boolean }
-        if (cancelled || !body.grant) return
+        const body = await openPhotoSession(slug, certificateId, capability, searchedCode.current)
+        if (cancelled) return
+        if (!body || typeof body.photoSupported !== 'boolean') return unavailable()
 
-        const entry: PhotoState = {
-          grant:          body.grant,
-          photoSupported: !!body.photoSupported,
-          hasPhoto:       false,
-          // A template with no photo area is immediately settled: `hasPhoto` can never
-          // become true, so the ordinary artifact is already the right target.
-          readiness:      body.photoSupported ? 'resolving' : 'ready',
-        }
+        const entry = entryFrom(body)
         setPhoto(prev => ({ ...prev, [certificateId]: entry }))
 
-        // Only worth asking when the template could print it.
-        if (!entry.photoSupported) return
+        // Settled already: no photo area, or nobody has shown the photo is theirs to see.
+        if (entry.readiness === 'ready') return
         const has = await readHasPhoto(slug, certificateId, entry.grant)
         if (cancelled) return
+        if (has === null) return unavailable()
         // Settle in ONE update: `hasPhoto` and `readiness` must never be observed apart, or
         // the button would briefly be enabled while still pointing at the wrong URL.
         setPhoto(prev => (prev[certificateId]
           ? { ...prev, [certificateId]: { ...prev[certificateId], hasPhoto: has, readiness: 'ready' } }
           : prev))
       } catch {
-        // Deliberately swallowed: the certificate list must survive a photo-service outage.
+        // The certificate, and its download, must survive a photo-service outage.
+        unavailable()
       }
     }
 
@@ -384,15 +440,30 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
     // Settled in `finally` so the guarantee is STRUCTURAL: there is no path out of this
     // function that leaves the button on "Getting ready…". readHasPhoto already swallows its
     // own errors, but relying on that would make the guarantee accidental rather than certain.
-    let has = false
+    let has: boolean | null = null
     try {
       has = await readHasPhoto(slug, certificateId, grant)
     } finally {
       setPhoto(prev => (prev[certificateId]
-        ? { ...prev, [certificateId]: { ...prev[certificateId], hasPhoto: has, readiness: 'ready' } }
+        ? { ...prev, [certificateId]: { ...prev[certificateId], ...(has === null ? { readiness: 'unavailable' } : { hasPhoto: has, readiness: 'ready' }) } }
         : prev))
+      // Said every time the card is finished with (photo changed, or continued without one), so the next step is clear.
+      setActionMsg(m => ({ ...m, [certificateId]: { ok: true, text: 'Your certificate is ready. Select Download PDF.' } }))
     }
   }, [slug])
+
+  /** Returns the message to show when the code was not accepted. */
+  const checkTicketCode = useCallback(async (certificateId: string, capability: string, code: string): Promise<string | null> => {
+    const body = await openPhotoSession(slug, certificateId, capability, code)
+    if (!body) return 'We could not check the code just now. Please try again.'
+    if (!body.verified || !body.grant) return body.error ?? 'We could not check the code just now. Please try again.'
+    const entry = entryFrom(body)
+    // A new search may have replaced the results while this was in flight.
+    setPhoto(prev => (prev[certificateId] ? { ...prev, [certificateId]: entry } : prev))
+    await refreshHasPhoto(certificateId, entry.grant)
+    setActionMsg(m => ({ ...m, [certificateId]: { ok: true, text: 'Ticket code confirmed. You can add or change your photo below.' } }))
+    return null
+  }, [slug, refreshHasPhoto])
 
   /**
    * The card reports upload/remove activity so the download target cannot be used while the
@@ -602,15 +673,14 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
               <ul className="space-y-3">
                 {results.map(r => {
                   const p = photo[r.certificateId]
-                  // The personalized endpoint applies EVERY gate the artifact endpoint does
-                  // and carries the SAME short-lived capability — it is a second door to the
-                  // same room, not a wider one. It is chosen only when a photo actually
-                  // exists; without one the original URL is used, untouched. Should this
-                  // state ever be stale, the personalized route falls back to the stored
-                  // artifact, so the attendee always gets their certificate.
-                  const downloadHref = p?.hasPhoto
-                    ? `/api/certificates/${encodeURIComponent(r.certificateId)}/file/personalized?token=${encodeURIComponent(r.downloadCapability)}`
-                    : `/api/certificates/${encodeURIComponent(r.certificateId)}/file?token=${encodeURIComponent(r.downloadCapability)}`
+                  // Two credentials. The lookup's opens the certificate WITHOUT a photo; the one given after the
+                  // ticket code (or sign-in) also opens the photo. The server enforces that on both URLs — which
+                  // URL is used only avoids a redirect, and the personalized one falls back to the ordinary file,
+                  // so the attendee always gets their certificate.
+                  const downloadToken = p?.photoCapability || r.downloadCapability
+                  const downloadHref = p?.hasPhoto || p?.readiness === 'unavailable'
+                    ? `/api/certificates/${encodeURIComponent(r.certificateId)}/file/personalized?token=${encodeURIComponent(downloadToken)}`
+                    : `/api/certificates/${encodeURIComponent(r.certificateId)}/file?token=${encodeURIComponent(downloadToken)}`
 
                   return (
                   <li key={r.certificateId} className="overflow-hidden rounded-panel border border-border bg-card shadow-sm">
@@ -659,7 +729,8 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
                           attendee on this page with their other certificates intact. */}
                       {/* Disabled until the photo state is RESOLVED — see Readiness. An
                           undefined entry means the session has not answered yet, which is
-                          also "not ready". */}
+                          also "not ready". A session that FAILED is 'unavailable', and the
+                          certificate is downloadable: no sign-in or photo is needed for it. */}
                       <button
                         type="button"
                         disabled={!!action[r.certificateId] || !p || p.readiness === 'resolving'}
@@ -704,14 +775,21 @@ export function CertificateCenterClient({ slug, eventName }: { slug: string; eve
                         extends the card downward instead of displacing the buttons. */}
                     {p?.photoSupported && (
                       <div className="border-t border-border/60 px-5 py-4">
-                        <AttendeePhotoCard
-                          endpoint={photoEndpoint(slug, r.certificateId)}
-                          grant={p.grant}
-                          description="This event’s certificate has a photo area. Add your picture and it appears on the certificate you download."
-                          onContinue={() => { void refreshHasPhoto(r.certificateId, p.grant) }}
-                          onBusyChange={busyHandlers.get(r.certificateId)}
-                          className="rounded-none border-0 bg-transparent p-0 sm:p-0"
-                        />
+                        {p.verified ? (
+                          <AttendeePhotoCard
+                            endpoint={photoEndpoint(slug, r.certificateId)}
+                            grant={p.grant}
+                            description="This event’s certificate has a photo area. Add your picture and it appears on the certificate you download."
+                            onContinue={() => { void refreshHasPhoto(r.certificateId, p.grant) }}
+                            onBusyChange={busyHandlers.get(r.certificateId)}
+                            className="rounded-none border-0 bg-transparent p-0 sm:p-0"
+                          />
+                        ) : (
+                          <PhotoTicketCheck
+                            codeAllowed={p.ticketCodeAllowed}
+                            onSubmit={code => checkTicketCode(r.certificateId, r.downloadCapability, code)}
+                          />
+                        )}
                       </div>
                     )}
                   </li>

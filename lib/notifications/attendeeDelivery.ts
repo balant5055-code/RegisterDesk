@@ -40,6 +40,11 @@ export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<
     const { deliverEventCancelledWhatsApp } = await import('@/lib/whatsapp/eventCancellation')
     return deliverEventCancelledWhatsApp(a)
   }
+  // One team member's own entry QR by WhatsApp (its own gates, STOP, prepaid hold, acceptance)
+  if (a.notification === 'member_ticket_whatsapp') {
+    const { deliverMemberTicketQr } = await import('@/lib/whatsapp/memberTicketQr')
+    return deliverMemberTicketQr(a)
+  }
   // EMAIL-REL-2 — the event-level notices, the paid pending-approval acknowledgement and the donation receipt
   // (lib/notifications/attendeeNoticeDelivery: each re-checks its own eligibility now, and logs)
   if (a.notification === 'donation_receipt' || a.notification === 'event_cancelled' || a.notification === 'event_updated' || a.notification === 'registration_pending_approval') {

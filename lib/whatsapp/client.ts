@@ -46,6 +46,12 @@ export class MetaGraphClient {
     return this.request<T>('POST', url, body)
   }
 
+  /** POST multipart form data to a Graph node (e.g. /{PHONE_NUMBER_ID}/media). fetch sets the boundary header. */
+  async postForm<T>(node: string, form: FormData): Promise<GraphResult<T>> {
+    const url = `${this.baseUrl}/${node.replace(/^\/+/, '')}`
+    return this.request<T>('POST', url, form)
+  }
+
   /**
    * Inspect the configured access token via Graph `debug_token` (PART 7). Returns
    * the token's type + whether it never expires — WITHOUT ever exposing the token.
@@ -70,15 +76,16 @@ export class MetaGraphClient {
   }
 
   private async request<T>(method: 'GET' | 'POST', url: string, body?: unknown): Promise<GraphResult<T>> {
+    const isForm = body instanceof FormData
     let res: Response
     try {
       res = await fetch(url, {
         method,
         headers: {
           Authorization: `Bearer ${this.token}`,
-          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(body !== undefined && !isForm ? { 'Content-Type': 'application/json' } : {}),
         },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(body !== undefined ? { body: isForm ? body : JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(this.timeoutMs),
       })
     } catch (err) {

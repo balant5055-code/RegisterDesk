@@ -5,10 +5,13 @@
 // the attendee form, and by the public event page to surface real-time
 // availability to prospective registrants.
 //
-// Returns RegistrationGateResult as JSON.
+// Returns RegistrationGateResult as JSON, with counts, seats and capacities only as the organizer's
+// visibility settings allow (publicGateResult) — the endpoint is anonymous.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { checkRegistrationGate, GATE_REASON_LABELS } from '@/lib/registrations/gate'
+import { publicGateResult } from '@/lib/registrations/publicGateResult'
+import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import type { RegistrationGateResult } from '@/lib/registrations/types'
 
@@ -45,7 +48,7 @@ export async function GET(req: NextRequest): Promise<NextResponse<GateApiRespons
     const result = await checkRegistrationGate(slug, passId)
 
     const response: GateApiResponse = {
-      ...result,
+      ...(result.availability ? publicGateResult(result, await getEventBySlug(slug), passId) : result),
       message: result.reason ? GATE_REASON_LABELS[result.reason] : undefined,
     }
 

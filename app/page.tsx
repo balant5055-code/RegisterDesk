@@ -43,10 +43,10 @@
 // throws is not cached, so the last good page keeps being served and the next request retries.
 
 import type { Metadata } from 'next'
-import { listPublishedEvents, listRecentlyCompletedEvents } from '@/lib/firebase/firestore/publicEvents'
+import { listPublishedEvents, listRecentlyCompletedEvents, listUpcomingPublicEvents } from '@/lib/firebase/firestore/publicEvents'
 import { resolveCompletedDestinations } from '@/lib/firebase/firestore/completedEventDestinations'
 import type { CompletedDestinationMap } from '@/lib/discovery/completedDestinations'
-import { facetCounts, isUpcoming, withoutShown } from '@/components/discovery/lib/collection'
+import { facetCounts, withoutShown } from '@/components/discovery/lib/collection'
 import { buildMetadata, organizationJsonLd, websiteJsonLd, softwareAppJsonLd, breadcrumbJsonLd } from '@/lib/marketing/seo'
 import { HomeShell } from '@/components/discovery/home/HomeShell'
 import { HomeHero } from '@/components/discovery/home/HomeHero'
@@ -101,6 +101,17 @@ export default async function Home() {
     throw err
   }
 
+  // RD-VIS-F2 — the Upcoming section's pool is SCANNED until HERO_POOL eligible upcoming public events are
+  // found, so newer private / archived / taken-down / ended documents can no longer use up its slots.
+  // Rethrown for the same ISR reason as the query above: an empty Upcoming section must never be cached.
+  let upcoming: Awaited<ReturnType<typeof listUpcomingPublicEvents>>
+  try {
+    upcoming = await listUpcomingPublicEvents({ take: HERO_POOL })
+  } catch (err) {
+    console.error('[/] upcoming query failed:', err)
+    throw err
+  }
+
   // Deliberately NOT rethrown, unlike the query above.
   //
   // The hero and the search facets are the page; without them there is nothing to serve, so a
@@ -115,7 +126,7 @@ export default async function Home() {
     console.error('[/] recently-completed query failed (section omitted):', err)
   }
   // Never the same event twice on the page: anything the upcoming rail can show is dropped here.
-  completed = withoutShown(completed, data.events.filter(e => isUpcoming(e)), COMPLETED_CARDS)
+  completed = withoutShown(completed, upcoming, COMPLETED_CARDS)
 
   // ═══ WHICH ARCHIVE LINKS ACTUALLY EXIST ══════════════════════════════════
   // /results/<slug> and /events/<slug>/gallery both 404 when an event has no published
@@ -152,8 +163,8 @@ export default async function Home() {
           cityCounts={cityCounts}
           stateCounts={stateCounts}
         />
-        {/* Reuses the events already fetched above — this section costs no extra reads. */}
-        <UpcomingEvents events={data.events} />
+        {/* RD-VIS-F2 — fed by the scanned upcoming pool, not the hero's first page. */}
+        <UpcomingEvents events={upcoming} />
         <RecentlyCompleted events={completed} destinations={completedLinks} />
         {/* RD-SEO-8B · SEO-03 — the closing note to organizers: the six commercial pages as
             server-rendered links, after the attendee sections it never displaces. */}

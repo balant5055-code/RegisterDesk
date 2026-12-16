@@ -50,6 +50,8 @@ export type AttendeeAudience =
    * Staged only when the member, from a verified session, asked for it; re-checked (verified contact + consent) at send.
    */
   | { kind: 'attendee'; notification: 'member_ticket'; registrationId: string; memberId: string }
+  /** ONE team member's own entry QR by WhatsApp (lib/whatsapp/memberTicketQr: every gate, STOP and funding re-checked at delivery) */
+  | { kind: 'attendee'; notification: 'member_ticket_whatsapp'; registrationId: string; memberId: string }
 
 /** The single pseudo-recipient an attendee message is recorded under (never the address). */
 export const ATTENDEE_RECIPIENT_KEY = 'attendee'
@@ -78,6 +80,8 @@ export const pendingApprovalOutboxId = (registrationId: string) => safeId('reg_p
 export const donationReceiptOutboxId = (receiptId: string) => safeId('don_receipt_', receiptId)
 /** Phase 7 — one per member, ever: a repeated request or a retried delivery never sends the member a second ticket. */
 export const memberTicketOutboxId = (memberId: string) => safeId('member_ticket_', memberId)
+/** One per member, ever — the WhatsApp ticket QR. */
+export const memberWhatsAppTicketOutboxId = (memberId: string) => safeId('member_wa_ticket_', memberId)
 
 export const attendeeOutboxRef = (id: string) => adminDb.collection(NOTIFICATION_OUTBOX).doc(id)
 
@@ -151,8 +155,8 @@ export function readAttendeeAudience(a: unknown): AttendeeAudience | null {
   if (x.notification === 'registration_cancelled' && typeof x.cancellationId === 'string' && x.cancellationId) {
     return { kind: 'attendee', notification: 'registration_cancelled', registrationId: x.registrationId, cancellationId: x.cancellationId }
   }
-  if (x.notification === 'member_ticket' && typeof x.memberId === 'string' && x.memberId) {
-    return { kind: 'attendee', notification: 'member_ticket', registrationId: x.registrationId, memberId: x.memberId }
+  if ((x.notification === 'member_ticket' || x.notification === 'member_ticket_whatsapp') && typeof x.memberId === 'string' && x.memberId) {
+    return { kind: 'attendee', notification: x.notification, registrationId: x.registrationId, memberId: x.memberId }
   }
   if (x.notification === 'refund_completed' && typeof x.refundId === 'string' && x.refundId
     && typeof x.refundAmountPaise === 'number' && Number.isSafeInteger(x.refundAmountPaise) && x.refundAmountPaise > 0

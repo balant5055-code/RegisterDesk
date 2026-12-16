@@ -119,3 +119,31 @@ export function checkPassInvite(pass: PassLike | null | undefined, provided: unk
 export function registrationPagePasses<T extends PassLike & { id?: unknown }>(passes: T[], selectedPassId: string | null | undefined): T[] {
   return passes.filter(p => isPubliclyListedPass(p) || (!!selectedPassId && p.id === selectedPassId && isPassActive(p) && named(p)))
 }
+
+export type HiddenPassesNotice = 'link_only' | 'invite_only'
+
+/**
+ * RD-REGLINK-01 — when NO pass is publicly listed, why: 'link_only' if an active Private pass exists,
+ * else 'invite_only' if an active Invite Only pass exists, else null (no active pass at all — the
+ * caller keeps its existing unavailable state). A public pass present → null (the normal listing).
+ * Returns a mode only: never a pass id, name or code, so it is safe to drive a public page.
+ */
+export function hiddenPassesNotice(passes: readonly PassLike[]): HiddenPassesNotice | null {
+  if (passes.some(isPubliclyListedPass)) return null
+  const hidden = passes.filter(isHiddenPass)
+  if (hidden.some(p => passVisibilityMode(p) === 'private')) return 'link_only'
+  if (hidden.some(p => passVisibilityMode(p) === 'invite_only')) return 'invite_only'
+  return null
+}
+
+/** The attendee-facing wording for those two states — ONE copy for the event page and the register page. */
+export const HIDDEN_PASS_NOTICES: Record<HiddenPassesNotice, { title: string; body: string }> = {
+  link_only: {
+    title: 'Registration is by direct link',
+    body:  'Passes for this event are shared privately. Use the registration link you received from the organizer.',
+  },
+  invite_only: {
+    title: 'Registration is by invitation',
+    body:  'Passes for this event require an invitation. Use the link and invite code you received from the organizer.',
+  },
+}

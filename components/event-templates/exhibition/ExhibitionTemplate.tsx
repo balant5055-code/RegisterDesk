@@ -73,6 +73,7 @@ export function ExhibitionTemplate(props: EventDetailProps) {
 
       {/* ── 1. Hero ─────────────────────────────────────────────────────────── */}
       <ExhibitionHero
+        hiddenPasses={props.hiddenPasses}
         title={title}
         tagline={tagline}
         eventSubtype={props.eventSubtype}

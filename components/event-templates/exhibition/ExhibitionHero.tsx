@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { Calendar, MapPin, ArrowRight, Building2, Users, Layers } from 'lucide-react'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
 import type { PhysicalVenueConfig } from '@/components/wizard/eventDetailsConfig'
@@ -46,6 +47,8 @@ export interface ExhibitionHeroProps {
   registrationOpen:  boolean
   isFreeEvent:       boolean
   passes:            PassPublic[]
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:     HiddenPasses
   slug:              string
   // M4: whether the #floor-plan section actually renders, so the no-passes fallback
   // CTA never scrolls to a section that isn't there.
@@ -58,7 +61,7 @@ export function ExhibitionHero({
   title, tagline, eventSubtype, bannerUrl,
   startDate, startTime, endDate, venueName, physical,
   exhibitorCount, totalAttendees, showAttendeeCount,
-  registrationOpen, isFreeEvent, passes, slug,
+  registrationOpen, isFreeEvent, passes, hiddenPasses, slug,
   hasFloorPlan = false,
 }: ExhibitionHeroProps) {
   const activePasses = passes.filter(p => p.status !== 'inactive')
@@ -179,7 +182,7 @@ export function ExhibitionHero({
                 </Link>
               ) : (
                 <span className="inline-flex items-center rounded-full bg-gray-100 px-5 py-2.5 text-sm font-semibold text-gray-500">
-                  Registration opening soon
+                  {(registrationOpen && hiddenPassNotice(passes, hiddenPasses)?.title) || 'Registration opening soon'}
                 </span>
               )}
             </HeroIn>

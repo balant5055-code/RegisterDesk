@@ -58,6 +58,16 @@ const TEMPLATE_NO_PHOTO = {
   layout: { elements: [{ id: 't1', type: 'text', text: 'hi' }] },
 }
 
+it('withoutPhoto neither reads nor draws any photo, whatever the certificate was issued with', async () => {
+  template = TEMPLATE_WITH_PHOTO
+  certificate = { certificateId: 'RDC-2026-AB12CD', status: 'issued', eventId: 'draft-1', organizerUid: 'org-1', templateId: 'TPL-1', attendeePhotoKey: 'events/evt/attendee-photos/fresh', data: { attendeePhotoKey: 'events/evt/attendee-photos/issued' } }
+  downloadedKeys.length = 0
+  const { renderCertificateOnDemand } = await import('@/lib/certificates/generate')
+  expect((await renderCertificateOnDemand('RDC-2026-AB12CD', { withoutPhoto: true })).ok).toBe(true)
+  expect(downloadedKeys).toEqual([])
+  expect(lastRender).toMatchObject({ attendeePhoto: undefined })
+})
+
 let template: Record<string, unknown> = TEMPLATE_WITH_PHOTO
 let certificate: Record<string, unknown> | null = null
 

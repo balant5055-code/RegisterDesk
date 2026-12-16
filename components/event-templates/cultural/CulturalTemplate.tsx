@@ -110,6 +110,7 @@ export function CulturalTemplate(props: EventDetailProps) {
 
       {/* ── 1. Hero ─────────────────────────────────────────────────────────── */}
       <CulturalHero
+        hiddenPasses={props.hiddenPasses}
         title={title}
         tagline={tagline}
         eventSubtype={props.eventSubtype}

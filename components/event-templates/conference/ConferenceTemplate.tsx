@@ -129,6 +129,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
         registrationOpen={registrationOpen}
         isFreeEvent={isFreeEvent}
         passes={passes}
+        hiddenPasses={props.hiddenPasses}
         speakers={speakers}
         agenda={agenda}
         tracks={tracks}
@@ -148,6 +149,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
         eventMilestoneAlert={eventMilestoneAlert}
         registrationOpen={registrationOpen}
         closedMessage={regClosedMessage}
+        hiddenPasses={props.hiddenPasses}
         index={n('tickets')}
         tone={tone('tickets')}
       />

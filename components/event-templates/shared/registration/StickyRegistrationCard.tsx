@@ -6,6 +6,7 @@ import {
 import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
 import type { PassAvailability } from '@/lib/registrations/types'
+import { hiddenPassNotice, type HiddenPasses } from './hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import { AvailabilityBadge } from '@/components/event-templates/shared/registration/AvailabilityBadge'
 import { formatINR, formatDateShort, minPassPrice } from '@/components/event-templates/shared/utils/format'
@@ -20,7 +21,7 @@ const trustSignals = [
 export function StickyRegistrationCard({
   passes, isFreeEvent, attendeePaysFees = false, slug, availability,
   registrationOpen, closedMessage,
-  registrationEndDate, saved, onSave,
+  registrationEndDate, saved, onSave, hiddenPasses,
 }: {
   passes:              PassPublic[]
   isFreeEvent:         boolean
@@ -33,6 +34,8 @@ export function StickyRegistrationCard({
   registrationEndDate: string
   saved:               boolean
   onSave:              () => void
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:       HiddenPasses
 }) {
   const visiblePasses = passes.filter(p => {
     if (p.status === 'inactive') return false
@@ -129,7 +132,7 @@ export function StickyRegistrationCard({
             'w-full cursor-default text-muted-foreground',
           )}>
             <Ticket className="size-3.5" aria-hidden />
-            Tickets Coming Soon
+            {hiddenPassNotice(passes, hiddenPasses)?.title ?? 'Tickets Coming Soon'}
           </div>
         ) : (
           <Link

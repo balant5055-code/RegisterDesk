@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { Calendar, Monitor, Users, ArrowRight, Wifi, MapPin, Layers } from 'lucide-react'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
 import type { Speaker } from '@/components/wizard/eventDetailsConfig'
@@ -51,6 +52,8 @@ export interface WorkshopHeroProps {
   registrationOpen: boolean
   isFreeEvent:      boolean
   passes:           PassPublic[]
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
   slug:             string
   leadInstructor?:  Speaker
   batchSize?:       number | null
@@ -61,7 +64,7 @@ export interface WorkshopHeroProps {
 export function WorkshopHero({
   title, tagline, eventSubtype, bannerUrl,
   startDate, startTime, endDate, venueType, venueName, city,
-  registrationOpen, isFreeEvent, passes, slug,
+  registrationOpen, isFreeEvent, passes, hiddenPasses, slug,
   leadInstructor, batchSize,
 }: WorkshopHeroProps) {
   const activePasses = passes.filter(p => p.status !== 'inactive')
@@ -185,7 +188,7 @@ export function WorkshopHero({
               ) : (
                 <>
                   <span className="inline-flex items-center rounded-full bg-gray-100 px-5 py-2.5 text-sm font-semibold text-gray-500">
-                    Enrollment Closed
+                    {(registrationOpen && hiddenPassNotice(passes, hiddenPasses)?.title) || 'Enrollment Closed'}
                   </span>
                   {/* Keep price visible even when closed so the attendee still learns it (03B.2). */}
                   {!isFreeEvent && minPrice > 0 && (

@@ -16,6 +16,7 @@ import { getVideoEmbed } from '@/components/event-templates/shared/utils/format'
 import { GALLERY_UPLOAD_MAX, GALLERY_URL_MAX, GALLERY_COMPRESSION, countGallery } from '@/lib/events/galleryLimits'
 import { compressToBudget } from '@/lib/media/galleryCompression'
 import { sanitizeImageDimensions } from '@/lib/media/imageDimensions'
+import { imageLinkProblem } from '@/lib/utils/imageUrl'
 
 // ─── Shared primitives (mirror EventDetailsBuilder theme exactly) ─────────────
 
@@ -619,6 +620,8 @@ function EventLogoSection({ logo, onChange, uploadContext }: {
 
   const handleUrlCommit = async () => {
     const v = url.trim()
+    const problem = imageLinkProblem(v)
+    if (problem) { setWarn(problem); return }   // RD-POSTER-01 — never store a link no one else can load
     onChange({ source: 'url', value: v })
     setUpState('idle')
     if (v) {
@@ -828,6 +831,8 @@ function CoverBannerSection({
 
   const handleUrlCommit = async () => {
     const v = url.trim()
+    const problem = imageLinkProblem(v)
+    if (problem) { setWarn(problem); return }   // RD-POSTER-01 — never store a link no one else can load
     onChange({ coverBanner: { source: 'url', value: v } })
     setUpState('idle')
     if (v) {
@@ -1055,6 +1060,8 @@ function GallerySection({ images, onChange, uploadContext }: {
 
   const addUrl = () => {
     const v = urlIn.trim(); if (!v) return
+    const problem = imageLinkProblem(v)
+    if (problem) { setNotices([problem]); return }   // RD-POSTER-01
     if (remainingUrls === 0) {
       setNotices([`The gallery already has ${GALLERY_URL_MAX} images added by URL — remove one to add another.`])
       return

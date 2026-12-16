@@ -94,7 +94,8 @@ describe('server enforcement is wired on every public registration path (source 
   it('submit (free) checks the pass invite after the event invite code', () => {
     const s = src('app/api/registrations/submit/route.ts')
     expect(s).toContain('checkPassInvite(pass, passInviteCode)')
-    expect(s.indexOf('validateInviteCode(event.accessControl')).toBeLessThan(s.indexOf('checkPassInvite(pass, passInviteCode)'))
+    expect(s.indexOf('validateInviteCode(event, ')).toBeGreaterThan(-1)
+    expect(s.indexOf('validateInviteCode(event, ')).toBeLessThan(s.indexOf('checkPassInvite(pass, passInviteCode)'))
   })
   it('create-order (paid) checks before any payment order exists and stores the code on the intent', () => {
     const s = src('app/api/registrations/create-order/route.ts')

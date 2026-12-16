@@ -15,6 +15,7 @@ import { PublishAgreementDialog } from '@/components/legal/PublishAgreementDialo
 import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 import { PERMANENT_DELETE_TITLE, PERMANENT_DELETE_DESCRIPTION } from '@/lib/events/permanentDeleteCopy'
 import { refundWindowLabel, REFUND_WINDOW_HOURS, REFUND_DEDUCTION_PERCENT } from '@/lib/wallet/serviceRequestRules'
+import { organizerRegistrationLinks, type HiddenPassLink } from '@/lib/events/registerHref'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -216,28 +217,83 @@ function ActionBtn({
 }
 
 // ─── Copy Registration Link (flat mode) ──────────────────────────────────────
+// RD-REGLINK-01 — which link is copied comes from organizerRegistrationLinks (lib/events/registerHref):
+// an event with a public pass copies the event registration link exactly as before; an event whose
+// only active pass is Private / Invite Only copies THAT pass's direct link; several hidden passes open
+// a list to pick one — a generic link that would show "not found" is never copied for them.
 
-function CopyLinkButton({ slug }: { slug: string }) {
-  const [copied, setCopied] = useState(false)
-  const url = typeof window !== 'undefined'
-    ? `${window.location.origin}/events/${slug}/register`
-    : `/events/${slug}/register`
+const VISIBILITY_LABEL: Record<HiddenPassLink['visibility'], string> = { private: 'Private', invite_only: 'Invite only' }
 
-  async function handle() {
+function useCopied(): [string | null, (key: string, url: string) => Promise<void>] {
+  const [copied, setCopied] = useState<string | null>(null)
+  const copy = async (key: string, url: string) => {
     await navigator.clipboard.writeText(url)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+    setCopied(key)
+    setTimeout(() => setCopied(c => (c === key ? null : c)), 2000)
+  }
+  return [copied, copy]
+}
+
+const absolute = (path: string) => (typeof window !== 'undefined' ? `${window.location.origin}${path}` : path)
+
+function CopyLinkButton({ slug, passes }: { slug: string; passes: EventDetailResponse['passes'] }) {
+  const plan = organizerRegistrationLinks(slug, passes ?? [])
+  const [copied, copy] = useCopied()
+  const [open, setOpen] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => { if (!menuRef.current?.contains(e.target as Node)) setOpen(false) }
+    const onKey  = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
+  }, [open])
+  const btn = 'flex items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-2 text-[14px] font-medium text-foreground transition-colors hover:bg-muted/60'
+
+  if (plan.kind !== 'choose') {
+    const href  = plan.kind === 'single' ? plan.link.href : plan.href
+    const title = plan.kind === 'single'
+      ? `Copies the direct link for “${plan.link.name}” (${VISIBILITY_LABEL[plan.link.visibility]} pass)${plan.link.visibility === 'invite_only' ? ' — attendees also need its invite code' : ''}`
+      : undefined
+    return (
+      <button type="button" onClick={() => void copy('reg', absolute(href))} title={title} className={btn}>
+        <Link2 className="size-3.5" />
+        {copied === 'reg' ? 'Copied!' : plan.kind === 'single' ? 'Copy Pass Link' : 'Copy Reg Link'}
+      </button>
+    )
   }
 
   return (
-    <button
-      type="button"
-      onClick={handle}
-      className="flex items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-2 text-[14px] font-medium text-foreground transition-colors hover:bg-muted/60"
-    >
-      <Link2 className="size-3.5" />
-      {copied ? 'Copied!' : 'Copy Reg Link'}
-    </button>
+    <div ref={menuRef} className="relative">
+      <button type="button" onClick={() => setOpen(o => !o)} aria-expanded={open} aria-haspopup="true" className={btn}>
+        <Link2 className="size-3.5" />
+        Copy Pass Link
+        <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} />
+      </button>
+      {open && (
+        <div role="menu" className="absolute left-0 top-full z-50 mt-1.5 w-72 overflow-hidden rounded-xl border border-border bg-card py-1 shadow-xl">
+          <p className="px-3.5 py-2 text-[12px] text-muted-foreground">
+            This event has no public pass. Share each pass&apos;s own link:
+          </p>
+          {plan.links.map(l => (
+            <button
+              key={l.passId}
+              type="button"
+              role="menuitem"
+              onClick={() => void copy(l.passId, absolute(l.href))}
+              className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted/60"
+            >
+              <Copy className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate">{l.name}</span>
+              <span className="shrink-0 text-[11px] text-muted-foreground">
+                {copied === l.passId ? 'Copied!' : VISIBILITY_LABEL[l.visibility]}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -512,7 +568,7 @@ export default function EventActionsPanel({ event, token, onSuccess, mode = 'fla
               {ls === 'unpublished'         && 'Unpublished'}
               {ls === 'archived'            && 'Archived'}
             </span>
-            {showRegLink && event.slug && <CopyLinkButton slug={event.slug} />}
+            {showRegLink && event.slug && <CopyLinkButton slug={event.slug} passes={event.passes} />}
           </div>
 
           {!isReadOnly && (

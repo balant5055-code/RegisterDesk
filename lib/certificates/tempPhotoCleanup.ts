@@ -28,6 +28,8 @@ import { adminDb } from '@/lib/firebase/admin'
 import { storage, buildPrefix, isStorageError } from '@/features/platform-storage'
 import { captureError } from '@/lib/monitoring/sentry'
 import { GRANT_PURPOSE } from '@/lib/certificates/photoGrant'
+import { PREVIOUS_PHOTO_PURPOSE } from '@/lib/certificates/photoChange'
+import { COLLECTIONS } from '@/lib/certificates/constants'
 
 const grantsCol = () => adminDb.collection('certificatePhotoGrants')
 
@@ -65,10 +67,22 @@ export interface TempPhotoCleanupResult {
 export function isTempCertificatePhotoKey(
   key: string, eventSlug: string, certificateId: string,
 ): boolean {
-  if (!key || typeof key !== 'string') return false
+  return isUnder('event-certificate-photo-tmp', key, eventSlug, certificateId)
+}
+
+/** The same rule for a photo that was replaced or removed, which lives in this certificate's permanent photo folder. */
+export function isOwnCertificatePhotoKey(key: string, eventSlug: string, certificateId: string): boolean {
+  return isUnder('event-certificate-photo', key, eventSlug, certificateId)
+}
+
+function isUnder(
+  type: 'event-certificate-photo-tmp' | 'event-certificate-photo',
+  key: string, eventSlug: string, certificateId: string,
+): boolean {
+  if (!key || typeof key !== 'string' || !certificateId) return false
   let expected: string
   try {
-    expected = `${buildPrefix('event-certificate-photo-tmp', eventSlug)}${certificateId}/`
+    expected = `${buildPrefix(type, eventSlug)}${certificateId}/`
   } catch {
     return false            // unsafe slug — refuse rather than guess at the prefix
   }
@@ -106,7 +120,8 @@ export async function sweepExpiredCertificatePhotos(
     const d = doc.data() as Record<string, unknown>
 
     // Defence in depth: only ever act on documents that are what we think they are.
-    if (d.purpose !== GRANT_PURPOSE) { out.skipped++; continue }
+    const replaced = d.purpose === PREVIOUS_PHOTO_PURPOSE
+    if (d.purpose !== GRANT_PURPOSE && !replaced) { out.skipped++; continue }
 
     const photoKey      = typeof d.photoKey === 'string' ? d.photoKey : ''
     const eventSlug     = typeof d.eventSlug === 'string' ? d.eventSlug : ''
@@ -119,7 +134,7 @@ export async function sweepExpiredCertificatePhotos(
       continue
     }
 
-    if (!isTempCertificatePhotoKey(photoKey, eventSlug, certificateId)) {
+    if (!(replaced ? isOwnCertificatePhotoKey : isTempCertificatePhotoKey)(photoKey, eventSlug, certificateId)) {
       // NOT ours. Never delete blindly — report it and leave the grant intact so a human
       // can look. Continuing keeps one bad document from stalling the queue.
       captureError('certificate_temp_photo_key_unexpected', {
@@ -128,6 +143,22 @@ export async function sweepExpiredCertificatePhotos(
       })
       out.skipped++
       continue
+    }
+
+    // A replaced photo may have been put back by hand. If the certificate uses it again, only the record goes.
+    if (replaced) {
+      try {
+        const cert = await adminDb.collection(COLLECTIONS.CERTIFICATES).doc(certificateId).get()
+        if ((cert.data() as { attendeePhotoKey?: unknown } | undefined)?.attendeePhotoKey === photoKey) {
+          await doc.ref.delete().catch(() => { /* next run retries */ })
+          out.grants++
+          continue
+        }
+      } catch (err) {
+        captureError(err, { scope: 'certificates.tempPhotoCleanup', area: 'certificate', certificateId })
+        out.failed++
+        continue
+      }
     }
 
     try {

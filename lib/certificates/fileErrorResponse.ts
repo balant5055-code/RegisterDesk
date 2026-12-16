@@ -17,7 +17,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 
 export type CertificateFileErrorReason =
   | 'rate_limited' | 'not_found' | 'revoked' | 'downloads_disabled' | 'downloads_restricted'
-  | 'verification_required' | 'file_missing' | 'storage_unavailable'
+  | 'verification_required' | 'photo_access_expired' | 'file_missing' | 'storage_unavailable'
 
 interface ErrorCopy { status: number; json: string; title: string; body: string }
 
@@ -35,6 +35,9 @@ export const CERTIFICATE_FILE_ERRORS: Readonly<Record<CertificateFileErrorReason
     title: 'Download not available', body: 'The organizer has restricted downloads for this certificate.' },
   verification_required: { status: 403, json: 'Verification required to download this certificate.',
     title: 'This download link is not valid', body: 'Open the certificate from your email or from your attendee account to get a working download link.' },
+  // 401 is used for nothing else here, so the Certificate Center can recognise it.
+  photo_access_expired:  { status: 401, json: 'This page has been open for a while. Search for your certificate again to download it.',
+    title: 'This download link has expired', body: 'Search for your certificate again to get a new download link.' },
   file_missing:          { status: 404, json: 'The certificate file is not available',
     title: 'Certificate file unavailable', body: 'The file for this certificate is not available right now. Please contact the event organizer.' },
   storage_unavailable:   { status: 502, json: 'Could not read the certificate file',

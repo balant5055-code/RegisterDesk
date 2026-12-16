@@ -58,7 +58,12 @@ function unsign(token: string): string | null {
   return timingSafeEqual(expected, actual) ? grantId : null
 }
 
+/** What the caller showed before the grant was minted. A completed lookup is not a proof and mints nothing. */
+export type PhotoProof = 'ticket_code' | 'owner_session'
+
 export interface CertificatePhotoGrant {
+  /** Absent on a grant minted before proofs existed: it then works only together with the owner's live sign-in. */
+  proof?:         PhotoProof
   certificateId:  string
   /** Resolved SERVER-SIDE from the certificate at mint time. Never sent to the browser. */
   registrationId: string
@@ -128,7 +133,8 @@ export async function verifyCertificatePhotoGrant(
   if (!registrationId) return null
 
   const photoKey = typeof d.photoKey === 'string' && d.photoKey ? d.photoKey : undefined
-  return { certificateId, registrationId, eventSlug, ...(photoKey ? { photoKey } : {}) }
+  const proof = d.proof === 'ticket_code' || d.proof === 'owner_session' ? d.proof : undefined
+  return { certificateId, registrationId, eventSlug, ...(photoKey ? { photoKey } : {}), ...(proof ? { proof } : {}) }
 }
 
 /**

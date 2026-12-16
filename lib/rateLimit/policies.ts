@@ -57,12 +57,16 @@ export const RATE_POLICY = {
   certificateLookup: { route: 'certificate-lookup', limit: 15, windowMs: MIN },
 
   // ─── Certificate photo (RD-CERT-PHOTO-03) ──────────────────────────────────
-  // Minting a photo grant, per client IP. The grant is what turns a guessable public
+  // All three are keyed by client IP AND certificate: a whole venue shares one address. The limits that hold for one
+  // certificate whatever the address are in lib/certificates/photoAccess.ts.
+  // Opening a photo session. The grant is what turns a guessable public
   // identifier into a short-lived WRITE credential, so it is the tighter of the two.
   certificatePhotoVerify: { route: 'certificate-photo-verify', limit: 20, windowMs: HOUR },
-  // Grant-authorized photo write, per client IP. The grant already bounds a client to ONE
+  // Grant-authorized photo write. The grant already bounds a client to ONE
   // certificate for its lifetime; this only stops a granted client from hammering storage.
   certificatePhotoWrite:  { route: 'certificate-photo-write',  limit: 30, windowMs: HOUR },
+  // Showing the stored photo. Its own budget, so looking never uses up the changes.
+  certificatePhotoRead:   { route: 'certificate-photo-read',   limit: 120, windowMs: HOUR },
 
   // ─── Public ticket lookup (RD-TICKET-PUB-01) ───────────────────────────────
   // "Download your ticket", per client IP. Tighter than certificateLookup because a hit

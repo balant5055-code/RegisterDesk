@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { motion } from 'framer-motion'
 import { buildRegisterHref } from '@/lib/events/registerHref'
 import { CheckCircle2, ArrowRight, Lock, Infinity, AlertCircle } from 'lucide-react'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import type { PassAvailability } from '@/lib/registrations/types'
 import { AvailabilityBadge } from '@/components/event-templates/shared/registration/AvailabilityBadge'
@@ -35,12 +36,14 @@ interface WorkshopEnrollmentProps {
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
   closedMessage?:   string
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
 }
 
 // ─── Component ─────────────────────────────────────────────────────────────────
 
 export function WorkshopEnrollment({
-  passes, isFreeEvent, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage,
+  passes, isFreeEvent, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, hiddenPasses,
 }: WorkshopEnrollmentProps) {
   const visible = passes.filter(p => {
     if (p.status === 'inactive') return false
@@ -48,7 +51,20 @@ export function WorkshopEnrollment({
     return true
   })
 
-  if (!visible.length) return null
+  if (!visible.length) {
+    // Passes exist but are reached by a direct link or an invitation only: say which. Otherwise no section.
+    const notice = registrationOpen ? hiddenPassNotice(passes, hiddenPasses) : null
+    if (!notice) return null
+    return (
+      <section id="enroll" className="bg-white py-12 sm:py-16">
+        <div className="mx-auto max-w-5xl px-4 text-center sm:px-6 lg:px-8">
+          <p className="mb-1.5 text-[11px] font-bold uppercase tracking-[0.20em] text-blue-600">Enrollment</p>
+          <h2 className="text-xl font-black tracking-tight text-gray-950 sm:text-2xl">{notice.title}</h2>
+          <p className="mx-auto mt-2 max-w-xl text-sm text-gray-500">{notice.body}</p>
+        </div>
+      </section>
+    )
+  }
 
   const hasMultiple = visible.length > 1
   const featuredIdx = hasMultiple

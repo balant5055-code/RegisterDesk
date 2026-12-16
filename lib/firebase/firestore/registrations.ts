@@ -1,6 +1,7 @@
 // Server-only: Firebase Admin SDK.
 
 import { FieldValue }         from 'firebase-admin/firestore'
+import { readInviteUse, stageInviteUse, inviteEmailClaimRef } from '@/lib/registrations/inviteCodeUse'
 import { adminDb }            from '@/lib/firebase/admin'
 import {
   generateTicketCode,
@@ -93,6 +94,10 @@ export interface CreateRegistrationInput {
   // onto the registration for auditability.
   termsAccepted?: boolean
   termsVersion?:  string
+  // RD-PRIVREG-01 — set by the attendee's own /submit only: the event-wide invite code as entered
+  // ('' = none). The code, its expiry, maximum uses and one use per email are then decided in this
+  // transaction. Walk-in and import are the organizer's own act: they leave it out and use no code.
+  inviteAccess?: { code: string }
   // RD-WAIVER-01 — the attendee's waiver acceptance, validated by the calling route against the
   // wording in force (lib/registrations/waiver.ts checkWaiverAcceptance). `enforceWaiver` marks a
   // SELF-registration: the requirement is then re-checked inside the transaction against the
@@ -472,6 +477,10 @@ export async function createRegistration(
           throw new DuplicateRegistrationError('DUPLICATE_MOBILE')
         }
 
+        const inviteUse = input.inviteAccess
+          ? await readInviteUse(txn, input.eventSlug, eventSnap.data(), normEmail, input.inviteAccess.code)
+          : null
+
         const eventCapacity = deriveStoredEventCapacity(eventData)
 
         if (attachReads) assertAttachable(attachReads, input.eventSlug, eventSnap.data(), input.documents!)
@@ -717,6 +726,8 @@ export async function createRegistration(
           })
         }
 
+        stageInviteUse(txn, inviteUse, registrationId)
+
         // H2: write email/phone claim docs atomically with the registration
         if (emailClaimRef) {
           txn.set(emailClaimRef, {
@@ -848,10 +859,13 @@ export async function cancelRegistration(
           .doc(`${reg.eventSlug}_phone_${reg.attendee.phone}`)
       : null
 
-    const [counterSnap, emailClaimSnap, phoneClaimSnap] = await Promise.all([
+    const inviteClaimRef = inviteEmailClaimRef(reg.eventSlug, reg.attendee.email)
+
+    const [counterSnap, emailClaimSnap, phoneClaimSnap, inviteClaimSnap] = await Promise.all([
       txn.get(counterRef),
       txn.get(emailClaimRef),
       phoneClaimRef ? txn.get(phoneClaimRef) : Promise.resolve(null),
+      txn.get(inviteClaimRef),
     ])
 
     // P1-1: release any held conference sessions in the SAME transaction.
@@ -950,6 +964,10 @@ export async function cancelRegistration(
     if (phoneClaimRef && phoneClaimSnap?.exists &&
         phoneClaimSnap.data()?.registrationId === registrationId) {
       txn.delete(phoneClaimRef)
+    }
+    // RD-PRIVREG-01 — likewise the "one use per email" record (the use itself stays counted).
+    if (inviteClaimSnap.exists && inviteClaimSnap.data()?.registrationId === registrationId) {
+      txn.delete(inviteClaimRef)
     }
   })
   return { notificationOutboxId: staged }

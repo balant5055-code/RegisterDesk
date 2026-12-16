@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { motion } from 'framer-motion'
 import { buildRegisterHref } from '@/lib/events/registerHref'
 import { CheckCircle2, ArrowRight, Lock, Infinity, AlertCircle, Crown } from 'lucide-react'
+import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
 import type { PassAvailability } from '@/lib/registrations/types'
 import { AvailabilityBadge } from '@/components/event-templates/shared/registration/AvailabilityBadge'
@@ -36,6 +37,8 @@ interface AwardsTicketsProps {
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
   closedMessage?:   string
+  /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
+  hiddenPasses?:    HiddenPasses
 }
 
 // ─── Featured detection ────────────────────────────────────────────────────────
@@ -51,7 +54,7 @@ function detectFeatured(passes: PassPublic[]): string | null {
 // ─── Component ─────────────────────────────────────────────────────────────────
 
 export function AwardsTickets({
-  passes, isFreeEvent, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage,
+  passes, isFreeEvent, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, hiddenPasses,
 }: AwardsTicketsProps) {
   const visible = passes.filter(p => {
     if (p.status === 'inactive') return false
@@ -59,7 +62,23 @@ export function AwardsTickets({
     return true
   })
 
-  if (!visible.length) return null
+  if (!visible.length) {
+    // Passes exist but are reached by a direct link or an invitation only: say which. Otherwise no section.
+    const notice = registrationOpen ? hiddenPassNotice(passes, hiddenPasses) : null
+    if (!notice) return null
+    return (
+      <section id="tickets" className="bg-zinc-900 py-14 sm:py-20">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <div className="mb-3 flex items-center gap-2">
+            <div className="h-px w-8 bg-yellow-400/50" />
+            <p className="text-[11px] font-bold uppercase tracking-[0.26em] text-yellow-400">Tickets</p>
+          </div>
+          <h2 className="text-2xl font-black tracking-tight text-white sm:text-[2.25rem]">{notice.title}</h2>
+          <p className="mt-3 max-w-2xl text-base text-zinc-400">{notice.body}</p>
+        </div>
+      </section>
+    )
+  }
 
   const featuredId  = organizerFeaturedPassId(visible) ?? detectFeatured(visible)
   const hasMultiple = visible.length > 1

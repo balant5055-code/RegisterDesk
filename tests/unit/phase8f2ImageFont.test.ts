@@ -124,7 +124,9 @@ describe('SEO-32 · renderers reserve the box only when the size is known; prese
     expect(src('components/event-templates/sports/SportsTemplate.tsx')).toContain('bannerDims={props.bannerDims}')
     expect(src('components/event-templates/custom/CustomHero.tsx')).toContain('<CustomPoster src={bannerUrl} title={title} dims={props.bannerDims} />')
     const reg = src('app/events/[slug]/register/page.tsx')
-    expect(reg).toContain("const bannerDims = typeof rawCover?.value === 'string' && rawCover.value.trim() ? assetDimensions(rawCover) : null")
+    // RD-POSTER-01 — still the CURRENT poster's stored size only (never the legacy field's), and now only
+    // when that poster is a loadable source (coverSrc = portableImageSrc(rawCover?.value)).
+    expect(reg).toContain('const bannerDims = coverSrc ? assetDimensions(rawCover) : null')
     expect(reg).toContain('bannerDims={bannerDims}')
   })
   it('nothing fetches or decodes stored images to discover a size (no server-side probing added)', () => {

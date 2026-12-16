@@ -445,6 +445,12 @@ export interface FeatureFlagsConfig {
    * affected. Deliberately NOT on the Business Configuration screen until a phase makes it useful.
    */
   teamMembersV2:     boolean
+  /**
+   * The registration WhatsApp carries the attendee's entry QR as an image (lib/registrations/whatsappTicketQr)
+   * instead of the text-only confirmation. Default FALSE. It has no effect until Meta approves the template and
+   * the registry records that (EVENT_TICKET_QR.metaStatus). Off: the text confirmation, exactly as before.
+   */
+  whatsappTicketQr:  boolean
 }
 
 export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
@@ -452,6 +458,7 @@ export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
   'customDomains', 'whiteLabel', 'publicApi', 'sms', 'whatsapp',
   'pushNotifications', 'analytics', 'marketing', 'betaFeatures', 'aiAssistant',
   'whatsappInbox', 'organizerOnboardingReminders', 'teamMembersV2',
+  'whatsappTicketQr',
 ]
 
 /** Non-secret integration OPERATIONAL policy (RD-CONF-12). Secrets/tokens/keys
@@ -930,6 +937,7 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     whatsappInbox: false,
     organizerOnboardingReminders: false,
     teamMembersV2: false,
+    whatsappTicketQr: false,
   },
   integrations: {
     paymentGateway:   'razorpay',

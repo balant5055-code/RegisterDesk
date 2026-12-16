@@ -7,6 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
+import { readFileSync } from 'node:fs'
 
 type Doc = Record<string, unknown>
 const store = new Map<string, Doc>()
@@ -49,6 +50,11 @@ vi.mock('firebase-admin/firestore', () => ({
 }))
 vi.mock('@/lib/firebase/admin', () => ({
   adminDb: {
+    runTransaction: (fn: (t: unknown) => Promise<unknown>) => fn({
+      get:    (r: { get(): unknown }) => r.get(),
+      set:    (r: { set(d: Doc): unknown }, d: Doc) => r.set(d),
+      update: (r: { update(d: Doc): unknown }, d: Doc) => r.update(d),
+    }),
     collection: (col: string) => ({
       doc: (id: string) => {
         if (col === 'registrations') {
@@ -90,6 +96,7 @@ vi.mock('@/lib/rateLimit/policies', () => ({
     certificatePhotoOtp:    { route: 'a', limit: 10, windowMs: 1 },
     certificatePhotoVerify: { route: 'b', limit: 20, windowMs: 1 },
     certificatePhotoWrite:  { route: 'c', limit: 30, windowMs: 1 },
+    certificatePhotoRead:   { route: 'd', limit: 30, windowMs: 1 },
   },
   checkPolicy: () => ({ limited: false, retryAfter: 30 }),
 }))
@@ -110,6 +117,7 @@ vi.mock('@/lib/certificates/firestore', () => ({
   getCertificate: async (id: string) =>
     certificates.get(id)
       ?? (certificate && certificate.certificateId === id ? certificate : null),
+  getActiveTemplate: async () => ({ layout: { elements: [{ type: 'image', source: 'attendeePhoto' }] } }),
 }))
 
 const sentTo: string[] = []
@@ -133,7 +141,7 @@ import { POST as PHOTO_SESSION } from '@/app/api/events/[slug]/certificates/phot
 const SLUG   = 'noyyal-marathon-2026'
 const CHILD2 = 'RDC-2026-AAA111'
 const FATHER = 'RDC-2026-BBB222'
-const JPEG   = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+const JPEG   = new Uint8Array(readFileSync('tests/fixtures/jpeg/browser/chrome-portrait-q85.jpg'))
 
 const ctx = (slug = SLUG) => ({ params: Promise.resolve({ slug }) })
 
@@ -308,10 +316,9 @@ describe('the granted verbs', () => {
 
 describe('RD-CERT-SEC-01 · persistent photo writes need an OTP-verified owner session', () => {
   const lookupGrant = async () => {
-    // Exactly what a stranger gets from a public lookup (guessed bib / mobile / email): the
-    // download capability, exchanged at the session route for a grant — no OTP anywhere.
-    const res = await PHOTO_SESSION(jsonReq({ certificateId: CHILD2, capability: signCertificateDownloadCapability(CHILD2, SLUG) }), ctx())
-    return (await res.json() as { grant: string }).grant
+    // What a stranger used to get from a public lookup, and an open page may still hold: a grant with no proof behind it.
+    // A lookup now gets none at all (certificatePublicDownload.test.ts).
+    return createCertificatePhotoGrant({ certificateId: CHILD2, registrationId: 'reg-child-2', eventSlug: SLUG })
   }
   const original = `events/${SLUG}/certificate-photos/${CHILD2}/original.jpg`
 
@@ -351,13 +358,13 @@ describe('RD-CERT-SEC-01 · persistent photo writes need an OTP-verified owner s
     expect(store.get(`certificates/${CHILD2}`)?.attendeePhotoKey).toBe(original)
   })
 
-  it('reads are unchanged: the lookup grant / capability still READS the photo without a session', async () => {
+  it('viewing needs the proof too: a lookup grant does not show the photo without a session', async () => {
     seedCert(CHILD2, { attendeePhotoKey: original })
     attendeeSession = null
     const grant = await lookupGrant()
     const res = await GET(photoReq('GET', { certificateId: CHILD2, grant }), ctx())
-    expect(res.status).toBe(200)
-    expect((await res.json()).hasPhoto).toBe(true)
+    expect(res.status).toBe(401)
+    expect(await res.json()).toEqual({ error: 'verification_required' })
   })
 
   it('the owner’s verified session + grant still writes (the legitimate path)', async () => {
@@ -376,7 +383,7 @@ describe('RD-CERT-SEC-01 · persistent photo writes need an OTP-verified owner s
 // registrationId must come from the record, never from the caller.
 
 describe('photo session — the OTP replacement', () => {
-  it('mints a grant for a valid certificate, with NO code exchange', async () => {
+  it('mints a grant for the signed-in owner, with NO code exchange', async () => {
     const res = await PHOTO_SESSION(jsonReq({ certificateId: CHILD2, capability: signCertificateDownloadCapability(CHILD2, SLUG) }), ctx())
     expect(res.status).toBe(200)
     const body = await res.json() as { grant?: string }
@@ -447,7 +454,7 @@ describe('photo session — the OTP replacement', () => {
 
 // ─── RD-CERT-PHOTO-04 · the authorization edges persistence introduced ───────
 
-describe('capability is a READ credential only, and only for its own certificate', () => {
+describe('the lookup capability downloads a certificate and opens nothing about its photo', () => {
   it('A · downloadCapability cannot POST', async () => {
     seedCert(CHILD2)
     const cap = signCertificateDownloadCapability(CHILD2, SLUG)
@@ -483,10 +490,10 @@ describe('capability is a READ credential only, and only for its own certificate
     seedCert(CHILD2, { attendeePhotoKey: mine })
     seedCert(FATHER, { attendeePhotoKey: `events/${SLUG}/certificate-photos/${FATHER}/theirs.jpg` })
 
-    const cap = signCertificateDownloadCapability(CHILD2, SLUG)
+    const grant = await createCertificatePhotoGrant({ certificateId: CHILD2, registrationId: 'reg-child-2', eventSlug: SLUG })
     const res = await GET(photoReq('GET', {
-      certificateId: CHILD2,
-      extraQuery: `&token=${encodeURIComponent(cap)}`
+      certificateId: CHILD2, grant,
+      extraQuery: ''
         + `&photoKey=events/${SLUG}/certificate-photos/${FATHER}/theirs.jpg`
         + '&registrationId=reg-father',
     }), ctx())
@@ -497,13 +504,12 @@ describe('capability is a READ credential only, and only for its own certificate
     expect(updatedRegistrationId).toBeNull()
   })
 
-  it('valid capability on GET succeeds — the refresh path', async () => {
+  it('a valid capability cannot view the photo', async () => {
     seedCert(CHILD2, { attendeePhotoKey: `events/${SLUG}/certificate-photos/${CHILD2}/x.jpg` })
     const cap = signCertificateDownloadCapability(CHILD2, SLUG)
     const res = await GET(photoReq('GET', {
       certificateId: CHILD2, extraQuery: `&token=${encodeURIComponent(cap)}`,
     }), ctx())
-    expect(res.status).toBe(200)
-    expect((await res.json()).hasPhoto).toBe(true)
+    expect(res.status).toBe(401)
   })
 })

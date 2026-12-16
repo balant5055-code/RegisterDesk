@@ -298,6 +298,7 @@ export function CommunityTemplate(props: EventDetailProps) {
         eventMilestoneAlert={eventMilestoneAlert}
         registrationOpen={registrationOpen}
         closedMessage={regClosedMessage}
+        hiddenPasses={props.hiddenPasses}
       />
 
       {/* ── 13. Location ─────────────────────────────────────────────────── */}

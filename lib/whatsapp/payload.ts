@@ -17,7 +17,7 @@ type GraphParameter =
   | { type: 'text';      text: string }
   | { type: 'currency';  currency: { fallback_value: string; code: string; amount_1000: number } }
   | { type: 'date_time'; date_time: { fallback_value: string } }
-  | { type: 'image';     image: { link: string } }
+  | { type: 'image';     image: { link: string } | { id: string } }
   | { type: 'document';  document: { link: string; filename?: string } }
   | { type: 'video';     video: { link: string } }
 
@@ -55,7 +55,7 @@ function toGraphParameter(p: WhatsAppParameter): GraphParameter {
     case 'text':      return { type: 'text', text: p.text }
     case 'currency':  return { type: 'currency',  currency:  { fallback_value: p.currency.fallbackValue, code: p.currency.code, amount_1000: p.currency.amount1000 } }
     case 'date_time': return { type: 'date_time', date_time: { fallback_value: p.dateTime.fallbackValue } }
-    case 'image':     return { type: 'image',    image:    { link: p.image.link } }
+    case 'image':     return { type: 'image',    image:    'id' in p.image ? { id: p.image.id } : { link: p.image.link } }
     case 'document':  return { type: 'document', document: { link: p.document.link, ...(p.document.filename ? { filename: p.document.filename } : {}) } }
     case 'video':     return { type: 'video',    video:    { link: p.video.link } }
   }

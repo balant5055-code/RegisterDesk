@@ -44,7 +44,8 @@ import { validateCoupon }            from '@/lib/coupons/validate'
 import { resolveEffectivePassPricePaise, eventTimezone } from '@/lib/pricing/earlyBird'
 import { resolveAttendeeIdentity }   from '@/lib/registrations/attendeeIdentity'
 import type { IdentityField }        from '@/lib/registrations/attendeeIdentity'
-import { validateInviteCode }        from '@/app/api/registrations/validate-invite-code/route'
+import { validateInviteCode }        from '@/lib/registrations/inviteCode'
+import { inviteUseRefusal }          from '@/lib/registrations/inviteCodeUse'
 import { checkPassInvite }           from '@/lib/passes/passAccess'
 import { validateFormResponses, sanitizeFormResponses } from '@/lib/registrations/validateFormResponses'
 import { resolveSubmittedDocuments } from '@/lib/registrations/participantUploadsServer'
@@ -376,7 +377,7 @@ export async function POST(
   // submit/route.ts validates invite codes for free registrations; this mirrors
   // that check for paid registrations so the paid flow cannot bypass invite-only
   // access control by calling the API directly.
-  const inviteCheck = validateInviteCode(event.accessControl, inviteCode?.trim() ?? '')
+  const inviteCheck = validateInviteCode(event, inviteCode?.trim() ?? '')
   if (!inviteCheck.valid) {
     return NextResponse.json(
       { error: inviteCheck.error ?? 'Invalid invite code.', reason: 'INVITE_CODE_INVALID' },
@@ -584,6 +585,15 @@ export async function POST(
   // or drifted, and Razorpay has confirmed it holds no money). Only then may the claim be
   // overwritten; a first-ever claim uses create() so a concurrent request cannot be lost.
   let supersedingClaim = false
+  // RD-PRIVREG-01 — the invite code's use limits, checked before anything can be paid. Asked only once this
+  // attempt is known not to be registered already: its own registration holds the use it would be refused for.
+  // `open` = this attempt's unpaid order: it is not handed back for payment once the code is used up — unless a
+  // payment was already captured on it, which keeps the existing answer (settlement decides it).
+  const refuseInviteUse = async (open?: { orderId: string; amount: number; provider: PaymentProvider }) => {
+    const refused = await inviteUseRefusal(slug, event, normEmail)
+    if (refused && open && await findCapturedRegistrationPayment(open.orderId, open.amount, open.provider)) return null
+    return refused ? NextResponse.json({ error: refused.error, reason: refused.reason }, { status: refused.status }) : null
+  }
   if (claimId) {
     const claim = priorClaim
     if (claim?.orderId) {
@@ -623,6 +633,8 @@ export async function POST(
         }
 
         if (decision.kind === 'reuse_order') {
+          const refused = await refuseInviteUse({ orderId: claim.orderId, amount: existing.amount, provider: existing.provider })
+          if (refused) return refused
           // The SAME order is handed back, so the handoff is fetched for the provider that
           // actually holds it — never the currently-active one. A Razorpay order created
           // before this deployment switched providers must still open Razorpay.
@@ -672,6 +684,9 @@ export async function POST(
       }
     }
   }
+
+  const inviteRefused = await refuseInviteUse()
+  if (inviteRefused) return inviteRefused
 
   // ── 8. Open the provider order (never trust client amount) ─────────────────
   //

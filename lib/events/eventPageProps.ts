@@ -44,6 +44,7 @@ import { linkedEventAllowsCampaign } from '@/lib/campaigns/linkedEventGate'
 import { resolvePlatformPricing } from '@/lib/platform/pricing/resolver'
 import { checkoutFeeModel } from '@/lib/fees/explicitFeeModel'
 import { assetDimensions } from '@/lib/media/imageDimensions'
+import { portableImageSrc, isPortableImageSrc } from '@/lib/utils/imageUrl'
 
 type RegistrationCounter = Awaited<ReturnType<typeof getRegistrationCounter>>
 
@@ -170,11 +171,16 @@ function legacyStr(ed: EventDetailsDraft, key: 'description' | 'coverImage' | 'b
   return typeof v === 'string' ? v.trim() : ''
 }
 
-/** The cover and event-logo URLs, current names first (shared by the page metadata / JSON-LD). */
+/**
+ * The cover and event-logo URLs, current names first (shared by the page metadata / JSON-LD).
+ * RD-POSTER-01 — only a source a browser can actually load (isPortableImageSrc): a stored blob: /
+ * file: / malformed value is treated as NO image, so the page shows its designed no-poster plate
+ * (and metadata omits it) instead of a broken image showing only its alt text.
+ */
 export function eventImageUrls(ed: EventDetailsDraft): { bannerUrl: string; logoUrl: string } {
   return {
-    bannerUrl: ed.media?.coverBanner?.value?.trim() || legacyStr(ed, 'coverImage') || legacyStr(ed, 'bannerUrl'),
-    logoUrl:   ed.media?.logo?.value?.trim() || legacyStr(ed, 'logoUrl'),
+    bannerUrl: portableImageSrc(ed.media?.coverBanner?.value) || portableImageSrc(legacyStr(ed, 'coverImage')) || portableImageSrc(legacyStr(ed, 'bannerUrl')),
+    logoUrl:   portableImageSrc(ed.media?.logo?.value) || portableImageSrc(legacyStr(ed, 'logoUrl')),
   }
 }
 
@@ -356,7 +362,7 @@ export function buildEventPageProps(
   const { bannerUrl, logoUrl } = eventImageUrls(ed)
   // RD-SEO-8F.2 · SEO-32 — only the CURRENT field carries a size; a legacy alias (coverImage / bannerUrl) never does.
   const bannerDims = bannerUrl && bannerUrl === ed.media?.coverBanner?.value?.trim() ? assetDimensions(ed.media?.coverBanner) : null
-  const gallery   = (ed.media?.galleryImages ?? []).filter(img => img.value?.trim())
+  const gallery   = (ed.media?.galleryImages ?? []).filter(img => isPortableImageSrc(img.value))
 
   // ── Schedule ───────────────────────────────────────────────────────────────
   const startDate = ed.schedule?.startDate || ''

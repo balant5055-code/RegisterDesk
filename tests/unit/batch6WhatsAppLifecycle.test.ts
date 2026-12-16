@@ -55,7 +55,7 @@ describe('D2 · approval WhatsApp reuses the billed, idempotent sender', () => {
     expect(src).toContain("if (reg.status !== 'confirmed') {")
     expect(src).toContain("return { claim: 'claimed' as const, reg }")
     // RD-B11 verification pass — the args are built once (shared with the unknown-outcome writer).
-    expect(src).toContain('const outcome = await sendWhatsAppConfirmation(args)')
+    expect(src).toContain('const outcome = await sendWhatsAppConfirmation(args, { teamDeadlineMs: opts.deadlineMs })')
     expect(src).toContain('ticketCode:   reg.ticketCode,')
     expect(src).not.toMatch(/REGISTRATION_APPROVED|REGISTRATION_REJECTED|registration_rejected/)
   })

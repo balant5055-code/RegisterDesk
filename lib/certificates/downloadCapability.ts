@@ -82,6 +82,32 @@ export function verifyCertificateDownloadCapability(
   }
 }
 
+// ─── The same certificate WITH its photo ─────────────────────────────────────────
+// Minted only by the photo session, after the ticket code or the owner's sign-in was checked. Its own prefix and its own
+// shape: the lookup's capability can never be used as one, and the routes can tell an expired one from no credential.
+
+/** The same lifetime as the photo grant it is issued with. */
+export const PHOTO_CAPABILITY_TTL_MS = 20 * 60 * 1000
+const PHOTO_TOKEN_RE = /^photo\.(\d{10,16})\.([0-9a-f]{64})$/
+
+const signPhoto = (certificateId: string, eventSlug: string, expiresAt: number): string =>
+  crypto.createHmac('sha256', TICKET_SECRET).update(`certphotodl:${eventSlug}:${certificateId}:${expiresAt}`).digest('hex')
+
+export function signPhotoDownloadCapability(certificateId: string, eventSlug: string, now: number = Date.now()): string {
+  const expiresAt = now + PHOTO_CAPABILITY_TTL_MS
+  return `photo.${expiresAt}.${signPhoto(certificateId, eventSlug, expiresAt)}`
+}
+
+export function verifyPhotoDownloadCapability(certificateId: string, eventSlug: string, token: string, now: number = Date.now()): boolean {
+  const m = PHOTO_TOKEN_RE.exec((token ?? '').trim())
+  if (!m) return false
+  const expiresAt = Number(m[1])
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return false
+  return crypto.timingSafeEqual(Buffer.from(signPhoto(certificateId, eventSlug, expiresAt), 'hex'), Buffer.from(m[2], 'hex'))
+}
+
+export const looksLikePhotoDownloadCapability = (token: string): boolean => (token ?? '').trim().startsWith('photo.')
+
 /** True when the string is shaped like a capability at all — lets the file route tell a
  *  capability apart from the permanent verificationToken without trying both. */
 export function looksLikeDownloadCapability(token: string): boolean {

@@ -1,35 +1,22 @@
 // POST /api/events/{slug}/certificates/photo/session
 //
-// RD-CERT-PHOTO-03 — mints a certificate-photo grant WITHOUT an OTP.
+// Opens the photo part of ONE certificate on the public Certificate Center. Two answers:
 //
-// RD-CERT-SEC-01 · NOTE: the photo route's writes change the certificate's PERSISTED photo, so
-// they now also require an OTP-verified attendee session owning the registration. This grant
-// alone authorises no write; the "temporary / 20 minutes" description below is historical.
+//   • after a lookup alone — whether the design has a photo area, and nothing else. No grant is created. A lookup needs a
+//     single guessable value (an email, a mobile, a bib from the results page), so it proves nothing about who is asking.
+//   • with this ticket's code, or the owner's existing sign-in — a 20-minute grant to view, add, replace or remove the
+//     photo, and a separate 20-minute token that downloads the PDF containing it.
 //
-// This replaces `photo/otp/verify`. The product decision is that adding a photo to your own
-// certificate should not require a code: the attendee has already found their certificate by
-// email / mobile / registration id / bib and explicitly confirmed WHICH person they are.
-//
-// WHAT THAT COSTS, AND WHY IT IS ACCEPTABLE HERE. Without the OTP this grant no longer
-// proves control of the certificate's email — it proves only that the caller completed a
-// public lookup, which a mobile number is enough for. That would be a real vulnerability if
-// the grant still authorised a PERMANENT write to `registration.attendeePhotoKey`: anyone
-// knowing a family's mobile could overwrite a stranger's stored photo for good. It does not.
-// The grant now authorises exactly one thing — a TEMPORARY, certificate-scoped object that
-// expires with the grant (see photoGrant.photoKey) and is used only to personalise a
-// download. The blast radius is one PDF, for 20 minutes.
-//
-// Everything else the grant could never do, it still cannot do: it is single-purpose, bound
-// to one certificateId AND one eventSlug, carries a server-resolved registrationId the
-// browser never supplies, and is NOT accepted in place of `downloadCapability` for ordinary
-// certificate downloads.
+// No account and no emailed code is needed. Rules, proofs and the accepted limit: lib/certificates/photoAccess.ts.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getCertificate, getTemplateById, getActiveTemplate } from '@/lib/certificates/firestore'
 import { isValidCertificateId }      from '@/lib/certificates/id'
 import { layoutHasAttendeePhoto }    from '@/lib/certificates/attendeePhotoLayout'
 import { createCertificatePhotoGrant, GRANT_TTL_MS } from '@/lib/certificates/photoGrant'
-import { verifyCertificateDownloadCapability } from '@/lib/certificates/downloadCapability'
+import { verifyCertificateDownloadCapability, signPhotoDownloadCapability } from '@/lib/certificates/downloadCapability'
+import { attendeeOwnsCertificate, consumeTicketCodeAttempt, layoutRevealsTicket, ticketCodeMatches } from '@/lib/certificates/photoAccess'
+import type { PhotoProof }           from '@/lib/certificates/photoGrant'
 import { getClientIp }               from '@/lib/rateLimit'
 import { RATE_POLICY, checkPolicy }  from '@/lib/rateLimit/policies'
 
@@ -42,9 +29,16 @@ const INVALID = () =>
   NextResponse.json({ error: 'That certificate is not available.' }, { status: 400 })
 
 export async function POST(req: NextRequest, { params }: Params): Promise<NextResponse> {
-  // Same policy the OTP verify step used: minting is now the cheapest step in the flow, so
-  // it keeps the rate limit that used to sit on code-checking.
-  const rl = checkPolicy(getClientIp(req), RATE_POLICY.certificatePhotoVerify)
+  const { slug } = await params
+  let body: { certificateId?: unknown; capability?: unknown; ticketCode?: unknown }
+  try { body = await req.json() as typeof body }
+  catch { return NextResponse.json({ error: 'Invalid request.' }, { status: 400 }) }
+
+  const certificateId = typeof body.certificateId === 'string' ? body.certificateId.trim() : ''
+  if (!isValidCertificateId(certificateId)) return INVALID()
+
+  // Keyed by the certificate as well: a whole venue shares one address.
+  const rl = checkPolicy(`${getClientIp(req)}|${certificateId}`, RATE_POLICY.certificatePhotoVerify)
   if (rl.limited) {
     return NextResponse.json(
       { error: 'Too many attempts. Please wait a moment and try again.' },
@@ -52,18 +46,8 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     )
   }
 
-  const { slug } = await params
-  let body: { certificateId?: unknown; capability?: unknown }
-  try { body = await req.json() as typeof body }
-  catch { return NextResponse.json({ error: 'Invalid request.' }, { status: 400 }) }
-
-  const certificateId = typeof body.certificateId === 'string' ? body.certificateId.trim() : ''
-  if (!isValidCertificateId(certificateId)) return INVALID()
-
   // RD-SEC-01 · proof of a completed lookup. The certificate id alone is printed on the PDF, in
-  // its verify URL and QR — and a grant now authorises a PERSISTENT photo on the certificate
-  // (rendered into every later download). So the caller must also present this certificate's
-  // HMAC download capability, which only the identifier-checked lookup hands out.
+  // its verify URL and QR, so even the first answer needs this certificate's download capability.
   const capability = typeof body.capability === 'string' ? body.capability : ''
   if (!capability || !verifyCertificateDownloadCapability(certificateId, slug, capability)) return INVALID()
 
@@ -78,9 +62,6 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   // ═══ CAN THIS CERTIFICATE ACTUALLY PRINT A PHOTO? ═══════════════════════════
   //
-  // Resolved BEFORE the grant is minted, and read-only: nothing about the grant's security
-  // model depends on it, and no grant is written for a request that fails here.
-  //
   // Template precedence is deliberately the SAME as renderCertificateOnDemand's — pin to the
   // certificate's own templateId, fall back to the event's active template — so the answer
   // the Center is given describes the template the download will actually render against.
@@ -88,20 +69,42 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   //
   // A failure reports `false` rather than throwing: hiding the upload is recoverable, while
   // offering one whose bytes could never appear on the PDF is the exact silent no-op this
-  // field exists to prevent. The grant is still minted either way, so a transient template
-  // read can never break the photo flow for an attendee who reloads.
+  // field exists to prevent. The ticket code is refused then too: whether the design gives it away is unknown.
   let photoSupported = false
+  let ticketCodeAllowed = false
   try {
     const template = cert.templateId
       ? (await getTemplateById(cert.templateId)) ?? await getActiveTemplate(cert.eventId, cert.organizerUid)
       : await getActiveTemplate(cert.eventId, cert.organizerUid)
     photoSupported = layoutHasAttendeePhoto(template?.layout)
-  } catch { /* stays false — see above */ }
+    ticketCodeAllowed = photoSupported && !layoutRevealsTicket(template?.layout)
+  } catch { /* both stay false — see above */ }
 
-  const grant = await createCertificatePhotoGrant({ certificateId, registrationId, eventSlug: slug })
-
-  return NextResponse.json(
-    { grant, expiresInMs: GRANT_TTL_MS, participantName: cert.attendeeName ?? '', photoSupported },
-    { headers: { 'Cache-Control': 'no-store' } },
+  const answer = (extra: Record<string, unknown>, status = 200) => NextResponse.json(
+    { verified: false, photoSupported, ticketCodeAllowed, ...extra },
+    { status, headers: { 'Cache-Control': 'no-store' } },
   )
+
+  // ═══ IS IT THEIRS? ══════════════════════════════════════════════════════════
+  const ticketCode = typeof body.ticketCode === 'string' ? body.ticketCode.trim() : ''
+  let proof: PhotoProof | null = null
+  if (photoSupported && await attendeeOwnsCertificate(cert).catch(() => 'signed_out') === 'owner') proof = 'owner_session'
+  else if (ticketCode) {
+    // One answer for every refusal: it must not say whose code it was, or that the design is the reason.
+    const refused = () => answer({ error: 'That ticket code does not match this certificate.' }, 403)
+    if (!ticketCodeAllowed) return refused()
+    if (!(await consumeTicketCodeAttempt({ ...cert, certificateId })).allowed) {
+      return answer({ error: 'Too many attempts for this certificate. Please try again in an hour.' }, 429)
+    }
+    if (!(await ticketCodeMatches({ ...cert, certificateId }, ticketCode))) return refused()
+    proof = 'ticket_code'
+  }
+  if (!proof) return answer({})
+
+  return answer({
+    verified: true,
+    grant: await createCertificatePhotoGrant({ certificateId, registrationId, eventSlug: slug, proof }),
+    photoCapability: signPhotoDownloadCapability(certificateId, slug),
+    expiresInMs: GRANT_TTL_MS,
+  })
 }

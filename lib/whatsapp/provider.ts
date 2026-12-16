@@ -11,6 +11,17 @@ import { buildTemplatePayload } from './payload'
 import type { MetaConfig } from './config'
 import type { WhatsAppTemplateMessage, WhatsAppSendResult } from './types'
 
+export interface WhatsAppMediaUpload {
+  bytes:    Uint8Array
+  mimeType: 'image/png' | 'image/jpeg'
+  filename: string
+}
+
+/** A failed upload is always definite for the recipient: no message has been sent. */
+export type WhatsAppMediaUploadResult =
+  | { ok: true;  mediaId: string }
+  | { ok: false; error: string; code?: number; httpStatus?: number }
+
 export interface MetaHealthResult {
   ok:                  boolean
   configured:          boolean
@@ -39,6 +50,7 @@ export interface WhatsAppProvider {
   readonly apiVersion:        string
   healthCheck(): Promise<MetaHealthResult>
   sendTemplate(message: WhatsAppTemplateMessage): Promise<WhatsAppSendResult>
+  uploadMedia(media: WhatsAppMediaUpload): Promise<WhatsAppMediaUploadResult>
   sendTestMessage(to: string, templateName?: string, languageCode?: string): Promise<WhatsAppSendResult>
 }
 
@@ -157,6 +169,20 @@ export class MetaWhatsAppProvider implements WhatsAppProvider {
     }
     const msg = res.data.messages?.[0]
     return { success: true, messageId: msg?.id, status: msg?.message_status ?? 'accepted' }
+  }
+
+  /**
+   * Upload an image via POST /{PHONE_NUMBER_ID}/media and return its media id, for use as a template header.
+   * The file stays private to this business account (a `link` header would need a public URL). Sends no message.
+   */
+  async uploadMedia(media: WhatsAppMediaUpload): Promise<WhatsAppMediaUploadResult> {
+    const form = new FormData()
+    form.set('messaging_product', 'whatsapp')
+    form.set('type', media.mimeType)
+    form.set('file', new Blob([new Uint8Array(media.bytes)], { type: media.mimeType }), media.filename)
+    const res = await this.client.postForm<{ id?: string }>(`${this.phoneNumberId}/media`, form)
+    if (!res.ok) return { ok: false, error: res.error.message, code: res.error.code, httpStatus: res.error.httpStatus }
+    return res.data?.id ? { ok: true, mediaId: res.data.id } : { ok: false, error: 'Meta returned no media id' }
   }
 
   /**

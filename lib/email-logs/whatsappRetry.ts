@@ -35,6 +35,7 @@ import { reserveWhatsAppFunding, releaseWhatsAppFunding, confirmationHoldLedgerI
 import { acceptConfirmation } from '@/lib/registrations/whatsappConfirmationAcceptance'
 import { callbackDataFor } from '@/lib/whatsapp/acceptance'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
+import { prepareTicketQrMessage, recordTicketQrFormat } from '@/lib/registrations/whatsappTicketQr'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 import { whatsappConfirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from '@/lib/registrations/confirmationEligibility'
 
@@ -252,6 +253,10 @@ export async function retryWhatsAppConfirmation(
     return { ok: false, reason: 'template_unresolved', error: resolved.error }
   }
 
+  // The entry QR as the image header when that feature is on; otherwise the text confirmation resolved above.
+  const ticketQr = await prepareTicketQrMessage({ provider, reg, registrationId: args.registrationId, to: normalizedPhone, attendeeName: reg.attendee.name, eventName: args.eventName })
+  const message  = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
+
   // Batch 7.2 (H-1) — the registration re-read at the send boundary (after funding, just before the final STOP read and
   // the Meta call): cancelled or refunded since the first check ⇒ the hold is handed back, nothing is sent or charged.
   // A read failure fails CLOSED the same way (hold handed back, then propagates — route: send_failed).
@@ -273,8 +278,9 @@ export async function retryWhatsAppConfirmation(
 
   // RD-CLOSE — callback data lets the status webhook recover this acceptance if persistence fails.
   // A throw is a transport failure like any other: the outcome is unknown, never "failed".
-  const result = await provider.sendTemplate({ ...resolved.message, callbackData: callbackDataFor({ kind: 'registration', registrationId: args.registrationId, unitKey }) })
+  const result = await provider.sendTemplate({ ...message, callbackData: callbackDataFor({ kind: 'registration', registrationId: args.registrationId, unitKey }) })
     .catch((err: unknown) => ({ success: false as const, error: err instanceof Error ? err.message : 'transport failure', httpStatus: undefined, code: undefined, providerMessage: undefined, messageId: undefined }))
+  await recordTicketQrFormat(args.registrationId, ticketQr)
   if (!result.success) {
     // Same compact diagnostic string the live path stores, built only from httpStatus / code /
     // providerMessage — no credential ever reaches it.
