@@ -25,6 +25,7 @@ import { RATE_POLICY, checkPolicy }     from '@/lib/rateLimit/policies'
 import { getEventBySlug }               from '@/lib/firebase/firestore/events'
 import { buildQrValue, verifyTicketToken } from '@/lib/tickets/generate'
 import { generateTicketPdf } from '@/lib/tickets/pdf'
+import { brandedTicketPdfOrNull } from '@/lib/tickets/brandedTicket'
 import { publicTicketAccess, pdfStatusWord, TICKET_UNAVAILABLE } from '@/lib/tickets/publicTicketAccess'
 import { isValidDocId }       from '@/lib/attendee/listCursor'
 import type { RegistrationDocument }    from '@/lib/registrations/types'
@@ -136,6 +137,7 @@ export async function GET(
   const venueLabel = [venueName, venueCity].filter(Boolean).join(', ')
 
   const registeredAt = toIso(reg.registeredAt)
+  const registeredOn = registeredAt ? new Date(registeredAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''
 
   // ── Build PDF ─────────────────────────────────────────────────────────────
   // RD-TICKET-REDESIGN: the layout moved to lib/tickets/pdf.ts, mirroring how the receipt
@@ -144,7 +146,11 @@ export async function GET(
   // QR payload below, which is passed through byte-identical so check-in is unaffected.
   let pdfBytes: Uint8Array
   try {
-    pdfBytes = await generateTicketPdf({
+    // The organizer's design, for a usable ticket only; null (off, no usable logo…) keeps the standard one.
+    const branded = access.usable ? await brandedTicketPdfOrNull(event, {
+      qrValue, ticketCode: access.ticketCode, eventName: text(reg.eventName), attendeeName: text(reg.attendee.name), passName: text(reg.passName),
+    }, { registrationId, registeredOn }) : null
+    pdfBytes = branded ?? await generateTicketPdf({
     qrValue,
     ticketCode:     access.ticketCode,
     registrationId,
@@ -155,9 +161,7 @@ export async function GET(
     ...(startDate ? { eventDate: fmt(startDate) } : {}),
     ...(startTime ? { eventTime: startTime } : {}),
     ...(venueLabel ? { venue: venueLabel } : {}),
-    ...(registeredAt ? { registeredOn: new Date(registeredAt).toLocaleDateString('en-IN', {
-      day: 'numeric', month: 'short', year: 'numeric',
-    }) } : {}),
+    ...(registeredOn ? { registeredOn } : {}),
     // PL-A7 · P2-13 — the gate's verdict: a refunded / cancelled ticket prints its status and NO scannable QR.
     // M2-10 — and so does every other registration that is not a usable ticket (pending, rejected, waitlisted…).
     status:         pdfStatusWord(access, validity.pdfStatus),

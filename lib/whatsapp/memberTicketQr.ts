@@ -198,6 +198,7 @@ export async function deliverMemberTicketQr(a: { registrationId: string; memberI
         ticketCode: member.ticketCode, qrValue: member.qrValue,
         holder: { name: member.name, position: `Member ${member.memberIndex} of ${member.teamSize}` },
       },
+      booking: { eventSlug, passName: reg.passName ?? '' },
     })
     if (prepared.format !== 'qr') {
       await giveBack()

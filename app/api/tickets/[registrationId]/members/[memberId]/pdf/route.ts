@@ -15,6 +15,8 @@ import { getClientIp } from '@/lib/rateLimit'
 import { RATE_POLICY, checkPolicy } from '@/lib/rateLimit/policies'
 import { getEventBySlug } from '@/lib/firebase/firestore/events'
 import { generateTicketPdf } from '@/lib/tickets/pdf'
+import { brandedTicketPdfOrNull } from '@/lib/tickets/brandedTicket'
+import { publicTicketAccess } from '@/lib/tickets/publicTicketAccess'
 import { loadMemberTicket, memberTicketHolder } from '@/lib/tickets/memberTickets'
 import type { EventDetailsDraft } from '@/components/wizard/eventDetailsConfig'
 
@@ -55,7 +57,12 @@ export async function GET(req: NextRequest, context: Ctx): Promise<NextResponse>
   const venue = [venueName, venueCity].filter(Boolean).join(', ')
   const v = t.view
 
-  const pdf = await generateTicketPdf({
+  // The organizer's design, for a valid ticket only; null (off, no usable logo…) keeps the standard one.
+  const branded = publicTicketAccess(t.reg).usable && v.validity.valid ? await brandedTicketPdfOrNull(event, {
+    qrValue: v.qrValue, ticketCode: v.ticketCode, eventName: v.eventName, attendeeName: v.name,
+    passName: [v.passName, v.teamName].filter(Boolean).join(' · '), position: `Member ${v.memberIndex} of ${v.teamSize}`,
+  }, { registrationId }) : null
+  const pdf = branded ?? await generateTicketPdf({
     qrValue:        v.qrValue,
     ticketCode:     v.ticketCode,
     registrationId,

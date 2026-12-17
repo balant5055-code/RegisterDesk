@@ -17,6 +17,7 @@ import { useEventContext } from '@/components/dashboard/EventContextProvider'
 import type { WhatsAppCategory } from '@/lib/whatsapp/notificationPreferences'
 import type { WhatsAppPreferencesResponse } from '@/app/api/organizer/events/[eventId]/whatsapp-preferences/route'
 import { PreferenceSwitch } from './PreferenceSwitch'
+import { TicketBranding } from './TicketBranding'
 
 const CARD = 'rounded-surface border border-border bg-card'
 
@@ -172,6 +173,7 @@ export function WhatsAppPreferencesTab() {
         <>
           <p className="text-fs-sm text-muted-foreground">Event: <span className="font-semibold text-foreground">{selectedEvent?.name ?? 'Selected event'}</span></p>
           <WhatsAppPreferences key={selectedEventId} eventId={selectedEventId} />
+          <TicketBranding key={`brand-${selectedEventId}`} eventId={selectedEventId} />
         </>
       ) : (
         <EmptyState icon={CalendarDays} title="Choose an event" description="WhatsApp preferences are set for each event. Pick one in the event selector at the top of the page." />

@@ -194,7 +194,7 @@ describeEmu('RD-CE-FIX M2/H6/H5 · draft writes, ownership and Wallet trust', ()
     const base = { status: 'draft', communicationBilling: null, publishedAt: null, eventType: 'sports' }
     try {
       expect(await outcome(() => setDoc(doc(cdb, `users/${U}/eventDrafts/ok-${P}`), base))).toBe('allowed')
-      for (const [k, v] of [['lifecycleStatus', 'completed'], ['completedAt', now], ['reviewStatus', 'approved'], ['restoredAt', now], ['zzInjected', 1]] as const) {
+      for (const [k, v] of [['lifecycleStatus', 'completed'], ['completedAt', now], ['reviewStatus', 'approved'], ['restoredAt', now], ['zzInjected', 1], ['ticketBranding', { version: 1, surfaces: { pdf: true } }]] as const) {
         expect(await outcome(() => setDoc(doc(cdb, `users/${U}/eventDrafts/c-${k}-${P}`), { ...base, [k]: v })), `create ${k}`).toBe('denied')
         expect(await outcome(() => updateDoc(doc(cdb, `users/${U}/eventDrafts/ok-${P}`), { [k]: v })), `update ${k}`).toBe('denied')
       }
@@ -205,6 +205,10 @@ describeEmu('RD-CE-FIX M2/H6/H5 · draft writes, ownership and Wallet trust', ()
       expect(await outcome(() => updateDoc(doc(cdb, `users/${U}/eventDrafts/pub-${P}`), { 'eventDetails.seo.urlSlug': 'victim-slug' }))).toBe('denied')
       expect(await outcome(() => updateDoc(doc(cdb, `users/${U}/eventDrafts/pub-${P}`), { eventType: 'conference' }))).toBe('denied')
       expect(await outcome(() => updateDoc(doc(cdb, `users/${U}/eventDrafts/pub-${P}`), { 'eventDetails.info.name': 'Content edit' }))).toBe('allowed')
+      // The live event is never client-writable, its ticket branding included.
+      await db.doc(`events/live-${P}`).set({ uid: U, draftId: `pub-${P}`, slug: `live-${P}` })
+      expect(await outcome(() => updateDoc(doc(cdb, `events/live-${P}`), { ticketBranding: { version: 1, surfaces: { pdf: true } } }))).toBe('denied')
+      await db.doc(`events/live-${P}`).delete()
     } finally {
       await deleteApp(app)
       await adminAuth.deleteUser(U).catch(() => undefined)

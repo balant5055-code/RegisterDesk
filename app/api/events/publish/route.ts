@@ -56,6 +56,7 @@ import { legacyTierOrderNeedsReview, flagLegacyTierReview, LEGACY_TIER_REVIEW_ME
 import { businessConfig } from '@/lib/config/businessConfigService'
 import { REFUND_WINDOW_HOURS, isValidRefundWindowHours } from '@/lib/wallet/serviceRequestRules'
 import { WHATSAPP_PREFERENCES_FIELD, explicitWhatsAppPreferences } from '@/lib/whatsapp/notificationPreferences'
+import { TICKET_BRANDING_FIELD, explicitTicketBranding } from '@/lib/tickets/ticketBranding'
 import { REFUND_REQUEST_WINDOW_FIELD, REFUND_WINDOW_CLOSURE_FIELD, REFUND_WINDOW_OVERRIDE_FIELD, policyHoursOf } from '@/lib/events/refundRequestWindow'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
@@ -803,6 +804,11 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
         ...(() => {
           const from = [existingSnap.data(), draft].find(d => explicitWhatsAppPreferences(d)) as Record<string, unknown> | undefined
           return from ? { [WHATSAPP_PREFERENCES_FIELD]: from[WHATSAPP_PREFERENCES_FIELD] } : {}
+        })(),
+        // The organizer's ticket branding switches: carried across for the same reason, from the same two places.
+        ...(() => {
+          const from = [existingSnap.data(), draft].find(d => explicitTicketBranding(d)) as Record<string, unknown> | undefined
+          return from ? { [TICKET_BRANDING_FIELD]: from[TICKET_BRANDING_FIELD] } : {}
         })(),
         // RD-EVENT-15 — PRESERVED across republish, for the same reason.
         ...(keepWaitlistEnabled ? { waitlistEnabled: true } : {}),

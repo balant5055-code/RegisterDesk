@@ -451,6 +451,12 @@ export interface FeatureFlagsConfig {
    * the registry records that (EVENT_TICKET_QR.metaStatus). Off: the text confirmation, exactly as before.
    */
   whatsappTicketQr:  boolean
+  /**
+   * Tickets may carry the organizer's logo, name and contact number instead of the RegisterDesk design: the WhatsApp
+   * QR ticket image and the ticket PDF (lib/tickets/ticketBranding). Default FALSE. Off: the existing designs, exactly
+   * as before. It changes only how a ticket looks — it never sends a message or turns whatsappTicketQr on.
+   */
+  brandedTickets:    boolean
 }
 
 export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
@@ -458,7 +464,7 @@ export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
   'customDomains', 'whiteLabel', 'publicApi', 'sms', 'whatsapp',
   'pushNotifications', 'analytics', 'marketing', 'betaFeatures', 'aiAssistant',
   'whatsappInbox', 'organizerOnboardingReminders', 'teamMembersV2',
-  'whatsappTicketQr',
+  'whatsappTicketQr', 'brandedTickets',
 ]
 
 /** Non-secret integration OPERATIONAL policy (RD-CONF-12). Secrets/tokens/keys
@@ -938,6 +944,7 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     organizerOnboardingReminders: false,
     teamMembersV2: false,
     whatsappTicketQr: false,
+    brandedTickets: false,
   },
   integrations: {
     paymentGateway:   'razorpay',

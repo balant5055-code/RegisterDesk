@@ -36,9 +36,9 @@ export interface QrTicketImageInput {
 }
 
 /** PURE — whole-pixel geometry, so no module edge is blurred by anti-aliasing. */
-export function qrTicketGeometry(dim: number): { modulePx: number; sizePx: number } {
+export function qrTicketGeometry(dim: number, box = QR_BOX): { modulePx: number; sizePx: number } {
   const modules  = dim + QR_QUIET_ZONE_MODULES * 2
-  const modulePx = Math.floor(QR_BOX / modules)
+  const modulePx = Math.floor(box / modules)
   return { modulePx, sizePx: modulePx * modules }
 }
 
@@ -66,8 +66,8 @@ const LATIN_EM = 0.56                       // average advance, only to choose a
 
 const runWidth = (r: TextRun) => r.kind === 'path' ? r.widthEm : [...r.text].length * LATIN_EM
 
-/** A centred line of text that wraps; Tamil and Devanagari words are drawn from shaped outlines. */
-async function textLine(text: string, sizes: { width: number; max: number; lines: number; color: string }) {
+/** A line of text that wraps (centred unless told otherwise); Tamil and Devanagari words are drawn from shaped outlines. */
+export async function textLine(text: string, sizes: { width: number; max: number; lines: number; color: string; align?: 'center' | 'flex-start' }) {
   const words = hasIndicText(text) ? await shapeIndicWords(text) : null
   if (!words) return null
   const total = words.reduce((w, runs) => w + runs.reduce((a, r) => a + runWidth(r), 0) + 0.26, 0)
@@ -75,7 +75,7 @@ async function textLine(text: string, sizes: { width: number; max: number; lines
   const size = Math.max(22, Math.min(sizes.max, Math.floor((sizes.width * sizes.lines * 0.9) / total)))
   const box  = (ASCENT + DESCENT) * size
   return (
-    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', width: sizes.width, color: sizes.color }}>
+    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: sizes.align ?? 'center', width: sizes.width, color: sizes.color }}>
       {words.map((runs, w) => (
         <div key={w} style={{ display: 'flex', height: box, marginLeft: size * 0.13, marginRight: size * 0.13 }}>
           {runs.map((r, i) => {
@@ -93,10 +93,10 @@ async function textLine(text: string, sizes: { width: number; max: number; lines
 /** Where next/og's built-in font puts the baseline in a line of height 1 (em from the top). */
 const LATIN_BASELINE = 0.855
 
-/** Black modules on white, quiet zone included, as an SVG at its exact pixel size. */
-function qrSvgDataUri(value: string): { src: string; sizePx: number } {
+/** Black modules on white, quiet zone included, as an SVG at its exact pixel size. Shared with lib/tickets/brandedTicketImage. */
+export function qrSvgDataUri(value: string, box = QR_BOX): { src: string; sizePx: number } {
   const { dim, isDark } = qrModules(value)
-  const { modulePx, sizePx } = qrTicketGeometry(dim)
+  const { modulePx, sizePx } = qrTicketGeometry(dim, box)
   if (modulePx < MIN_MODULE_PX) throw new Error('ticket QR value is too long to print at a scannable size')
   let path = ''
   for (let row = 0; row < dim; row++) {

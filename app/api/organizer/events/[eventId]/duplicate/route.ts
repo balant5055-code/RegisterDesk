@@ -8,6 +8,7 @@ import { NextRequest, NextResponse }   from 'next/server'
 import { organizerPaysPricing } from '@/lib/events/builder/types'
 import { FieldValue }                  from 'firebase-admin/firestore'
 import { explicitWhatsAppPreferences, WHATSAPP_PREFERENCES_FIELD, WHATSAPP_PREFERENCES_VERSION } from '@/lib/whatsapp/notificationPreferences'
+import { explicitTicketBranding, TICKET_BRANDING_FIELD, TICKET_BRANDING_VERSION } from '@/lib/tickets/ticketBranding'
 import { adminDb }                     from '@/lib/firebase/admin'
 import { authorizeWorkspace }          from '@/lib/team/workspace'
 import { randomUUID }                  from 'crypto'
@@ -82,6 +83,7 @@ export async function POST(
   const newRef    = idemKey ? draftsCol.doc(`dup_${idemKey}`) : draftsCol.doc()
 
   const whatsappPreferences = explicitWhatsAppPreferences(source)
+  const ticketBranding      = explicitTicketBranding(source)
   const newDraft: Record<string, unknown> = {
     id:                 newRef.id,
     status:             'draft',
@@ -104,6 +106,9 @@ export async function POST(
     // The organizer's WhatsApp notification choices come along, as the cancellation switch in `pricing` already does.
     ...(whatsappPreferences ? {
       [WHATSAPP_PREFERENCES_FIELD]: { version: WHATSAPP_PREFERENCES_VERSION, categories: whatsappPreferences, updatedAt: FieldValue.serverTimestamp(), updatedBy: authz.callerUid },
+    } : {}),
+    ...(ticketBranding ? {
+      [TICKET_BRANDING_FIELD]: { version: TICKET_BRANDING_VERSION, surfaces: ticketBranding, updatedAt: FieldValue.serverTimestamp(), updatedBy: authz.callerUid },
     } : {}),
     cancelledAt:          null,
     cancelledBy:          null,

@@ -61,6 +61,7 @@ export const SECTION_FIELDS: Record<BusinessConfigSectionKey, FieldDef[]> = {
     { key: 'aiAssistant',       label: 'AI assistant',        kind: 'boolean' },
     { key: 'whatsappInbox',     label: 'WhatsApp Inbox',      kind: 'boolean', hint: 'Organizer inbox for attendee WhatsApp replies. Messages are stored either way.' },
     { key: 'whatsappTicketQr',  label: 'WhatsApp QR ticket',  kind: 'boolean', hint: 'Sends the registration WhatsApp with the attendee’s entry QR as an image instead of the text confirmation. One message, one unit. Has no effect until Meta has approved the registerdesk_event_ticket template. If the image cannot be prepared, the text confirmation is sent.' },
+    { key: 'brandedTickets',    label: 'Organizer-branded tickets', kind: 'boolean', hint: 'Tickets show the organizer’s logo, name and contact number instead of RegisterDesk’s design: the ticket PDF, and the WhatsApp QR ticket image when that is on. Only for events whose organizer has a usable logo; organizers can turn it off for each event. Sends no messages by itself.' },
     { key: 'organizerOnboardingReminders', label: 'Organizer onboarding reminders', kind: 'boolean', hint: 'Super Admin only. Two one-time emails: verify email (24 h after signup) and publish a first event (30 days after verification). Off stops NEW reminders; one already queued is still delivered if the organizer still qualifies. No backfill of existing organizers.' },
   ],
   wallet: [

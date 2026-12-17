@@ -21,6 +21,8 @@ import { getFeatureFlags } from '@/lib/config/resolveFeatureFlags'
 import { ticketCodeFromQr } from '@/lib/checkin/qr'
 import { buildQrValue } from '@/lib/tickets/generate'
 import { publicTicketAccess } from '@/lib/tickets/publicTicketAccess'
+import { brandedTicketPng } from '@/lib/tickets/brandedTicket'
+import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 import type { WhatsAppProvider } from '@/lib/whatsapp/provider'
 import type { WhatsAppTemplateMessage } from '@/lib/whatsapp/types'
 import { getWhatsAppTemplate, isSendableMetaStatus, resolveWhatsAppTemplate } from '@/lib/whatsapp/registry'
@@ -31,6 +33,8 @@ import type { RegistrationDocument } from './types'
  * (APPROVAL_WA_ROUTE_BUDGET_MS); 8 s here plus Meta's 10 s timeout still fits in what is left.
  */
 export const TICKET_QR_PREPARE_BUDGET_MS = 8_000
+/** An organizer-branded image not ready by then is dropped for the standard one, which still fits in the budget above. */
+export const BRANDED_IMAGE_BUDGET_MS = 4_500
 
 /** Both locks open? FAIL-CLOSED: an unreadable configuration means OFF. */
 export async function isWhatsAppTicketQrEnabled(): Promise<boolean> {
@@ -66,6 +70,7 @@ export async function prepareTicketQrMessage(args: TicketQrArgs): Promise<Ticket
         provider: args.provider, to: args.to, attendeeName: args.attendeeName, eventName: args.eventName, ref: args.registrationId,
         // The value the ticket page and PDF encode.
         ticket: { ticketCode: access.ticketCode, qrValue: args.reg.ticket?.qrValue ?? buildQrValue(args.reg.eventSlug, args.registrationId, access.ticketCode) },
+        booking: { eventSlug: args.reg.eventSlug, passName: args.reg.passName ?? '' },
       })
     : { format: 'text', reason: 'Registration has no usable entry ticket' }
   if (result.format === 'text') {
@@ -85,6 +90,8 @@ export interface TicketImageArgs {
   ref:          string
   /** `holder` is printed on a team member's ticket, so several tickets on one phone can be told apart. */
   ticket:       { ticketCode: string; qrValue: string; holder?: { name: string; position: string } }
+  /** What an organizer-branded ticket also shows (lib/tickets/brandedTicket). */
+  booking:      { eventSlug: string; passName: string }
 }
 
 /** Renders and uploads ONE ticket's QR image and builds its message, within the time budget. Never throws. */
@@ -102,15 +109,13 @@ export async function prepareTicketImageMessage(args: TicketImageArgs): Promise<
   return result
 }
 
-async function build({ provider, ticket, to, attendeeName, eventName }: TicketImageArgs): Promise<TicketImagePreparation> {
+async function build({ provider, ticket, booking, to, attendeeName, eventName }: TicketImageArgs): Promise<TicketImagePreparation> {
   // The QR must carry THIS ticket's code, or it would not admit its holder.
   if (ticketCodeFromQr(ticket.qrValue) !== ticket.ticketCode.trim().toUpperCase()) {
     return { format: 'text', reason: 'Stored ticket QR does not match the ticket code' }
   }
 
-  // Loaded on demand: the renderer is only needed when the feature is on.
-  const { renderQrTicketPng } = await import('@/lib/tickets/qrTicketImage')
-  const bytes = await renderQrTicketPng({ eventName, ...ticket })
+  const bytes = await brandedImage() ?? await standardImage()
 
   const upload = await provider.uploadMedia({ bytes, mimeType: 'image/png', filename: 'event-ticket.png' })
   if (!upload.ok) {
@@ -120,6 +125,22 @@ async function build({ provider, ticket, to, attendeeName, eventName }: TicketIm
 
   const resolved = resolveWhatsAppTemplate('EVENT_TICKET_QR', to, { attendeeName, eventName }, { headerImageId: upload.mediaId })
   return resolved.ok ? { format: 'qr', message: resolved.message } : { format: 'text', reason: resolved.error }
+
+  /** The organizer's design when it is on for this event and can be made in time, else null. Same QR, same message. */
+  async function brandedImage(): Promise<Uint8Array | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), BRANDED_IMAGE_BUDGET_MS) })
+    const image = brandedTicketPng('whatsapp', () => freshEventForPreferences(booking.eventSlug), {
+      qrValue: ticket.qrValue, ticketCode: ticket.ticketCode, eventName, passName: booking.passName,
+      attendeeName: ticket.holder?.name ?? attendeeName, position: ticket.holder?.position,
+    })
+    try { return await Promise.race([image, late]) } finally { clearTimeout(timer) }
+  }
+  async function standardImage(): Promise<Uint8Array> {
+    // Loaded on demand: the renderer is only needed when the feature is on.
+    const { renderQrTicketPng } = await import('@/lib/tickets/qrTicketImage')
+    return renderQrTicketPng({ eventName, ...ticket })
+  }
 }
 
 /**

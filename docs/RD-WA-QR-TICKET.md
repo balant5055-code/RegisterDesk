@@ -95,3 +95,27 @@ messages used differs from the messages received, or an image does not scan.
 Turn `whatsappTicketQr` off in Business Configuration. No deployment is needed. New confirmations are the original text
 message. Member messages still queued are dropped without being sent or charged. QR images already delivered stay valid:
 they hold the attendee's normal ticket code.
+
+## Organizer-branded tickets
+
+The ticket picture and the ticket PDF can carry the organizer's logo, name and contact number instead of the RegisterDesk
+design (`lib/tickets/ticketBranding.ts` holds the rules, `lib/tickets/brandedTicket.ts` decides and renders). The QR value,
+check-in, who may open a ticket, and whether a message is sent are the same either way.
+
+A ticket is branded only when all of these hold; otherwise it keeps the RegisterDesk design:
+
+1. **Platform switch** `featureFlags.brandedTickets` (Super Admin › Business Configuration), default off.
+2. **Event switch** for that ticket, WhatsApp or PDF (event › Communications, or Communication Center › WhatsApp
+   preferences). Stored in `ticketBranding.surfaces` on the event and its draft; never chosen means on.
+3. **A usable logo and organizer name.** The event's organizer logo, else the one in Settings. PNG or JPG, at most
+   2048 × 2048 px and 5 MB, uploaded to RegisterDesk. WebP, SVG, GIF and links to other websites are not used.
+
+The WhatsApp picture also needs the `whatsappTicketQr` switch and every check that message already has. Branding switches
+send nothing by themselves.
+
+**Nothing is stored.** The picture and PDF are made in memory for each request or message. No file, URL, database record or
+cache of them exists in RegisterDesk. Only the WhatsApp picture leaves the server, uploaded to Meta to send the message;
+Meta keeps uploaded media under its own policy.
+
+**Scripts.** Latin, Tamil and Devanagari (Hindi, Marathi) are drawn. An event or organizer name in another script keeps the
+RegisterDesk design; an attendee, venue or pass name in another script is left out of the branded ticket.

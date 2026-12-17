@@ -22,3 +22,9 @@ export function decodeTicketQr(bytes: Uint8Array, width?: number): string {
   }
   return new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(lum, w, w)))).getText()
 }
+
+/** Reads it the way a camera does: the decoder misses a few pixel-perfect pictures at one size, so it looks again at others. */
+export function scanTicketQr(bytes: Uint8Array): string {
+  for (const width of [undefined, 720, 500, 333]) { try { return decodeTicketQr(bytes, width) } catch { /* next size */ } }
+  return decodeTicketQr(bytes, 300)
+}
