@@ -8,6 +8,8 @@ import {
 import { cn } from '@/lib/utils/cn'
 import { IconButton } from '@/components/ui'
 import { ErrorBox, Badge, FieldLabel, selectCls, btnGhost } from './ui'
+import GenerateConfirmDialog from './GenerateConfirmDialog'
+import { claimSubmission, type GenerationRequest, type ScopeTotals } from '@/lib/certificates/generationConfirm'
 import type { CertApi } from './api'
 import type { CertificateType, CertificateJobScope, SerializedCertificateJob } from '@/lib/certificates/types'
 import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId]/registrations/route'
@@ -89,6 +91,35 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
     } finally { setBusy(false) }
   }
 
+  // Every generate control asks first. Opening or cancelling the dialog starts nothing; confirming runs the
+  // existing flow above exactly once (claimSubmission), and its result or error is shown as before.
+  const [confirming, setConfirming] = useState<GenerationRequest | null>(null)
+  const [totals, setTotals] = useState<ScopeTotals>(undefined)
+  const submitted = useRef<GenerationRequest | null>(null)
+
+  function askToGenerate(request: GenerationRequest) {
+    setConfirming(request)
+    if (request.kind === 'all' || request.kind === 'checked_in') {
+      setTotals(undefined)
+      api.getRegistrationTotals().then(r => setTotals(r.stats)).catch(() => setTotals(null))
+    }
+  }
+
+  async function confirmGeneration(request: GenerationRequest) {
+    if (!claimSubmission(submitted, request)) return
+    if (request.kind === 'single')        await issueSingle(request.registrationId)
+    else if (request.kind === 'selected') await createJob('selected', request.registrationIds)
+    else                                  await createJob(request.kind)
+    setConfirming(null)
+  }
+
+  function askForChosen() {
+    const ids = [...chosen]
+    askToGenerate(picker === 'single'
+      ? { kind: 'single', registrationId: ids[0], attendeeName: attendees?.find(a => a.id === ids[0])?.attendee.name ?? 'Selected attendee' }
+      : { kind: 'selected', registrationIds: ids })
+  }
+
   function openPicker(mode: 'selected' | 'single') {
     setPicker(mode); setErr(null); setChosen(new Set())
     if (!attendees) {
@@ -148,8 +179,8 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
         </div>
 
         <div className="mt-4 flex flex-wrap gap-2">
-          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => createJob('all')}><Users className="size-3.5" /> All confirmed</button>
-          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => createJob('checked_in')}><UserCheck className="size-3.5" /> Checked-in</button>
+          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => askToGenerate({ kind: 'all' })}><Users className="size-3.5" /> All confirmed</button>
+          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => askToGenerate({ kind: 'checked_in' })}><UserCheck className="size-3.5" /> Checked-in</button>
           <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => openPicker('selected')}><ListChecks className="size-3.5" /> Selected…</button>
           <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => openPicker('single')}><User className="size-3.5" /> Single…</button>
         </div>
@@ -188,7 +219,7 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
               <div className="mt-3 flex items-center gap-3">
                 <button type="button" className="flex items-center gap-2 rounded-xl bg-primary px-4 py-2 text-[14px] font-semibold text-white hover:opacity-90 disabled:opacity-60"
                   disabled={busy || gate.blocked || chosen.size === 0}
-                  onClick={() => picker === 'single' ? issueSingle([...chosen][0]) : createJob('selected', [...chosen])}>
+                  onClick={askForChosen}>
                   {busy ? <Loader2 className="size-4 animate-spin" /> : null}
                   {picker === 'single' ? 'Generate certificate' : `Generate for ${chosen.size} selected`}
                 </button>
@@ -196,6 +227,13 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
             </>
           )}
         </div>
+      )}
+
+      {confirming && (
+        <GenerateConfirmDialog
+          request={confirming} certificateType={certType} totals={totals} processing={busy}
+          onCancel={() => setConfirming(null)} onConfirm={() => void confirmGeneration(confirming)}
+        />
       )}
 
       {/* Jobs monitor */}

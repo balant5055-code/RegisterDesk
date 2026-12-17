@@ -28,6 +28,7 @@ import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId
 import type { PrintTemplate } from '@/lib/printAssets/types'
 import { isPrintableTemplateStatus, printTemplatePickerLabel } from '@/lib/printAssets/types'
 import { csvCell } from '@/lib/utils/csv'
+import { CHECKIN_GENERATION_FACTS } from '@/lib/certificates/generationConfirm'
 import { useFocusTrap } from '@/lib/hooks/useFocusTrap'
 import { useWorkspacePermissions } from '@/lib/hooks/useWorkspacePermissions'
 import { useBadgeGeneration } from '@/components/print-assets/badges/useBadgeGeneration'
@@ -145,7 +146,13 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
   // ── Generate Certificates — BACKGROUND JOB (RD-CERT-SCALE P1-1) ──────────────
   const certificates = () => setConfirm({
     title: 'Generate certificates', confirmLabel: 'Generate',
-    body: <>Generate certificates for <b>all eligible</b> registrations in this event that don’t have one yet? (The certificate engine is event-wide; the current selection is not used.)</>,
+    // Scrolls inside the dialog on a short screen, so Cancel and Generate always stay reachable.
+    body: <div className="max-h-[55dvh] overflow-y-auto">
+      <p>Generate certificates for <b>all eligible</b> registrations in this event that don’t have one yet? (The certificate engine is event-wide; the current selection is not used.)</p>
+      <ul className="mt-3 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed">
+        {CHECKIN_GENERATION_FACTS.map(fact => <li key={fact}>{fact}</li>)}
+      </ul>
+    </div>,
     onConfirm: () => { setConfirm(null); void run('certs', async () => {
       // This used to POST /certificates/generate, which loads EVERY confirmed registration
       // with an unbounded .get() and then generates synchronously inside the request. At 10k

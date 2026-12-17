@@ -368,6 +368,10 @@ export function makeCertApi(eventId: string, token: string) {
     getConfirmedAttendees: () =>
       fetch(`/api/organizer/events/${eventId}/registrations?all=true`, { headers: auth })
         .then(jsonOrThrow<RegistrationsApiResponse>),
+    /** Totals only (summary mode): no attendee rows. Read when a generation is about to be confirmed. */
+    getRegistrationTotals: () =>
+      fetch(`/api/organizer/events/${eventId}/registrations?view=summary`, { headers: auth })
+        .then(jsonOrThrow<RegistrationsApiResponse>),
   }
 }
 
