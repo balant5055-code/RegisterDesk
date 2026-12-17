@@ -3,7 +3,7 @@
 // The ONE public identity: mark, name, tagline, in that spatial relationship.
 //
 //     [icon]  RegisterDesk
-//             POWERING EVENTS. SIMPLIFYING OPERATIONS.
+//             Create. Connect. Celebrate.
 //
 // ═══ WHY THIS COMPONENT EXISTS ═══════════════════════════════════════════════
 // public/logo/RegisterDesk-Logo.svg used to be a horizontal lockup with the wordmark drawn
@@ -31,7 +31,7 @@ import { cn } from '@/lib/utils/cn'
 
 /** The canonical brand strings. Written once, here, and nowhere else in the public site. */
 export const BRAND_NAME = 'RegisterDesk'
-export const BRAND_TAGLINE = 'POWERING EVENTS. SIMPLIFYING OPERATIONS.'
+export const BRAND_TAGLINE = 'Create. Connect. Celebrate.'
 
 /**
  * ═══ THE CANONICAL MARK ══════════════════════════════════════════════════════
@@ -86,8 +86,8 @@ export type BrandLockupSize = 'sm' | 'md' | 'lg'
  * drifting into either "huge icon, tiny text" or "tiny icon, huge text".
  *
  * The tagline sizes are arbitrary values on purpose: the type scale bottoms out at 11px
- * (--fs-2xs), and a 40-character tagline set at 11px would be wider than the navigation it
- * sits beside. 7–8.5px with restrained tracking is small but still read as words; it is never
+ * (--fs-2xs), and a tagline set at 11px would compete with the name above
+ * it. 7–8.5px with restrained tracking is small but still read as words; it is never
  * taken below 7px, where it would become texture rather than language.
  */
 const SIZES: Record<BrandLockupSize, { icon: string; name: string; tag: string; gap: string }> = {
@@ -190,7 +190,7 @@ export function BrandLockup({
         </span>
         <span
           aria-hidden
-          className={cn(s.tag, 'mt-[3px] font-medium uppercase whitespace-nowrap transition-colors duration-300', tone === 'media' ? 'text-ink-on-media-muted' : 'text-muted-foreground', 'leading-none')}
+          className={cn(s.tag, 'mt-[3px] font-medium whitespace-nowrap transition-colors duration-300', tone === 'media' ? 'text-ink-on-media-muted' : 'text-muted-foreground', 'leading-none')}
         >
           {BRAND_TAGLINE}
         </span>

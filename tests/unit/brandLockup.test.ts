@@ -87,21 +87,21 @@ const PUBLIC_SURFACES = [
 
 describe('the brand strings are exact, and written in exactly one place', () => {
   it('the tagline is verbatim', () => {
-    expect(BRAND_TAGLINE).toBe('POWERING EVENTS. SIMPLIFYING OPERATIONS.')
+    expect(BRAND_TAGLINE).toBe('Create. Connect. Celebrate.')
     expect(BRAND_NAME).toBe('RegisterDesk')
   })
 
   it('renders the name and the tagline', () => {
     const html = render()
     expect(html).toContain('RegisterDesk')
-    expect(html).toContain('POWERING EVENTS. SIMPLIFYING OPERATIONS.')
+    expect(html).toContain('Create. Connect. Celebrate.')
   })
 
   it('no public surface spells the tagline itself', () => {
     // Duplicating it in six files is how two slightly different taglines get shipped.
     for (const f of PUBLIC_SURFACES) {
-      expect(read(f), f).not.toContain('POWERING EVENTS')
-      expect(read(f), f).not.toContain('SIMPLIFYING OPERATIONS')
+      expect(read(f), f).not.toContain('Create. Connect.')
+      expect(read(f), f).not.toMatch(/powering events|simplifying operations/i)
     }
   })
 })
@@ -155,7 +155,7 @@ describe('mark left, name above tagline', () => {
 
   it('the name comes before the tagline, never beside or above it', () => {
     const html = render()
-    expect(html.indexOf('Desk</span>')).toBeLessThan(html.indexOf('POWERING EVENTS'))
+    expect(html.indexOf('Desk</span>')).toBeLessThan(html.indexOf('Create. Connect.'))
     // A column, so the tagline sits UNDER the name rather than next to it.
     expect(html).toContain('flex-col')
   })
@@ -188,7 +188,7 @@ describe('one identity at three scales', () => {
       const html = render({ size })
       expect(html, size).toContain(CANONICAL_MARK)
       expect(html, size).toContain('RegisterDesk')
-      expect(html, size).toContain('POWERING EVENTS. SIMPLIFYING OPERATIONS.')
+      expect(html, size).toContain('Create. Connect. Celebrate.')
     }
   })
 

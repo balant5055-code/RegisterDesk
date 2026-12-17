@@ -908,9 +908,9 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
   },
   branding: {
     platformName:    'RegisterDesk',
-    // RD-SEO-8E · SEO-34 — the SAME tagline the visible brand lockup prints (BrandLockup BRAND_TAGLINE), in
-    // sentence case for structured data. It was "The Event Operations Platform", a second slogan no page showed.
-    platformTagline: 'Powering events. Simplifying operations.',
+    // RD-SEO-8E · SEO-34 — the SAME tagline the visible brand lockup prints (BrandLockup BRAND_TAGLINE), for
+    // structured data. It was "The Event Operations Platform", a second slogan no page showed.
+    platformTagline: 'Create. Connect. Celebrate.',
     // RD-LAUNCH-03 — the registered operating entity. RegisterDesk stays the public
     // product brand everywhere; this is the legal person behind it, and is the ONE
     // source for every ownership statement (see lib/marketing/ownership.ts).
