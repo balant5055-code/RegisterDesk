@@ -26,6 +26,8 @@ import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { captureError } from '@/lib/monitoring/sentry'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
+import { isWhatsAppCategoryOff, preferenceSkipLogId, WHATSAPP_PREFERENCE_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
+import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 
 export interface CertificateWhatsAppArgs {
@@ -92,6 +94,14 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
     status: 'skipped', provider: 'meta', channel: 'whatsapp', recipientPhone: phone,
     costPaise: 0, error: WHATSAPP_OPTED_OUT_REASON, registrationId: args.registrationId,
   }, { id: `waoptout_wa_cert_${args.certificateId}`.slice(0, 400) })
+  // The organizer turned "certificate ready" off for this event: one row per certificate, no hold, no charge.
+  const logPreferenceOff = (email: string, phone: string) => void writeEmailLog({
+    organizerUid: args.organizerUid, eventId: args.eventSlug, eventSlug: args.eventSlug,
+    eventName: args.eventName, templateKey: 'certificate_ready', recipientEmail: email,
+    recipientName: args.attendeeName, subject: `WhatsApp: Certificate ready — ${args.eventName}`,
+    status: 'skipped', provider: 'meta', channel: 'whatsapp', recipientPhone: phone,
+    costPaise: 0, error: WHATSAPP_PREFERENCE_SKIP_REASON, registrationId: args.registrationId,
+  }, { id: preferenceSkipLogId(`wa_cert_${args.certificateId}`) })
   try {
     const provider = await getMetaProvider()
     if (!provider) return
@@ -118,6 +128,12 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
     const phoneCheck = validatePhoneNumber(phone)
     if (!phoneCheck.valid) return
     const normalizedPhone = phoneCheck.normalizedPhone as string
+
+    // The organizer's own preference, before anything is reserved. The certificate itself is unaffected.
+    if (isWhatsAppCategoryOff(eventData, 'certificateReady')) {
+      logPreferenceOff(email, normalizedPhone)
+      return
+    }
 
     // Phase 5B — STOP, read fresh BEFORE any funding is reserved: an opted-out number gets no
     // certificate WhatsApp, no hold, no charge — one 'skipped' row (deterministic id, so a regenerated
@@ -159,6 +175,13 @@ export async function sendCertificateWhatsApp(args: CertificateWhatsAppArgs): Pr
       { attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl },
     )
     if (!resolved.ok) { await giveBack(); return }
+
+    // The preference as it is NOW: turned off meanwhile ⇒ the hold goes back and nothing is sent.
+    if (isWhatsAppCategoryOff(await freshEventForPreferences(args.eventSlug), 'certificateReady')) {
+      await giveBack()
+      logPreferenceOff(email, normalizedPhone)
+      return
+    }
 
     // Phase 5B — STOP re-read IMMEDIATELY before the Meta call; opted out ⇒ the hold just taken is
     // handed back and nothing is sent. (A read failure throws → the catch hands the hold back.)

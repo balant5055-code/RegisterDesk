@@ -22,11 +22,12 @@ import { CommunicationOverview } from '@/components/communications/overview/Comm
 import { CommunicationAnalytics } from '@/components/communications/analytics/AnalyticsDashboard'
 import { CommUsage } from '@/components/communications/CommUsage'
 import { CommOptOuts } from '@/components/communications/CommOptOuts'
+import { WhatsAppPreferencesTab } from '@/components/communications/WhatsAppPreferences'
 import MessagesView from './notifications/page'
 import { BroadcastsClient } from './broadcasts/BroadcastsClient'
 import RemindersView from './reminders/page'
 
-type Tab = 'overview' | 'messages' | 'broadcasts' | 'reminders' | 'templates' | 'analytics' | 'usage' | 'optouts'
+type Tab = 'overview' | 'messages' | 'broadcasts' | 'reminders' | 'templates' | 'analytics' | 'usage' | 'whatsapp' | 'optouts'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'overview',   label: 'Overview' },
@@ -36,6 +37,7 @@ const TABS: { key: Tab; label: string }[] = [
   { key: 'templates',  label: 'Templates' },
   { key: 'analytics',  label: 'Analytics' },
   { key: 'usage',      label: 'Usage' },
+  { key: 'whatsapp',   label: 'WhatsApp preferences' },
   { key: 'optouts',    label: 'Opt-outs' },   // RD-COMMS-P2-G — read-only
 ]
 
@@ -92,6 +94,7 @@ function CommunicationCenterInner() {
       {tab === 'templates'  && <TemplateCenter />}
       {tab === 'analytics'  && <CommunicationAnalytics />}
       {tab === 'usage'      && <CommUsage />}
+      {tab === 'whatsapp'   && <WhatsAppPreferencesTab />}
       {tab === 'optouts'    && <CommOptOuts />}
     </div>
   )

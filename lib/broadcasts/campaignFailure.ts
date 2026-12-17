@@ -18,6 +18,7 @@ const LABELS: Record<string, string> = {
   event_cancelled:      'Failed — Event cancelled',
   event_not_live:       'Failed — Event not live',
   whatsapp_disabled:    'Failed — WhatsApp switched off for this event',
+  whatsapp_type_disabled: 'Failed — This type of WhatsApp broadcast is turned off for this event',
   email_disabled:       'Failed — Email switched off',
   template_not_allowed: 'Failed — Template not allowed',
   // RD-BCAST-AUDIT — written by the send path (lib/broadcasts/send.ts) but had no label, so the

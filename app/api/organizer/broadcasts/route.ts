@@ -35,6 +35,7 @@ import { WHATSAPP_BROADCAST_CAPACITY_REQUIRED } from '@/lib/communications/capac
 import { resolveSendableTemplate, validateCampaignValues, missingEventValues } from '@/lib/whatsappTemplates/service'
 import { templateEventValues, variablesUnavailableForEvent } from '@/lib/whatsappTemplates/sendValues'
 import { catalogVariable } from '@/lib/whatsappTemplates/types'
+import { isBroadcastOff } from '@/lib/whatsapp/notificationPreferences'
 
 const AUDIENCES: BroadcastAudience[] = ['all', 'confirmed', 'pending', 'rejected', 'cancelled']
 /** RD-BCAST-SCHED — a schedule must be at least this far ahead; anything sooner is "send now". */
@@ -303,6 +304,15 @@ export async function POST(req: NextRequest): Promise<NextResponse<PostBroadcast
     Object.assign(waVariables, checked.variables)
     waTemplateType = templateType
     storedSubject  = `WhatsApp · ${def.templateName}`
+  }
+
+  // The organizer's preference for this kind of WhatsApp broadcast. Refused before anything is created, counted or
+  // charged; the execution gate re-checks it when the campaign starts and while it runs.
+  if (chosenChannel === 'whatsapp' && isBroadcastOff(liveData, { templateType: waTemplateType, customTemplate: waCustomTemplate })) {
+    return NextResponse.json({
+      success: false, error: 'WHATSAPP_TYPE_DISABLED',
+      message: 'This type of WhatsApp broadcast is turned off for this event. Turn it on in Communications › WhatsApp preferences to send it.',
+    }, { status: 403 })
   }
 
   // ── Query recipients ──────────────────────────────────────────────────────

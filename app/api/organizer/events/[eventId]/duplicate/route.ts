@@ -7,6 +7,7 @@
 import { NextRequest, NextResponse }   from 'next/server'
 import { organizerPaysPricing } from '@/lib/events/builder/types'
 import { FieldValue }                  from 'firebase-admin/firestore'
+import { explicitWhatsAppPreferences, WHATSAPP_PREFERENCES_FIELD, WHATSAPP_PREFERENCES_VERSION } from '@/lib/whatsapp/notificationPreferences'
 import { adminDb }                     from '@/lib/firebase/admin'
 import { authorizeWorkspace }          from '@/lib/team/workspace'
 import { randomUUID }                  from 'crypto'
@@ -80,6 +81,7 @@ export async function POST(
   const draftsCol = adminDb.collection(`users/${uid}/eventDrafts`)
   const newRef    = idemKey ? draftsCol.doc(`dup_${idemKey}`) : draftsCol.doc()
 
+  const whatsappPreferences = explicitWhatsAppPreferences(source)
   const newDraft: Record<string, unknown> = {
     id:                 newRef.id,
     status:             'draft',
@@ -99,6 +101,10 @@ export async function POST(
     publishedAt:          null,
     // Team Registration 2.0 · Phase 9 — a duplicate is a NEW event: people-based, like every new event (flag on only).
     ...(await isTeamMembersV2Enabled() ? { capacityUnit: NEW_EVENT_CAPACITY_UNIT } : {}),
+    // The organizer's WhatsApp notification choices come along, as the cancellation switch in `pricing` already does.
+    ...(whatsappPreferences ? {
+      [WHATSAPP_PREFERENCES_FIELD]: { version: WHATSAPP_PREFERENCES_VERSION, categories: whatsappPreferences, updatedAt: FieldValue.serverTimestamp(), updatedBy: authz.callerUid },
+    } : {}),
     cancelledAt:          null,
     cancelledBy:          null,
     cancelReason:         null,

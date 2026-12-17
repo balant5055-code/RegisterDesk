@@ -177,6 +177,40 @@ describeEmu('RD-PHASE4-C7 · firestore.rules · server-owned profile fields', ()
     })
   }, T)
 
+  it('WHATSAPP ALERTS · only the settings API writes them: the owner’s own browser, another organizer and a signed-out client are all refused', async () => {
+    const { uid, db, ref } = await freshClient('alerts')
+    const { adminDb } = await import('@/lib/firebase/admin')
+    for (const whatsappAlerts of [{ settlements: false }, { settlements: true }, {}, null]) {
+      expect(await denied(fs.setDoc(ref, { ...signupPayload(uid), whatsappAlerts })), `create ${JSON.stringify(whatsappAlerts)}`).toBe(true)
+    }
+    await fs.setDoc(ref, signupPayload(uid))
+    // never set ⇒ cannot be added from a browser
+    expect(await denied(fs.updateDoc(ref, { whatsappAlerts: { settlements: false } })), 'add').toBe(true)
+    await adminDb.doc(`users/${uid}`).update({ whatsappAlerts: { settlements: false, eventReview: true } })
+    const attempts: Array<[string, () => Promise<unknown>]> = [
+      ['replace the map',      () => fs.updateDoc(ref, { whatsappAlerts: { settlements: true } })],
+      ['one alert (dot path)', () => fs.updateDoc(ref, { 'whatsappAlerts.settlements': true })],
+      ['a new key',            () => fs.updateDoc(ref, { 'whatsappAlerts.capacityAlerts': false })],
+      ['merge write',          () => fs.setDoc(ref, { whatsappAlerts: { settlements: true } }, { merge: true })],
+      ['delete one',           () => fs.updateDoc(ref, { 'whatsappAlerts.settlements': fs.deleteField() })],
+      ['delete all',           () => fs.updateDoc(ref, { whatsappAlerts: fs.deleteField() })],
+      ['beside a legal edit',  () => fs.updateDoc(ref, { organizationName: 'Sneaky', whatsappAlerts: { settlements: true } })],
+      ['batched',              () => { const b = fs.writeBatch(db); b.update(ref, { 'whatsappAlerts.settlements': true }); return b.commit() }],
+      ['remove the profile',   () => fs.deleteDoc(ref)],
+      ['forge an audit row',   () => fs.setDoc(fs.doc(db, 'teamAuditLogs', `forged-${P}`), { organizerUid: uid, action: 'account.whatsapp_alerts_set' })],
+    ]
+    for (const [label, op] of attempts) expect(await denied(op()), label).toBe(true)
+
+    const other = await freshClient('alertsother')
+    expect(await denied(fs.updateDoc(fs.doc(other.db, 'users', uid), { 'whatsappAlerts.settlements': true })), 'another organizer').toBe(true)
+    await authMod.signOut(authMod.getAuth(other.db.app))
+    expect(await denied(fs.updateDoc(fs.doc(other.db, 'users', uid), { 'whatsappAlerts.settlements': true })), 'signed out').toBe(true)
+
+    // CONTROL — ordinary profile edits still work, with the alerts present and untouched.
+    await fs.updateDoc(ref, { organizationName: 'Renamed Org' })
+    expect((await adminDb.doc(`users/${uid}`).get()).data()).toMatchObject({ organizationName: 'Renamed Org', whatsappAlerts: { settlements: false, eventReview: true } })
+  }, T)
+
   it('UPDATE · a legacy profile with NO mobile map can still be edited, and cannot gain a verified mobile', async () => {
     const { uid, ref } = await freshClient('legacy')
     const payload = signupPayload(uid); delete payload.mobile

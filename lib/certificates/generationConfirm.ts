@@ -35,26 +35,41 @@ export function generationCountText(req: GenerationRequest, totals: ScopeTotals)
   return totals === undefined ? 'Counting…' : 'Not available — the job shows the total once it starts'
 }
 
+/** Whether this event's certificate messages are on. 'unknown' until the preference is read, or if it cannot be. */
+export type CertificateWhatsAppState = 'on' | 'off' | 'unknown'
+
+/** From GET /api/organizer/events/[eventId]/whatsapp-preferences: every switch that decides this one message. */
+export function certificateWhatsAppState(
+  p: { eventWhatsApp?: boolean; platform?: { whatsapp?: boolean }; categories?: { certificateReady?: boolean } } | null | undefined,
+): CertificateWhatsAppState {
+  const all = [p?.eventWhatsApp, p?.platform?.whatsapp, p?.categories?.certificateReady]
+  return all.some(v => v === false) ? 'off' : all.every(v => v === true) ? 'on' : 'unknown'
+}
+
+const WHATSAPP_OFF_FACT =
+  'No WhatsApp message will be sent, because WhatsApp certificate messages are off for this event. Turning them on later won’t message attendees whose certificates already exist.'
+
 const WHATSAPP_FACT =
-  'Attendees who get a new certificate may be sent a WhatsApp message with a link to this event’s certificate page. It is sent only if WhatsApp is on for this event, message balance is left, and the attendee has a valid phone number and hasn’t opted out. Delivery is not guaranteed.'
+  'Attendees who get a new certificate may be sent a WhatsApp message with a link to this event’s certificate page. It is sent only if WhatsApp certificate messages are on for this event, message balance is left, and the attendee has a valid phone number and hasn’t opted out. Delivery is not guaranteed.'
+
+export const certificateWhatsAppFact = (state: CertificateWhatsAppState): string => state === 'off' ? WHATSAPP_OFF_FACT : WHATSAPP_FACT
 
 /**
- * The same facts for the Check-in screen's bulk action. It starts the same job engine for every confirmed
- * registration, so the same notification rules apply.
+ * The same facts for the Check-in screen's bulk action, after the WhatsApp one (CertificateWhatsAppFact). It starts the
+ * same job engine for every confirmed registration, so the same notification rules apply.
  */
 export const CHECKIN_GENERATION_FACTS: readonly string[] = [
-  WHATSAPP_FACT,
   'Existing certificates are reused and don’t trigger another message.',
   'No email is sent at this step.',
 ]
 
 /** Plain statements of what happens after "Yes, generate". */
-export function generationFacts(req: GenerationRequest): string[] {
+export function generationFacts(req: GenerationRequest, whatsapp: CertificateWhatsAppState): string[] {
   return [
     req.kind === 'single'
       ? 'A certificate will be generated and will use this event’s certificate capacity. If this attendee already has this certificate, no new one is created.'
       : 'Certificates will be generated. Each new one uses this event’s certificate capacity. Anyone who already has this certificate is skipped.',
-    WHATSAPP_FACT,
+    certificateWhatsAppFact(whatsapp),
     // The issue route resolves the event's programs; a bulk job always uses the active template and this type.
     ...(req.kind === 'single' ? ['If one of this event’s programs matches this attendee, that program’s template and certificate type are used.'] : []),
     'No email is sent. You can email certificates later from the Recipients tab.',

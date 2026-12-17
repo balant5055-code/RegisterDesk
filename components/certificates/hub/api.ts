@@ -3,6 +3,7 @@
 // organizer Bearer token.
 
 import type { CertificateRecordsResponse } from '@/app/api/organizer/events/[eventId]/certificates/records/route'
+import type { WhatsAppPreferencesResponse } from '@/app/api/organizer/events/[eventId]/whatsapp-preferences/route'
 import type { CertificateStatsResponse }   from '@/app/api/organizer/events/[eventId]/certificates/stats/route'
 import type { EmailJobCreateResponse, EmailJobsListResponse } from '@/app/api/organizer/events/[eventId]/certificates/email-jobs/route'
 import type { EmailJobResponse } from '@/app/api/organizer/events/[eventId]/certificates/email-jobs/[jobId]/route'
@@ -368,6 +369,10 @@ export function makeCertApi(eventId: string, token: string) {
     getConfirmedAttendees: () =>
       fetch(`/api/organizer/events/${eventId}/registrations?all=true`, { headers: auth })
         .then(jsonOrThrow<RegistrationsApiResponse>),
+    /** Which WhatsApp messages the organizer allows for this event. Read when a generation is about to be confirmed. */
+    getWhatsAppPreferences: () =>
+      fetch(`/api/organizer/events/${eventId}/whatsapp-preferences`, { headers: auth, cache: 'no-store' })
+        .then(jsonOrThrow<WhatsAppPreferencesResponse>),
     /** Totals only (summary mode): no attendee rows. Read when a generation is about to be confirmed. */
     getRegistrationTotals: () =>
       fetch(`/api/organizer/events/${eventId}/registrations?view=summary`, { headers: auth })

@@ -40,6 +40,8 @@ import { callbackDataFor, unknownLogId } from '@/lib/whatsapp/acceptance'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
 import { isWhatsAppTicketQrEnabled, prepareTicketQrMessage, recordTicketQrFormat } from './whatsappTicketQr'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
+import { confirmationPlan, preferenceSkipLogId, WHATSAPP_PREFERENCE_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
+import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 
 export interface WhatsAppConfirmationArgs {
   registrationId: string
@@ -119,6 +121,22 @@ function logComm(
 function recordOptedOut(args: WhatsAppConfirmationArgs, email: string, phone: string, unitKey: string): void {
   recordStatus(args.registrationId, 'skipped_opted_out', { reason: WHATSAPP_OPTED_OUT_REASON })
   logComm(args, email, phone, 'skipped', { error: WHATSAPP_OPTED_OUT_REASON }, optedOutLogId(unitKey))
+}
+
+/**
+ * The organizer turned this confirmation off for the event. The registration's one-attempt guard is recorded, AWAITED,
+ * and never over an existing outcome: a payment-webhook replay or an email retry after the switch is turned back on
+ * finds it and sends nothing. Nothing is reserved or charged.
+ */
+async function recordPreferenceOff(args: WhatsAppConfirmationArgs, email: string, phone: string, unitKey: string): Promise<void> {
+  const ref = adminDb.collection('registrations').doc(args.registrationId)
+  const recorded = await adminDb.runTransaction(async txn => {
+    const cur = await txn.get(ref)
+    if (!cur.exists || (cur.data() as { whatsappStatus?: unknown }).whatsappStatus) return false
+    txn.update(ref, { whatsappStatus: 'skipped_by_organizer', whatsappFailureReason: WHATSAPP_PREFERENCE_SKIP_REASON })
+    return true
+  })
+  if (recorded) logComm(args, email, phone, 'skipped', { error: WHATSAPP_PREFERENCE_SKIP_REASON }, preferenceSkipLogId(unitKey))
 }
 
 /** Phase 5B — deterministic id of the suppression log row of one message (unit key). */
@@ -228,6 +246,16 @@ async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<
 
     const email = reg.attendee.email ?? ''
     const phone = reg.attendee.phone?.trim()
+    const unitKey = `wa_reg_${args.registrationId}`
+
+    // The organizer's preferences for this event, before anything is reserved: text, QR, both or neither.
+    const qrAvailable = await isWhatsAppTicketQrEnabled()
+    const plan = confirmationPlan(eventData, reg, qrAvailable)
+    if (plan === 'none') {
+      await recordPreferenceOff(args, email, phone ?? '', unitKey)
+      return
+    }
+
     if (!phone) {
       recordStatus(args.registrationId, 'skipped_no_phone')
       logComm(args, email, '', 'skipped', { error: 'No attendee phone number' })
@@ -242,7 +270,6 @@ async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<
       return
     }
     const normalizedPhone = phoneCheck.normalizedPhone as string
-    const unitKey = `wa_reg_${args.registrationId}`
 
     // 2a. Phase 5B — STOP, read fresh at the send boundary BEFORE any funding is reserved: an opted-out
     // number gets no transactional WhatsApp, no hold and no charge. (A read failure throws → the catch
@@ -288,8 +315,29 @@ async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<
 
     // 4a. The same message with the entry QR as its image header, when that feature is on. Anything that goes
     // wrong here happens before a message exists, so the text confirmation above is sent instead.
-    const ticketQr = await prepareTicketQrMessage({ provider, reg, registrationId: args.registrationId, to: normalizedPhone, attendeeName: args.attendeeName, eventName: args.eventName })
-    const message  = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
+    let ticketQr = plan === 'text' ? { format: 'off' as const }
+      : await prepareTicketQrMessage({ provider, reg, registrationId: args.registrationId, to: normalizedPhone, attendeeName: args.attendeeName, eventName: args.eventName })
+    if (plan === 'qr_only' && ticketQr.format !== 'qr') {
+      // The organizer wants the QR ticket but not the text confirmation: there is nothing to fall back to.
+      const reason = ticketQr.format === 'text' ? ticketQr.reason : 'QR ticket is not available'
+      await giveBack()
+      await recordTicketQrFormat(args.registrationId, ticketQr)
+      recordStatus(args.registrationId, 'failed', { reason })
+      logComm(args, email, normalizedPhone, 'failed', { error: reason })
+      return
+    }
+
+    // 4a-ii. The preferences again, as they are NOW (preparing the QR takes seconds). A switch turned off meanwhile
+    // hands the hold back; the QR alone turned off still leaves the text confirmation. (An unreadable event throws →
+    // the catch hands the hold back.)
+    const planNow = confirmationPlan(await freshEventForPreferences(args.eventSlug), reg, qrAvailable)
+    if (ticketQr.format === 'qr' && planNow === 'text') ticketQr = { format: 'off' }
+    if (planNow === 'none' || (planNow === 'qr_only' && ticketQr.format !== 'qr')) {
+      await giveBack()
+      await recordPreferenceOff(args, email, normalizedPhone, unitKey)
+      return
+    }
+    const message = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
 
     // 4b. Phase 5B — STOP re-read IMMEDIATELY before the Meta call (a STOP may have landed while the
     // hold was being taken). Opted out ⇒ the hold this attempt just took is handed back and nothing is

@@ -96,6 +96,7 @@ export async function startBroadcastCampaign(args: {
   if (!pre.exists) return { ok: false, reason: 'bad_state' }
   const block = await broadcastExecutionBlock({
     organizerUid: args.organizerUid, eventSlug: String((pre.data() as { eventSlug?: unknown }).eventSlug ?? ''), channel: args.channel,
+    content: pre.data() as { templateType?: unknown; customTemplate?: unknown },
   })
   if (block) {
     const failed = await adminDb.runTransaction(async txn => {

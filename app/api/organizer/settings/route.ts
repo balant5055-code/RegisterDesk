@@ -4,6 +4,7 @@ import { FieldValue }               from 'firebase-admin/firestore'
 import { verifyCaller, requireWorkspaceOwner } from '@/lib/team/access'
 import { validColor, validImageUrl } from '@/lib/branding/service'
 import { validatePhoneNumber }      from '@/lib/communication/phone'
+import { ORGANIZER_ALERTS_FIELD, isOrganizerAlert, resolvedOrganizerAlerts, type OrganizerAlert } from '@/lib/whatsapp/notificationPreferences'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -32,6 +33,8 @@ export interface OrganizerSettings {
   mobileE164:        string
   mobileCountryCode: string
   mobileVerified:    boolean
+  /** RegisterDesk → organizer WhatsApp alerts, account-wide (never an event's attendee messages). On unless turned off. */
+  whatsappAlerts:    Record<OrganizerAlert, boolean>
 }
 
 // ─── Auth helper ──────────────────────────────────────────────────────────────
@@ -86,6 +89,7 @@ export async function GET(req: NextRequest) {
     mobileE164:        (d.mobile as Record<string, unknown> | undefined)?.e164        as string  ?? '',
     mobileCountryCode: (d.mobile as Record<string, unknown> | undefined)?.countryCode as string  ?? '',
     mobileVerified:    (d.mobile as Record<string, unknown> | undefined)?.verified    as boolean ?? false,
+    whatsappAlerts:    resolvedOrganizerAlerts(d),
   }
 
   return NextResponse.json({ settings })
@@ -98,6 +102,7 @@ type PatchBody =
   | { section: 'branding';       data: { certSignatureUrl: string | null; emailHeaderUrl: string | null; primaryColor: string } }
   | { section: 'eventDefaults';  data: { defaultTimezone: string; defaultCurrency: string; defaultRegistrationClose: string; defaultVisibility: string } }
   | { section: 'communications'; data: { sendRegistrationConfirmation: boolean; sendEventUpdates: boolean; sendEventCancellation: boolean; sendCertificateEmails: boolean } }
+  | { section: 'whatsappAlerts'; data: Partial<Record<OrganizerAlert, boolean>> }
   | { section: 'account';        data: { name: string; mobileE164?: string; mobileCountryCode?: string } }
 
 export async function PATCH(req: NextRequest) {
@@ -161,6 +166,30 @@ export async function PATCH(req: NextRequest) {
         updatedAt: FieldValue.serverTimestamp(),
       }
       break
+    case 'whatsappAlerts': {
+      // Owner-only like every section here (requireUid). Only the named alerts change; each change is logged.
+      const entries = body.data && typeof body.data === 'object' ? Object.entries(body.data) : []
+      if (!entries.length || !entries.every(([k, v]) => isOrganizerAlert(k) && typeof v === 'boolean')) {
+        return NextResponse.json({ error: 'Choose a WhatsApp alert and whether it is on or off.' }, { status: 400 })
+      }
+      const ref = adminDb.collection('users').doc(uid)
+      const alerts = await adminDb.runTransaction(async tx => {
+        const before = resolvedOrganizerAlerts((await tx.get(ref)).data())
+        const changed = (entries as [OrganizerAlert, boolean][]).filter(([k, v]) => before[k] !== v)
+        if (!changed.length) return before
+        tx.update(ref, {
+          ...Object.fromEntries(changed.map(([k, v]) => [`${ORGANIZER_ALERTS_FIELD}.${k}`, v])),
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+        tx.set(adminDb.collection('teamAuditLogs').doc(), {
+          organizerUid: uid, actorUid: uid, action: 'account.whatsapp_alerts_set', entityType: 'organizer', entityId: uid,
+          metadata: { before: Object.fromEntries(changed.map(([k]) => [k, before[k]])), after: Object.fromEntries(changed) },
+          createdAt: FieldValue.serverTimestamp(),
+        })
+        return { ...before, ...Object.fromEntries(changed) }
+      })
+      return NextResponse.json({ ok: true, whatsappAlerts: alerts })
+    }
     case 'account': {
       update = { name: body.data.name, updatedAt: FieldValue.serverTimestamp() }
       // RD-AUTH-02: the PRIVATE account mobile lives on users/{uid}.mobile — written

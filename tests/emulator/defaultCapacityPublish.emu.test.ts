@@ -262,6 +262,28 @@ describeEmu('RD-CAPACITY-DEFAULT · the default 100 free registrations publish w
     expect((await adminDb.doc(`events/${after.body.slug}`).get()).data()!.totalCapacity).toBe(FREE)
   }, T)
 
+  it('the organizer’s WhatsApp preferences survive publishing, rejection, resubmission, unpublishing and republishing; an event without any gets none', async () => {
+    const id = `capdef-wapref-${process.pid}`, stored = { version: 1, categories: { certificateReady: false, qrTicket: true } }
+    await seedDraft(id, { whatsappNotifications: stored })
+    await openLicenseStep(id)
+    const first = await doPublish(id)
+    expect(first.status).toBe(200)
+    const live = () => adminDb.doc(`events/${first.body.slug}`)
+    expect((await live().get()).data()!.whatsappNotifications).toEqual(stored)
+    const { applyLifecycleTransition: transition } = await import('@/lib/events/lifecycle')
+    for (const action of ['reject', 'resubmit', 'approve', 'unpublish', 'republish'] as const) {
+      const r = await transition(UID, id, action as never, undefined, action === 'reject' ? { rejectionReason: 'Not acceptable', rejectionCategory: 'content' } as never : undefined, UID)
+      expect([action, r.success, (r as { error?: string }).error ?? '']).toEqual([action, true, ''])
+      expect((await live().get()).data()!.whatsappNotifications).toEqual(stored)
+      expect((await draftRef(id).get()).data()!.whatsappNotifications).toEqual(stored)
+    }
+
+    const plain = `capdef-nowapref-${process.pid}`
+    await seedDraft(plain); await openLicenseStep(plain)
+    const r = await doPublish(plain)
+    expect((await adminDb.doc(`events/${r.body.slug}`).get()).data()!).not.toHaveProperty('whatsappNotifications')
+  }, T)
+
   it('an explicitly chosen paid capacity is never overwritten and still has to be paid for', async () => {
     const id = `capdef-paid-${process.pid}`
     await seedDraft(id, { registrationCapacity: 437 })

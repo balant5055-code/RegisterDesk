@@ -407,6 +407,8 @@ service cloud.firestore {
         return ['entitlementOverrideTier', 'entitlementUpdatedBy', 'entitlementUpdatedAt',
                 'customDomain', 'customDomainStatus', 'customDomainSslStatus', 'customDomainToken',
                 'customDomainVerifiedAt', 'customDomainError', 'customDomainUpdatedAt',
+                // Account WhatsApp alerts — written only by PATCH /api/organizer/settings, which logs each change.
+                'whatsappAlerts',
                 // RD-PHASE4 signup transition — validated server-side by lib/branding/service.ts
                 // (https-only images, hex colours, sanitised sender name); signup never sends it.
                 'branding'];
@@ -482,6 +484,9 @@ service cloud.firestore {
                      'customDomainSslStatus', 'customDomainToken', 'customDomainVerifiedAt',
                      // RD-PHASE4-C7 closeout — also written only by lib/domains/service.ts.
                      'customDomainError', 'customDomainUpdatedAt',
+                     // Account WhatsApp alerts — written only by PATCH /api/organizer/settings, whose transaction
+                     // also writes the teamAuditLogs row. A direct client write would skip that log.
+                     'whatsappAlerts',
                      // RD-PHASE4-S1 · C7 — the admin comp/override tier and its stamps are written ONLY by
                      // PATCH /api/admin/organizers/[uid]/plan (Admin SDK). A client that could write
                      // them would grant itself a higher workspace entitlement tier.

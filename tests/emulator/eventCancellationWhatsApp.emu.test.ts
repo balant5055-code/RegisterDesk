@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
   waNext: [] as Array<'ok' | '4xx' | '5xx' | 'timeout'>,
   waDelayMs: 0,
   stopThrows: false,
+  onStopCheck: null as null | (() => Promise<unknown>),
   afters: [] as Array<() => unknown>,
   uid: '',
   n: 0,
@@ -76,7 +77,7 @@ vi.mock('@/lib/whatsapp', async orig => {
 })
 vi.mock('@/lib/whatsapp/broadcastConsent', async orig => {
   const real = await orig<typeof import('@/lib/whatsapp/broadcastConsent')>()
-  return { ...real, isWhatsAppNumberOptedOut: async (phone: string) => { if (h.stopThrows) throw new Error('STOP store unavailable'); return real.isWhatsAppNumberOptedOut(phone) } }
+  return { ...real, isWhatsAppNumberOptedOut: async (phone: string) => { await h.onStopCheck?.(); if (h.stopThrows) throw new Error('STOP store unavailable'); return real.isWhatsAppNumberOptedOut(phone) } }
 })
 vi.mock('@/lib/team/workspace', () => ({ authorizeWorkspace: async () => ({ ok: true, workspaceUid: h.uid, callerUid: h.uid }) }))
 vi.mock('@/lib/registrations/sendWhatsAppConfirmation', () => ({ sendWhatsAppConfirmation: async () => undefined }))
@@ -168,7 +169,7 @@ describeEmu('Phase 5F.2 · event cancellation WhatsApp (real Firestore, Meta stu
     await db.doc(`users/${ORG}`).set({ uid: ORG, role: 'organizer', accountStatus: 'active', workspaceOwner: true, email: `${ORG}@example.test` })
   }, T)
   beforeEach(async () => {
-    await flush(); h.afters.length = 0; h.emails.length = 0; h.wa.length = 0; h.waNext.length = 0; h.waDelayMs = 0; h.stopThrows = false
+    await flush(); h.afters.length = 0; h.emails.length = 0; h.wa.length = 0; h.waNext.length = 0; h.waDelayMs = 0; h.stopThrows = false; h.onStopCheck = null
     h.emailFail = false; h.superUid = ''; h.monitorThrows = false
     await setPlatform(record())
   }, T)
@@ -385,9 +386,24 @@ describeEmu('Phase 5F.2 · event cancellation WhatsApp (real Firestore, Meta stu
     expect(emailsTo(a.email)).toHaveLength(1)
   }, T)
 
+  it('16b · the event switch turned OFF after the gates passed: the unit goes back, nothing is sent, the email still goes', async () => {
+    await setPlatform(record())
+    const slug = `${P}-ev-race`
+    await seedEvent(slug, { cancelSwitch: true })
+    const a = await seedReg(slug)
+    h.onStopCheck = async () => { await db.collection('events').doc(slug).update({ 'pricing.whatsappCancellationEnabled': false }) }
+    await statusCancel(slug); await drainAll()
+    expect(await box(waId(slug, await cancelledAt(slug), a.id))).toMatchObject({ status: 'skipped', skipReason: 'event_disabled' })
+    expect(h.wa).toHaveLength(0)
+    expect((await ledger(slug)).consumed).toBe(0)
+    expect(emailsTo(a.email)).toHaveLength(1)
+  }, T)
+
   it('18 · the event switch: only the OWNING organizer can change it (PATCH /edit writes draft + live); absent stays off', async () => {
     const slug = `${P}-ev-edit`
     await seedEvent(slug)                                                   // switch absent ⇒ off
+    const chosen = { version: 1, categories: { certificateReady: false } }                // an edit must not lose these
+    for (const p of [`events/${slug}`, `users/${ORG}/eventDrafts/${slug}`]) await db.doc(p).update({ whatsappNotifications: chosen })
     expect((await db.collection('events').doc(slug).get()).get('pricing.whatsappCancellationEnabled')).toBeUndefined()
     const { PATCH } = await import('@/app/api/organizer/events/[eventId]/edit/route')
     const patch = (as: string, v: boolean) => { h.uid = as; return PATCH(new NextRequest(`http://x/api/organizer/events/${slug}/edit`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ whatsappCancellationEnabled: v }) }), { params: Promise.resolve({ eventId: slug }) }) }
@@ -398,6 +414,7 @@ describeEmu('Phase 5F.2 · event cancellation WhatsApp (real Firestore, Meta stu
     expect(own.status, JSON.stringify(await own.clone().json())).toBe(200)
     expect((await db.collection('events').doc(slug).get()).get('pricing.whatsappCancellationEnabled')).toBe(true)
     expect((await db.doc(`users/${ORG}/eventDrafts/${slug}`).get()).get('pricing.whatsappCancellationEnabled')).toBe(true)
+    for (const p of [`events/${slug}`, `users/${ORG}/eventDrafts/${slug}`]) expect((await db.doc(p).get()).get('whatsappNotifications')).toEqual(chosen)
     // the general WhatsApp switch is untouched by it
     expect((await db.collection('events').doc(slug).get()).get('pricing.whatsappEnabled')).toBe(true)
   }, T)

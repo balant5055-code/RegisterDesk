@@ -16,6 +16,7 @@
 //               messaged (post-event communication, e.g. certificates).
 //   WhatsApp    communication.whatsapp.enabled + the event's pricing.whatsappEnabled (exactly
 //               what every transactional WhatsApp path checks)
+//               + the organizer's preference for this kind of broadcast (lib/whatsapp/notificationPreferences)
 //   email       communication.email.enabled (the platform email kill switch)
 // A blocked broadcast is TERMINAL ('failed' with this reason) — it is never retried.
 
@@ -26,11 +27,12 @@ import { isContentTakenDown } from '@/lib/admin/moderation'
 import { effectiveLifecycleStatus } from '@/lib/events/listingTabs'
 import { getCommunicationConfig } from '@/lib/communications/resolveCommunicationConfig'
 import type { ModerationStatus } from '@/lib/admin/moderation'
+import { isBroadcastOff } from '@/lib/whatsapp/notificationPreferences'
 
 export type BroadcastBlockReason =
   | 'organizer_suspended' | 'broadcasts_disabled'
   | 'event_unavailable' | 'event_cancelled' | 'event_not_live'
-  | 'whatsapp_disabled' | 'email_disabled'
+  | 'whatsapp_disabled' | 'whatsapp_type_disabled' | 'email_disabled'
 
 /** Lifecycle states in which an event's attendees must not be broadcast to (beyond `cancelled`). */
 const NOT_LIVE = new Set(['pending_review', 'changes_requested', 'draft', 'unpublished', 'archived'])
@@ -59,6 +61,8 @@ export function eventExecutionBlock(
 /** Why this broadcast may NOT send right now, or null when it may. */
 export async function broadcastExecutionBlock(args: {
   organizerUid: string; eventSlug: string; channel: string
+  /** What a WhatsApp broadcast sends: decides which organizer preference governs it. Email ignores it. */
+  content?: { templateType?: unknown; customTemplate?: unknown }
 }): Promise<BroadcastBlockReason | null> {
   if (await isModerated(args.organizerUid)) return 'organizer_suspended'
   if (!(await getFeatureFlags()).broadcast) return 'broadcasts_disabled'
@@ -72,6 +76,7 @@ export async function broadcastExecutionBlock(args: {
   if (args.channel === 'whatsapp') {
     const pricing = ev?.pricing as { whatsappEnabled?: unknown } | undefined   // ev is non-null past eventExecutionBlock
     if (!comm.whatsapp.enabled || pricing?.whatsappEnabled !== true) return 'whatsapp_disabled'
+    if (args.content && isBroadcastOff(ev, args.content)) return 'whatsapp_type_disabled'
   } else if (args.channel === 'email') {
     if (!comm.email.enabled) return 'email_disabled'
   }

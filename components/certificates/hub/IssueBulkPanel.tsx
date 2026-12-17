@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils/cn'
 import { IconButton } from '@/components/ui'
 import { ErrorBox, Badge, FieldLabel, selectCls, btnGhost } from './ui'
 import GenerateConfirmDialog from './GenerateConfirmDialog'
-import { claimSubmission, type GenerationRequest, type ScopeTotals } from '@/lib/certificates/generationConfirm'
+import { certificateWhatsAppState, claimSubmission, type CertificateWhatsAppState, type GenerationRequest, type ScopeTotals } from '@/lib/certificates/generationConfirm'
 import type { CertApi } from './api'
 import type { CertificateType, CertificateJobScope, SerializedCertificateJob } from '@/lib/certificates/types'
 import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId]/registrations/route'
@@ -95,10 +95,14 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
   // existing flow above exactly once (claimSubmission), and its result or error is shown as before.
   const [confirming, setConfirming] = useState<GenerationRequest | null>(null)
   const [totals, setTotals] = useState<ScopeTotals>(undefined)
+  const [whatsapp, setWhatsapp] = useState<CertificateWhatsAppState>('unknown')
   const submitted = useRef<GenerationRequest | null>(null)
 
   function askToGenerate(request: GenerationRequest) {
     setConfirming(request)
+    // Read each time a dialog opens, so it says what is saved now.
+    setWhatsapp('unknown')
+    api.getWhatsAppPreferences().then(p => setWhatsapp(certificateWhatsAppState(p))).catch(() => setWhatsapp('unknown'))
     if (request.kind === 'all' || request.kind === 'checked_in') {
       setTotals(undefined)
       api.getRegistrationTotals().then(r => setTotals(r.stats)).catch(() => setTotals(null))
@@ -231,7 +235,7 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
 
       {confirming && (
         <GenerateConfirmDialog
-          request={confirming} certificateType={certType} totals={totals} processing={busy}
+          request={confirming} certificateType={certType} totals={totals} whatsapp={whatsapp} processing={busy}
           onCancel={() => setConfirming(null)} onConfirm={() => void confirmGeneration(confirming)}
         />
       )}

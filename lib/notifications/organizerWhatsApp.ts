@@ -34,6 +34,19 @@ async function organizerStopState(normalizedPhone: string): Promise<'ok' | 'opte
   try { return (await isWhatsAppNumberOptedOut(normalizedPhone)) ? 'opted_out' : 'ok' } catch { return 'error' }
 }
 import type { NotificationType } from './catalog'
+import { organizerAlertFor, ORGANIZER_ALERT_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
+import { isOrganizerAlertOffNow } from '@/lib/whatsapp/notificationPreferenceGate'
+
+/** The alert preference could not be read: not sent (the email and the in-app notice still go), like an unreadable STOP. */
+export const ORGANIZER_ALERT_PREFERENCE_UNVERIFIED = 'Not sent — your WhatsApp alert settings could not be checked'
+
+/** Why the organizer's account preference stops this alert, or null. Read fresh on every call. */
+async function alertPreferenceBlock(type: string, organizerUid: string): Promise<string | null> {
+  const alert = organizerAlertFor(type)
+  if (!alert) return null
+  try { return (await isOrganizerAlertOffNow(organizerUid, alert)) ? ORGANIZER_ALERT_SKIP_REASON : null }
+  catch { return ORGANIZER_ALERT_PREFERENCE_UNVERIFIED }
+}
 
 export interface OrganizerWhatsAppArgs {
   type:         NotificationType          // maps to a template via the registry
@@ -102,6 +115,13 @@ export async function sendOrganizerWhatsApp(args: OrganizerWhatsAppArgs): Promis
     }
     console.info(`${T} STEP 4  Template registered for type ✓`)
 
+    // ── The organizer's account preference for this alert (Settings › WhatsApp alerts) ──
+    const alertOff = await alertPreferenceBlock(args.type, args.organizerUid)
+    if (alertOff) {
+      logResult(args, '', '', 'skipped', { error: alertOff })
+      return
+    }
+
     // ── STEP 3 (phone): organizer support phone on file? ───────────────────────
     const contact = await resolveOrganizerPhone(args.organizerUid)
     if (!contact) {
@@ -147,6 +167,12 @@ export async function sendOrganizerWhatsApp(args: OrganizerWhatsAppArgs): Promis
       // Batch 7.2 (L-16) — masked: the full number is personal data and never reaches the console
       ` · Recipient=${maskPhone(normalizedPhone)}`,
     )
+    // The organizer's own choice, as it is now. Before the STOP read, which stays the last check.
+    const alertOffNow = await alertPreferenceBlock(args.type, args.organizerUid)
+    if (alertOffNow) {
+      logResult(args, contact.email, normalizedPhone, 'skipped', { error: alertOffNow })
+      return
+    }
     // ── Batch 7.2 (M-4): STOP re-read IMMEDIATELY before the provider submission (a STOP that arrived while the message
     // was being prepared is honoured). Opted out, or the read failed ⇒ nothing is sent; the skip row records why.
     const stop2 = await organizerStopState(normalizedPhone)

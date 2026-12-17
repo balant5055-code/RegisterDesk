@@ -35,8 +35,10 @@ import { reserveWhatsAppFunding, releaseWhatsAppFunding, confirmationHoldLedgerI
 import { acceptConfirmation } from '@/lib/registrations/whatsappConfirmationAcceptance'
 import { callbackDataFor } from '@/lib/whatsapp/acceptance'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
-import { prepareTicketQrMessage, recordTicketQrFormat } from '@/lib/registrations/whatsappTicketQr'
+import { isWhatsAppTicketQrEnabled, prepareTicketQrMessage, recordTicketQrFormat } from '@/lib/registrations/whatsappTicketQr'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
+import { confirmationPlan } from '@/lib/whatsapp/notificationPreferences'
+import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 import { whatsappConfirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from '@/lib/registrations/confirmationEligibility'
 
 /** The template this retry supports. Anything else is refused by the route. */
@@ -61,6 +63,8 @@ export type WhatsAppRetryResult =
         | 'allowance_exhausted'   // RD-EVENT-COMMERCE-02 — prepaid allowance used up (no legacy balance covers it)
         | 'allowance_required'    // RD-COMMS-P1 — no WhatsApp capacity (and no legacy balance covers it)
         | 'opted_out'             // Phase 5B — the number replied STOP: suppressed, Meta not called, nothing charged
+        | 'preference_off'        // the organizer turned this confirmation off for the event: nothing sent or charged
+        | 'qr_unavailable'        // only the QR ticket is wanted and it could not be prepared: no text fallback
         | 'registration_ineligible' // Batch 7.2 (H-1) — cancelled / refunded / not confirmed NOW: suppressed, nothing charged
       /** Normalized, organizer-safe message. Never contains credentials. */
       error: string
@@ -91,6 +95,10 @@ export interface WhatsAppRetryOptions {
    */
   attemptNonce?: string
 }
+
+/** Shown when the organizer's own preference stops a retry. */
+export const RETRY_PREFERENCE_OFF_MESSAGE =
+  'This type of WhatsApp message is turned off for this event. Turn it on in Communications › WhatsApp preferences, then retry. Nothing was sent or charged.'
 
 export interface WhatsAppRetryArgs {
   registrationId: string
@@ -164,6 +172,11 @@ export async function retryWhatsAppConfirmation(
     return { ok: false, reason: 'registration_missing', error: 'Registration not found.' }
   }
   const reg = regSnap.data() as RegistrationDocument
+
+  // The organizer's preference, before anything is reserved: a retry never sends what the organizer turned off.
+  const qrAvailable = await isWhatsAppTicketQrEnabled()
+  const plan = confirmationPlan(eventData, reg, qrAvailable)
+  if (plan === 'none') return { ok: false, reason: 'preference_off', error: RETRY_PREFERENCE_OFF_MESSAGE }
 
   // The same idempotency guard the live path applies — checked BEFORE the provider is
   // called, so an already-delivered confirmation can never be sent twice.
@@ -254,8 +267,22 @@ export async function retryWhatsAppConfirmation(
   }
 
   // The entry QR as the image header when that feature is on; otherwise the text confirmation resolved above.
-  const ticketQr = await prepareTicketQrMessage({ provider, reg, registrationId: args.registrationId, to: normalizedPhone, attendeeName: reg.attendee.name, eventName: args.eventName })
-  const message  = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
+  let ticketQr = plan === 'text' ? { format: 'off' as const }
+    : await prepareTicketQrMessage({ provider, reg, registrationId: args.registrationId, to: normalizedPhone, attendeeName: reg.attendee.name, eventName: args.eventName })
+  if (plan === 'qr_only' && ticketQr.format !== 'qr') {
+    await giveBack()
+    await recordTicketQrFormat(args.registrationId, ticketQr)
+    return { ok: false, reason: 'qr_unavailable', error: ticketQr.format === 'text' ? ticketQr.reason : 'QR ticket is not available' }
+  }
+  // The preferences as they are NOW (preparing the QR takes seconds): turned off meanwhile ⇒ the hold goes back.
+  const planNow = confirmationPlan(
+    await freshEventForPreferences(args.eventSlug).catch(async (err: unknown) => { await giveBack(); throw err }), reg, qrAvailable)
+  if (ticketQr.format === 'qr' && planNow === 'text') ticketQr = { format: 'off' }
+  if (planNow === 'none' || (planNow === 'qr_only' && ticketQr.format !== 'qr')) {
+    await giveBack()
+    return { ok: false, reason: 'preference_off', error: RETRY_PREFERENCE_OFF_MESSAGE }
+  }
+  const message = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
 
   // Batch 7.2 (H-1) — the registration re-read at the send boundary (after funding, just before the final STOP read and
   // the Meta call): cancelled or refunded since the first check ⇒ the hold is handed back, nothing is sent or charged.

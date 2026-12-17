@@ -160,6 +160,9 @@ export interface RegistrationDocument {
                         // never called, nothing reserved or charged). A distinct value because every other
                         // skip names a different cause (no phone / balance / capacity). Additive only.
                         | 'skipped_opted_out'
+                        // The organizer turned this confirmation off for the event (lib/whatsapp/notificationPreferences):
+                        // nothing sent, reserved or charged. Recorded so turning it on later never sends it.
+                        | 'skipped_by_organizer'
   whatsappSentAt?:        unknown  // Firestore Timestamp — set when successfully sent
   whatsappMessageId?:     string   // Meta wamid when sent
   whatsappFailureReason?: string   // normalized reason when failed / skipped

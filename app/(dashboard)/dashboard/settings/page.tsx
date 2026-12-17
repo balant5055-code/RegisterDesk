@@ -28,6 +28,7 @@ import { PhoneField }                  from '@/components/auth'
 import { formatPhoneNumber }           from '@/lib/communication/phone'
 import { DEFAULT_DIAL_CODE, callingDigitsForDialCode } from '@/lib/communication/countryCodes'
 import { BUSINESS_CONFIG_DEFAULTS } from '@/lib/config/businessConfig'
+import { OrganizerWhatsAppAlerts } from '@/components/communications/OrganizerWhatsAppAlerts'
 /** The PLATFORM support inbox — deliberately not the organizer's own public supportEmail,
  *  which is attendee-facing and would send a closure request straight back to themselves. */
 const PLATFORM_SUPPORT_EMAIL = BUSINESS_CONFIG_DEFAULTS.branding.supportEmail
@@ -728,6 +729,7 @@ export default function SettingsPage() {
   const [commUpd,  setCommUpd]  = useState(true)
   const [commCan,  setCommCan]  = useState(true)
   const [commCert, setCommCert] = useState(true)
+  const [waAlerts, setWaAlerts] = useState<OrganizerSettings['whatsappAlerts'] | null>(null)
 
   // Account
   const [accountName,  setAccountName]  = useState('')
@@ -805,6 +807,7 @@ export default function SettingsPage() {
         setCommUpd(s.sendEventUpdates)
         setCommCan(s.sendEventCancellation)
         setCommCert(s.sendCertificateEmails)
+        setWaAlerts(s.whatsappAlerts)
         setAccountName(s.name)
         setAccountEmail(s.email)
         // Split the stored E.164 back into dial code + national number for editing.
@@ -1365,6 +1368,21 @@ export default function SettingsPage() {
 
         {/* ── Notification Preferences (RD-AUTH-03 Phase 5 — placeholder) ── */}
         <NotificationPreferences hasMobile={!!accountMobileNational.trim()} />
+
+        {/* ── WhatsApp alerts from RegisterDesk to the organizer. Attendee messages are set per event instead. ── */}
+        {waAlerts && (
+          <div id="whatsapp-alerts" className="scroll-mt-24 rounded-xl border border-border bg-muted/20 px-4 py-4">
+            <div className="mb-1 flex items-center gap-2">
+              <MessageSquare className="size-4 shrink-0 text-primary" aria-hidden />
+              <p className="text-[13px] font-semibold text-foreground">WhatsApp alerts</p>
+            </div>
+            <p className="text-[13px] text-muted-foreground">
+              WhatsApp messages RegisterDesk sends to your account mobile, for all your events. They are free. Emails are not affected.
+              Messages to attendees are set per event in Communications › WhatsApp preferences.
+            </p>
+            <OrganizerWhatsAppAlerts initial={waAlerts} />
+          </div>
+        )}
 
         {/* ── Session Info ── */}
         <div className="rounded-xl border border-border bg-muted/20 px-4 py-4">

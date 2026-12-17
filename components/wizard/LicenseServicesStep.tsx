@@ -668,6 +668,7 @@ export function LicenseServicesStep({
                 </div>
                 <Switch checked={payg.whatsappCancellationEnabled} disabled={locked} onChange={v => setFlag('whatsappCancellationEnabled', v)} label={`${payg.whatsappCancellationEnabled ? 'Disable' : 'Enable'} cancellation notice on WhatsApp`} />
               </div>
+              <p className="mt-3 text-[12px] text-muted-foreground">This is the main WhatsApp switch for the event. Choose which messages are sent in Communications › WhatsApp preferences.</p>
             </ServiceCard>
             {!payg.whatsappEnabled && (coverage?.purchased.whatsapp ?? 0) > 0 && (
               <p className="mt-2 flex items-start gap-1.5 text-[12px] text-muted-foreground"><Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />WhatsApp is off. Your purchased allowance is kept: {(coverage?.remaining.whatsapp ?? 0).toLocaleString('en-IN')} messages available.</p>

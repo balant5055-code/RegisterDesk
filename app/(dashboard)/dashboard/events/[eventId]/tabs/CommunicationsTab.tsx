@@ -17,6 +17,7 @@ import { withEventParam } from '@/lib/events/eventContext'
 import { increaseLimitHref } from '@/lib/wallet/purchaseIntent'
 import { LICENSE_SERVICES_CTA } from '@/lib/communications/capacity'
 import { CancellationNoticesCard } from './CancellationNoticesCard'
+import { WhatsAppPreferences } from '@/components/communications/WhatsAppPreferences'
 
 // RD-COMMS-01 Phase 2B: SMS availability comes from the canonical capability SSOT. SMS has
 // no transport, so it can never be "Active" — it renders as Unavailable and is never priced.
@@ -289,6 +290,8 @@ export default function CommunicationsTab({ event, token }: Props) {
           />
         )}
       </section>
+
+      {event.draftId && <WhatsAppPreferences key={event.draftId} eventId={event.draftId} />}
 
       {hasCommChannels && <BillingNote />}
 

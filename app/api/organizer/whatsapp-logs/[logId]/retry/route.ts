@@ -76,6 +76,9 @@ const REASON_STATUS: Record<string, number> = {
   opted_out:            409,
   // Batch 7.2 (H-1) — cancelled / refunded / not confirmed now: the state conflicts with a confirmation; nothing sent or charged.
   registration_ineligible: 409,
+  // The organizer turned this message type off for the event; or wants only a QR that could not be prepared.
+  preference_off: 409,
+  qr_unavailable: 502,
 }
 
 /** Batch 7.2 (L-6) — one entry of a confirmation row's retry history: who pressed Retry, and what came of it. */
@@ -208,6 +211,14 @@ export async function POST(
     await logRef.update({ status: 'skipped', error: result.error, updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, 'opted_out') })
       .catch(err => console.error('[whatsapp-retry] suppression record failed:', err))
     return NextResponse.json({ success: false, error: result.error }, { status: REASON_STATUS.opted_out })
+  }
+
+  // The organizer's own preference stopped it: nothing was attempted, so the row goes back exactly as it was and can
+  // be retried once the preference is on again.
+  if (!result.ok && result.reason === 'preference_off') {
+    await logRef.update({ status: log.status, updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, 'preference_off') })
+      .catch(err => console.error('[whatsapp-retry] claim release failed:', err))
+    return NextResponse.json({ success: false, error: result.error }, { status: REASON_STATUS.preference_off })
   }
 
   // Batch 7.2 (H-1) — the registration became ineligible after the claim (re-read before funding and again before Meta):

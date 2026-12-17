@@ -30,6 +30,7 @@ import { callbackDataFor, recordMessageAcceptance, withPersistRetry, unknownLogI
 import { reserveWhatsAppFunding, releaseWhatsAppFunding } from './funding'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from './failureReason'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from './broadcastConsent'
+import { freshEventForPreferences } from './notificationPreferenceGate'
 import { createAttendeeNotification, ATTENDEE_RECIPIENT_KEY, type AttendeeAudience } from '@/lib/notifications/attendeeOutbox'
 import type { AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
 import {
@@ -306,6 +307,11 @@ export async function deliverEventCancelledWhatsApp(a: Extract<AttendeeAudience,
     return { kind: 'skip', reason: CAPACITY_SKIP_REASON }
   }
   const giveBack = () => releaseWhatsAppFunding(fundingKey).catch(err => { console.error('[whatsapp/event-cancellation] hold release failed', err instanceof Error ? err.message : err); return false })
+
+  // The event's switches as they are NOW: turned off since the check above ⇒ the hold goes back, nothing is sent.
+  let eventProblemNow: string | null
+  try { eventProblemNow = eventGateProblem((await freshEventForPreferences(a.eventSlug))?.pricing) } catch { await giveBack(); return { kind: 'failed', error: 'event settings could not be read' } }
+  if (eventProblemNow) { await giveBack(); return { kind: 'skip', reason: eventProblemNow } }
 
   // STOP — again, IMMEDIATELY before the provider call. Opted out or unreadable ⇒ the hold goes back, nothing is sent.
   let optedOutNow: boolean

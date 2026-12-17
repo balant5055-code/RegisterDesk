@@ -39,6 +39,8 @@ import { reserveWhatsAppFunding, releaseWhatsAppFunding } from './funding'
 import { callbackDataFor, recordMessageAcceptance, unknownLogId, withPersistRetry, type MessageAcceptanceResult } from './acceptance'
 import { describeUncertainWhatsAppOutcome, isWhatsAppDeliveryUncertain } from './failureReason'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from './broadcastConsent'
+import { isWhatsAppCategoryOff, preferenceSkipLogId, WHATSAPP_PREFERENCE_SKIP_REASON } from './notificationPreferences'
+import { freshEventForPreferences } from './notificationPreferenceGate'
 
 const TEMPLATE_KEY = 'event_ticket_qr' as const
 
@@ -75,7 +77,7 @@ export async function stageTeamMemberTicketQrs(registrationId: string): Promise<
       (RegistrationDocument & { memberModel?: string; memberIds?: unknown }) | undefined
     if (!reg || reg.memberModel !== MEMBER_MODEL_V2 || !Array.isArray(reg.memberIds) || reg.whatsappStatus) return []
     if (whatsappConfirmationSkipReason(reg as unknown as NoticeRegistration)) return []
-    if (!await eventHasWhatsApp(reg.eventSlug)) return []
+    if (await memberTicketEventBlock(reg.eventSlug)) return []
     // memberIds[0] is the lead: the registration message carries that QR.
     const members = (reg.memberIds as unknown[]).slice(1).filter((id): id is string => typeof id === 'string' && id !== '')
     return await Promise.all(members.map(id => stageOne(registrationId, id)))
@@ -90,7 +92,7 @@ export async function sendReplacementMemberTicketQr(memberId: string): Promise<v
   try {
     if (!await isWhatsAppTicketQrEnabled()) return
     const m = (await adminDb.collection(REGISTRATION_MEMBERS_COLLECTION).doc(memberId).get()).data() as RegistrationMemberDoc | undefined
-    if (!m || !await eventHasWhatsApp(m.eventSlug)) return
+    if (!m || await memberTicketEventBlock(m.eventSlug)) return
     await deliverAttendeeNow(await stageOne(m.registrationId, memberId))
   } catch (err) {
     console.error(`[whatsapp-qr] replacement ticket not queued for ${memberId}:`, err)
@@ -103,9 +105,11 @@ async function stageOne(registrationId: string, memberId: string): Promise<strin
   return id
 }
 
-async function eventHasWhatsApp(eventSlug: string): Promise<boolean> {
-  const ev = await adminDb.collection('events').doc(eventSlug).get()
-  return (ev.get('pricing') as { whatsappEnabled?: unknown } | undefined)?.whatsappEnabled === true
+/** The event's main WhatsApp switch, then the organizer's "team member QR tickets" preference; null when both allow it. */
+async function memberTicketEventBlock(eventSlug: string): Promise<'event_whatsapp_disabled' | 'organizer_disabled' | null> {
+  const ev = await freshEventForPreferences(eventSlug)
+  if ((ev?.pricing as { whatsappEnabled?: unknown } | undefined)?.whatsappEnabled !== true) return 'event_whatsapp_disabled'
+  return isWhatsAppCategoryOff(ev, 'teamMemberQr') ? 'organizer_disabled' : null
 }
 
 /** Deliver what was queued, a few at a time, starting none after the deadline (the outbox cron sends the rest). */
@@ -134,7 +138,8 @@ export async function deliverMemberTicketQr(a: { registrationId: string; memberI
 
   const comm = await getCommunicationConfig()
   if (!comm.whatsapp.enabled) return { kind: 'skip', reason: 'whatsapp_disabled' }
-  if (!await eventHasWhatsApp(eventSlug)) return { kind: 'skip', reason: 'event_whatsapp_disabled' }
+  const eventBlock = await memberTicketEventBlock(eventSlug)
+  if (eventBlock === 'event_whatsapp_disabled') return { kind: 'skip', reason: eventBlock }
   const provider = await getMetaProvider()
   if (!provider) return { kind: 'skip', reason: 'whatsapp_not_configured' }
 
@@ -152,6 +157,12 @@ export async function deliverMemberTicketQr(a: { registrationId: string; memberI
     await recordOnMember(a.memberId, { status, reason: error, ...(recipient ? { via: recipient.via } : {}) })
   }
 
+  // Terminal, like STOP: turning the preference back on later does not send this one.
+  const turnedOff = async (): Promise<AttendeeEmailOutcome> => {
+    await record('skipped', WHATSAPP_PREFERENCE_SKIP_REASON, preferenceSkipLogId(unitKey))
+    return { kind: 'skip', reason: 'organizer_disabled' }
+  }
+  if (eventBlock) return turnedOff()
   if (!recipient) {
     await record('skipped', 'No usable phone number for this team member or the booking', `waskip_${unitKey}`)
     return { kind: 'skip', reason: 'no_phone' }
@@ -200,6 +211,7 @@ export async function deliverMemberTicketQr(a: { registrationId: string; memberI
       await giveBack()
       return { kind: 'skip', reason: now.ok ? 'ticket_changed' : now.reason }
     }
+    if (isWhatsAppCategoryOff(await freshEventForPreferences(eventSlug), 'teamMemberQr')) { await giveBack(); return turnedOff() }
     if (await isWhatsAppNumberOptedOut(recipient.to)) { await giveBack(); return stopped() }
   } catch (err) {
     await giveBack()

@@ -12,6 +12,8 @@
 // interruption never re-send (WhatsApp has no provider-side idempotency).
 
 import { whatsappBroadcastSendBlock, WHATSAPP_SKIP_REASONS, type WhatsAppBroadcastBlock } from '@/lib/whatsapp/broadcastConsent'
+import { isBroadcastOff, WHATSAPP_PREFERENCE_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
+import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 import { recipientPhoneKeyFields } from '@/lib/whatsapp/recipientKey'
 import { FieldPath, FieldValue } from 'firebase-admin/firestore'
 import { adminDb }       from '@/lib/firebase/admin'
@@ -224,7 +226,7 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
       // RD-COMMS-P2-B — every chunk re-checks the authoritative organizer / event / feature /
       // WhatsApp state; a blocked broadcast fails (terminal, with its reason) instead of sending on.
       // Its settlement then keeps accepted units billed and unknown ones held (Batch A rules).
-      const block = await broadcastExecutionBlock({ organizerUid: job.organizerUid, eventSlug: job.eventSlug, channel: 'whatsapp' })
+      const block = await broadcastExecutionBlock({ organizerUid: job.organizerUid, eventSlug: job.eventSlug, channel: 'whatsapp', content: job })
       if (block) return { ok: false, error: blockedJobError(block) }
       const provider = await getMetaProvider()
       if (!provider) return { ok: false, error: 'WhatsApp provider is not configured' }
@@ -338,6 +340,17 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
       if (consentBlock) {
         await recipientRef.update({ skipped: true, skipReason: consentBlock }).catch(() => undefined)
         await writeBroadcastLog(`bcskip_${job.jobId}_${item.__id}`, { ...baseLog, status: 'skipped', error: WHATSAPP_SKIP_REASONS[consentBlock], costPaise: 0 })
+        return { ok: true, skipped: true }
+      }
+
+      // The organizer's preference as it is NOW: turned off while the job runs ⇒ everyone left is skipped (final, like
+      // STOP) and settlement returns their units. Cannot read ⇒ not sent.
+      let typeOff: boolean
+      try { typeOff = isBroadcastOff(await freshEventForPreferences(job.eventSlug), job) }
+      catch { return { ok: false, error: 'WhatsApp preferences could not be checked; not sent' } }
+      if (typeOff) {
+        await recipientRef.update({ skipped: true, skipReason: 'organizer_disabled' }).catch(() => undefined)
+        await writeBroadcastLog(`bcskip_${job.jobId}_${item.__id}`, { ...baseLog, status: 'skipped', error: WHATSAPP_PREFERENCE_SKIP_REASON, costPaise: 0 })
         return { ok: true, skipped: true }
       }
 

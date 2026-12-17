@@ -9,20 +9,22 @@ import { btnGhost, btnPrimary } from './ui'
 import { CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
 import type { CertificateType } from '@/lib/certificates/types'
 import {
-  GENERATION_SCOPE_LABELS, generationCountText, generationFacts, type GenerationRequest, type ScopeTotals,
+  GENERATION_SCOPE_LABELS, generationCountText, generationFacts, type CertificateWhatsAppState, type GenerationRequest, type ScopeTotals,
 } from '@/lib/certificates/generationConfirm'
 
 interface Props {
   request:         GenerationRequest
   certificateType: CertificateType
   totals:          ScopeTotals
+  /** The event's saved preference for certificate messages. */
+  whatsapp:        CertificateWhatsAppState
   /** true from the click on "Yes, generate" until the existing flow answers. */
   processing:      boolean
   onCancel:        () => void
   onConfirm:       () => void
 }
 
-export default function GenerateConfirmDialog({ request, certificateType, totals, processing, onCancel, onConfirm }: Props) {
+export default function GenerateConfirmDialog({ request, certificateType, totals, whatsapp, processing, onCancel, onConfirm }: Props) {
   // While the request is on its way there is nothing to cancel: closing would only hide it.
   const cancel = () => { if (!processing) onCancel() }
   const rows: [string, string][] = [
@@ -56,7 +58,7 @@ export default function GenerateConfirmDialog({ request, certificateType, totals
         <div>
           <p className="text-[13px] font-semibold text-foreground">What happens next</p>
           <ul className="mt-1.5 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed text-muted-foreground">
-            {generationFacts(request).map(fact => <li key={fact}>{fact}</li>)}
+            {generationFacts(request, whatsapp).map(fact => <li key={fact}>{fact}</li>)}
           </ul>
         </div>
       </div>

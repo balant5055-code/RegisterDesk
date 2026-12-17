@@ -55,6 +55,7 @@ import { publishedPaymentReversals } from '@/lib/licensing/paymentReversalRules'
 import { legacyTierOrderNeedsReview, flagLegacyTierReview, LEGACY_TIER_REVIEW_MESSAGE } from '@/lib/licensing/legacyTierReview'
 import { businessConfig } from '@/lib/config/businessConfigService'
 import { REFUND_WINDOW_HOURS, isValidRefundWindowHours } from '@/lib/wallet/serviceRequestRules'
+import { WHATSAPP_PREFERENCES_FIELD, explicitWhatsAppPreferences } from '@/lib/whatsapp/notificationPreferences'
 import { REFUND_REQUEST_WINDOW_FIELD, REFUND_WINDOW_CLOSURE_FIELD, REFUND_WINDOW_OVERRIDE_FIELD, policyHoursOf } from '@/lib/events/refundRequestWindow'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow } from '@/lib/notifications/outbox'
 import { eventReviewAlert } from '@/lib/notifications/actionAlerts'
@@ -796,6 +797,12 @@ export async function POST(req: NextRequest): Promise<NextResponse<PublishApiRes
                 ? { mode: 'hours', hours: platformWindowHours, setAt: FieldValue.serverTimestamp(), setBy: 'platform_default' }
                 : null
           return { ...(policy ? { [REFUND_REQUEST_WINDOW_FIELD]: policy } : {}), ...keep(REFUND_WINDOW_CLOSURE_FIELD), ...keep(REFUND_WINDOW_OVERRIDE_FIELD) }
+        })(),
+        // The organizer's WhatsApp notification preferences: carried across this full overwrite, or a category turned
+        // OFF would silently come back ON. The live copy (read in this transaction), else the draft's: both are written together.
+        ...(() => {
+          const from = [existingSnap.data(), draft].find(d => explicitWhatsAppPreferences(d)) as Record<string, unknown> | undefined
+          return from ? { [WHATSAPP_PREFERENCES_FIELD]: from[WHATSAPP_PREFERENCES_FIELD] } : {}
         })(),
         // RD-EVENT-15 — PRESERVED across republish, for the same reason.
         ...(keepWaitlistEnabled ? { waitlistEnabled: true } : {}),

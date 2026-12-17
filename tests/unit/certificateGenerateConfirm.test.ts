@@ -41,6 +41,7 @@ type El = ReactElement<Props>
 
 const calls: { path: string; method: string; body: unknown }[] = []
 let postReply: () => Promise<{ status: number; body: unknown }>
+let preferences: object = {}
 const JOB = { jobId: 'J1', status: 'completed', scope: 'all', counts: { total: 3, processed: 3, succeeded: 3, failed: 0 } }
 const people = ['r1', 'r2', 'r3'].map(id => ({ id, status: 'confirmed', attendee: { name: `Person ${id}`, email: `${id}@rd.test` } }))
 
@@ -52,6 +53,7 @@ beforeEach(() => {
     calls.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : null })
     const r = path.endsWith('/process') ? { status: 200, body: { result: { done: true }, job: JOB } }
       : method === 'POST' ? await postReply()
+      : path === '/whatsapp-preferences' ? { status: 200, body: preferences }
       : path.startsWith('/registrations') ? { status: 200, body: { registrations: path.includes('all=true') ? people : [], stats: { confirmed: 1234, checkedIn: 56 } } }
       : path.endsWith('/stats') ? { status: 200, body: { certificateCapacity: { state: 'available', purchased: 10, available: 9, manageHref: '/x' } } }
       : { status: 200, body: { jobs: [] } }
@@ -140,7 +142,7 @@ describe.each(openers)('%s', (_name, open, expected) => {
 
 describe('what the dialog says', () => {
   const html = (request: GenerationRequest, o: Partial<Parameters<typeof GenerateConfirmDialog>[0]> = {}) =>
-    renderToStaticMarkup(createElement(GenerateConfirmDialog, { request, certificateType: 'runner_up', totals: undefined, processing: false, onCancel() {}, onConfirm() {}, ...o }))
+    renderToStaticMarkup(createElement(GenerateConfirmDialog, { request, certificateType: 'runner_up', totals: undefined, whatsapp: 'on', processing: false, onCancel() {}, onConfirm() {}, ...o }))
 
   it('shows scope, count and certificate type', async () => {
     click('Checked-in'); await settle()
@@ -155,7 +157,7 @@ describe('what the dialog says', () => {
     expect(generationCountText({ kind: 'selected', registrationIds: ['a', 'b'] }, null)).toBe('2')
   })
   it('WhatsApp is described as conditional, email as not sent', () => {
-    const t = generationFacts({ kind: 'all' }).join(' ')
+    const t = generationFacts({ kind: 'all' }, 'on').join(' ')
     expect(t).toMatch(/may be sent a WhatsApp message.*only if.*opted out.*not guaranteed/)
     expect(t).toContain('No email is sent')
     // The wording stands on these facts in the code.
@@ -164,12 +166,22 @@ describe('what the dialog says', () => {
     const gen = readFileSync('lib/certificates/generate.ts', 'utf8')
     expect(gen.indexOf('if (existing) return')).toBeLessThan(gen.indexOf('sendCertificateWhatsApp({'))
   })
+  it.each([[false, 'off', 'No WhatsApp message will be sent'], [true, 'on', 'may be sent a WhatsApp message']] as const)('each time it opens it reads the saved preference (certificate messages on = %s)', async (on, state, words) => {
+    preferences = { eventWhatsApp: true, platform: { whatsapp: true }, categories: { certificateReady: on } }
+    click('All confirmed')
+    expect(dialog()!.props.whatsapp).toBe('unknown')             // no promise before the answer
+    await settle(); await settle()
+    expect(dialog()!.props.whatsapp).toBe(state)
+    expect(html({ kind: 'all' }, { whatsapp: dialog()!.props.whatsapp })).toContain(words)
+    expect(posts()).toEqual([])
+  })
   it('the Check-in screen’s existing confirmation carries the same disclosure, on the same job engine', () => {
     const t = CHECKIN_GENERATION_FACTS.join(' ')
-    expect(t).toContain(generationFacts({ kind: 'all' }).find(f => f.includes('WhatsApp'))!)
+    expect(readFileSync('components/certificates/CertificateWhatsAppFact.tsx', 'utf8')).toContain('certificateWhatsAppFact(state)')
     expect(t).toMatch(/Existing certificates are reused and don’t trigger another message.*No email is sent/)
     const bar = readFileSync('app/(dashboard)/dashboard/check-in/operations/BulkActionBar.tsx', 'utf8')
     const action = bar.slice(bar.indexOf('const certificates = '), bar.indexOf('const sendEmail = '))
+    expect(action).toContain('<CertificateWhatsAppFact eventId={eventId} />')
     expect(action).toContain('CHECKIN_GENERATION_FACTS.map(')
     expect(action).toMatch(/onConfirm: \(\) => \{ setConfirm\(null\); void run\('certs'/)   // nothing is sent before it
     expect(action.match(/certificates\/jobs`/g)).toHaveLength(1)
@@ -181,7 +193,7 @@ describe('what the dialog says', () => {
     expect(busy.match(/<button[^>]*disabled=""/g)).toHaveLength(2)
     const onCancel = vi.fn()
     for (const processing of [true, false]) {
-      const el = GenerateConfirmDialog({ request: { kind: 'all' }, certificateType: 'custom', totals: null, processing, onCancel, onConfirm() {} }) as El
+      const el = GenerateConfirmDialog({ request: { kind: 'all' }, certificateType: 'custom', totals: null, whatsapp: 'unknown', processing, onCancel, onConfirm() {} }) as El
       ;(el.props.onClose as () => void)()                         // Escape, backdrop and the X
       expect(onCancel).toHaveBeenCalledTimes(processing ? 0 : 1)
     }
