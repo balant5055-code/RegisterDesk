@@ -182,7 +182,6 @@ function ComposedBody({
         isFreeEvent={isFreeEvent}
         passes={passes}
         // RD-CUSTOM-AUDIT-03 — the hero's "Hosted by" follows "Show organizer info", like every section.
-        organizerVerified={showOrg && Boolean((organizer as { verified?: boolean } | null | undefined)?.verified)}
         organizerName={showOrg ? organizer?.name : undefined}
         registerHref={`#${registrationTargetId}`}
       />

@@ -13,6 +13,8 @@ import { cn } from '@/lib/utils/cn'
 import type { AgendaSession, Speaker, ConferenceTrack } from '@/components/wizard/eventDetailsConfig'
 import { ConfSection, SectionHead, Aside, CARD, HEAD_GAP, initialsOf, type Tone } from './editorial/primitives'
 
+const sessionsLabel = (n: number) => `${n} ${n === 1 ? 'session' : 'sessions'}`
+
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
 function fmtDate(d: string) {
@@ -99,7 +101,7 @@ export function ConferenceAgenda({ agenda, speakers, tracks, index, tone = 'pape
             type="button"
             onClick={() => setActiveTrack(trackName)}
             className={cn(
-              'inline-flex h-8 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-fs-xs font-semibold transition-colors',
+              'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-fs-xs font-semibold transition-colors',
               'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2',
               isActive
                 ? 'border-hero-ink bg-hero-ink text-ink-on-media'
@@ -121,8 +123,8 @@ export function ConferenceAgenda({ agenda, speakers, tracks, index, tone = 'pape
       return (
         <li key={session.id} className="flex items-center gap-2.5 rounded-[var(--radius-control)] border border-dashed border-border-strong/70 px-3.5 py-2.5 text-fs-xs text-muted-foreground">
           <Coffee className="size-3.5 shrink-0" aria-hidden />
-          <span className="font-semibold tabular-nums">{fmtTime(session.startTime)}</span>
-          <span className="truncate">{session.title}</span>
+          <span className="shrink-0 whitespace-nowrap font-semibold tabular-nums">{fmtTime(session.startTime)}</span>
+          <span className="min-w-0 break-words">{session.title}</span>
         </li>
       )
     }
@@ -181,7 +183,7 @@ export function ConferenceAgenda({ agenda, speakers, tracks, index, tone = 'pape
     <div className="rounded-[var(--radius-control)] bg-hero-ink px-4 py-3 text-ink-on-media">
       <div className="flex items-baseline justify-between gap-3">
         <span className="text-fs-2xs font-semibold uppercase tracking-[0.18em] text-ink-on-media/60">Day {String(i + 1).padStart(2, '0')}</span>
-        <span className="text-fs-2xs font-medium text-ink-on-media/60">{sorted.filter(s => s.date === date && !s.isBreak).length} sessions</span>
+        <span className="text-fs-2xs font-medium text-ink-on-media/60">{sessionsLabel(sorted.filter(s => s.date === date && !s.isBreak).length)}</span>
       </div>
       <p className="mt-0.5 text-fs-md font-semibold">{fmtDate(date)}</p>
     </div>
@@ -194,7 +196,7 @@ export function ConferenceAgenda({ agenda, speakers, tracks, index, tone = 'pape
         kicker="Programme"
         title="The timetable"
         lead="Every session, hour by hour, across the conference."
-        aside={<Aside>{sessionTotal} sessions{dates.length > 1 ? ` · ${dates.length} days` : ''}</Aside>}
+        aside={<Aside>{sessionsLabel(sessionTotal)}{dates.length > 1 ? ` · ${dates.length} days` : ''}</Aside>}
       />
 
       {/* ── Wide screens: a column per day ── */}

@@ -1,4 +1,4 @@
-import { Globe, Mail, Phone, ExternalLink, BadgeCheck, ChevronRight } from 'lucide-react'
+import { Globe, Mail, Phone, ExternalLink, ChevronRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
@@ -40,10 +40,7 @@ export function OrganizerSection({ organizer, showSocial }: {
 
         {/* Info */}
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="text-base font-bold text-foreground">{organizer.name}</p>
-            <BadgeCheck className="size-4 shrink-0 text-action" aria-label="Verified organizer" />
-          </div>
+          <p className="text-base font-bold text-foreground">{organizer.name}</p>
 
           {/* Contact links */}
           <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5">

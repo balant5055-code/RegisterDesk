@@ -95,7 +95,7 @@ function Photo({ speaker, className, big }: { speaker: Speaker; className?: stri
     // eslint-disable-next-line @next/next/no-img-element
     <img src={speaker.photoUrl} alt="" loading="lazy" className={cn('absolute inset-0 size-full object-cover transition-transform duration-700 ease-out', className)} />
   ) : (
-    <span aria-hidden className={cn('absolute inset-0 flex items-center justify-center', className)} style={{ backgroundImage: 'var(--action-gradient)' }}>
+    <span aria-hidden className={cn('absolute inset-0 flex items-center justify-center', big && 'pb-[45%] sm:pb-[30%]', className)} style={{ backgroundImage: 'var(--action-gradient)' }}>
       <span className={cn('font-semibold text-white/85', big ? 'text-[4.5rem]' : 'text-fs-3xl')}>{initialsOf(speaker.name)}</span>
     </span>
   )
@@ -103,7 +103,7 @@ function Photo({ speaker, className, big }: { speaker: Speaker; className?: stri
 
 function Socials({ speaker }: { speaker: Speaker }) {
   if (!speaker.social?.linkedin && !speaker.social?.twitter) return null
-  const cls = 'relative z-[2] flex size-8 items-center justify-center rounded-full border border-border/80 bg-card text-muted-foreground transition-colors hover:border-action/40 hover:text-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action'
+  const cls = 'relative z-[2] flex size-10 items-center justify-center rounded-full border border-border/80 bg-card text-muted-foreground transition-colors hover:border-action/40 hover:text-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action'
   return (
     <div className="flex items-center gap-1.5">
       {speaker.social.linkedin && (

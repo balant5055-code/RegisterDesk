@@ -25,7 +25,7 @@ import { MilestoneNotice } from '@/components/event-templates/shared/registratio
 import { formatBenefits } from '@/components/event-templates/shared/registration/benefitLabels'
 import type { ResolvedMilestoneAlert } from '@/lib/events/milestoneAlerts'
 import { FEES_ADDED_AT_CHECKOUT_NOTE, TAX_INCLUSIVE_NOTE } from '@/lib/pricing/copy'
-import { ConfSection, SectionHead, Aside, FIELD, NUM, idx, type Tone } from './editorial/primitives'
+import { ConfSection, SectionHead, Aside, FIELD, HEAD_GAP, NUM, idx, type Tone } from './editorial/primitives'
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -56,6 +56,8 @@ interface ConferenceTicketsProps {
   /** EVENT-TOTAL milestone, resolved server-side. Absent ⇒ nothing renders. */
   eventMilestoneAlert?: ResolvedMilestoneAlert | null
   registrationOpen: boolean
+  /** Registration is open but every public pass is sold out. */
+  soldOut?:         boolean
   closedMessage:    string
   /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
   hiddenPasses?:    HiddenPasses
@@ -66,7 +68,7 @@ interface ConferenceTicketsProps {
 // ─── Component ─────────────────────────────────────────────────────────────────
 
 export function ConferenceTickets({
-  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, closedMessage, hiddenPasses, index, tone = 'paper',
+  passes, isFreeEvent, attendeePaysFees = false, slug, availability, eventMilestoneAlert, registrationOpen, soldOut: allSoldOut = false, closedMessage, hiddenPasses, index, tone = 'paper',
 }: ConferenceTicketsProps) {
   const visible = passes.filter(p => {
     if (p.status === 'inactive') return false
@@ -113,13 +115,13 @@ export function ConferenceTickets({
       <SectionHead
         index={index}
         kicker="Passes"
-        title={isFreeEvent ? 'Reserve your place' : 'Choose your pass'}
-        lead={!isFreeEvent && visible.length > 0 ? `${priceNote} · Limited seats available` : undefined}
+        title={allSoldOut ? 'Passes are sold out' : isFreeEvent ? 'Reserve your place' : 'Choose your pass'}
+        lead={allSoldOut ? 'Every pass for this conference has been taken.' : !isFreeEvent && visible.length > 0 ? `${priceNote} · Limited seats available` : undefined}
         aside={visible.length > 1 ? <Aside>{visible.length} passes</Aside> : undefined}
       />
 
       {!registrationOpen ? (
-        <div className="mt-10 flex flex-col items-center gap-3 rounded-panel border border-border/70 bg-card px-6 py-14 text-center">
+        <div className={cn(HEAD_GAP, 'flex flex-col items-center gap-3 rounded-panel border border-border/70 bg-card px-6 py-10 text-center sm:py-14')}>
           <Lock className="size-6 text-hero-accent-rule" strokeWidth={1.5} aria-hidden />
           <p className="text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">Registrations closed</p>
           <p className="max-w-sm text-fs-sm text-muted-foreground">
@@ -127,9 +129,10 @@ export function ConferenceTickets({
           </p>
         </div>
       ) : visible.length === 0 ? (
-        <div className="mt-10 flex flex-col items-center gap-2 rounded-panel border border-border/70 bg-card px-6 py-14 text-center">
-          <p className="text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">{notice?.title ?? 'Passes coming soon'}</p>
-          <p className="text-fs-sm text-muted-foreground">{notice?.body ?? 'Check back shortly — passes will be available soon.'}</p>
+        <div className={cn(HEAD_GAP, 'flex flex-col items-center gap-2 rounded-panel border border-border/70 bg-card px-6 py-10 text-center sm:py-14')}>
+          <p className="text-balance text-fs-xl font-semibold tracking-[-0.02em] text-hero-ink">{allSoldOut ? 'Sold out' : notice?.title ?? 'Passes coming soon'}</p>
+          <p className="max-w-[60ch] text-balance text-fs-sm leading-relaxed text-muted-foreground">{allSoldOut ? 'There are no passes left for this event.' : notice?.body ?? 'Check back shortly — passes will be available soon.'}</p>
+          {allSoldOut && <DownloadTicketLink slug={slug} className="min-h-10" />}
         </div>
       ) : (
         <>
@@ -148,6 +151,9 @@ export function ConferenceTickets({
                 : visible.length === 2 ? 'sm:grid-cols-2 lg:mx-auto lg:max-w-4xl'
                 : visible.length === 4 ? 'sm:grid-cols-2 xl:grid-cols-4'
                 : 'sm:grid-cols-2 lg:grid-cols-3',
+              // Two columns and an odd count: the last badge hangs in the middle, not beside a hole.
+              visible.length > 1 && visible.length % 2 === 1
+                && 'sm:max-lg:[&>li:last-child]:col-span-2 sm:max-lg:[&>li:last-child]:mx-auto sm:max-lg:[&>li:last-child]:w-[calc(50%-0.75rem)]',
             )}
           >
             {visible.map((pass, i) => {
@@ -177,15 +183,17 @@ export function ConferenceTickets({
             </div>
           )}
 
+          {!allSoldOut && (
           <p className="mt-8 flex items-center justify-center gap-2 text-center text-fs-xs text-muted-foreground">
             <ShieldCheck className="size-4 shrink-0 text-action/60" aria-hidden />
             Secure checkout · Instant confirmation · Group discounts available for 10+ attendees
           </p>
+          )}
 
           {/* 2026-10-06: the way back to an existing ticket — this bespoke section never
               carried the shared TicketSection's link. Same placement as there. */}
           <div className="mt-4 flex justify-center">
-            <DownloadTicketLink slug={slug} />
+            <DownloadTicketLink slug={slug} className="min-h-10" />
           </div>
         </>
       )}
@@ -252,9 +260,9 @@ function PassCard({
             <AvailabilityBadge avail={avail} />
           </div>
           <h3 className="relative mt-3 line-clamp-2 text-fs-lg font-semibold leading-snug sm:min-h-[2lh]">{pass.name}</h3>
-          <p className="relative mt-4 flex items-baseline gap-2">
+          <p className="relative mt-4 flex flex-wrap items-baseline gap-x-2 gap-y-1">
             <span className={cn('text-[2.25rem] text-white', NUM)}>{isFree ? 'Free' : fmtINR(passDisplayPrice(pass))}</span>
-            {!isFree && <span className="text-fs-xs text-white/65">incl. all taxes</span>}
+            {!isFree && <span className="whitespace-nowrap text-fs-xs text-white/65">incl. all taxes</span>}
           </p>
         </div>
 
@@ -302,7 +310,7 @@ function PassCard({
                   type="button"
                   onClick={() => setOpen(o => !o)}
                   aria-expanded={open}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-[var(--radius-control)] text-fs-xs font-semibold text-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action"
+                  className="mt-1 inline-flex min-h-10 items-center gap-1.5 rounded-[var(--radius-control)] text-fs-xs font-semibold text-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action"
                 >
                   {open ? <Minus className="size-3.5" aria-hidden /> : <Plus className="size-3.5" aria-hidden />}
                   {open ? 'Show fewer' : `${hidden} more included`}

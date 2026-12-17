@@ -48,10 +48,10 @@ export const CARD = 'rounded-panel border border-border/70 bg-card shadow-[0_1px
 export const GLASS = 'rounded-panel border border-white/10 bg-white/[0.04]'
 
 export const OUTLINE_ACTION =
-  'inline-flex h-10 items-center justify-center gap-2 rounded-[var(--radius-control)] border border-border/80 bg-card px-4 text-fs-sm font-semibold text-hero-ink transition-colors hover:border-action/40 hover:text-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2'
+  'inline-flex h-11 items-center justify-center gap-2 rounded-[var(--radius-control)] border border-border/80 bg-card px-4 text-fs-sm font-semibold text-hero-ink transition-colors hover:border-action/40 hover:text-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2'
 
 export const INK_ACTION =
-  'inline-flex h-10 items-center justify-center gap-2 rounded-[var(--radius-control)] bg-hero-ink px-4 text-fs-sm font-semibold text-ink-on-media transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2'
+  'inline-flex h-11 items-center justify-center gap-2 rounded-[var(--radius-control)] bg-hero-ink px-4 text-fs-sm font-semibold text-ink-on-media transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2'
 
 /** `01` for 0. */
 export const idx = (n: number) => String(n + 1).padStart(2, '0')
@@ -75,7 +75,9 @@ export function ConfSection({
     <section
       id={id}
       className={cn(
-        CONF_SCROLL_MT, CONF_BAND, 'relative overflow-hidden',
+        // `clip`, not `hidden`: `hidden` makes the band a scroll container, which switched off
+        // position:sticky inside it ("At a glance") and cut off anything reaching past its edge.
+        CONF_SCROLL_MT, CONF_BAND, 'relative overflow-x-clip',
         tone === 'ink'   && 'bg-hero-ink text-ink-on-media',
         tone === 'paper' && 'bg-surface-3/60',
         tone === 'white' && 'bg-background',

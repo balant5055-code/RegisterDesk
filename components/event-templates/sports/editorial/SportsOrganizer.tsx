@@ -96,7 +96,7 @@ export function SportsOrganizer({
             <h3 className="text-balance text-fs-lg font-semibold leading-snug text-hero-ink">{name}</h3>
             <p className="mt-1.5 inline-flex items-center gap-1.5 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
               <BadgeCheck className="size-3.5 text-action" aria-hidden />
-              {organizer.verified ? 'Verified organizer' : 'Official Organizer'}
+              Official Organizer
             </p>
             {facts.length > 0 && (
               <p className="mt-1 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
@@ -179,7 +179,7 @@ export function SportsOrganizer({
               <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 <span className="inline-flex items-center gap-1">
                   <BadgeCheck className="size-3.5 text-action" aria-hidden />
-                  {organizer.verified ? 'Verified organizer' : 'Official Organizer'}
+                  Official Organizer
                 </span>
                 {facts.map(f => (
                   <span key={f.label} className="uppercase tracking-[0.14em]">{f.label} {f.value}</span>

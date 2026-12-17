@@ -1,7 +1,7 @@
 'use client'
 
 // 2026-10-31 · the summit's GALLERY — the shared gallery's own heading and spacing did not
-// match the rest of the page. A bento grid (the first picture large) of up to six photos,
+// match the rest of the page. A bento grid (the first picture large) of up to five photos,
 // "+N" on the last tile when there are more, and a lightbox (Esc / ← →) over all of them.
 
 import { useCallback, useEffect, useState } from 'react'
@@ -10,7 +10,8 @@ import { cn } from '@/lib/utils/cn'
 import type { MediaAsset } from '@/components/wizard/eventDetailsConfig'
 import { ConfSection, SectionHead, Aside, HEAD_GAP, type Tone } from './editorial/primitives'
 
-const SHOWN = 6
+/** Five fill the bento exactly (one large + four); a sixth sat alone on a row of its own. */
+const SHOWN = 5
 
 export function ConferenceGallery({ gallery, index, tone = 'white' }: { gallery: MediaAsset[]; index?: number; tone?: Tone }) {
   const images = gallery.filter(a => a.value?.trim())
@@ -53,7 +54,9 @@ export function ConferenceGallery({ gallery, index, tone = 'white' }: { gallery:
         {shown.map((img, i) => {
           const last = i === shown.length - 1 && more > 0
           return (
-            <li key={img.value + i} className={cn(i === 0 && shown.length >= 3 && 'col-span-2 row-span-2', i === 0 && shown.length === 3 && 'lg:col-span-2')}>
+            <li key={img.value + i} className={cn(i === 0 && shown.length >= 3 && 'col-span-2 row-span-2', i === 0 && shown.length === 3 && 'lg:col-span-2',
+              // Four: the last one is wide, so the bento has no hole.
+              i === 3 && shown.length === 4 && 'col-span-2')}>
               <button
                 type="button"
                 onClick={() => setOpen(i)}

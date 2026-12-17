@@ -1,7 +1,7 @@
 'use client'
 
 import { motion } from 'framer-motion'
-import { Globe, Mail, Phone, ExternalLink, ShieldCheck } from 'lucide-react'
+import { Building2, Globe, Mail, Phone, ExternalLink } from 'lucide-react'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 
 interface SocialLink { href: string; label: string }
@@ -48,11 +48,11 @@ export function CommunityOrgCard({
           )}
 
           <div className="min-w-0 flex-1">
-            {/* Trust badge */}
+            {/* Label */}
             <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-action/20 bg-action/5 px-2.5 py-0.5">
-              <ShieldCheck className="size-3 text-action" aria-hidden />
+              <Building2 className="size-3 text-action" aria-hidden />
               <span className="text-[10px] font-bold uppercase tracking-widest text-action">
-                Verified Organiser
+                Event Organiser
               </span>
             </div>
 

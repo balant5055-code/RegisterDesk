@@ -1,7 +1,7 @@
 'use client'
 
 import { motion } from 'framer-motion'
-import { Globe, Mail, Phone, ShieldCheck } from 'lucide-react'
+import { Building2, Globe, Mail, Phone } from 'lucide-react'
 import { FaLinkedinIn, FaTwitter, FaInstagram, FaYoutube } from 'react-icons/fa'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 
@@ -58,11 +58,11 @@ export function CulturalOrganizer({ organizer, showSocial }: CulturalOrganizerPr
           transition={{ duration: 0.45 }}
           className="overflow-hidden rounded-2xl border border-white/10 bg-gray-900"
         >
-          {/* Verified banner */}
-          <div className="flex items-center gap-2 border-b border-white/5 bg-emerald-500/10 px-5 py-2">
-            <ShieldCheck className="size-3.5 shrink-0 text-emerald-400" aria-hidden />
-            <p className="text-[11px] font-semibold text-emerald-300">
-              Verified Organiser on RegisterDesk
+          {/* Organiser banner — a neutral label: nothing here is checked by RegisterDesk */}
+          <div className="flex items-center gap-2 border-b border-white/5 bg-white/5 px-5 py-2">
+            <Building2 className="size-3.5 shrink-0 text-gray-400" aria-hidden />
+            <p className="text-[11px] font-semibold text-gray-300">
+              Event Organiser
             </p>
           </div>
 

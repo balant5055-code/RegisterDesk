@@ -35,7 +35,6 @@ export interface EventHeroProps {
   registrationOpen:   boolean
   isFreeEvent:        boolean
   passes:             PassPublic[]
-  organizerVerified?: boolean
   /** Organiser name — hierarchy rank 9 ("Hosted by …"). */
   organizerName?:     string
   /** Anchor the primary CTA scrolls to — the template's registration section id. */
@@ -48,7 +47,7 @@ export function EventHero(props: EventHeroProps) {
     startDate, startTime = '', endDate = '', endTime = '',
     venueType, venueName, city,
     lifecycleStatus, registrationOpen, isFreeEvent, passes,
-    organizerVerified, organizerName, registerHref = '#tickets',
+    organizerName, registerHref = '#tickets',
   } = props
 
   const activePasses = passes.filter(p => p.status !== 'inactive')
@@ -67,8 +66,6 @@ export function EventHero(props: EventHeroProps) {
     whereLine && { icon: venueType === 'online' ? Globe : MapPin, label: 'Where', text: whereLine },
   ].filter(Boolean) as HeroEssential[]
 
-  // "Verified Organizer" is not repeated here — it renders on the organiser
-  // attribution line, and the hierarchy forbids duplicated information.
   const trust: HeroTrustItem[] = [
     { icon: ShieldCheck, label: 'Secure Registration' },
     { icon: Zap,         label: 'Instant Confirmation' },
@@ -107,7 +104,7 @@ export function EventHero(props: EventHeroProps) {
           location: whereLine, description: tagline ?? '', slug,
         } : undefined}
         pricing={pricing}
-        organizer={organizerName?.trim() ? { name: organizerName.trim(), verified: organizerVerified } : undefined}
+        organizer={organizerName?.trim() ? { name: organizerName.trim() } : undefined}
         trust={trust}
       />
     </>

@@ -10,6 +10,8 @@ import { VideoFacade } from '@/components/event-templates/shared/media/VideoFaca
 import type { ConferenceDetails } from '@/components/wizard/eventDetailsConfig'
 import { EventDetailsFramework } from '@/components/event-templates/EventDetailsFramework'
 import { RichText } from '@/components/event-templates/shared/ui/RichText'
+import { allPassesSoldOut } from '@/components/event-templates/shared/registration/soldOut'
+import { hallName } from './editorial/place'
 import { ConferenceHero }        from './ConferenceHero'
 import { ConferenceSectionNav, type ConfNavItem } from './ConferenceSectionNav'
 import { ConferenceSpeakers }    from './ConferenceSpeakers'
@@ -72,15 +74,20 @@ export function ConferenceTemplate(props: EventDetailProps) {
   const hasRefund    = refundText.length > 0 || !!refundHref
   const showGlance   = tracks.length > 0 || essentials.length > 0 || hasRefund
 
-  const showAbout    = !!description?.trim() || !!embedUrl || showGlance
+  const hasStory     = !!description?.trim() || !!embedUrl
+  const showAbout    = hasStory || showGlance
   const showSpeakerB = showSpeakers && speakers.length > 0
   const showAgendaB  = showAgenda && agenda.some(s => s.title?.trim())
   const showGalleryB = showGallery && gallery.some(a => a.value?.trim())
   const showSponsorB = showSponsors && sponsors.length > 0
-  const showVenueB   = ((venueType === 'physical' || venueType === 'hybrid') && !!venueName?.trim())
+  const showVenueB   = ((venueType === 'physical' || venueType === 'hybrid') && !!hallName(venueType, venueName ?? '', physical))
     || ((venueType === 'online' || venueType === 'hybrid') && !!online?.platform)
   const showOrgB     = showOrg && !!organizer?.name?.trim()
   const showFaqB     = !!(faqUrl || supportEmail || supportPhone || termsUrl || refundPolicyUrl || privacyPolicyUrl)
+
+  // A fact reads label — value across a narrow card, and label over value across the full width.
+  const fact      = hasStory ? 'flex items-baseline justify-between gap-4' : 'space-y-1'
+  const factValue = cn('min-w-0 break-words text-fs-sm font-semibold text-hero-ink', hasStory && 'text-right')
 
   const order = [
     'tickets', showSpeakerB && 'speakers', showAbout && 'about', showAgendaB && 'schedule', 'networking',
@@ -95,10 +102,13 @@ export function ConferenceTemplate(props: EventDetailProps) {
   // The sticky section bar lists only the bands that render.
   const NAV_LABEL: Record<string, string> = {
     about: 'Overview', speakers: 'Speakers', schedule: 'Programme', tickets: 'Passes',
-    venue: 'Venue', sponsors: 'Partners', faq: 'FAQ',
+    // Without questions that band is the organizer's support contacts (see ConferenceFAQ).
+    venue: 'Venue', sponsors: 'Partners', faq: faqUrl ? 'FAQ' : 'Support',
   }
   const navItems: ConfNavItem[] = order.filter(k => NAV_LABEL[k]).map(k => ({ id: k, label: NAV_LABEL[k]! }))
   const activePassCount = passes.filter(p => p.status !== 'inactive').length
+  // A closed event says "closed", whatever is left; sold out is only a state of an OPEN one.
+  const soldOut = registrationOpen && allPassesSoldOut(passes, availability)
 
   return (
     <EventDetailsFramework
@@ -109,6 +119,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
       lifecycleTone="light"
       completedMessage="This event has concluded. Thank you to all our attendees!"
       registrationTargetId="tickets"
+      showStickyCta={!soldOut}
     >
       <ConferenceHero
         eventType={props.eventType}
@@ -127,6 +138,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
         venueType={venueType}
         physical={physical}
         registrationOpen={registrationOpen}
+        soldOut={soldOut}
         isFreeEvent={isFreeEvent}
         passes={passes}
         hiddenPasses={props.hiddenPasses}
@@ -135,9 +147,11 @@ export function ConferenceTemplate(props: EventDetailProps) {
         tracks={tracks}
         totalAttendees={totalAttendees}
         showAttendeeCount={showAttendeeCount}
+        secondaryAction={showAgendaB ? { href: '#schedule', label: 'View programme' }
+          : showAbout ? { href: '#about', label: 'About the event' } : undefined}
       />
 
-      <ConferenceSectionNav items={navItems} showCta={registrationOpen && activePassCount > 0} />
+      <ConferenceSectionNav items={navItems} showCta={registrationOpen && !soldOut && activePassCount > 0} />
 
       {/* ── Passes — the first section (owner, 2026-10-31) ── */}
       <ConferenceTickets
@@ -148,6 +162,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
         availability={availability}
         eventMilestoneAlert={eventMilestoneAlert}
         registrationOpen={registrationOpen}
+        soldOut={soldOut}
         closedMessage={regClosedMessage}
         hiddenPasses={props.hiddenPasses}
         index={n('tickets')}
@@ -163,7 +178,9 @@ export function ConferenceTemplate(props: EventDetailProps) {
       {showAbout && (
         <ConfSection id="about" tone={tone('about')}>
           <SectionHead index={n('about')} kicker="Overview" title="About the conference" />
-          <div className={cn(HEAD_GAP, 'grid gap-8', showGlance && 'lg:grid-cols-[minmax(0,7fr)_minmax(0,4fr)] lg:gap-12')}>
+          <div className={cn(HEAD_GAP, 'grid gap-8', showGlance && hasStory && 'lg:grid-cols-[minmax(0,7fr)_minmax(0,4fr)] lg:gap-12')}>
+            {/* With no description or video the facts take the full width, not half of an empty row. */}
+            {hasStory && (
             <motion.div
               initial={{ opacity: 0, y: 14 }}
               whileInView={{ opacity: 1, y: 0 }}
@@ -189,15 +206,16 @@ export function ConferenceTemplate(props: EventDetailProps) {
                 </div>
               )}
             </motion.div>
+            )}
 
             {showGlance && (
-              <aside className={cn(CARD, 'relative self-start overflow-hidden p-6 sm:p-7 lg:sticky lg:top-[calc(var(--disc-nav-h,4.5rem)+4.5rem)]')}>
+              <aside className={cn(CARD, 'relative min-w-0 self-start overflow-hidden p-6 sm:p-7', hasStory && 'lg:sticky lg:top-[calc(var(--disc-nav-h,4.5rem)+4.5rem)]')}>
                 <span aria-hidden className="absolute inset-x-0 top-0 h-1" style={{ backgroundImage: 'var(--action-gradient)' }} />
                 <p className={FIELD}>At a glance</p>
                 {tracks.length > 0 && (
                   <>
                     <p className="mt-4 text-fs-md font-semibold text-hero-ink">{tracks.length} {tracks.length === 1 ? 'track' : 'parallel tracks'}</p>
-                    <ul className="mt-3 space-y-2">
+                    <ul className={cn('mt-3', hasStory ? 'space-y-2' : 'grid gap-2 sm:grid-cols-2 lg:grid-cols-3')}>
                       {tracks.map(t => (
                         <li key={t.id} className="flex items-center gap-3 rounded-[var(--radius-control)] border border-border/70 px-3 py-2.5 text-fs-sm font-medium text-hero-ink">
                           <span aria-hidden className="h-6 w-1 shrink-0 rounded-full" style={{ backgroundColor: t.color || 'var(--action)' }} />
@@ -208,17 +226,17 @@ export function ConferenceTemplate(props: EventDetailProps) {
                   </>
                 )}
                 {(essentials.length > 0 || hasRefund) && (
-                  <dl className={cn('space-y-3', tracks.length > 0 && 'mt-5 border-t border-border/70 pt-5', tracks.length === 0 && 'mt-4')}>
+                  <dl className={cn(hasStory ? 'space-y-3' : 'grid gap-5 sm:grid-cols-2 lg:grid-cols-3', tracks.length > 0 && 'mt-5 border-t border-border/70 pt-5', tracks.length === 0 && 'mt-4')}>
                     {essentials.map(e => (
-                      <div key={e.label} className="flex items-baseline justify-between gap-4">
+                      <div key={e.label} className={fact}>
                         <dt className={FIELD}>{e.label}</dt>
-                        <dd className="text-right text-fs-sm font-semibold text-hero-ink">{e.value}</dd>
+                        <dd className={factValue}>{e.value}</dd>
                       </div>
                     ))}
                     {hasRefund && (
-                      <div className="flex items-baseline justify-between gap-4">
+                      <div className={fact}>
                         <dt className={FIELD}>Refunds</dt>
-                        <dd className="text-right text-fs-sm font-semibold text-hero-ink">
+                        <dd className={factValue}>
                           {refundText.length > 0 ? refundText.join(' · ') : (
                             <a href={refundHref!} target="_blank" rel="noopener noreferrer" className="text-action hover:underline">Refund policy</a>
                           )}
