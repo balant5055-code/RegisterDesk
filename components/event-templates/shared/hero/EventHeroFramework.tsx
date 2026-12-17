@@ -40,7 +40,7 @@ import { createElement, useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useReducedMotion } from 'framer-motion'
 import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
-import { ArrowRight, Share2, Copy, Check, Download, MoreHorizontal, ChevronDown, BadgeCheck, Users } from 'lucide-react'
+import { ArrowRight, Share2, Copy, Check, Download, MoreHorizontal, ChevronDown, Users } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { AddToCalendarButton } from '@/components/event-templates/shared/ui/AddToCalendarButton'
@@ -95,7 +95,7 @@ export interface EventHeroFrameworkProps {
   /** e.g. "240 spots left". Caller decides when this is honest; omit for unlimited. */
   seatsLabel?:  string
   /** Organiser attribution (hierarchy rank 9). */
-  organizer?:   { name: string; verified?: boolean }
+  organizer?:   { name: string }
   /** Trust row (hierarchy rank 10). */
   trust?:       HeroTrustItem[]
 }
@@ -374,7 +374,7 @@ export function EventHeroFramework({
 
             {/* Secondary actions — deliberately after the primary CTA in the DOM */}
             <HeroIn delay={0.24} className="flex flex-wrap items-center gap-2.5">
-              {calendar && <AddToCalendarButton {...calendar} label="Add to Calendar" className={SECONDARY_BTN} />}
+              {calendar && <AddToCalendarButton floating menuAlign="left" {...calendar} label="Add to Calendar" className={SECONDARY_BTN} />}
 
               {/* More — progressive disclosure for the low-frequency actions */}
               <div ref={moreRef} className="relative inline-block" onKeyDown={onMenuKeyDown}>
@@ -426,11 +426,6 @@ export function EventHeroFramework({
             {organizer?.name?.trim() && (
               <HeroIn delay={0.28} className="flex items-center gap-2 border-t border-border/60 pt-5 text-fs-sm text-muted-foreground">
                 <span>Hosted by <span className="font-semibold text-foreground">{organizer.name}</span></span>
-                {organizer.verified && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-action/10 px-2 py-0.5 text-fs-2xs font-bold text-action">
-                    <BadgeCheck className="size-3.5" aria-hidden />Verified
-                  </span>
-                )}
               </HeroIn>
             )}
           </div>

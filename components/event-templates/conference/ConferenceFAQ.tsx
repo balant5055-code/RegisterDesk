@@ -49,7 +49,7 @@ const CONFERENCE_FAQS = [
   },
 ]
 
-const LINK = 'group flex items-center gap-2.5 text-fs-sm text-hero-ink-soft transition-colors hover:text-action'
+const LINK = 'group flex min-h-10 items-center gap-2.5 [overflow-wrap:anywhere] text-fs-sm text-hero-ink-soft transition-colors hover:text-action'
 const ICON = 'size-4 shrink-0 text-hero-accent-rule group-hover:text-action'
 
 // ─── Component ─────────────────────────────────────────────────────────────────
@@ -63,22 +63,26 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
 
   const faqs = faqUrl ? CONFERENCE_FAQS : []
 
+  // With no questions to show, the band is the support routes alone: it says so, and it uses
+  // the full width instead of leaving the questions' column empty.
+  const heading = faqs.length > 0 ? 'Questions, answered' : hasContact ? 'Need help?' : 'Policies'
+
   return (
     <ConfSection id="faq" tone={tone}>
-      <div className="grid gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16">
+      <div className={cn('grid gap-10', faqs.length > 0 && 'lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16')}>
 
         {/* Heading + support */}
-        <div>
-          <SectionHead index={index} kicker="Support" title="Questions, answered" />
+        <div className="min-w-0">
+          <SectionHead index={index} kicker="Support" title={heading} />
 
-          <div className="mt-8 grid gap-8 sm:grid-cols-2 lg:grid-cols-1">
+          <div className={cn('mt-8 grid gap-8 sm:grid-cols-2', faqs.length > 0 && 'lg:grid-cols-1')}>
             {(hasContact || faqUrl) && (
               <div>
                 <p className={FIELD}>Still have questions?</p>
-                <ul className="mt-3 space-y-2.5">
+                <ul className="mt-1.5">
                   {faqUrl && (
                     <li>
-                      <a href={faqUrl} target="_blank" rel="noopener noreferrer" className="group inline-flex items-center gap-2 text-fs-sm font-semibold text-action hover:underline">
+                      <a href={faqUrl} target="_blank" rel="noopener noreferrer" className="group inline-flex min-h-10 items-center gap-2 text-fs-sm font-semibold text-action hover:underline">
                         Visit the help centre
                         <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden />
                       </a>
@@ -97,7 +101,7 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
             {hasPolicies && (
               <div>
                 <p className={FIELD}>Policies</p>
-                <ul className="mt-3 space-y-2.5">
+                <ul className="mt-1.5">
                   {termsUrl && (
                     <li><a href={termsUrl} target="_blank" rel="noopener noreferrer" className={LINK}><FileText className={ICON} strokeWidth={1.75} aria-hidden />Terms &amp; Conditions</a></li>
                   )}

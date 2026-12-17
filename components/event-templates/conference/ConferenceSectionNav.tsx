@@ -5,7 +5,7 @@
 // PAGE POSITION, not list order, so it is right whatever order the bands render in), and a
 // "Get passes" action on the right from md. Only bands that actually render are listed.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import { EVENT_CONTAINER } from '@/components/event-templates/shared/ui/framework'
@@ -14,6 +14,17 @@ export interface ConfNavItem { id: string; label: string }
 
 export function ConferenceSectionNav({ items, showCta }: { items: ConfNavItem[]; showCta: boolean }) {
   const [active, setActive] = useState<string>(items[0]?.id ?? '')
+  const listRef = useRef<HTMLUListElement>(null)
+
+  // On a phone the tabs scroll sideways: keep the current one in view. Moves the list only,
+  // never the page.
+  useEffect(() => {
+    const list = listRef.current
+    const tab  = list?.querySelector<HTMLElement>('[aria-current]')
+    if (!list || !tab || list.scrollWidth <= list.clientWidth) return
+    const l = list.getBoundingClientRect(), t = tab.getBoundingClientRect()
+    list.scrollTo({ left: list.scrollLeft + t.left - l.left - (l.width - t.width) / 2 })
+  }, [active])
 
   useEffect(() => {
     const onScroll = () => {
@@ -26,6 +37,11 @@ export function ConferenceSectionNav({ items, showCta }: { items: ConfNavItem[];
         if (!el) continue
         const top = el.getBoundingClientRect().top - line
         if (top <= 0 && top > best) { best = top; current = it.id }
+      }
+      // At the very end of the page a short last band can never reach the line.
+      const doc = document.documentElement
+      if (doc.scrollHeight > window.innerHeight && window.scrollY + window.innerHeight >= doc.scrollHeight - 2) {
+        current = items[items.length - 1]?.id ?? current
       }
       setActive(current)
     }
@@ -42,7 +58,11 @@ export function ConferenceSectionNav({ items, showCta }: { items: ConfNavItem[];
       className="sticky top-[var(--disc-nav-h,4rem)] z-30 mt-8 border-y border-border/70 bg-background/90 backdrop-blur-md"
     >
       <div className={cn(EVENT_CONTAINER, 'flex items-center gap-4')}>
-        <ul className="-mb-px -ml-3.5 flex min-w-0 flex-1 overflow-x-auto sm:-ml-4 overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {/* The faded right edge on narrow screens says "there are more tabs". */}
+        <ul
+          ref={listRef}
+          className="-mb-px -ml-3.5 flex min-w-0 flex-1 overflow-x-auto overflow-y-hidden pr-8 [mask-image:linear-gradient(to_right,black_calc(100%-2.5rem),transparent)] [scrollbar-width:none] sm:-ml-4 lg:pr-0 lg:[mask-image:none] [&::-webkit-scrollbar]:hidden"
+        >
           {items.map(it => {
             const on = active === it.id
             return (

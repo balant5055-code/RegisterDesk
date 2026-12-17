@@ -40,7 +40,7 @@ export function ConferenceNetworking({ index, tone = 'white' }: { index?: number
         lead="Build connections that outlast the event."
       />
 
-      <ul className={cn(HEAD_GAP, 'grid gap-5 md:grid-cols-3')}>
+      <ul className={cn(HEAD_GAP, 'grid gap-5 lg:grid-cols-3')}>
         {PERSONAS.map(({ Icon, title, description, tags }, i) => (
           <motion.li
             key={title}

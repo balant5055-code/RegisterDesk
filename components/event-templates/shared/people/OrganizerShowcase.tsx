@@ -9,18 +9,18 @@
 //
 // It is now a two-column profile:
 //
-//   LEFT  — identity. Large logo, name, verification and Official Organizer badges,
+//   LEFT  — identity. Large logo, name, the Official Organizer label,
 //           established year, tagline and bio. This is the trust story.
 //   RIGHT — proof and action. Statistic cards, then ONE grouped action block:
 //           Contact Organizer (primary) with website and socials beneath.
 //
 // Nothing is added to the data model. Every field renders only when the organiser set
-// it, the section self-hides without a name, and the "Verified" badge still appears
-// only when `verified === true`.
+// it, and the section self-hides without a name. There is no "Verified" badge: the only
+// `verified` value here is event data the organiser controls, so it proves nothing.
 
 import Link from 'next/link'
 import { motion, useReducedMotion } from 'framer-motion'
-import { BadgeCheck, ShieldCheck, Globe, Mail, Phone, ExternalLink, CalendarDays, Award } from 'lucide-react'
+import { ShieldCheck, Globe, Mail, Phone, ExternalLink, CalendarDays, Award } from 'lucide-react'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 import { cn } from '@/lib/utils/cn'
 import {
@@ -127,13 +127,8 @@ export function OrganizerShowcase({
             <div className="min-w-0 flex-1">
               <h3 className={TYPE.cardTitleLg}>{organizer.name}</h3>
 
-              {/* Verification — the trust signal, directly under the name. */}
+              {/* What this party is, directly under the name. Not a verification claim. */}
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                {organizer.verified && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-action/10 px-2.5 py-1 text-fs-2xs font-bold text-action">
-                    <BadgeCheck className="size-3.5" aria-hidden />Verified
-                  </span>
-                )}
                 <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-fs-2xs font-bold text-foreground">
                   <ShieldCheck className="size-3.5 text-action" aria-hidden />Official Organizer
                 </span>

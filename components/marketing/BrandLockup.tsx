@@ -164,8 +164,10 @@ export function BrandLockup({
         // above-the-fold lockup simply preloads it.
         priority={priority}
         // `w-auto` with the true intrinsic width/height above is what preserves the ratio;
-        // only the height is ever set.
-        className={cn('w-auto shrink-0', s.icon)}
+        // only the height is ever set. `max-w-none`: the global `img { max-width: 100% }` makes the
+        // mark count as ZERO width when a grid or flex parent measures this lockup, so the header
+        // reserved 38 px too little and the tagline ran under the first nav link.
+        className={cn('w-auto max-w-none shrink-0', s.icon)}
       />
 
       {/* 2026-11-10 (owner's reference artwork): a fine vertical rule between the mark and the

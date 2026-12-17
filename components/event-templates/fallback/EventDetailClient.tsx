@@ -626,6 +626,8 @@ export function EventDetailClient(props: EventDetailProps) {
                   </button>
                   {startDate && (
                     <AddToCalendarButton
+                      floating
+                      menuAlign="left"
                       title={title}
                       startDate={startDate}
                       endDate={endDate || startDate}

@@ -20,6 +20,7 @@ import type {
   PhysicalVenueConfig, Speaker, AgendaSession, ConferenceTrack,
 } from '@/components/wizard/eventDetailsConfig'
 import { FIELD, NUM } from './editorial/primitives'
+import { hallName, joinPlace } from './editorial/place'
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -77,6 +78,8 @@ export interface ConferenceHeroProps {
   venueType:        'physical' | 'online' | 'hybrid'
   physical?:        PhysicalVenueConfig
   registrationOpen: boolean
+  /** Registration is open but every public pass is sold out. */
+  soldOut?:         boolean
   isFreeEvent:      boolean
   passes:           PassPublic[]
   /** RD-PRIVREG-01 — see EventDetailProps.hiddenPasses. Absent ⇒ none. */
@@ -86,6 +89,8 @@ export interface ConferenceHeroProps {
   tracks:           ConferenceTrack[]
   totalAttendees:   number
   showAttendeeCount:boolean
+  /** The secondary action — only ever a section that is on the page; absent ⇒ no button. */
+  secondaryAction?: { href: string; label: string }
 }
 
 // ─── Component ─────────────────────────────────────────────────────────────────
@@ -94,19 +99,20 @@ export function ConferenceHero({
   eventType, title, tagline, eventSubtype, bannerUrl,
   startDate, startTime, endDate, endTime, doorsOpenTime, description, slug,
   venueName, venueType, physical,
-  registrationOpen, isFreeEvent, passes, hiddenPasses,
+  registrationOpen, soldOut = false, isFreeEvent, passes, hiddenPasses,
   speakers, agenda, tracks,
-  totalAttendees, showAttendeeCount,
+  totalAttendees, showAttendeeCount, secondaryAction,
 }: ConferenceHeroProps) {
 
   const activePasses  = passes.filter(p => p.status !== 'inactive')
   const minPrice      = activePasses.length > 0 ? Math.min(...activePasses.map(p => passDisplayPrice(p))) : 0
   const locationText  = venueType === 'online' ? 'Online event'
-    : physical?.city ? `${venueName}, ${physical.city}` : venueName
+    : joinPlace([hallName(venueType, venueName, physical), physical?.city]) || venueName
   const formatLabel   = venueType === 'physical' ? 'In person'
     : venueType === 'online' ? 'Online' : 'Hybrid'
 
-  const closeDate = activePasses.find(p => p.salesEndDate)?.salesEndDate
+  // Nothing is left to close when every pass is sold out: the countdown runs to the event instead.
+  const closeDate = soldOut ? undefined : activePasses.find(p => p.salesEndDate)?.salesEndDate
   const hasClose  = !!closeDate
   const cd        = useCountdown(closeDate ?? startDate, hasClose ? undefined : startTime)
 
@@ -115,7 +121,10 @@ export function ConferenceHero({
   const timeLabel = [startTime && fmtTime(startTime), endTime && fmtTime(endTime)].filter(Boolean).join(' – ')
 
   const isFree     = isFreeEvent || minPrice === 0
-  const priceLabel = isFree
+  // No pass is listed publicly: the price is not known here, and must not read as "Free".
+  const unpriced   = !isFreeEvent && activePasses.length === 0
+  const accessText = hiddenPasses?.linkOnly ? 'By direct link' : hiddenPasses?.inviteOnly ? 'By invitation' : 'To be announced'
+  const priceLabel = soldOut ? 'Sold out' : unpriced ? accessText : isFree
     ? 'Free'
     : new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(minPrice)
 
@@ -128,6 +137,9 @@ export function ConferenceHero({
     showAttendeeCount && totalAttendees > 0 && { val: totalAttendees, label: 'Attending' },
   ].filter(Boolean) as { val: number; label: string }[]
 
+  const hasBanner = !!bannerUrl?.trim()
+  // A long title steps down a size and gets a wider measure, so it stays a title, not a wall.
+  const longTitle = title.length > 70
 
   const rail = [
     { Icon: CalendarDays, label: multiDay ? 'Dates' : 'Date', value: dateLabel, sub: timeLabel },
@@ -140,6 +152,7 @@ export function ConferenceHero({
   // the counts as one meta line → actions → a slim glass countdown; then the banner as a
   // widescreen STAGE SCREEN straddling the dark/light edge (the poster is shown WHOLE,
   // contained over a blurred copy of itself, never cropped); then the info bar.
+  // 2026-12-17: with no banner there is no empty screen — the info bar takes its place on the edge.
   return (
     <section className="relative">
       {/* ── The stage ───────────────────────────────────────────────────────── */}
@@ -158,7 +171,7 @@ export function ConferenceHero({
                 <li key={c.label + i} className={cn('flex items-center gap-1.5', last ? 'min-w-0' : 'shrink-0')}>
                   {i > 0 && <ChevronRight className="size-3 shrink-0 text-white/30" aria-hidden />}
                   {c.href && !last ? (
-                    <a href={c.href} className="font-medium text-ink-on-media/60 transition-colors hover:text-ink-on-media focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">{c.label}</a>
+                    <a href={c.href} className="inline-flex h-12 items-center font-medium text-ink-on-media/60 transition-colors hover:text-ink-on-media focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">{c.label}</a>
                   ) : (
                     <span aria-current="page" title={c.label} className="truncate font-semibold text-ink-on-media">{c.label}</span>
                   )}
@@ -169,7 +182,7 @@ export function ConferenceHero({
         </nav>
 
         <div
-          className={cn(EVENT_CONTAINER, 'relative pb-[calc(var(--stage-screen-h,9rem)+2rem)] pt-10 text-center sm:pt-12 lg:pt-14')}
+          className={cn(EVENT_CONTAINER, 'relative pt-10 text-center sm:pt-12 lg:pt-14', hasBanner ? 'pb-[calc(var(--stage-screen-h,9rem)+2rem)]' : 'pb-24')}
           style={{ ['--stage-screen-h' as string]: 'clamp(4.5rem, 8vw, 7.5rem)' }}
         >
           <HeroIn delay={0} className="flex flex-wrap items-center justify-center gap-2.5">
@@ -178,13 +191,18 @@ export function ConferenceHero({
               {eventSubtype ? `${eventSubtype} · Conference` : 'Conference'}
             </span>
             <span className="inline-flex items-center gap-2 rounded-full border border-white/10 px-3.5 py-1.5 text-fs-2xs font-semibold uppercase tracking-[0.2em] text-ink-on-media/70">
-              <span aria-hidden className={cn('size-1.5 rounded-full', registrationOpen ? 'bg-success' : 'bg-white/40')} />
-              {registrationOpen ? 'Registration open' : 'Registration closed'}
+              <span aria-hidden className={cn('size-1.5 rounded-full', registrationOpen && !soldOut ? 'bg-success' : 'bg-white/40')} />
+              {soldOut ? 'Sold out' : registrationOpen ? 'Registration open' : 'Registration closed'}
             </span>
           </HeroIn>
 
           <HeroIn as="h1" variant="rise" delay={0.05}
-            className="mx-auto mt-6 max-w-[22ch] text-balance text-[clamp(2rem,3.7vw,3.5rem)] font-semibold leading-[1.05] tracking-[-0.035em] text-ink-on-media"
+            className={cn(
+              'mx-auto mt-6 text-balance break-words font-semibold tracking-[-0.035em] text-ink-on-media',
+              longTitle
+                ? 'max-w-[30ch] text-[clamp(1.625rem,3vw,2.75rem)] leading-[1.12]'
+                : 'max-w-[22ch] text-[clamp(2rem,3.7vw,3.5rem)] leading-[1.05]',
+            )}
           >
             {title}
           </HeroIn>
@@ -199,7 +217,8 @@ export function ConferenceHero({
             <HeroIn as="p" delay={0.13} className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 text-fs-sm text-ink-on-media/60">
               {stats.map(({ val, label }, i) => (
                 <span key={label} className="inline-flex items-center gap-5">
-                  {i > 0 && <span aria-hidden className="size-1 rounded-full bg-white/25" />}
+                  {/* dots only where the row does not wrap — a wrapped row used to start with one */}
+                  {i > 0 && <span aria-hidden className="hidden size-1 rounded-full bg-white/25 sm:block" />}
                   <span><span className="font-semibold tabular-nums text-ink-on-media">{val.toLocaleString('en-IN')}</span> {label.toLowerCase()}</span>
                 </span>
               ))}
@@ -207,7 +226,7 @@ export function ConferenceHero({
           )}
 
           <HeroIn delay={0.18} className="mt-8 flex flex-wrap items-center justify-center gap-3">
-            {registrationOpen && activePasses.length > 0 ? (
+            {registrationOpen && !soldOut && activePasses.length > 0 ? (
               <Link
                 href="#tickets"
                 className="group inline-flex h-12 items-center gap-2.5 rounded-full px-7 text-fs-base font-semibold text-white shadow-[0_18px_40px_-14px_rgb(var(--action-rgb)_/_0.95)] transition-[filter,transform] hover:brightness-110 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-hero-ink"
@@ -218,20 +237,23 @@ export function ConferenceHero({
               </Link>
             ) : (
               <span className="inline-flex h-12 items-center rounded-full border border-white/20 px-6 text-fs-sm font-semibold text-ink-on-media/80">
-                {(registrationOpen && hiddenPassNotice(passes, hiddenPasses)?.title) || 'Registration closed'}
+                {soldOut ? 'Sold out' : registrationOpen ? (hiddenPassNotice(passes, hiddenPasses)?.title ?? 'Passes coming soon') : 'Registration closed'}
               </span>
             )}
-            <a href="#schedule" className="inline-flex h-12 items-center rounded-full border border-white/20 bg-white/[0.04] px-6 text-fs-sm font-semibold text-ink-on-media transition-colors hover:border-white/45 hover:bg-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">
-              View programme
-            </a>
+            {secondaryAction && (
+              <a href={secondaryAction.href} className="inline-flex h-12 items-center rounded-full border border-white/20 bg-white/[0.04] px-6 text-fs-sm font-semibold text-ink-on-media transition-colors hover:border-white/45 hover:bg-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">
+                {secondaryAction.label}
+              </a>
+            )}
           </HeroIn>
 
           {/* Countdown — one slim glass strip */}
           {registrationOpen && !cd.done && (
             <HeroIn delay={0.22} className="mt-6 flex justify-center">
-              <div className="inline-flex items-center gap-4 rounded-full border border-white/10 bg-white/[0.05] py-2 pl-5 pr-2 backdrop-blur-sm">
-                <span className="text-fs-2xs font-semibold uppercase tracking-[0.16em] text-ink-on-media/55">
-                  {hasClose ? 'Closes in' : 'Opens in'}
+              <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-white/10 bg-white/[0.05] py-2 pl-3.5 pr-2 backdrop-blur-sm min-[360px]:gap-4 min-[360px]:pl-5">
+                <span className="whitespace-nowrap text-fs-2xs font-semibold uppercase tracking-[0.06em] text-ink-on-media/55 min-[360px]:tracking-[0.16em]">
+                  {/* The second countdown runs to the event itself; "Opens in" read as registration opening. */}
+                  {hasClose ? 'Closes in' : 'Starts in'}
                 </span>
                 <span className="flex items-center gap-1">
                   {[
@@ -240,7 +262,7 @@ export function ConferenceHero({
                     { val: cd.m, label: 'm' },
                     { val: cd.s, label: 's' },
                   ].map(({ val, label }) => (
-                    <span key={label} className="inline-flex items-baseline gap-0.5 rounded-full bg-white/[0.07] px-2.5 py-1">
+                    <span key={label} className="inline-flex items-baseline gap-0.5 rounded-full bg-white/[0.07] px-1.5 py-1 min-[360px]:px-2.5">
                       <span className={cn('text-fs-md text-ink-on-media', NUM)} suppressHydrationWarning>{pad2(val)}</span>
                       <span className="text-fs-2xs font-semibold text-ink-on-media/50">{label}</span>
                     </span>
@@ -253,36 +275,37 @@ export function ConferenceHero({
       </div>
 
       {/* ── The stage screen — straddles the dark/light edge ────────────────── */}
+      {hasBanner && (
       <div className={cn(EVENT_CONTAINER, 'relative z-[2] -mt-[clamp(4.5rem,8vw,7.5rem)]')}>
         <HeroIn variant="rise" delay={0.15} rise={24}
-          className="mx-auto max-w-[34rem] rounded-[1.25rem] border border-white/10 bg-white/[0.06] p-1.5 shadow-[0_50px_100px_-40px_rgb(11_21_51_/_0.75)] backdrop-blur-md sm:p-2"
+          className="mx-auto max-w-[34rem] rounded-[1.25rem] border border-border/60 bg-card p-1.5 shadow-[0_24px_48px_-32px_rgb(11_21_51_/_0.55)] sm:p-2"
         >
           <div className="relative aspect-[16/9] overflow-hidden rounded-[1rem] bg-hero-ink">
-            {bannerUrl?.trim() ? (
-              <>
-                {/* the poster, blurred, fills the screen; the whole poster sits on top */}
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img aria-hidden alt="" src={bannerUrl} className="absolute inset-0 size-full scale-110 object-cover opacity-60 blur-2xl" />
-                <div aria-hidden className="absolute inset-0 bg-hero-ink/55" />
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={bannerUrl} alt={title} fetchPriority="high" className="relative size-full object-contain" />
-              </>
-            ) : (
-              <div aria-hidden className="absolute inset-0 flex items-center justify-center" style={{ backgroundImage: 'var(--action-gradient)' }}>
-                <span className="text-[5rem] font-semibold text-white/30">{title.charAt(0)}</span>
-              </div>
-            )}
+            {/* the poster, blurred, fills the screen; the whole poster sits on top */}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img aria-hidden alt="" src={bannerUrl} className="absolute inset-0 size-full scale-110 object-cover opacity-60 blur-2xl" />
+            <div aria-hidden className="absolute inset-0 bg-hero-ink/55" />
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={bannerUrl} alt={title} fetchPriority="high" className="relative size-full object-contain" />
           </div>
         </HeroIn>
       </div>
+      )}
 
       {/* ── The info bar ────────────────────────────────────────────────────── */}
-      <div className={cn(EVENT_CONTAINER, 'relative mt-8 sm:mt-10')}>
+      <div className={cn(EVENT_CONTAINER, 'relative z-[2]', hasBanner ? 'mt-8 sm:mt-10' : '-mt-12')}>
         <HeroIn delay={0.3}
-          className="grid overflow-hidden rounded-[1.25rem] border border-border/70 bg-card shadow-[0_20px_50px_-36px_rgb(11_21_51_/_0.5)] md:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,1.45fr)] md:divide-x md:divide-border/70 max-md:divide-y max-md:divide-border/70"
+          // One column on a phone, two by two on a tablet, one row from xl: four columns at 768px
+          // were too narrow and the calendar button covered the price. The 1px gaps are the rules.
+          className={cn(
+            'grid gap-px overflow-hidden rounded-[1.25rem] border border-border/70 bg-border shadow-[0_20px_50px_-36px_rgb(11_21_51_/_0.5)] sm:grid-cols-2',
+            rail.length === 3
+              ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,0.85fr)_minmax(0,1.45fr)]'
+              : 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.45fr)]',
+          )}
         >
           {rail.map(({ Icon, label, value, sub }) => (
-            <div key={label} className="flex min-w-0 gap-3.5 p-5">
+            <div key={label} className="flex min-w-0 gap-3.5 bg-card p-5">
               <span aria-hidden className="flex size-10 shrink-0 items-center justify-center rounded-full bg-action/[0.08] text-action">
                 <Icon className="size-[18px]" strokeWidth={1.75} />
               </span>
@@ -293,19 +316,22 @@ export function ConferenceHero({
               </div>
             </div>
           ))}
-          <div className="flex min-w-0 items-center justify-between gap-4 bg-surface-3/50 p-5">
+          <div className={cn('flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-4 bg-surface-3 p-5', rail.length === 2 && 'sm:max-xl:col-span-2')}>
             <div className="flex min-w-0 gap-3.5">
               <span aria-hidden className="flex size-10 shrink-0 items-center justify-center rounded-full text-white" style={{ backgroundImage: 'var(--action-gradient)' }}>
                 <Ticket className="size-[18px]" strokeWidth={1.75} />
               </span>
               <div className="min-w-0">
-                <p className={cn(FIELD, 'whitespace-nowrap')}>{isFree ? 'Entry' : 'Passes from'}</p>
-                <p className="mt-0.5 text-fs-xl font-semibold tabular-nums tracking-[-0.02em] text-hero-ink">{priceLabel}</p>
+                <p className={cn(FIELD, 'whitespace-nowrap')}>{soldOut ? 'Passes' : isFree || unpriced ? 'Entry' : 'Passes from'}</p>
+                <p className={cn('font-semibold text-hero-ink', unpriced ? 'mt-1 text-fs-sm leading-snug' : 'mt-0.5 whitespace-nowrap text-fs-xl tabular-nums tracking-[-0.02em]')}>{priceLabel}</p>
               </div>
             </div>
             {startDate && (
-              <div className="shrink-0 [&_button]:whitespace-nowrap">
+              // A phone gives the button its own full-width row; from sm it sits beside the price.
+              <div className="max-sm:w-full sm:shrink-0 [&_button]:whitespace-nowrap max-sm:[&>div]:block max-sm:[&_button]:w-full max-sm:[&_button]:justify-center">
               <AddToCalendarButton
+                floating
+                className="h-11 rounded-[var(--radius-control)] sm:h-10"
                 title={title}
                 startDate={startDate}
                 endDate={endDate || startDate}

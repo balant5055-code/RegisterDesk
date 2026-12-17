@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils/cn'
 import type { PhysicalVenueConfig, OnlineVenueConfig, VenueMaps } from '@/components/wizard/eventDetailsConfig'
 import { ONLINE_PLATFORM_LABELS } from '@/components/wizard/eventDetailsConfig'
 import { ConfSection, SectionHead, FIELD, CARD, HEAD_GAP, INK_ACTION, OUTLINE_ACTION, type Tone } from './editorial/primitives'
+import { hallName, joinPlace } from './editorial/place'
 
 interface ConferenceVenueProps {
   venueType: 'physical' | 'online' | 'hybrid'
@@ -25,17 +26,20 @@ interface ConferenceVenueProps {
 }
 
 export function ConferenceVenue({ venueType, venueName, physical, online, mapsLink, venueMaps, index, tone = 'white' }: ConferenceVenueProps) {
-  const showPhysical = (venueType === 'physical' || venueType === 'hybrid') && venueName?.trim()
+  // The hall's own name: a hybrid event's venueName is its online platform.
+  const hall         = hallName(venueType, venueName ?? '', physical)
+  const showPhysical = (venueType === 'physical' || venueType === 'hybrid') && hall
   const showOnline   = (venueType === 'online'   || venueType === 'hybrid') && online?.platform
   if (!showPhysical && !showOnline) return null
 
-  const addressParts = [
+  // Never repeats a city, state or PIN code the organizer already typed in an address line.
+  const address = joinPlace([
     physical?.addressLine1,
     physical?.addressLine2,
     physical?.city,
     physical?.state,
     physical?.pincode,
-  ].filter(Boolean)
+  ])
 
   const platformLabel = online?.platform
     ? (ONLINE_PLATFORM_LABELS[online.platform] ?? online.platform)
@@ -48,10 +52,10 @@ export function ConferenceVenue({ venueType, venueName, physical, online, mapsLi
   ].filter(Boolean) as { label: string; url: string }[] : []
 
   const directionsHref = mapsLink?.trim() || (physical
-    ? `https://maps.google.com/?q=${encodeURIComponent([venueName, physical.city, physical.state].filter(Boolean).join(', '))}`
+    ? `https://maps.google.com/?q=${encodeURIComponent(joinPlace([hall, physical.city, physical.state]))}`
     : '')
 
-  const mapQuery = showPhysical ? [venueName, ...addressParts].filter(Boolean).join(', ') : ''
+  const mapQuery = showPhysical ? joinPlace([hall, address]) : ''
   const embedSrc = mapQuery ? `https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&z=15&output=embed` : ''
 
   const card = (
@@ -63,9 +67,9 @@ export function ConferenceVenue({ venueType, venueName, physical, online, mapsLi
               <MapPin className="size-[18px]" strokeWidth={1.75} />
             </span>
             <div className="min-w-0">
-              <h3 className="text-balance text-fs-lg font-semibold leading-snug tracking-[-0.01em] text-hero-ink">{venueName}</h3>
-              {addressParts.length > 0 && (
-                <address className="mt-1.5 text-fs-sm not-italic leading-relaxed text-hero-ink-soft">{addressParts.join(', ')}</address>
+              <h3 className="text-balance break-words text-fs-lg font-semibold leading-snug tracking-[-0.01em] text-hero-ink">{hall}</h3>
+              {address && (
+                <address className="mt-1.5 break-words text-fs-sm not-italic leading-relaxed text-hero-ink-soft">{address}</address>
               )}
             </div>
           </div>
@@ -118,18 +122,20 @@ export function ConferenceVenue({ venueType, venueName, physical, online, mapsLi
         className={HEAD_GAP}
       >
         {embedSrc ? (
-          <div className="relative">
-            <div className="relative aspect-[4/3] w-full overflow-hidden rounded-panel border border-border/70 bg-muted/40 sm:aspect-[16/9] lg:aspect-[21/9]">
+          // From lg the CARD sets the height and the map fills in behind it: a long address or
+          // "Getting here" note grows the block instead of being cut off at the map's edge.
+          <div className="relative lg:flex lg:min-h-[30rem] lg:items-start lg:justify-end lg:p-6">
+            <div className="relative aspect-[4/3] w-full overflow-hidden rounded-panel border border-border/70 bg-muted/40 sm:aspect-[16/9] lg:absolute lg:inset-0 lg:aspect-auto">
               <iframe
                 src={embedSrc}
-                title={`Map of ${venueName}`}
+                title={`Map of ${hall}`}
                 loading="lazy"
                 referrerPolicy="no-referrer-when-downgrade"
                 className="absolute inset-0 size-full border-0"
               />
             </div>
             {/* The floating card: on the map from lg, under it below. */}
-            <div className="mt-4 lg:absolute lg:bottom-6 lg:right-6 lg:top-6 lg:mt-0 lg:w-[24rem] lg:overflow-y-auto">
+            <div className="relative mt-4 lg:mt-0 lg:w-[24rem]">
               {card}
             </div>
           </div>

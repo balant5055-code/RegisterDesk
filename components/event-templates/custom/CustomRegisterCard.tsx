@@ -202,7 +202,9 @@ export function CustomRegisterCard({ props, admission }: { props: EventDetailPro
           {copied ? 'Link copied' : 'Share'}
         </button>
         {startDate ? (
+          // Floating: this card clips its own edge, which cut the last option off.
           <AddToCalendarButton
+            floating
             title={title}
             startDate={startDate}
             endDate={endDate || startDate}

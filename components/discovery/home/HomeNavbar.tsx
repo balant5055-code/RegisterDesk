@@ -161,7 +161,9 @@ function useScrolled(): boolean {
 // Padded, because the hover chip needs a box to fill. h-9 is the same height as the
 // action button on the right, so the row and the button share a baseline.
 const LINK_BASE =
-  'group/nav relative inline-flex h-10 items-center gap-1.5 px-4 text-fs-xs font-medium uppercase tracking-[0.16em] ' +
+  'group/nav relative inline-flex h-10 items-center gap-1.5 whitespace-nowrap px-4 text-fs-xs font-medium uppercase tracking-[0.16em] ' +
+  // 1024–1279: logo, four links and the action do not fit at full spacing — the links sit closer.
+  'lg:max-xl:px-2.5 lg:max-xl:tracking-[0.12em] ' +
   'rounded-[var(--radius-control)] transition-colors duration-200 ease-out ' +
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action focus-visible:ring-offset-2'
 const LINK_REST = 'text-hero-ink-soft hover:text-hero-ink'
@@ -177,7 +179,7 @@ const LINK_ON_MEDIA   = 'text-ink-on-media'
  */
 function HoverChip({ animate }: { animate: boolean }) {
   // Luxury pass: a bronze hairline under the word, not a filled chip behind it.
-  const className = 'absolute inset-x-4 bottom-1.5 h-[1.5px] bg-hero-accent-rule'
+  const className = 'absolute inset-x-4 bottom-1.5 h-[1.5px] bg-hero-accent-rule lg:max-xl:inset-x-2.5'
   if (!animate) return <span aria-hidden className={className} />
   return (
     <motion.span
@@ -198,7 +200,7 @@ function HoverChip({ animate }: { animate: boolean }) {
  * sections; under reduced motion it simply appears.
  */
 function ActiveRule({ animate }: { animate: boolean }) {
-  const className = 'absolute inset-x-4 bottom-1.5 h-[1.5px] bg-hero-accent-rule'
+  const className = 'absolute inset-x-4 bottom-1.5 h-[1.5px] bg-hero-accent-rule lg:max-xl:inset-x-2.5'
   if (!animate) return <span aria-hidden className={className} />
   return (
     <motion.span
@@ -330,7 +332,7 @@ function OrganizerButton({ href, className, onClick, onMedia = false }: {
       prefetch={appEntryPrefetch(href)}
       onClick={onClick}
       className={cn(
-        'group/org inline-flex h-10 items-center justify-center gap-2 rounded-[var(--radius-control)] px-5',
+        'group/org inline-flex h-10 items-center justify-center gap-2 whitespace-nowrap rounded-[var(--radius-control)] px-5 lg:max-xl:px-4',
         'border bg-transparent text-fs-xs font-semibold uppercase tracking-[0.14em]',
         onMedia
           ? 'border-ink-on-media/45 text-ink-on-media hover:border-ink-on-media/80 hover:bg-ink-on-media/10'
@@ -518,8 +520,9 @@ export function HomeNavbar() {
         )}
       >
         {/* container.page — the SAME container the hero and the search capsule use, so
-            the wordmark and the button land on the page's own gutters. */}
-        <div className={cn(container.page, 'grid h-[var(--disc-nav-h)] grid-cols-[1fr_auto_1fr] items-center')}>
+            the wordmark and the button land on the page's own gutters. Between 1024 and 1279 there is
+            no room for three page-centred zones, so the links centre in what the other two leave. */}
+        <div className={cn(container.page, 'grid h-[var(--disc-nav-h)] grid-cols-[1fr_auto_1fr] items-center lg:max-xl:grid-cols-[auto_1fr_auto]')}>
 
           {/* Left gutter: identity. The mark + name + tagline as text, from the ONE
               lockup component — the SVG is the mark alone. */}
@@ -533,7 +536,7 @@ export function HomeNavbar() {
             aria-label="Primary"
             onMouseLeave={clearHover}
             onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) clearHover() }}
-            className="hidden items-center gap-1 lg:flex"
+            className="hidden items-center gap-1 lg:flex lg:max-xl:justify-center lg:max-xl:gap-0.5"
           >
             {DESKTOP_ENTRIES.map(menu => {
               const href = hrefOf(menu)

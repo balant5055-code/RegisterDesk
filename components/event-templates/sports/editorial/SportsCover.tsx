@@ -492,7 +492,7 @@ function calendarDate(value: string): Date | null {
                   <div className="min-w-0 text-left">
                     <p className="truncate text-fs-2xs font-semibold uppercase tracking-[0.14em] text-ink-on-media">{organizer!.name}</p>
                     <p className="mt-0.5 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-ink-on-media-muted">
-                      {organizer!.verified ? 'Verified organizer' : 'Official Organizer'}
+                      Official Organizer
                     </p>
                   </div>
                 </div>
