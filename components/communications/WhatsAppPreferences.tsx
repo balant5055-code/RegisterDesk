@@ -34,7 +34,7 @@ const GROUPS: { title: string; hint?: string; items: { key: WhatsAppCategory; la
   },
   {
     title: 'Certificates',
-    items: [{ key: 'certificateReady', label: 'Certificate ready', description: 'When a new certificate is created, with a link to the certificate page.' }],
+    items: [{ key: 'certificateReady', label: 'Certificate ready', description: 'When a new certificate is created and you switch the notification on as you generate, with a link to the certificate page.' }],
   },
   {
     title: 'Event cancellation',
@@ -47,7 +47,7 @@ const GROUPS: { title: string; hint?: string; items: { key: WhatsAppCategory; la
       { key: 'broadcastEventUpdate',   label: 'Event updates',            description: 'The event update template.' },
       { key: 'broadcastKitCollection', label: 'Kit collection',           description: 'Where and when to collect the kit.' },
       { key: 'broadcastEventLocation', label: 'Event location',           description: 'Venue, time and map link.' },
-      { key: 'broadcastCertificate',   label: 'Certificate announcement', description: 'A broadcast with the certificate page link. Separate from the automatic “Certificate ready” message.' },
+      { key: 'broadcastCertificate',   label: 'Certificate announcement', description: 'A broadcast with the certificate page link. Separate from the “Certificate ready” message.' },
       { key: 'broadcastCustom',        label: 'Your own templates',       description: 'Templates you created and had approved.' },
     ],
   },

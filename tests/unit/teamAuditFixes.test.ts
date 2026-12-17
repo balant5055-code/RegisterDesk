@@ -167,7 +167,7 @@ describe('H2 · member certificate data isolation', () => {
 describe('H3 · the lead’s certificate delivery', () => {
   it('email: member 1 with the booking’s own address is the booking holder; WhatsApp: member 1 uses the booking phone', () => {
     expect(src('lib/certificates/email.ts')).toContain("certificate.memberId === `${certificate.registrationId}_m1`")
-    expect(src('lib/certificates/generate.ts')).toContain('if (!memberId || memberId === `${registrationId}_m1`) await runAfterResponse(')
+    expect(src('lib/certificates/generate.ts')).toContain('if (params.sendWhatsApp === true && (!memberId || memberId === `${registrationId}_m1`)) await runAfterResponse(')
   })
 })
 

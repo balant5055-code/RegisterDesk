@@ -92,7 +92,7 @@ describeEmu('Phase 5 · every certificate unit ends used, released (proven) or u
       registrationId, attendeeName: 'Runner', attendeeEmail: `${registrationId}@example.com`, ticketCode: 'T1', passName: 'Pass',
       bibNumber: '', distance: '', finishTime: '', position: '', category: '',
     } as never,
-    certificateType: 'participation' as never, source: 'manual' as never,
+    certificateType: 'participation' as never, source: 'manual' as never, sendWhatsApp: true,
     template: { templateId: 'tpl-p5c', templateType: 'image', dimensions: { width: 800, height: 600 }, layout: DESIGNED } as never,
     prefetched: { templateBytes: new Uint8Array([1]), assets: {} } as never,
   })

@@ -76,9 +76,9 @@ describe('what the organizer sees', () => {
     const p = (eventWhatsApp: boolean, whatsapp: boolean, certificateReady: boolean) => certificateWhatsAppState({ eventWhatsApp, platform: { whatsapp }, categories: { certificateReady } })
     expect([p(true, true, true), p(false, true, true), p(true, false, true), p(true, true, false)]).toEqual(['on', 'off', 'off', 'off'])
     expect([certificateWhatsAppState(null), certificateWhatsAppState({})]).toEqual(['unknown', 'unknown'])
-    expect(certificateWhatsAppFact('off')).toMatch(/^No WhatsApp message will be sent/)
-    expect(certificateWhatsAppFact('unknown')).toMatch(/may be sent.*only if.*not guaranteed/)
-    expect(generationFacts({ kind: 'all' }, 'off').join(' ')).not.toContain('may be sent')
+    expect(certificateWhatsAppFact('off', true)).toMatch(/^No WhatsApp message will be sent/)
+    expect(certificateWhatsAppFact('unknown', true)).toMatch(/may be sent.*only if.*not guaranteed/)
+    expect(generationFacts({ kind: 'all' }, 'off', true).join(' ')).not.toContain('may be sent')
   })
   const response = (o: object = {}) => ({ categories: resolvedWhatsAppPreferences({}), eventWhatsApp: true, cancelled: false, platform: { whatsapp: true, qrTicket: true, teamMemberQr: true, eventCancellation: true }, ...o })
   it('a switch RegisterDesk has not turned on says so; a cancelled event explains its lock', () => {

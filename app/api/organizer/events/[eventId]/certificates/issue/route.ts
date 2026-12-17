@@ -4,7 +4,8 @@
 // ACTIVE template, writing to the new `certificates` collection. Idempotent:
 // re-issuing the same (event, registration, type) returns the existing record.
 //
-// Body: { registrationId: string, certificateType?: CertificateType }
+// Body: { registrationId: string, certificateType?: CertificateType, sendWhatsApp?: boolean }
+// `sendWhatsApp` applies to this request only and is never stored; anything but `true` sends no message.
 //
 // Security: auth required; organizer must own the event; the registration must
 // belong to this event.
@@ -177,6 +178,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       source:   'manual',
       template: assignedTemplate,
       issuedBy: callerUid,
+      sendWhatsApp: (body as Record<string, unknown>)?.sendWhatsApp === true,
     })
 
     // ── Team Registration 2.0 · Phase 7 — a member-model booking: per MEMBER ───

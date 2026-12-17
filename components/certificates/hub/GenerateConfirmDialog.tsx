@@ -6,6 +6,7 @@
 import { Loader2 } from 'lucide-react'
 import { Dialog } from '@/components/ui'
 import { btnGhost, btnPrimary } from './ui'
+import { CertificateWhatsAppSwitch } from '../CertificateWhatsAppSwitch'
 import { CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
 import type { CertificateType } from '@/lib/certificates/types'
 import {
@@ -18,13 +19,16 @@ interface Props {
   totals:          ScopeTotals
   /** The event's saved preference for certificate messages. */
   whatsapp:        CertificateWhatsAppState
+  /** The one-time choice for this generation. */
+  sendWhatsApp:    boolean
+  onSendWhatsApp:  (next: boolean) => void
   /** true from the click on "Yes, generate" until the existing flow answers. */
   processing:      boolean
   onCancel:        () => void
   onConfirm:       () => void
 }
 
-export default function GenerateConfirmDialog({ request, certificateType, totals, whatsapp, processing, onCancel, onConfirm }: Props) {
+export default function GenerateConfirmDialog({ request, certificateType, totals, whatsapp, sendWhatsApp, onSendWhatsApp, processing, onCancel, onConfirm }: Props) {
   // While the request is on its way there is nothing to cancel: closing would only hide it.
   const cancel = () => { if (!processing) onCancel() }
   const rows: [string, string][] = [
@@ -55,10 +59,11 @@ export default function GenerateConfirmDialog({ request, certificateType, totals
             </div>
           ))}
         </dl>
+        <CertificateWhatsAppSwitch state={whatsapp} checked={sendWhatsApp} disabled={processing} onChange={onSendWhatsApp} />
         <div>
           <p className="text-[13px] font-semibold text-foreground">What happens next</p>
           <ul className="mt-1.5 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed text-muted-foreground">
-            {generationFacts(request, whatsapp).map(fact => <li key={fact}>{fact}</li>)}
+            {generationFacts(request, whatsapp, sendWhatsApp).map(fact => <li key={fact}>{fact}</li>)}
           </ul>
         </div>
       </div>

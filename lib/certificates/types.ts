@@ -714,6 +714,11 @@ export interface CertificateJob extends Job {
   registrationIds: string[] | null
   autoEmail:       boolean
   /**
+   * The one-time "Send certificate WhatsApp notification" choice, for this job only (the job runs in steps, some of
+   * them from the cron). Not a preference: no other run reads it. Absent (older jobs) ⇒ no message.
+   */
+  sendWhatsApp?:   boolean
+  /**
    * "Generate by program" filter (GA-6 S3). When set, a query-scope job issues ONLY to
    * participants matching this rule (evaluated in-memory, O(1) per attendee), using the
    * job's own `templateId` (the program). Absent → every scoped participant (unchanged).
@@ -725,7 +730,7 @@ export interface CertificateJob extends Job {
 /** Shape used to enqueue a job; server fills id/status/counts/timestamps. */
 export type CertificateJobInput = Pick<CertificateJob,
   | 'eventId' | 'organizerUid' | 'createdBy' | 'templateId'
-  | 'certificateType' | 'scope' | 'registrationIds' | 'autoEmail' | 'assignmentFilter'
+  | 'certificateType' | 'scope' | 'registrationIds' | 'autoEmail' | 'sendWhatsApp' | 'assignmentFilter'
 >
 
 /** Serialized for API responses (Timestamps → ISO strings). */

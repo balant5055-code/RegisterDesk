@@ -287,10 +287,11 @@ export function makeCertApi(eventId: string, token: string) {
         .then(jsonOrThrow<CertResolveResponse>),
 
     // ── Issue + Bulk jobs ──
-    issue: (registrationId: string, certificateType?: CertificateType) =>
-      fetch(`${B}/issue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ registrationId, certificateType }) })
+    /** `sendWhatsApp` — the one-time choice for this request; left out ⇒ the server sends no message. */
+    issue: (registrationId: string, certificateType?: CertificateType, sendWhatsApp?: boolean) =>
+      fetch(`${B}/issue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ registrationId, certificateType, sendWhatsApp }) })
         .then(jsonOrThrow<{ success: boolean; created: boolean; certificate: SerializedCertificate }>),
-    createJob: (body: { scope: CertificateJobScope; certificateType?: CertificateType; registrationIds?: string[] | null }) =>
+    createJob: (body: { scope: CertificateJobScope; certificateType?: CertificateType; registrationIds?: string[] | null; sendWhatsApp?: boolean }) =>
       fetch(`${B}/jobs`, { method: 'POST', headers: jsonAuth, body: JSON.stringify(body) })
         .then(jsonOrThrow<{ success: boolean; job: SerializedCertificateJob }>),
     listJobs: () => fetch(`${B}/jobs`, { headers: auth }).then(jsonOrThrow<JobsListResponse>),

@@ -64,7 +64,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   const parsed = validateJobCreate(body)
   if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 })
-  const { scope, registrationIds, autoEmail } = parsed.value
+  const { scope, registrationIds, autoEmail, sendWhatsApp } = parsed.value
 
   const settings = await getSettings(eventId)
   let certificateType: CertificateType = parsed.value.certificateType ?? settings?.defaultType ?? 'participation'
@@ -129,6 +129,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       scope,
       registrationIds,
       autoEmail,
+      sendWhatsApp,
       assignmentFilter,
     },
     total,

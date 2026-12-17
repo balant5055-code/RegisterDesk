@@ -1,8 +1,8 @@
 // What the organizer is asked to confirm before certificates are generated. PURE, client-safe.
 //
 // The wording follows what generation really does (lib/certificates/generate.ts, lib/certificates/whatsapp.ts):
-// only a NEW certificate uses certificate capacity and can trigger a WhatsApp message, that message has several
-// conditions, and generation never emails. Change the code there ⇒ check the wording here.
+// only a NEW certificate uses certificate capacity and can trigger a WhatsApp message, that message is sent only when
+// the organizer switches it on for this run and has several more conditions, and generation never emails. Change the code there ⇒ check the wording here.
 
 /** One requested generation, captured when the dialog opens. */
 export type GenerationRequest =
@@ -52,10 +52,22 @@ const WHATSAPP_OFF_FACT =
 const WHATSAPP_FACT =
   'Attendees who get a new certificate may be sent a WhatsApp message with a link to this event’s certificate page. It is sent only if WhatsApp certificate messages are on for this event, message balance is left, and the attendee has a valid phone number and hasn’t opted out. Delivery is not guaranteed.'
 
-export const certificateWhatsAppFact = (state: CertificateWhatsAppState): string => state === 'off' ? WHATSAPP_OFF_FACT : WHATSAPP_FACT
+const WHATSAPP_NOT_CHOSEN_FACT =
+  'No WhatsApp message will be sent for this generation. Attendees who get their certificate now won’t be messaged by a later run either.'
+
+/** `send` is the one-time switch below. The event's own setting is stated first: the switch can never override it. */
+export const certificateWhatsAppFact = (state: CertificateWhatsAppState, send: boolean): string =>
+  state === 'off' ? WHATSAPP_OFF_FACT : send ? WHATSAPP_FACT : WHATSAPP_NOT_CHOSEN_FACT
+
+/** The one-time switch of every "generate certificates" confirmation. Off each time one opens; never saved. */
+export const CERTIFICATE_WHATSAPP_SWITCH = {
+  label:       'Send certificate WhatsApp notification',
+  description: 'If enabled, eligible attendees will receive their certificate link through WhatsApp.',
+  unavailable: 'Not available: WhatsApp certificate messages are off for this event.',
+} as const
 
 /**
- * The same facts for the Check-in screen's bulk action, after the WhatsApp one (CertificateWhatsAppFact). It starts the
+ * The same facts for the Check-in screen's bulk action, after the WhatsApp one (CertificateWhatsAppChoice). It starts the
  * same job engine for every confirmed registration, so the same notification rules apply.
  */
 export const CHECKIN_GENERATION_FACTS: readonly string[] = [
@@ -64,12 +76,12 @@ export const CHECKIN_GENERATION_FACTS: readonly string[] = [
 ]
 
 /** Plain statements of what happens after "Yes, generate". */
-export function generationFacts(req: GenerationRequest, whatsapp: CertificateWhatsAppState): string[] {
+export function generationFacts(req: GenerationRequest, whatsapp: CertificateWhatsAppState, sendWhatsApp: boolean): string[] {
   return [
     req.kind === 'single'
       ? 'A certificate will be generated and will use this event’s certificate capacity. If this attendee already has this certificate, no new one is created.'
       : 'Certificates will be generated. Each new one uses this event’s certificate capacity. Anyone who already has this certificate is skipped.',
-    certificateWhatsAppFact(whatsapp),
+    certificateWhatsAppFact(whatsapp, sendWhatsApp),
     // The issue route resolves the event's programs; a bulk job always uses the active template and this type.
     ...(req.kind === 'single' ? ['If one of this event’s programs matches this attendee, that program’s template and certificate type are used.'] : []),
     'No email is sent. You can email certificates later from the Recipients tab.',

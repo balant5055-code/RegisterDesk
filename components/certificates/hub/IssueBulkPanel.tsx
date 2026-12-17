@@ -64,10 +64,10 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
     finally { running.current.delete(jobId); void refreshCapacity() }
   }, [api, refreshCapacity])
 
-  async function createJob(scope: CertificateJobScope, registrationIds?: string[]) {
+  async function createJob(scope: CertificateJobScope, sendWhatsApp: boolean, registrationIds?: string[]) {
     setBusy(true); setErr(null); setNotice(null)
     try {
-      const { job } = await api.createJob({ scope, certificateType: certType, registrationIds: registrationIds ?? null })
+      const { job } = await api.createJob({ scope, certificateType: certType, registrationIds: registrationIds ?? null, sendWhatsApp })
       setJobs(prev => [job, ...prev])
       setPicker(null); setChosen(new Set())
       void drive(job.jobId)
@@ -78,10 +78,10 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
     } finally { setBusy(false) }
   }
 
-  async function issueSingle(registrationId: string) {
+  async function issueSingle(registrationId: string, sendWhatsApp: boolean) {
     setBusy(true); setErr(null); setNotice(null)
     try {
-      const r = await api.issue(registrationId, certType)
+      const r = await api.issue(registrationId, certType, sendWhatsApp)
       setNotice(r.created ? 'Certificate generated.' : 'Certificate already existed.')
       if (r.created) void refreshCapacity()
       setPicker(null); setChosen(new Set())
@@ -96,10 +96,13 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
   const [confirming, setConfirming] = useState<GenerationRequest | null>(null)
   const [totals, setTotals] = useState<ScopeTotals>(undefined)
   const [whatsapp, setWhatsapp] = useState<CertificateWhatsAppState>('unknown')
+  // One-time choice for the open dialog: off every time one opens, sent with that one request, saved nowhere here.
+  const [sendWhatsApp, setSendWhatsApp] = useState(false)
   const submitted = useRef<GenerationRequest | null>(null)
 
   function askToGenerate(request: GenerationRequest) {
     setConfirming(request)
+    setSendWhatsApp(false)
     // Read each time a dialog opens, so it says what is saved now.
     setWhatsapp('unknown')
     api.getWhatsAppPreferences().then(p => setWhatsapp(certificateWhatsAppState(p))).catch(() => setWhatsapp('unknown'))
@@ -111,9 +114,10 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
 
   async function confirmGeneration(request: GenerationRequest) {
     if (!claimSubmission(submitted, request)) return
-    if (request.kind === 'single')        await issueSingle(request.registrationId)
-    else if (request.kind === 'selected') await createJob('selected', request.registrationIds)
-    else                                  await createJob(request.kind)
+    const send = sendWhatsApp && whatsapp !== 'off'   // the server applies every other condition
+    if (request.kind === 'single')        await issueSingle(request.registrationId, send)
+    else if (request.kind === 'selected') await createJob('selected', send, request.registrationIds)
+    else                                  await createJob(request.kind, send)
     setConfirming(null)
   }
 
@@ -236,6 +240,7 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
       {confirming && (
         <GenerateConfirmDialog
           request={confirming} certificateType={certType} totals={totals} whatsapp={whatsapp} processing={busy}
+          sendWhatsApp={sendWhatsApp} onSendWhatsApp={setSendWhatsApp}
           onCancel={() => setConfirming(null)} onConfirm={() => void confirmGeneration(confirming)}
         />
       )}

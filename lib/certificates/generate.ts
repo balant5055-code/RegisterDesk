@@ -126,6 +126,12 @@ export interface GenerateCertificateParams {
    */
   email?:          boolean
   /**
+   * The operator's one-time choice for THIS generation: only an explicit `true` lets a newly created certificate
+   * start its WhatsApp message. It can only restrict: the sender (./whatsapp) still checks the platform, the event,
+   * the saved preference, STOP and the message balance.
+   */
+  sendWhatsApp?:   boolean
+  /**
    * Pre-fetched template + asset bytes (R-5). When provided (bulk passes one
    * fetch per chunk), the engine skips fetching. Omit for single generation.
    */
@@ -461,7 +467,7 @@ export async function generateCertificate(
     // Overview stat keep compiling and reading.
     const emailed = false
 
-    // WhatsApp delivery (GA-4 S2) — automatically sent after successful generation.
+    // WhatsApp delivery (GA-4 S2) — after successful generation, and only when the operator asked for it this time.
     // Reuses the Notification/WhatsApp engine + certificate_ready template. Never throws (a
     // delivery problem must not fail generation). Scheduled with after() so it is not frozen
     // with the response (lib/server/afterResponse); outside a request it runs inline.
@@ -470,7 +476,7 @@ export async function generateCertificate(
     // (lib/registrations/memberContact.memberWhatsAppDelivery). No message, no charge.
     // Final-audit H3 — member 1 is the booking holder: the booking's phone is THEIR own, so their certificate is sent to
     // it exactly as before members existed (same engine, same consent rules, same charge). No other member's is.
-    if (!memberId || memberId === `${registrationId}_m1`) await runAfterResponse(`certificate-whatsapp ${certificateId}`, () => sendCertificateWhatsApp({
+    if (params.sendWhatsApp === true && (!memberId || memberId === `${registrationId}_m1`)) await runAfterResponse(`certificate-whatsapp ${certificateId}`, () => sendCertificateWhatsApp({
       certificateId,
       registrationId,
       organizerUid:  input.organizerUid,

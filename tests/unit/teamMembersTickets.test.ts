@@ -142,7 +142,7 @@ describe('certificates per member', () => {
 describe('source pins', () => {
   it('a member certificate never triggers the automatic WhatsApp (no verified phone) — except the lead’s own (final-audit H3)', () => {
     // Member 1 IS the booking holder: the booking's phone is theirs, so their certificate goes to it as before.
-    expect(src('lib/certificates/generate.ts')).toContain('if (!memberId || memberId === `${registrationId}_m1`) await runAfterResponse(`certificate-whatsapp ${certificateId}`')
+    expect(src('lib/certificates/generate.ts')).toContain('if (params.sendWhatsApp === true && (!memberId || memberId === `${registrationId}_m1`)) await runAfterResponse(`certificate-whatsapp ${certificateId}`')
   })
   it('a member certificate is emailed only to a verified + consented address', () => {
     const s = src('lib/certificates/email.ts')

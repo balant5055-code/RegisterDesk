@@ -257,6 +257,7 @@ export interface JobCreateInput {
   certificateType?: CertificateType        // omitted → resolved server-side
   registrationIds:  string[] | null        // required for single/selected
   autoEmail:        boolean
+  sendWhatsApp:     boolean                // this job only; only an explicit `true`
 }
 
 // Cap explicit id lists to a sane size to bound payloads.
@@ -294,8 +295,9 @@ export function validateJobCreate(raw: unknown): ValidationResult<JobCreateInput
   }
 
   const autoEmail = raw.autoEmail === true
+  const sendWhatsApp = raw.sendWhatsApp === true   // missing or malformed ⇒ off
 
-  return { ok: true, value: { scope, certificateType, registrationIds, autoEmail } }
+  return { ok: true, value: { scope, certificateType, registrationIds, autoEmail, sendWhatsApp } }
 }
 
 // ─── Revocation (Phase 9) ───────────────────────────────────────────────────────

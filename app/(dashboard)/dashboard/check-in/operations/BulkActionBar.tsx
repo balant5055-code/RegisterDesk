@@ -16,7 +16,7 @@
 // Selection is IDs only (owned by the parent). Large work runs as background jobs;
 // progress lives in the existing surfaces (Print Operations Center / Activity feed).
 
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import Link from 'next/link'
 import { auth } from '@/lib/firebase/auth'
 import { useToast } from '@/components/ui/Toast'
@@ -28,8 +28,7 @@ import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId
 import type { PrintTemplate } from '@/lib/printAssets/types'
 import { isPrintableTemplateStatus, printTemplatePickerLabel } from '@/lib/printAssets/types'
 import { csvCell } from '@/lib/utils/csv'
-import { CHECKIN_GENERATION_FACTS } from '@/lib/certificates/generationConfirm'
-import { CertificateWhatsAppFact } from '@/components/certificates/CertificateWhatsAppFact'
+import { CertificateWhatsAppChoice } from '@/components/certificates/CertificateWhatsAppChoice'
 import { useFocusTrap } from '@/lib/hooks/useFocusTrap'
 import { useWorkspacePermissions } from '@/lib/hooks/useWorkspacePermissions'
 import { useBadgeGeneration } from '@/components/print-assets/badges/useBadgeGeneration'
@@ -145,15 +144,14 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
   })
 
   // ── Generate Certificates — BACKGROUND JOB (RD-CERT-SCALE P1-1) ──────────────
-  const certificates = () => setConfirm({
+  // The dialog's one-time WhatsApp switch: off each time it opens, sent with that one request only.
+  const certWhatsApp = useRef(false)
+  const certificates = () => { certWhatsApp.current = false; setConfirm({
     title: 'Generate certificates', confirmLabel: 'Generate',
     // Scrolls inside the dialog on a short screen, so Cancel and Generate always stay reachable.
     body: <div className="max-h-[55dvh] overflow-y-auto">
       <p>Generate certificates for <b>all eligible</b> registrations in this event that don’t have one yet? (The certificate engine is event-wide; the current selection is not used.)</p>
-      <ul className="mt-3 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed">
-        <li><CertificateWhatsAppFact eventId={eventId} /></li>
-        {CHECKIN_GENERATION_FACTS.map(fact => <li key={fact}>{fact}</li>)}
-      </ul>
+      <CertificateWhatsAppChoice eventId={eventId} onChange={send => { certWhatsApp.current = send }} />
     </div>,
     onConfirm: () => { setConfirm(null); void run('certs', async () => {
       // This used to POST /certificates/generate, which loads EVERY confirmed registration
@@ -170,7 +168,7 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
       const res = await fetch(`/api/organizer/events/${eventId}/certificates/jobs`, {
         method:  'POST',
         headers: { ...(await headers()), 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ scope: 'all' }),
+        body:    JSON.stringify({ scope: 'all', sendWhatsApp: certWhatsApp.current }),
       })
       const data = await res.json().catch(() => ({})) as
         { success?: boolean; job?: { counts?: { total?: number } }; error?: string }
@@ -180,7 +178,7 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
       setJobLink({ href: `/dashboard/events/${eventId}?tab=certificates`, label: 'Track in Certificate Center' })
       onRefresh()
     }) },
-  })
+  }) }
 
   // ── Send Ticket Email (legacy bulk, ≤200 sync) ───────────────────────────────
   const sendEmail = () => setConfirm({

@@ -83,7 +83,7 @@ describeEmu('Team Registration 2.0 · Phase 7 — member tickets, notifications 
     bibNumber: '', distance: '', finishTime: '', position: '', category: '',
   })
   const issueCert = (input: import('@/lib/certificates/generate').GenerateContextInput) => G.generateCertificate({
-    input, certificateType: 'participation' as never, source: 'bulk' as never,
+    input, certificateType: 'participation' as never, source: 'bulk' as never, sendWhatsApp: true,
     template: { templateId: 'tpl-tmt', templateType: 'image', dimensions: { width: 800, height: 600 }, layout: DESIGNED } as never,
     prefetched: { templateBytes: new Uint8Array([1]), assets: {} } as never,
   })

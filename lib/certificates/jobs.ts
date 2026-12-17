@@ -214,6 +214,7 @@ async function generateForReg(
       jobId:           job.jobId,
       issuedBy:        job.createdBy,   // attribute bulk certs to the operator who created the job
       email:           false,   // the job decides emailing (below), not the engine
+      sendWhatsApp:    job.sendWhatsApp === true,   // the choice made when this job was confirmed
       prefetched,               // template + assets fetched once per chunk (R-5)
     })
     // Team Registration 2.0 · Phase 7 — a member-model booking: one certificate PER MEMBER (each idempotent per

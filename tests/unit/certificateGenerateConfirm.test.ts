@@ -35,6 +35,7 @@ import IssueBulkPanel from '@/components/certificates/hub/IssueBulkPanel'
 import GenerateConfirmDialog from '@/components/certificates/hub/GenerateConfirmDialog'
 import { makeCertApi } from '@/components/certificates/hub/api'
 import { CHECKIN_GENERATION_FACTS, claimSubmission, generationCountText, generationFacts, type GenerationRequest } from '@/lib/certificates/generationConfirm'
+import { validateJobCreate } from '@/lib/certificates/validation'
 
 type Props = Record<string, unknown> & { children?: ReactNode }
 type El = ReactElement<Props>
@@ -46,7 +47,7 @@ const JOB = { jobId: 'J1', status: 'completed', scope: 'all', counts: { total: 3
 const people = ['r1', 'r2', 'r3'].map(id => ({ id, status: 'confirmed', attendee: { name: `Person ${id}`, email: `${id}@rd.test` } }))
 
 beforeEach(() => {
-  rt.cells = []; rt.i = 0; rt.effects = []; calls.length = 0
+  rt.cells = []; rt.i = 0; rt.effects = []; calls.length = 0; preferences = {}
   postReply = async () => ({ status: 200, body: { success: true, created: true, job: JOB } })
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const path = String(url).replace('/api/organizer/events/E1', ''), method = init?.method ?? 'GET'
@@ -91,10 +92,10 @@ async function choose(...ids: string[]) {
   }
 }
 const openers: [string, () => Promise<void>, { path: string; body: unknown }][] = [
-  ['All confirmed', async () => click('All confirmed'), { path: '/certificates/jobs', body: { scope: 'all', certificateType: 'participation', registrationIds: null } }],
-  ['Checked-in', async () => click('Checked-in'), { path: '/certificates/jobs', body: { scope: 'checked_in', certificateType: 'participation', registrationIds: null } }],
-  ['Selected', async () => { click('Selected…'); await choose('r1', 'r3'); click('Generate for 2 selected') }, { path: '/certificates/jobs', body: { scope: 'selected', certificateType: 'participation', registrationIds: ['r1', 'r3'] } }],
-  ['Single', async () => { click('Single…'); await choose('r2'); click('Generate certificate') }, { path: '/certificates/issue', body: { registrationId: 'r2', certificateType: 'participation' } }],
+  ['All confirmed', async () => click('All confirmed'), { path: '/certificates/jobs', body: { scope: 'all', certificateType: 'participation', registrationIds: null, sendWhatsApp: false } }],
+  ['Checked-in', async () => click('Checked-in'), { path: '/certificates/jobs', body: { scope: 'checked_in', certificateType: 'participation', registrationIds: null, sendWhatsApp: false } }],
+  ['Selected', async () => { click('Selected…'); await choose('r1', 'r3'); click('Generate for 2 selected') }, { path: '/certificates/jobs', body: { scope: 'selected', certificateType: 'participation', registrationIds: ['r1', 'r3'], sendWhatsApp: false } }],
+  ['Single', async () => { click('Single…'); await choose('r2'); click('Generate certificate') }, { path: '/certificates/issue', body: { registrationId: 'r2', certificateType: 'participation', sendWhatsApp: false } }],
 ]
 
 describe.each(openers)('%s', (_name, open, expected) => {
@@ -125,6 +126,34 @@ describe.each(openers)('%s', (_name, open, expected) => {
     expect(started()).toEqual([{ ...expected, method: 'POST' }])
     expect(dialog()).toBeUndefined()
   })
+  it('the WhatsApp switch is off each time; switched on, it goes with that one request only', async () => {
+    const again = async () => { if (_name === 'Selected') { click('Selected…'); await choose('r1', 'r3'); click('Generate for 2 selected') } else if (_name === 'Single') { click('Single…'); await choose('r2'); click('Generate certificate') } else click(_name); await settle() }
+    await open(); await settle()
+    expect(dialog()!.props.sendWhatsApp).toBe(false)
+    dialog()!.props.onSendWhatsApp(true)
+    expect(dialog()!.props.sendWhatsApp).toBe(true)
+    dialog()!.props.onCancel()                                   // closing forgets it
+    await again()
+    expect(dialog()!.props.sendWhatsApp).toBe(false)
+    dialog()!.props.onSendWhatsApp(true)
+    dialog()!.props.onConfirm(); await settle(); await settle()
+    await again()
+    expect(dialog()!.props.sendWhatsApp).toBe(false)             // so does generating
+    dialog()!.props.onConfirm(); await settle(); await settle()
+    expect(started().map(c => (c.body as { sendWhatsApp: unknown }).sendWhatsApp)).toEqual([true, false])
+    expect(calls.filter(c => c.method === 'PUT' || c.method === 'PATCH')).toEqual([])   // nothing is saved
+  })
+  it('it cannot be used when the event’s certificate messages are off', async () => {
+    preferences = { eventWhatsApp: true, platform: { whatsapp: true }, categories: { certificateReady: false } }
+    await open()
+    dialog()!.props.onSendWhatsApp(true)                         // switched on before the setting was read
+    await settle(); await settle()
+    const shown = renderToStaticMarkup(createElement(GenerateConfirmDialog, dialog()!.props))
+    expect(shown).toMatch(/role="switch" aria-checked="false"[^>]*disabled=""/)
+    expect(shown).toContain('WhatsApp certificate messages are off for this event')
+    dialog()!.props.onConfirm(); await settle()
+    expect(started().map(c => (c.body as { sendWhatsApp: unknown }).sendWhatsApp)).toEqual([false])
+  })
   it('a refusal is shown as before, and the organizer can confirm again', async () => {
     postReply = async () => ({ status: 402, body: { error: 'Capacity required' } })
     await open(); await settle()
@@ -142,7 +171,7 @@ describe.each(openers)('%s', (_name, open, expected) => {
 
 describe('what the dialog says', () => {
   const html = (request: GenerationRequest, o: Partial<Parameters<typeof GenerateConfirmDialog>[0]> = {}) =>
-    renderToStaticMarkup(createElement(GenerateConfirmDialog, { request, certificateType: 'runner_up', totals: undefined, whatsapp: 'on', processing: false, onCancel() {}, onConfirm() {}, ...o }))
+    renderToStaticMarkup(createElement(GenerateConfirmDialog, { request, certificateType: 'runner_up', totals: undefined, whatsapp: 'on', sendWhatsApp: true, onSendWhatsApp() {}, processing: false, onCancel() {}, onConfirm() {}, ...o }))
 
   it('shows scope, count and certificate type', async () => {
     click('Checked-in'); await settle()
@@ -157,14 +186,22 @@ describe('what the dialog says', () => {
     expect(generationCountText({ kind: 'selected', registrationIds: ['a', 'b'] }, null)).toBe('2')
   })
   it('WhatsApp is described as conditional, email as not sent', () => {
-    const t = generationFacts({ kind: 'all' }, 'on').join(' ')
+    const t = generationFacts({ kind: 'all' }, 'on', true).join(' ')
     expect(t).toMatch(/may be sent a WhatsApp message.*only if.*opted out.*not guaranteed/)
     expect(t).toContain('No email is sent')
+    expect(generationFacts({ kind: 'all' }, 'on', false).join(' ')).toContain('No WhatsApp message will be sent for this generation')
+    expect(generationFacts({ kind: 'all' }, 'off', true).join(' ')).toContain('messages are off for this event')   // never overridden
     // The wording stands on these facts in the code.
     const wa = readFileSync('lib/certificates/whatsapp.ts', 'utf8')
     for (const s of ['!pricing?.whatsappEnabled', '!phoneCheck.valid', 'isWhatsAppNumberOptedOut', '!funding.ok', '/certificates`']) expect(wa).toContain(s)
     const gen = readFileSync('lib/certificates/generate.ts', 'utf8')
     expect(gen.indexOf('if (existing) return')).toBeLessThan(gen.indexOf('sendCertificateWhatsApp({'))
+  })
+  it('shows the requested label and text, off by default', () => {
+    const t = html({ kind: 'all' }, { sendWhatsApp: false })
+    expect(t).toContain('Send certificate WhatsApp notification')
+    expect(t).toContain('If enabled, eligible attendees will receive their certificate link through WhatsApp.')
+    expect(t).toMatch(/role="switch" aria-checked="false"/)
   })
   it.each([[false, 'off', 'No WhatsApp message will be sent'], [true, 'on', 'may be sent a WhatsApp message']] as const)('each time it opens it reads the saved preference (certificate messages on = %s)', async (on, state, words) => {
     preferences = { eventWhatsApp: true, platform: { whatsapp: true }, categories: { certificateReady: on } }
@@ -177,23 +214,31 @@ describe('what the dialog says', () => {
   })
   it('the Check-in screen’s existing confirmation carries the same disclosure, on the same job engine', () => {
     const t = CHECKIN_GENERATION_FACTS.join(' ')
-    expect(readFileSync('components/certificates/CertificateWhatsAppFact.tsx', 'utf8')).toContain('certificateWhatsAppFact(state)')
+    const choice = readFileSync('components/certificates/CertificateWhatsAppChoice.tsx', 'utf8')
+    expect(choice).toContain('useState(false)')
+    expect(choice).toContain('[certificateWhatsAppFact(state, send), ...CHECKIN_GENERATION_FACTS]')
     expect(t).toMatch(/Existing certificates are reused and don’t trigger another message.*No email is sent/)
     const bar = readFileSync('app/(dashboard)/dashboard/check-in/operations/BulkActionBar.tsx', 'utf8')
     const action = bar.slice(bar.indexOf('const certificates = '), bar.indexOf('const sendEmail = '))
-    expect(action).toContain('<CertificateWhatsAppFact eventId={eventId} />')
-    expect(action).toContain('CHECKIN_GENERATION_FACTS.map(')
+    expect(action).toContain('<CertificateWhatsAppChoice eventId={eventId}')
+    expect(action).toContain('{ certWhatsApp.current = false; setConfirm({')              // off each time it opens
     expect(action).toMatch(/onConfirm: \(\) => \{ setConfirm\(null\); void run\('certs'/)   // nothing is sent before it
     expect(action.match(/certificates\/jobs`/g)).toHaveLength(1)
-    expect(action).toContain("JSON.stringify({ scope: 'all' })")
+    expect(action).toContain("JSON.stringify({ scope: 'all', sendWhatsApp: certWhatsApp.current })")
+  })
+  it('the server reads only an explicit true, for a job and for one attendee', () => {
+    const read = (sendWhatsApp?: unknown) => { const r = validateJobCreate({ scope: 'all', sendWhatsApp }); return r.ok && r.value.sendWhatsApp }
+    expect([true, undefined, null, false, 'true', 1, {}].map(read)).toEqual([true, false, false, false, false, false, false])
+    expect(readFileSync('app/api/organizer/events/[eventId]/certificates/issue/route.ts', 'utf8')).toContain('?.sendWhatsApp === true')
+    expect(readFileSync('lib/certificates/generate.ts', 'utf8')).toContain('if (params.sendWhatsApp === true && (')
   })
   it('both buttons are disabled while processing, and closing is refused', () => {
     const busy = html({ kind: 'all' }, { processing: true })
     expect(busy).toContain('Starting…')
-    expect(busy.match(/<button[^>]*disabled=""/g)).toHaveLength(2)
+    expect(busy.match(/<button[^>]*disabled=""/g)).toHaveLength(3)                  // Cancel, Yes, the switch
     const onCancel = vi.fn()
     for (const processing of [true, false]) {
-      const el = GenerateConfirmDialog({ request: { kind: 'all' }, certificateType: 'custom', totals: null, whatsapp: 'unknown', processing, onCancel, onConfirm() {} }) as El
+      const el = GenerateConfirmDialog({ request: { kind: 'all' }, certificateType: 'custom', totals: null, whatsapp: 'unknown', sendWhatsApp: false, onSendWhatsApp() {}, processing, onCancel, onConfirm() {} }) as El
       ;(el.props.onClose as () => void)()                         // Escape, backdrop and the X
       expect(onCancel).toHaveBeenCalledTimes(processing ? 0 : 1)
     }
