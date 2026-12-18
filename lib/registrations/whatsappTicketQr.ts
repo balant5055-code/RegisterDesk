@@ -34,7 +34,7 @@ import type { RegistrationDocument } from './types'
  */
 export const TICKET_QR_PREPARE_BUDGET_MS = 8_000
 /** An organizer-branded image not ready by then is dropped for the standard one, which still fits in the budget above. */
-export const BRANDED_IMAGE_BUDGET_MS = 4_500
+export const BRANDED_IMAGE_BUDGET_MS = 5_500
 
 /** Both locks open? FAIL-CLOSED: an unreadable configuration means OFF. */
 export async function isWhatsAppTicketQrEnabled(): Promise<boolean> {
@@ -115,7 +115,10 @@ async function build({ provider, ticket, booking, to, attendeeName, eventName }:
     return { format: 'text', reason: 'Stored ticket QR does not match the ticket code' }
   }
 
-  const bytes = await brandedImage() ?? await standardImage()
+  // While an organizer's logo is still downloading, the standard picture is made in that idle time: if the branded one is
+  // not ready in time it is sent at once, and the renderer is already loaded when the logo arrives.
+  let spare: Promise<Uint8Array | null> | undefined
+  const bytes = await brandedImage() ?? await spare ?? await standardImage()
 
   const upload = await provider.uploadMedia({ bytes, mimeType: 'image/png', filename: 'event-ticket.png' })
   if (!upload.ok) {
@@ -128,12 +131,16 @@ async function build({ provider, ticket, booking, to, attendeeName, eventName }:
 
   /** The organizer's design when it is on for this event and can be made in time, else null. Same QR, same message. */
   async function brandedImage(): Promise<Uint8Array | null> {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), BRANDED_IMAGE_BUDGET_MS) })
+    let timer: ReturnType<typeof setTimeout> | undefined, wanted = true
+    const late = new Promise<null>(resolve => { timer = setTimeout(() => {
+      wanted = false
+      console.warn(`[branded-ticket] ${JSON.stringify({ surface: 'whatsapp', event: booking.eventSlug, design: 'standard', reason: 'image_budget_exceeded', ms: BRANDED_IMAGE_BUDGET_MS })}`)
+      resolve(null)
+    }, BRANDED_IMAGE_BUDGET_MS) })
     const image = brandedTicketPng('whatsapp', () => freshEventForPreferences(booking.eventSlug), {
       qrValue: ticket.qrValue, ticketCode: ticket.ticketCode, eventName, passName: booking.passName,
       attendeeName: ticket.holder?.name ?? attendeeName, position: ticket.holder?.position,
-    })
+    }, { stillWanted: () => wanted, whileWaiting: () => { spare = standardImage().catch(() => null) } })
     try { return await Promise.race([image, late]) } finally { clearTimeout(timer) }
   }
   async function standardImage(): Promise<Uint8Array> {

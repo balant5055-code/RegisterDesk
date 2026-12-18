@@ -23,6 +23,7 @@ import { confirmationSkipReason, stateNoticeSkipReason, confirmationPreferenceSk
 import { sendMemberTicketEmail } from '@/lib/registrations/sendMemberTicketEmail'
 import type { AttendeeFinancials } from '@/lib/fees/attendeeBreakdown'
 import type { AttendeeAudience } from './attendeeOutbox'
+import { warmOrganizerLogo } from '@/lib/tickets/brandedTicket'
 
 type Reg = {
   status?: string; paymentStatus?: string; ticketCode?: string; eventName?: string; passName?: string
@@ -89,6 +90,8 @@ export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<
 
   const eventSnap = await adminDb.collection('events').doc(reg.eventSlug as string).get()
   const rawDetails = (eventSnap.get('eventDetails') ?? {}) as Record<string, unknown>
+  // A WhatsApp QR ticket follows the email below and may carry the organizer's logo: start its download now. Nothing waits for it.
+  if (eventSnap.get('pricing.whatsappEnabled') === true && !(reg as { whatsappStatus?: unknown }).whatsappStatus) void warmOrganizerLogo(eventSnap.data(), 'whatsapp')
   const orderId = registrationOrderId(reg)
   const financials = orderId
     ? ((await adminDb.collection('paymentIntents').doc(orderId).get()).get('financials') ?? null) as AttendeeFinancials | null

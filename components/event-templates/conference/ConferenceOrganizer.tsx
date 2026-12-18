@@ -11,6 +11,7 @@ import { FaFacebookF, FaLinkedinIn, FaTwitter, FaYoutube, FaInstagram } from 're
 import { cn } from '@/lib/utils/cn'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 import { ConfSection, SectionHead, ON_INK_FIELD, initialsOf, type Tone } from './editorial/primitives'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 
 export function ConferenceOrganizer({
   organizer, showSocial, index,
@@ -47,12 +48,12 @@ export function ConferenceOrganizer({
 
         <div className="relative flex min-w-0 items-start gap-4 p-5 sm:gap-5 sm:p-9 md:max-lg:p-7">
           <div className="flex size-14 shrink-0 sm:size-20 items-center justify-center overflow-hidden rounded-[var(--radius-control)] bg-white p-1.5 sm:p-2.5">
-            {organizer.logoUrl?.trim() ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={organizer.logoUrl} alt={organizer.name} className="size-full object-contain" />
-            ) : (
-              <span aria-hidden className="text-fs-lg font-semibold text-hero-ink sm:text-fs-2xl">{initialsOf(organizer.name)}</span>
-            )}
+            <OrganizerLogo
+              src={organizer.logoUrl}
+              alt={organizer.name}
+              className="size-full object-contain"
+              fallback={<span aria-hidden className="text-fs-lg font-semibold text-hero-ink sm:text-fs-2xl">{initialsOf(organizer.name)}</span>}
+            />
           </div>
           <div className="min-w-0">
             <p className="inline-flex items-center gap-1.5 text-fs-2xs font-semibold uppercase tracking-[0.16em] text-ink-on-media/70">

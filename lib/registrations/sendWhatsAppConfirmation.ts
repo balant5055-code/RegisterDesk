@@ -39,6 +39,7 @@ import { acceptConfirmation } from './whatsappConfirmationAcceptance'
 import { callbackDataFor, unknownLogId } from '@/lib/whatsapp/acceptance'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@/lib/whatsapp/failureReason'
 import { isWhatsAppTicketQrEnabled, prepareTicketQrMessage, recordTicketQrFormat } from './whatsappTicketQr'
+import { warmOrganizerLogo } from '@/lib/tickets/brandedTicket'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 import { confirmationPlan, preferenceSkipLogId, WHATSAPP_PREFERENCE_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
 import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
@@ -270,6 +271,9 @@ async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<
       return
     }
     const normalizedPhone = phoneCheck.normalizedPhone as string
+
+    // The QR ticket may carry the organizer's logo: its download starts now, during the checks below. Nothing waits for it.
+    if (plan !== 'text') void warmOrganizerLogo(eventData, 'whatsapp')
 
     // 2a. Phase 5B — STOP, read fresh at the send boundary BEFORE any funding is reserved: an opted-out
     // number gets no transactional WhatsApp, no hold and no charge. (A read failure throws → the catch

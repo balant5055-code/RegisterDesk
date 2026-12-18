@@ -30,6 +30,7 @@ import type { IconType } from 'react-icons'
 import { LuxeBlock, LUXE_CARD, LUXE_LABEL } from './luxe'
 import { CustomGallery } from './CustomGallery'
 import { VideoFacade } from '@/components/event-templates/shared/media/VideoFacade'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 
 const BODY = 'text-fs-base text-hero-ink-soft leading-relaxed'
 
@@ -385,14 +386,17 @@ export function OrganizerBlock({ organizer, supportEmail, supportPhone = '', sho
           <div aria-hidden className="pointer-events-none absolute -right-20 -top-24 size-56 rounded-full bg-hero-accent-rule/10 blur-3xl" />
           <div className="relative flex items-start gap-4 sm:gap-6">
             <span className="relative shrink-0 rounded-surface bg-card p-1.5 shadow-[0_14px_30px_-18px_rgb(11_21_51_/_0.55)] ring-1 ring-hero-accent-rule/35">
-              {organizer.logoUrl?.trim() ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={organizer.logoUrl} alt="" className="block size-14 rounded-control object-contain sm:size-[4.5rem]" loading="lazy" />
-              ) : (
-                <span aria-hidden className="flex size-14 items-center justify-center rounded-control bg-gradient-to-b from-surface-3/40 to-surface-3 font-display text-fs-3xl font-light text-hero-ink sm:size-[4.5rem]">
-                  {organizer.name.trim().charAt(0).toUpperCase()}
-                </span>
-              )}
+              <OrganizerLogo
+                src={organizer.logoUrl}
+                alt=""
+                className="block size-14 rounded-control object-contain sm:size-[4.5rem]"
+                loading="lazy"
+                fallback={
+                  <span aria-hidden className="flex size-14 items-center justify-center rounded-control bg-gradient-to-b from-surface-3/40 to-surface-3 font-display text-fs-3xl font-light text-hero-ink sm:size-[4.5rem]">
+                    {organizer.name.trim().charAt(0).toUpperCase()}
+                  </span>
+                }
+              />
             </span>
             <div className="min-w-0 flex-1 pt-0.5">
               <p className="flex items-center gap-2 text-[0.625rem] font-semibold uppercase tracking-[0.22em] text-hero-accent-rule">

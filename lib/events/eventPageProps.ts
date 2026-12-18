@@ -223,6 +223,24 @@ export interface EventPageData {
   exhibitorDirectory: { companyName: string; website: string | null }[]
   /** RD-WIZARD-01 · the pricing-engine flag, for `attendeePaysFees` (absent ⇒ off). */
   pricingEngineEnabled?: boolean
+  /** The owner account's Organization Logo, read only when the event has no organizer logo of its own. */
+  accountLogoUrl?: string
+}
+
+/**
+ * The Organization Logo of the event's owner, or ''. Only that one field is read from the account: nothing else about the
+ * organizer (name, mobile number, email) is loaded, so nothing else can reach the page. A failed read means no logo.
+ */
+async function loadAccountLogo(event: PublishedEvent): Promise<string> {
+  const ed  = event.eventDetails as unknown as EventDetailsDraft | undefined
+  const uid = (event as { uid?: unknown }).uid
+  if (portableImageSrc(ed?.organizer?.logoUrl) || ed?.publicPage?.showOrganizerInfo === false || typeof uid !== 'string' || !uid) return ''
+  try {
+    const [owner] = await adminDb.getAll(adminDb.collection('users').doc(uid), { fieldMask: ['branding.logoUrl'] })
+    return portableImageSrc((owner.data() as { branding?: { logoUrl?: unknown } } | undefined)?.branding?.logoUrl)
+  } catch {
+    return ''
+  }
 }
 
 /** The reads the template needs beyond the event document itself. */
@@ -287,8 +305,8 @@ export async function loadEventPageData(
   // flag off — the organizer-absorbs wording — never a claim the checkout would contradict more.
   const engineP = resolvePlatformPricing().then(p => p.features.pricingEngineEnabled === true).catch(() => false)
 
-  const [counter, linkedCampaign, exhibitorDirectory, pricingEngineEnabled] = await Promise.all([counterP, linkedCampaignP, exhibitorDirectoryP, engineP])
-  return { counter, linkedCampaign, exhibitorDirectory, pricingEngineEnabled }
+  const [counter, linkedCampaign, exhibitorDirectory, pricingEngineEnabled, accountLogoUrl] = await Promise.all([counterP, linkedCampaignP, exhibitorDirectoryP, engineP, loadAccountLogo(event)])
+  return { counter, linkedCampaign, exhibitorDirectory, pricingEngineEnabled, accountLogoUrl }
 }
 
 // ─── Mapping ──────────────────────────────────────────────────────────────────
@@ -389,7 +407,8 @@ export function buildEventPageProps(
   const timezone         = (ed.schedule?.timezone as string | undefined)?.trim() || ''
 
   // ── Organizer ──────────────────────────────────────────────────────────────
-  const organizer = ed.organizer
+  // The event's own organizer logo first, then the account's Organization Logo, else '' (the template shows its initial).
+  const organizer = ed.organizer && { ...ed.organizer, logoUrl: portableImageSrc(ed.organizer.logoUrl) || data.accountLogoUrl || '' }
 
   // ── Type-specific ──────────────────────────────────────────────────────────
   const typeDetails = ed.typeDetails as Record<string, unknown> | null

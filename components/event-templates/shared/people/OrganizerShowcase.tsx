@@ -23,6 +23,7 @@ import { motion, useReducedMotion } from 'framer-motion'
 import { ShieldCheck, Globe, Mail, Phone, ExternalLink, CalendarDays, Award } from 'lucide-react'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 import { cn } from '@/lib/utils/cn'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 import {
   SectionShell, EventSectionHeader, TYPE, CARD, CARD_PAD, CARD_PAD_LG,
   BRAND_GRADIENT, reveal, GRID_GAP, type SectionBg,
@@ -105,23 +106,20 @@ export function OrganizerShowcase({
         <div className={cn(CARD, CARD_PAD_LG, 'lg:col-span-7')}>
           <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
             <div className="shrink-0">
-              {organizer.logoUrl?.trim() ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={organizer.logoUrl}
-                  alt={organizer.name}
-                  loading="lazy"
-                  decoding="async"
-                  className="size-16 rounded-2xl border border-border/60 bg-white object-contain p-1.5 shadow-sm sm:size-20"
-                />
-              ) : (
-                <div
-                  className={cn('flex size-16 items-center justify-center rounded-2xl text-2xl font-black text-white shadow-sm sm:size-20', BRAND_GRADIENT)}
-                  aria-hidden
-                >
-                  {organizer.name.charAt(0).toUpperCase()}
-                </div>
-              )}
+              <OrganizerLogo
+                src={organizer.logoUrl}
+                alt={organizer.name}
+                loading="lazy"
+                className="size-16 rounded-2xl border border-border/60 bg-white object-contain p-1.5 shadow-sm sm:size-20"
+                fallback={
+                  <div
+                    className={cn('flex size-16 items-center justify-center rounded-2xl text-2xl font-black text-white shadow-sm sm:size-20', BRAND_GRADIENT)}
+                    aria-hidden
+                  >
+                    {organizer.name.charAt(0).toUpperCase()}
+                  </div>
+                }
+              />
             </div>
 
             <div className="min-w-0 flex-1">

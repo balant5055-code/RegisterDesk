@@ -94,5 +94,12 @@ export default defineConfig({
       testMatch: /adminFixedCoupon\.spec\.ts/,
       use: { ...devices['Desktop Chrome'] },
     },
+    {
+      // RD-READS-01 · the admin Platform Monitor sends each request once (it once refetched in an endless loop).
+      // Emulator only, no server started — see e2e/platformMonitorRefetch.spec.ts.
+      name: 'platform-monitor',
+      testMatch: /platformMonitorRefetch\.spec\.ts/,
+      use: { ...devices['Desktop Chrome'] },
+    },
   ],
 })

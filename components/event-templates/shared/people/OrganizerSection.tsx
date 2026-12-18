@@ -3,6 +3,7 @@ import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 import { SectionWrapper } from '@/components/event-templates/shared/ui/SectionWrapper'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 
 export function OrganizerSection({ organizer, showSocial }: {
   organizer:  OrganizerInfo
@@ -21,21 +22,19 @@ export function OrganizerSection({ organizer, showSocial }: {
       <div className="flex items-start gap-4">
         {/* Logo */}
         <div className="shrink-0">
-          {organizer.logoUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={organizer.logoUrl}
-              alt={organizer.name}
-              className="size-[64px] rounded-xl border border-border/60 bg-white object-contain p-1 shadow-[var(--shadow-sm)]"
-            />
-          ) : (
-            <div
-              className="flex size-[64px] items-center justify-center rounded-xl text-2xl font-extrabold text-white shadow-[var(--shadow-sm)]"
-              style={{ backgroundImage: 'var(--action-gradient)' }}
-            >
-              {organizer.name.charAt(0).toUpperCase()}
-            </div>
-          )}
+          <OrganizerLogo
+            src={organizer.logoUrl}
+            alt={organizer.name}
+            className="size-[64px] rounded-xl border border-border/60 bg-white object-contain p-1 shadow-[var(--shadow-sm)]"
+            fallback={
+              <div
+                className="flex size-[64px] items-center justify-center rounded-xl text-2xl font-extrabold text-white shadow-[var(--shadow-sm)]"
+                style={{ backgroundImage: 'var(--action-gradient)' }}
+              >
+                {organizer.name.charAt(0).toUpperCase()}
+              </div>
+            }
+          />
         </div>
 
         {/* Info */}

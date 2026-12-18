@@ -62,6 +62,7 @@ import type { PassPublic } from '@/components/event-templates/types'
 import type { PassAvailability } from '@/lib/registrations/types'
 import type { OrganizerInfo, PhysicalVenueConfig } from '@/components/wizard/eventDetailsConfig'
 import { imageDimensionAttrs, type ImageDimensions } from '@/lib/media/imageDimensions'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 
 /** The same contract SportsHero took — SportsTemplate passes it unchanged. */
 export interface SportsCoverProps {
@@ -485,10 +486,7 @@ function calendarDate(value: string): Date | null {
               <div className={cn('border border-ink-on-media/15 bg-ink-on-media/[0.03] p-4 text-center sm:text-left', hasPoster ? 'mt-5' : '')}>
               {plateCaption && (
                 <div className="flex items-center justify-center gap-3 sm:justify-start">
-                  {organizer!.logoUrl?.trim() && (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img src={organizer!.logoUrl} alt="" loading="lazy" decoding="async" className="size-8 shrink-0 bg-ink-on-media object-contain p-1" />
-                  )}
+                  <OrganizerLogo src={organizer!.logoUrl} alt="" loading="lazy" className="size-8 shrink-0 bg-ink-on-media object-contain p-1" />
                   <div className="min-w-0 text-left">
                     <p className="truncate text-fs-2xs font-semibold uppercase tracking-[0.14em] text-ink-on-media">{organizer!.name}</p>
                     <p className="mt-0.5 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-ink-on-media-muted">

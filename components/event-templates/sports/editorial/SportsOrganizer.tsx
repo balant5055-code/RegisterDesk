@@ -24,6 +24,7 @@ import { BadgeCheck, Phone, Mail, Globe, ArrowUpRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
 import { BODY, FIELD, QUIET_ACTION, SectionHead, SportsSection, ColumnHead, OUTLINE_ACTION, SPORTS_SCROLL_MT } from './primitives'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 
 export interface SportsOrganizerProps {
   organizer:    OrganizerInfo
@@ -78,20 +79,17 @@ export function SportsOrganizer({
 
         {/* Identity — the mark, the name, the badge. */}
         <div className="mt-7 flex flex-col items-center gap-4 text-center sm:flex-row sm:text-left">
-          {organizer.logoUrl?.trim() ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={organizer.logoUrl}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              className="size-20 shrink-0 rounded-surface border border-border/70 bg-white object-contain p-1.5"
-            />
-          ) : (
-            <span aria-hidden className="flex size-20 shrink-0 items-center justify-center rounded-surface border border-hero-accent-rule/40 bg-card text-fs-xl font-semibold text-hero-accent-rule">
-              {name.charAt(0).toUpperCase()}
-            </span>
-          )}
+          <OrganizerLogo
+            src={organizer.logoUrl}
+            alt=""
+            loading="lazy"
+            className="size-20 shrink-0 rounded-surface border border-border/70 bg-white object-contain p-1.5"
+            fallback={
+              <span aria-hidden className="flex size-20 shrink-0 items-center justify-center rounded-surface border border-hero-accent-rule/40 bg-card text-fs-xl font-semibold text-hero-accent-rule">
+                {name.charAt(0).toUpperCase()}
+              </span>
+            }
+          />
           <div className="min-w-0">
             <h3 className="text-balance text-fs-lg font-semibold leading-snug text-hero-ink">{name}</h3>
             <p className="mt-1.5 inline-flex items-center gap-1.5 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
@@ -160,20 +158,17 @@ export function SportsOrganizer({
         {/* ── The wide column: identity ──────────────────────────────────────── */}
         <div className="min-w-0">
           <div className="flex items-center gap-4">
-            {organizer.logoUrl?.trim() ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={organizer.logoUrl}
-                alt=""
-                loading="lazy"
-                decoding="async"
-                className="size-16 shrink-0 rounded-surface border border-border/70 bg-white object-contain p-1.5 sm:size-20"
-              />
-            ) : (
-              <span aria-hidden className="flex size-16 shrink-0 items-center justify-center rounded-surface border border-border/70 bg-muted text-fs-lg font-bold text-foreground sm:size-20">
-                {name.charAt(0).toUpperCase()}
-              </span>
-            )}
+            <OrganizerLogo
+              src={organizer.logoUrl}
+              alt=""
+              loading="lazy"
+              className="size-16 shrink-0 rounded-surface border border-border/70 bg-white object-contain p-1.5 sm:size-20"
+              fallback={
+                <span aria-hidden className="flex size-16 shrink-0 items-center justify-center rounded-surface border border-border/70 bg-muted text-fs-lg font-bold text-foreground sm:size-20">
+                  {name.charAt(0).toUpperCase()}
+                </span>
+              }
+            />
             <div className="min-w-0">
               <h3 className="text-balance text-fs-lg font-semibold leading-snug text-hero-ink">{name}</h3>
               <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-fs-2xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">

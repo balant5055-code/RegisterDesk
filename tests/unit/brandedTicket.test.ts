@@ -33,6 +33,7 @@ import { qrTicketGeometry } from '@/lib/tickets/qrTicketImage'
 import { BRANDED_QR_BOX, renderBrandedTicketPng, type BrandedTicketImageInput } from '@/lib/tickets/brandedTicketImage'
 import { brandedTicketPdf } from '@/lib/tickets/brandedTicketPdf'
 import { brandedTicketPdfOrNull, brandedTicketPng, resolveOrganizerBranding } from '@/lib/tickets/brandedTicket'
+import { forgetLogos } from '@/lib/tickets/organizerLogo'
 import { BRANDING_PROBLEM_TEXT, drawableText, explicitTicketBranding, isTicketBrandingOff, ticketEventFacts, ticketOrganizer, ticketTime } from '@/lib/tickets/ticketBranding'
 import { BRANDED_IMAGE_BUDGET_MS, prepareTicketQrMessage, TICKET_QR_PREPARE_BUDGET_MS } from '@/lib/registrations/whatsappTicketQr'
 import { WHATSAPP_TEMPLATE_REGISTRY } from '@/lib/whatsapp/registry'
@@ -63,6 +64,7 @@ const size = (b: Uint8Array) => { const p = PNG.sync.read(Buffer.from(b)); retur
 const realFetch = globalThis.fetch
 let fetchReply: (url: string) => Promise<Response>
 beforeEach(() => {
+  forgetLogos()
   Object.assign(h, { flag: true, reads: [], writes: [], fetches: [], docs: {} })
   fetchReply = async () => { throw new Error('no network') }
   vi.stubGlobal('fetch', async (u: unknown, init?: RequestInit) => {
@@ -183,12 +185,12 @@ describe('the organizer logo', () => {
     const dead = storage(`organizer-assets/${UID}/gone.png`)
     h.docs[`users/${UID}`] = { branding: { logoUrl: dead } }
     expect(await problem(dead)).toBe('logo_unreachable')
-    expect(h.fetches).toEqual([dead])
+    expect(h.fetches).toEqual([dead, dead])                        // a dropped connection gets one more try, and no more
     h.docs = {}
     expect(await problem('')).toBe('no_logo')
   })
   it('no organizer name, or one in a script that cannot be drawn ⇒ not available', async () => {
-    for (const name of ['', '   ', '🎉', 'ಕನ್ನಡ ಸಂಘ']) expect(await resolveOrganizerBranding(event({ logo: await logoPng(), organizer: { name } }))).toEqual({ ok: false, problem: 'no_name' })
+    for (const name of ['', '   ', '🎉', 'ಕನ್ನಡ ಸಂಘ']) expect(await resolveOrganizerBranding(event({ logo: await logoPng(), organizer: { name } }))).toEqual({ ok: false, problem: 'no_name', reason: 'no_name' })
   })
   it('every reason has a sentence for the organizer', () => { for (const t of Object.values(BRANDING_PROBLEM_TEXT)) expect(t.length).toBeGreaterThan(20) })
 })
@@ -300,8 +302,10 @@ describe('the WhatsApp ticket message', () => {
 
 describe('nothing is stored', () => {
   it('the branding code has no storage client, no file or database write, no cache and no link to a generated picture', () => {
-    for (const f of ['brandedTicket.ts', 'brandedTicketImage.tsx', 'brandedTicketPdf.ts', 'ticketBranding.ts']) {
-      const code = readFileSync(`lib/tickets/${f}`, 'utf8')
+    for (const f of ['brandedTicket.ts', 'brandedTicketImage.tsx', 'brandedTicketPdf.ts', 'ticketBranding.ts', 'organizerLogo.ts']) {
+      // organizerLogo keeps one thing in memory, the organizer's public logo; it never sees a ticket
+      const code = readFileSync(`lib/tickets/${f}`, 'utf8').replace(/const kept = new Map[^\n]*/, '')
+      if (f === 'organizerLogo.ts') expect(code.replace(/^\s*(\/\/|\/?\*).*$/gm, '')).not.toMatch(/ticketCode|qrValue|registrationId|\battendee\b/)
       expect(code).not.toMatch(/adminStorage|firebase\/storage|aws-sdk|\br2\b|getSignedUrl|writeFile|createWriteStream|\.(set|update|add|upload)\(\{|unstable_cache|new Map/i)
     }
   })

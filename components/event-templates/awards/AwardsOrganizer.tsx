@@ -4,6 +4,7 @@ import { motion } from 'framer-motion'
 import { Building2, Globe, Mail, Phone } from 'lucide-react'
 import { FaLinkedinIn, FaTwitter, FaInstagram, FaYoutube } from 'react-icons/fa'
 import type { OrganizerInfo } from '@/components/wizard/eventDetailsConfig'
+import { OrganizerLogo } from '@/components/event-templates/shared/people/OrganizerLogo'
 
 // ─── Props ─────────────────────────────────────────────────────────────────────
 
@@ -71,20 +72,17 @@ export function AwardsOrganizer({ organizer, showSocial }: AwardsOrganizerProps)
 
           <div className="p-5 sm:p-6">
             <div className="flex items-center gap-4">
-              {organizer.logoUrl?.trim() ? (
-                <div className="size-14 shrink-0 overflow-hidden rounded-xl bg-zinc-800 ring-1 ring-zinc-700">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={organizer.logoUrl}
-                    alt={organizer.name}
-                    className="h-full w-full object-contain p-1"
-                  />
-                </div>
-              ) : (
+              <OrganizerLogo
+                src={organizer.logoUrl}
+                alt={organizer.name}
+                frameClassName="size-14 shrink-0 overflow-hidden rounded-xl bg-zinc-800 ring-1 ring-zinc-700"
+                className="h-full w-full object-contain p-1"
+                fallback={
                 <div className="flex size-14 shrink-0 items-center justify-center rounded-xl border border-yellow-400/20 bg-yellow-400/8 text-xl font-black text-yellow-400">
                   {organizer.name.charAt(0).toUpperCase()}
                 </div>
-              )}
+                }
+              />
               <div>
                 <h3 className="font-black text-white sm:text-lg">{organizer.name}</h3>
               </div>

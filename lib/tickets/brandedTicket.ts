@@ -6,78 +6,75 @@
 
 import { adminDb } from '@/lib/firebase/admin'
 import { getFeatureFlags } from '@/lib/config/resolveFeatureFlags'
-import { safeFetchBytes, validateStorageUrl } from '@/lib/certificates/urlGuard'
-import { cleanCertificatePhoto } from '@/lib/certificates/photoImage'
-import { sniffImageMime } from '@/lib/registrations/attendeePhotoMime'
+import { readOrganizerLogo } from './organizerLogo'
 import {
   drawableText, isTicketBrandingOff, ticketEventFacts, ticketOrganizer, type BrandingProblem, type TicketSurface,
 } from './ticketBranding'
 
-/** Reading a logo must never hold up a ticket: the WhatsApp ticket has 8 s in all, upload included. */
-export const LOGO_TIMEOUT_MS = 2_000
-const LOGO_MAX_BYTES = 5 * 1024 * 1024
+/**
+ * How long each ticket waits for the logo. The WhatsApp ticket has 8 s in all, upload included (its download is started
+ * earlier: warmOrganizerLogo). A person downloading a PDF, or an organizer looking at the switches, can wait longer.
+ */
+export const LOGO_WAIT_MS: Record<TicketSurface, number> = { whatsapp: 3_500, pdf: 8_000 }
+/** A logo already in memory arrives well within this; only a real download takes longer. */
+const LOGO_READY_MS = 150
 
 /** The platform switch. FAIL-CLOSED: an unreadable configuration means OFF. */
 export async function isBrandedTicketsEnabled(): Promise<boolean> {
   try { return (await getFeatureFlags()).brandedTickets === true } catch { return false }
 }
 
-type Logo = { ok: true; dataUri: string } | { ok: false; problem: BrandingProblem }
-
-/**
- * The whole file is checked, not just its first bytes, by the check used for certificate photos: the image renderer
- * fails on WebP and on damaged files, and draws a GIF as a blank.
- */
-function usable(bytes: Uint8Array): Logo {
-  const mime  = sniffImageMime(bytes)
-  const clean = mime === 'image/png' || mime === 'image/jpeg' ? cleanCertificatePhoto(bytes, mime) : null
-  return clean ? { ok: true, dataUri: `data:${mime};base64,${Buffer.from(clean).toString('base64')}` } : { ok: false, problem: 'logo_unusable' }
-}
-
-/** A stored logo value: the wizard keeps an uploaded logo inline, Settings keeps a link into our own storage. */
-async function readLogo(value: string, ownerUid: string): Promise<Logo> {
-  const inline = /^data:image\/[a-z+.-]+;base64,([A-Za-z0-9+/=\s]+)$/i.exec(value)
-  if (inline) return inline[1].length > LOGO_MAX_BYTES * 1.4 ? { ok: false, problem: 'logo_unusable' } : usable(new Uint8Array(Buffer.from(inline[1], 'base64')))
-  if (/^data:/i.test(value)) return { ok: false, problem: 'logo_unusable' }
-  // Only this organizer's own uploads are ever fetched (the rule of lib/printAssets/render/assets), never another site.
-  const check = validateStorageUrl(value)
-  const own = check.ok && [`organizer-assets/${ownerUid}/`, `event-assets/${ownerUid}/`].some(p => check.objectPath?.startsWith(p))
-  if (!own) return { ok: false, problem: 'logo_external' }
-  try {
-    return usable(await safeFetchBytes(value, check, { timeoutMs: LOGO_TIMEOUT_MS, maxBytes: LOGO_MAX_BYTES }))
-  } catch {
-    return { ok: false, problem: 'logo_unreachable' }
-  }
-}
-
 export type OrganizerBranding =
   | { ok: true;  organizer: { name: string; phone: string; logoDataUri: string } }
-  | { ok: false; problem: BrandingProblem }
+  | { ok: false; problem: BrandingProblem; reason: string }
 
 /** The event's own organizer logo, else the one in the owner's account settings. `event` is the document data. */
-export async function resolveOrganizerBranding(event: unknown): Promise<OrganizerBranding> {
+export async function resolveOrganizerBranding(event: unknown, waitMs: number = LOGO_WAIT_MS.pdf): Promise<OrganizerBranding> {
   const data = (event ?? {}) as { uid?: unknown; eventDetails?: { organizer?: { logoUrl?: unknown } } }
   const { name, phone } = ticketOrganizer(event)
-  if (!name) return { ok: false, problem: 'no_name' }
+  if (!name) return { ok: false, problem: 'no_name', reason: 'no_name' }
   const ownerUid = typeof data.uid === 'string' ? data.uid : ''
-  if (!ownerUid) return { ok: false, problem: 'no_logo' }
+  if (!ownerUid) return { ok: false, problem: 'no_logo', reason: 'no_owner' }
 
   const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
-  let problem: BrandingProblem = 'no_logo'
+  const until = Date.now() + waitMs
+  let failed: { problem: BrandingProblem; reason: string } = { problem: 'no_logo', reason: 'no_logo' }
   const fromEvent = text(data.eventDetails?.organizer?.logoUrl)
   if (fromEvent) {
-    const logo = await readLogo(fromEvent, ownerUid)
+    const logo = await readOrganizerLogo(fromEvent, ownerUid, until - Date.now())
     if (logo.ok) return { ok: true, organizer: { name, phone, logoDataUri: logo.dataUri } }
-    problem = logo.problem
+    failed = { problem: logo.problem, reason: `event_${logo.reason}` }
   }
   const owner = (await adminDb.collection('users').doc(ownerUid).get()).data() as { branding?: { logoUrl?: unknown } } | undefined
   const fromAccount = text(owner?.branding?.logoUrl)
   if (fromAccount && fromAccount !== fromEvent) {
-    const logo = await readLogo(fromAccount, ownerUid)
+    const logo = await readOrganizerLogo(fromAccount, ownerUid, until - Date.now())
     if (logo.ok) return { ok: true, organizer: { name, phone, logoDataUri: logo.dataUri } }
-    problem = logo.problem
+    failed = { problem: logo.problem, reason: `account_${logo.reason}` }
   }
-  return { ok: false, problem }
+  return { ok: false, ...failed }
+}
+
+/**
+ * Starts the logo download early, while the message is still being prepared, so the ticket rarely has to wait for it.
+ * Does nothing while branding is off for this event. Never throws, and nobody waits for it.
+ */
+export async function warmOrganizerLogo(event: unknown, surface: TicketSurface): Promise<void> {
+  try {
+    if (!event || isTicketBrandingOff(event, surface) || !await isBrandedTicketsEnabled()) return
+    await resolveOrganizerBranding(event)
+  } catch { /* the ticket itself reports any problem */ }
+}
+
+/**
+ * One line per ticket while the platform switch is on: which design it got and, when not the organizer's, exactly why.
+ * The event's public slug and fixed words only: no link, name, number, ticket code or registration.
+ */
+function report(surface: TicketSurface, event: unknown, design: 'branded' | 'standard', reason: string, startedAt: number, expected = false): void {
+  const slug = (event as { slug?: unknown } | null)?.slug
+  const line = `[branded-ticket] ${JSON.stringify({ surface, event: typeof slug === 'string' ? slug : null, design, reason, ms: Date.now() - startedAt })}`
+  if (design === 'branded' || expected) console.info(line)
+  else console.warn(line)
 }
 
 export interface BrandedTicketFacts {
@@ -93,28 +90,39 @@ export interface BrandedTicketFacts {
  * The branded ticket PNG for one VALID ticket, or null for the existing design. Never throws. The caller has already
  * decided that the ticket is valid and that this person may have it.
  * `loadEvent` is only called when the platform switch is on, so nothing extra is read while it is off.
+ * `stillWanted`: false once the caller has stopped waiting; the picture is then not drawn (the caller says why).
+ * `whileWaiting`: called once when the logo has to be downloaded, so the caller can use that idle time.
  */
 export async function brandedTicketPng(
   surface: TicketSurface, loadEvent: () => Promise<unknown>, t: BrandedTicketFacts,
+  { stillWanted = () => true, whileWaiting }: { stillWanted?: () => boolean; whileWaiting?: () => void } = {},
 ): Promise<Uint8Array | null> {
+  const startedAt = Date.now()
+  let event: unknown = null
+  const standard = (reason: string, expected = false) => { report(surface, event, 'standard', reason, startedAt, expected); return null }
   try {
     if (!await isBrandedTicketsEnabled()) return null
-    const event = await loadEvent()
-    if (!event || isTicketBrandingOff(event, surface)) return null
+    event = await loadEvent()
+    if (!event) return standard('event_not_found')
+    if (isTicketBrandingOff(event, surface)) return standard('turned_off_for_event', true)
     const eventName = drawableText(t.eventName)
-    if (!eventName) return null                              // a ticket without its event's name would be worse
-    const branding = await resolveOrganizerBranding(event)
-    if (!branding.ok) return null
+    if (!eventName) return standard('event_name_not_drawable')  // a ticket without its event's name would be worse
+    const idle = whileWaiting && setTimeout(whileWaiting, LOGO_READY_MS)
+    const branding = await resolveOrganizerBranding(event, LOGO_WAIT_MS[surface]).finally(() => clearTimeout(idle))
+    if (!stillWanted()) return null
+    if (!branding.ok) return standard(branding.reason, branding.problem === 'no_logo')
     const facts = ticketEventFacts(event), line = (s: string) => drawableText(s) ?? ''
     // Loaded on demand: the renderer is only needed when a branded ticket is.
     const { renderBrandedTicketPng } = await import('./brandedTicketImage')
-    return await renderBrandedTicketPng({
+    const png = await renderBrandedTicketPng({
       eventName, qrValue: t.qrValue, ticketCode: t.ticketCode, attendeeName: line(t.attendeeName), position: t.position,
       when: line(facts.when), venue: line(facts.venue), passName: line(t.passName), organizer: branding.organizer,
     })
+    if (stillWanted()) report(surface, event, 'branded', 'ok', startedAt)
+    return png
   } catch (err) {
     console.error(`[branded-ticket] ${surface}: the RegisterDesk design is used instead:`, err instanceof Error ? err.message : 'error')
-    return null
+    return standard('render_error')
   }
 }
 

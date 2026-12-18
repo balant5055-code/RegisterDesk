@@ -517,9 +517,11 @@ export async function getOperationsHealth(): Promise<OperationsHealth> {
   })))
 
   // ── Data integrity ── tally recent reconciliationReports (last 48h) by type.
-  const integrityP = col('reconciliationReports').orderBy('createdAt', 'desc').limit(1000).get()
+  // The window is applied by the QUERY, so older reports are never read (or billed). A range and an order on the same
+  // single field are served by Firestore's automatic index. The in-loop check stays as a guard on the same boundary.
+  const cutoff = now - DATA_INTEGRITY_WINDOW_MS
+  const integrityP = col('reconciliationReports').where('createdAt', '>=', Timestamp.fromMillis(cutoff)).orderBy('createdAt', 'desc').limit(1000).get()
     .then(snap => {
-      const cutoff = now - DATA_INTEGRITY_WINDOW_MS
       const t = { event: 0, pass: 0, campaign: 0, session: 0, wallet: 0, donation: 0, registration: 0, release: 0, walletUnverifiable: 0, donationUnverifiable: 0, registrationUnverifiable: 0, releaseUnverifiable: 0 }
       for (const d of snap.docs) {
         const r = d.data() as { entityType?: string; kind?: string; createdAt?: unknown }

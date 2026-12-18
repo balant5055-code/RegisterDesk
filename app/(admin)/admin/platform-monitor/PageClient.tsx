@@ -8,7 +8,7 @@
 // aggregators. HONESTY RULE: metrics that cannot be derived render "Unavailable" —
 // never estimated, never fabricated. No new monitoring engine.
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { auth } from '@/lib/firebase/auth'
 import { cn } from '@/lib/utils/cn'
@@ -84,6 +84,9 @@ export default function PlatformMonitorPage() {
   const [tab, setTab] = useState<TabKey>('overview')
   const [overview, setOverview] = useState<PlatformOverview | null>(null)
   const [health, setHealth] = useState<HealthIndicator[]>([])
+  // The cron signal the Infrastructure tab reports. Held apart from `health` so it survives whichever of the two
+  // requests finishes first (the overview carries no infrastructure signal of its own).
+  const [infra, setInfra] = useState<Pick<HealthIndicator, 'level' | 'detail'> | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [ovKey, setOvKey] = useState(0)
 
@@ -97,9 +100,13 @@ export default function PlatformMonitorPage() {
   }, [ovKey])
 
   // Infrastructure health signal (cron) is upgraded into the panel when known.
-  function upgradeInfra(level: HealthLevel, detail: string) {
-    setHealth(prev => prev.map(h => h.key === 'infrastructure' ? { ...h, level, detail } : h))
-  }
+  // MUST keep a stable identity: InfrastructureWorkspace's fetch effect depends on it AND calls it, so a new function
+  // per render made every response trigger the next request, endlessly (2026-12-17: ~3.9M Firestore reads in 2h).
+  const upgradeInfra = useCallback((level: HealthLevel, detail: string) => setInfra({ level, detail }), [])
+  const indicators = useMemo(
+    () => (infra ? health.map(h => (h.key === 'infrastructure' ? { ...h, ...infra } : h)) : health),
+    [health, infra],
+  )
 
   return (
     <div className="space-y-5">
@@ -115,7 +122,7 @@ export default function PlatformMonitorPage() {
       </div>
 
       {err && <ErrorBanner>{err}</ErrorBanner>}
-      <HealthPanel indicators={health} />
+      <HealthPanel indicators={indicators} />
 
       <div className="flex flex-wrap gap-1 border-b border-border">
         {TABS.map(t => (
