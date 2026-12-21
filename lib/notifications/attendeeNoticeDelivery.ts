@@ -27,9 +27,9 @@ type SendResult = { success: boolean; error?: string; deliveryUnknown?: boolean;
 function outcomeOf(r: SendResult): AttendeeEmailOutcome {
   return r.success ? { kind: 'sent' } : r.suppressed ? { kind: 'suppressed' } : r.deliveryUnknown ? { kind: 'unknown' } : { kind: 'failed', error: r.error ?? 'send failed' }
 }
-async function send<T extends NotificationType>(type: T, payload: Parameters<typeof notificationEngine.send<T>>[1], provider?: string): Promise<{ outcome: AttendeeEmailOutcome; messageId?: string }> {
+async function send<T extends NotificationType>(type: T, payload: Parameters<typeof notificationEngine.send<T>>[1], provider?: string, eventSlug?: string): Promise<{ outcome: AttendeeEmailOutcome; messageId?: string }> {
   try {
-    const r = await notificationEngine.send(type, payload, provider as never) as SendResult
+    const r = await notificationEngine.send(type, payload, provider as never, eventSlug ? { eventSlug } : undefined) as SendResult
     return { outcome: outcomeOf(r), messageId: r.messageId }
   } catch (e) {
     return { outcome: { kind: 'failed', error: e instanceof Error ? e.message : 'send failed' } }
@@ -71,7 +71,7 @@ export async function deliverEventCancelled(a: Extract<AttendeeAudience, { notif
   const { outcome, messageId } = await send(NotificationType.EVENT_CANCELLED, {
     to, attendeeName: name, eventName, eventDate: startDate ? (fmtEmailDate(startDate) || startDate) : 'See the event page',
     ...(str(evSnap.get('cancelReason')) ? { cancelReason: str(evSnap.get('cancelReason')) } : {}),
-  }, provider)
+  }, provider, a.eventSlug)
   await log({ organizerUid, eventSlug: a.eventSlug, eventName, templateKey: 'event_cancelled', to, name, subject: `Cancelled: ${eventName}`, provider, outcome, messageId, registrationId: a.registrationId })
   return outcome
 }
@@ -98,7 +98,7 @@ export async function deliverEventUpdated(a: Extract<AttendeeAudience, { notific
   const to = str(attendee.email), name = str(attendee.name)
   const { outcome, messageId } = await send(NotificationType.EVENT_UPDATED, {
     to, attendeeName: name, eventName, changes, eventPageUrl: emailUrl(`/events/${encodeURIComponent(a.eventSlug)}`),
-  }, provider)
+  }, provider, a.eventSlug)
   await log({ organizerUid, eventSlug: a.eventSlug, eventName, templateKey: 'event_updated', to, name, subject: `Update: ${eventName}`, provider, outcome, messageId, registrationId: a.registrationId })
   return outcome
 }
@@ -129,7 +129,7 @@ export async function deliverPendingApproval(a: Extract<AttendeeAudience, { noti
   const { outcome, messageId } = await send(NotificationType.REGISTRATION_PENDING_APPROVAL, {
     to, attendeeName: name, eventName, passName: str(reg.passName),
     amountPaid: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-  }, provider)
+  }, provider, eventSlug)
   await log({ organizerUid: str(reg.organizerUid), eventSlug, eventName, templateKey: 'registration_pending_approval', to, name, subject: pendingApprovalSubject(eventName), provider, outcome, messageId, registrationId: a.registrationId })
   return outcome
 }

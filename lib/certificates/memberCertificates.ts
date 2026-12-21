@@ -19,6 +19,7 @@ import {
 } from '@/lib/registrations/teamMembers'
 import { memberBelongs } from '@/lib/tickets/memberTickets'
 import type { RegistrationDocument } from '@/lib/registrations/types'
+import { EXCLUDING_PAYMENT_STATUSES } from './eligibility'
 import type { GenerateContextInput } from './generate'
 
 export interface MemberCertificateTarget {
@@ -123,7 +124,8 @@ export async function teamAwareCertificateTargets(organizerUid: string, eventSlu
       // Individuals checked in + members admitted one by one + whole teams admitted as a group (not by their members).
       targets = (inAll - inTeams) + admitted + Math.max(0, groupHead - membersHead)
     }
-    const refunded = await base.where('paymentStatus', '==', 'refunded').limit(REFUNDED_READ_MAX + 1).get()
+    // Every confirmed booking the payment excludes (eligibility.ts), not only the refunded ones.
+    const refunded = await base.where('paymentStatus', 'in', [...EXCLUDING_PAYMENT_STATUSES]).limit(REFUNDED_READ_MAX + 1).get()
     if (refunded.size > REFUNDED_READ_MAX) return null
     const refundedTargets = refunded.docs.reduce((s, d) => s + certificateTargetsOfBooking(d.data(), scope, true), 0)
     return { targets: Math.max(0, targets), refundedTargets }

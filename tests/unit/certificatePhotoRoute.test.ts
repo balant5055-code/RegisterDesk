@@ -117,6 +117,7 @@ vi.mock('@/lib/certificates/firestore', () => ({
   getCertificate: async (id: string) =>
     certificates.get(id)
       ?? (certificate && certificate.certificateId === id ? certificate : null),
+  getTemplateById: async () => null,
   getActiveTemplate: async () => ({ layout: { elements: [{ type: 'image', source: 'attendeePhoto' }] } }),
 }))
 

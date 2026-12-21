@@ -123,7 +123,7 @@ describe('wiring (SOURCE TEXT — not a rendered UI test)', () => {
   })
   it('the Super Admin Finance Console has a Refund Requests tab using the admin routes', () => {
     expect(finance).toMatch(/id: 'refund-requests', label: 'Refund Requests'/)
-    expect(finance).toMatch(/activeTab === 'refund-requests' && <RefundRequestsPanel \/>/)
+    expect(finance).toMatch(/activeTab === 'refund-requests' && <RefundRequestsPanel (initialEvent=\{initialEvent\} )?\/>/)   // RD-E360-P4: optional ?event= prefill
     expect(adminPanel).toMatch(/\/api\/admin\/refund-requests/)
     expect(adminPanel).toMatch(/action: 'approve'|'approve'/)
   })

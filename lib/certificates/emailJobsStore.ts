@@ -43,9 +43,8 @@ export async function listActiveEmailJobs(limitN = 25): Promise<CertificateEmail
 /**
  * Delivery history for one event, newest first.
  *
- * Same shape as listJobs (generation), so it is served by an equivalent
- * (organizerUid, eventId, createdAt) index and needs no new query pattern. Bounded because
- * history is a UI list, not a dataset.
+ * Equality only, ordered here: this collection never had the (organizerUid, eventId, createdAt) index that ordering in
+ * the query needs, so in Production that query failed and the panel showed no history. An event has a handful of these.
  */
 export async function listEmailJobs(
   eventId: string,
@@ -55,8 +54,8 @@ export async function listEmailJobs(
   const snap = await adminDb.collection(COLLECTIONS.EMAIL_JOBS)
     .where('organizerUid', '==', organizerUid)
     .where('eventId',      '==', eventId)
-    .orderBy('createdAt', 'desc')
-    .limit(limitN)
+    .limit(500)
     .get()
-  return snap.docs.map(d => d.data() as CertificateEmailJob)
+  const at = (j: CertificateEmailJob) => (j.createdAt as { toMillis?: () => number } | null)?.toMillis?.() ?? 0
+  return snap.docs.map(d => d.data() as CertificateEmailJob).sort((a, b) => at(b) - at(a)).slice(0, limitN)
 }

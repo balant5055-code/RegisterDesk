@@ -27,7 +27,7 @@ export async function sendSpotAvailableEmail(
       eventName:    entry.eventName,
       passName:     entry.passName,
       registerUrl,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: entry.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) emailFailureReason = result.error
   } catch (err) {

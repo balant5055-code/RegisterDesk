@@ -78,6 +78,8 @@ const REASON_STATUS: Record<string, number> = {
   registration_ineligible: 409,
   // The organizer turned this message type off for the event; or wants only a QR that could not be prepared.
   preference_off: 409,
+  // RD-E360-P5 — a Super Admin restricted WhatsApp for this event.
+  admin_restricted: 409,
   qr_unavailable: 502,
 }
 
@@ -215,10 +217,10 @@ export async function POST(
 
   // The organizer's own preference stopped it: nothing was attempted, so the row goes back exactly as it was and can
   // be retried once the preference is on again.
-  if (!result.ok && result.reason === 'preference_off') {
-    await logRef.update({ status: log.status, updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, 'preference_off') })
+  if (!result.ok && (result.reason === 'preference_off' || result.reason === 'admin_restricted')) {
+    await logRef.update({ status: log.status, updatedAt: FieldValue.serverTimestamp(), ...retryEntry(authz.callerUid, result.reason) })
       .catch(err => console.error('[whatsapp-retry] claim release failed:', err))
-    return NextResponse.json({ success: false, error: result.error }, { status: REASON_STATUS.preference_off })
+    return NextResponse.json({ success: false, error: result.error }, { status: REASON_STATUS[result.reason] })
   }
 
   // Batch 7.2 (H-1) — the registration became ineligible after the claim (re-read before funding and again before Meta):

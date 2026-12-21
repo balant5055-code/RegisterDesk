@@ -119,6 +119,17 @@ describe('F4 / F10 · organizer card states', () => {
     expect(h).toContain(S.OTHER_SKIP_EXPLANATION)
     expect(h).toMatch(/1 WhatsApp message was not sent because the event had no WhatsApp capacity left/)
   })
+  it('RD-E360-P5 · emails a restriction stopped: why, that they are not sent by themselves, and the resend button', () => {
+    const at = (restricted: number, failed = 0) => {
+      const s = { success: true, published: true, cancelled: true, setting, email: { total: 5, pending: 0, sent: 5 - restricted - failed, failed, unconfirmed: 0, skipped: restricted, restricted }, whatsapp: counts() }
+      return text(html(createElement(CancellationNoticesView, { state: { kind: 'ready', s } as never, draftId: 'd1', onRetry: () => undefined, onResendFailed: async () => '' })))
+    }
+    expect(at(2)).toContain('2 cancellation emails were not sent because RegisterDesk restricted email for this event. They are not sent automatically')
+    expect(at(2)).toContain('Resend unsent emails')
+    expect(at(0, 1)).toContain('1 cancellation email could not be delivered after repeated attempts')
+    expect(at(0, 1)).toContain('Resend failed emails')
+    expect(at(0)).not.toMatch(/Resend|restricted/)
+  })
   it('hidden (not this workspace’s event / not published) renders nothing', () => {
     expect(view({ kind: 'hidden' })).toBe('')
   })

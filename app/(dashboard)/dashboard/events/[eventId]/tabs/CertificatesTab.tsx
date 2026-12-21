@@ -76,7 +76,7 @@ export default function CertificatesTab({ eventId, token, eventSlug }: Props) {
         {tab === 'templates'  && <TemplatesPanel  key="t" api={api} eventId={eventId} />}
         {tab === 'programs'   && <ProgramsPanel   key="p" api={api} />}
         {BRANDKIT_ENABLED && tab === 'brandkit' && <BrandKitPanel key="b" token={token} />}
-        {tab === 'issue'      && <IssueBulkPanel   key="i" api={api} />}
+        {tab === 'issue'      && <IssueBulkPanel   key="i" api={api} eventId={eventId} onNav={setTab} />}
         {tab === 'recipients' && <RecipientsPanel key="r" api={api} />}
       </div>
     </div>

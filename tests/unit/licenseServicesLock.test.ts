@@ -33,7 +33,9 @@ const PAGE = code(read('app/(dashboard)/dashboard/events/new/page.tsx'))
 describe('RD-LICENSE-LOCK-01 · every service control obeys the lock', () => {
   it('derives the lock from submitted-and-not-editing, so a DRAFT is never locked', () => {
     // The unpublished-draft flow must be untouched: it has no lock and never did.
-    expect(STEP).toContain('const locked = isSubmitted && !editing')
+    // CERT-P1 — and it stays locked while the server sells nothing for the event, whatever link opened it
+    expect(STEP).toContain('const unlocked = editing && !nothingOnSale')
+    expect(STEP).toContain('const locked = isSubmitted && !unlocked')
   })
 
   it('disables all three service switches — not just media', () => {
@@ -47,10 +49,10 @@ describe('RD-LICENSE-LOCK-01 · every service control obeys the lock', () => {
       expect(at, `${service} switch not found`).toBeGreaterThan(-1)
       // The `disabled={locked}` sits on the same Switch element as the onChange.
       const element = STEP.slice(Math.max(0, at - 400), at + 200)
-      expect(element, `${service} switch is not disabled while locked`).toContain('disabled={locked}')
+      expect(element, `${service} switch is not disabled while locked`).toContain('disabled={locked || certificatesOnly}')
     }
     // Media already had it and must keep it.
-    expect(STEP).toContain('<Switch checked={mediaOpen && !locked} disabled={locked}')
+    expect(STEP).toContain('<Switch checked={mediaOpen && !locked && !certificatesOnly} disabled={locked || certificatesOnly}')
   })
 
   it('refuses the WRITE while locked, so one missing attribute cannot reopen the hole', () => {

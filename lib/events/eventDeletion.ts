@@ -157,6 +157,8 @@ export function buildDeletionManifest(t: DeletionTarget): DeletionStep[] {
     byEventId('certificateJobs'),
     byEventId('certificateClaims'),
     byEventId('certificateTemplates'),
+    byEventId('certificateTemplateVersions'),
+    byEventId('certificateHistory'),
 
     // ── Per-event job records and designs ────────────────────────────────────
     // Every one of these carries `eventId` = the DRAFT id (importJob.ts documents it as

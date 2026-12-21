@@ -1,8 +1,7 @@
 // What the organizer is asked to confirm before certificates are generated. PURE, client-safe.
 //
-// The wording follows what generation really does (lib/certificates/generate.ts, lib/certificates/whatsapp.ts):
-// only a NEW certificate uses certificate capacity and can trigger a WhatsApp message, that message is sent only when
-// the organizer switches it on for this run and has several more conditions, and generation never emails. Change the code there ⇒ check the wording here.
+// The wording follows what generation really does (lib/certificates/generate.ts): only a NEW certificate uses certificate
+// capacity, and generation never sends an email or a WhatsApp message. Change the code there ⇒ check the wording here.
 
 /** One requested generation, captured when the dialog opens. */
 export type GenerationRequest =
@@ -35,57 +34,55 @@ export function generationCountText(req: GenerationRequest, totals: ScopeTotals)
   return totals === undefined ? 'Counting…' : 'Not available — the job shows the total once it starts'
 }
 
-/** Whether this event's certificate messages are on. 'unknown' until the preference is read, or if it cannot be. */
-export type CertificateWhatsAppState = 'on' | 'off' | 'unknown'
+/** Said wherever certificates are generated. Delivery is its own confirmed step (hub/DeliverDialog). */
+export const NOTHING_IS_SENT_FACT = 'Nothing is sent. Each certificate is marked “Not sent” until you review the recipients and confirm a delivery in Recipients.'
 
-/** From GET /api/organizer/events/[eventId]/whatsapp-preferences: every switch that decides this one message. */
-export function certificateWhatsAppState(
-  p: { eventWhatsApp?: boolean; platform?: { whatsapp?: boolean }; categories?: { certificateReady?: boolean } } | null | undefined,
-): CertificateWhatsAppState {
-  const all = [p?.eventWhatsApp, p?.platform?.whatsapp, p?.categories?.certificateReady]
-  return all.some(v => v === false) ? 'off' : all.every(v => v === true) ? 'on' : 'unknown'
-}
-
-const WHATSAPP_OFF_FACT =
-  'No WhatsApp message will be sent, because WhatsApp certificate messages are off for this event. Turning them on later won’t message attendees whose certificates already exist.'
-
-const WHATSAPP_FACT =
-  'Attendees who get a new certificate may be sent a WhatsApp message with a link to this event’s certificate page. It is sent only if WhatsApp certificate messages are on for this event, message balance is left, and the attendee has a valid phone number and hasn’t opted out. Delivery is not guaranteed.'
-
-const WHATSAPP_NOT_CHOSEN_FACT =
-  'No WhatsApp message will be sent for this generation. Attendees who get their certificate now won’t be messaged by a later run either.'
-
-/** `send` is the one-time switch below. The event's own setting is stated first: the switch can never override it. */
-export const certificateWhatsAppFact = (state: CertificateWhatsAppState, send: boolean): string =>
-  state === 'off' ? WHATSAPP_OFF_FACT : send ? WHATSAPP_FACT : WHATSAPP_NOT_CHOSEN_FACT
-
-/** The one-time switch of every "generate certificates" confirmation. Off each time one opens; never saved. */
-export const CERTIFICATE_WHATSAPP_SWITCH = {
-  label:       'Send certificate WhatsApp notification',
-  description: 'If enabled, eligible attendees will receive their certificate link through WhatsApp.',
-  unavailable: 'Not available: WhatsApp certificate messages are off for this event.',
-} as const
-
-/**
- * The same facts for the Check-in screen's bulk action, after the WhatsApp one (CertificateWhatsAppChoice). It starts the
- * same job engine for every confirmed registration, so the same notification rules apply.
- */
-export const CHECKIN_GENERATION_FACTS: readonly string[] = [
-  'Existing certificates are reused and don’t trigger another message.',
-  'No email is sent at this step.',
-]
+/** The Check-in screen's bulk action: the same job engine, for every confirmed registration. */
+export const CHECKIN_GENERATION_FACTS: readonly string[] = ['Existing certificates are kept.', NOTHING_IS_SENT_FACT]
 
 /** Plain statements of what happens after "Yes, generate". */
-export function generationFacts(req: GenerationRequest, whatsapp: CertificateWhatsAppState, sendWhatsApp: boolean): string[] {
+export function generationFacts(req: GenerationRequest, programs = false): string[] {
   return [
     req.kind === 'single'
       ? 'A certificate will be generated and will use this event’s certificate capacity. If this attendee already has this certificate, no new one is created.'
       : 'Certificates will be generated. Each new one uses this event’s certificate capacity. Anyone who already has this certificate is skipped.',
-    certificateWhatsAppFact(whatsapp, sendWhatsApp),
-    // The issue route resolves the event's programs; a bulk job always uses the active template and this type.
-    ...(req.kind === 'single' ? ['If one of this event’s programs matches this attendee, that program’s template and certificate type are used.'] : []),
-    'No email is sent. You can email certificates later from the Recipients tab.',
+    // One rule for a single issue and a bulk job (lib/certificates/programs.ts).
+    ...(programs ? ['Where one of this event’s programs matches, that program’s template and certificate type are used.'] : []),
+    NOTHING_IS_SENT_FACT,
   ]
+}
+
+/** The server's answer when a run would give people a second certificate, of another type (lib/certificates/typeConflict.ts). */
+export const DIFFERENT_TYPE_CODE = 'DIFFERENT_CERTIFICATE_TYPE'
+
+/** What the organizer has explicitly accepted for one run. Sent with that request only. */
+export interface GenerationAcceptance { confirmDifferentType?: boolean; limitToCredits?: boolean }
+
+/** How the guided flow asks for a run: whether programs decide, and which design versions were approved in the preview. */
+export interface GenerationChoices { applyPrograms?: boolean; approvedVersionIds?: string[] }
+
+export interface GenerationQuestion { title: string; message: string; confirmLabel: string; accept: GenerationAcceptance }
+
+/**
+ * A refusal the organizer can answer, as a question; null ⇒ an ordinary error. `bulk` — one certificate cannot be
+ * generated "in part", so a credit shortage is only a question for a run of many.
+ */
+export function generationQuestion(body: unknown, bulk: boolean): GenerationQuestion | null {
+  const b = (body ?? {}) as { code?: string; error?: string; capacity?: { available?: number; required?: number } }
+  if (b.code === DIFFERENT_TYPE_CODE) {
+    return { title: 'Issue a second certificate type?', message: b.error ?? '', confirmLabel: 'Yes, issue the other type', accept: { confirmDifferentType: true } }
+  }
+  const available = b.capacity?.available ?? 0
+  if (bulk && b.code === 'CERTIFICATE_CAPACITY_REQUIRED' && available > 0) {
+    const n = available.toLocaleString('en-IN')
+    const required = (b.capacity?.required ?? 0).toLocaleString('en-IN')
+    return {
+      title: 'Not enough certificate credits',
+      message: `At least ${required} new certificates are needed, but only ${n} credit${available === 1 ? ' is' : 's are'} left. You can generate ${n} now; the other participants will not get one until you buy more credits and run this again.`,
+      confirmLabel: `Generate ${n} now`, accept: { limitToCredits: true },
+    }
+  }
+  return null
 }
 
 /**

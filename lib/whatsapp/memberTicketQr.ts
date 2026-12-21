@@ -40,6 +40,8 @@ import { callbackDataFor, recordMessageAcceptance, unknownLogId, withPersistRetr
 import { describeUncertainWhatsAppOutcome, isWhatsAppDeliveryUncertain } from './failureReason'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from './broadcastConsent'
 import { isWhatsAppCategoryOff, preferenceSkipLogId, WHATSAPP_PREFERENCE_SKIP_REASON } from './notificationPreferences'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE, restrictedSkipReason } from '@/lib/events/serviceRestrictions'
 import { freshEventForPreferences } from './notificationPreferenceGate'
 
 const TEMPLATE_KEY = 'event_ticket_qr' as const
@@ -106,8 +108,9 @@ async function stageOne(registrationId: string, memberId: string): Promise<strin
 }
 
 /** The event's main WhatsApp switch, then the organizer's "team member QR tickets" preference; null when both allow it. */
-async function memberTicketEventBlock(eventSlug: string): Promise<'event_whatsapp_disabled' | 'organizer_disabled' | null> {
-  const ev = await freshEventForPreferences(eventSlug)
+async function memberTicketEventBlock(eventSlug: string): Promise<'admin_restricted' | 'event_whatsapp_disabled' | 'organizer_disabled' | null> {
+  const [ev, restricted] = await Promise.all([freshEventForPreferences(eventSlug), isServiceRestricted(eventSlug, 'whatsapp')])
+  if (restricted) return 'admin_restricted'   // RD-E360-P5 — a Super Admin restricted WhatsApp for this event
   if ((ev?.pricing as { whatsappEnabled?: unknown } | undefined)?.whatsappEnabled !== true) return 'event_whatsapp_disabled'
   return isWhatsAppCategoryOff(ev, 'teamMemberQr') ? 'organizer_disabled' : null
 }
@@ -162,6 +165,11 @@ export async function deliverMemberTicketQr(a: { registrationId: string; memberI
     await record('skipped', WHATSAPP_PREFERENCE_SKIP_REASON, preferenceSkipLogId(unitKey))
     return { kind: 'skip', reason: 'organizer_disabled' }
   }
+  const restricted = async (): Promise<AttendeeEmailOutcome> => {
+    await record('skipped', SERVICE_RESTRICTED_MESSAGE.whatsapp, preferenceSkipLogId(unitKey))
+    return { kind: 'skip', reason: restrictedSkipReason('whatsapp') }
+  }
+  if (eventBlock === 'admin_restricted') return restricted()
   if (eventBlock) return turnedOff()
   if (!recipient) {
     await record('skipped', 'No usable phone number for this team member or the booking', `waskip_${unitKey}`)
@@ -213,6 +221,7 @@ export async function deliverMemberTicketQr(a: { registrationId: string; memberI
       return { kind: 'skip', reason: now.ok ? 'ticket_changed' : now.reason }
     }
     if (isWhatsAppCategoryOff(await freshEventForPreferences(eventSlug), 'teamMemberQr')) { await giveBack(); return turnedOff() }
+    if (await isServiceRestricted(eventSlug, 'whatsapp')) { await giveBack(); return restricted() }
     if (await isWhatsAppNumberOptedOut(recipient.to)) { await giveBack(); return stopped() }
   } catch (err) {
     await giveBack()

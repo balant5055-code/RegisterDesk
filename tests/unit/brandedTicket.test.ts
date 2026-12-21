@@ -190,7 +190,7 @@ describe('the organizer logo', () => {
     expect(await problem('')).toBe('no_logo')
   })
   it('no organizer name, or one in a script that cannot be drawn ⇒ not available', async () => {
-    for (const name of ['', '   ', '🎉', 'ಕನ್ನಡ ಸಂಘ']) expect(await resolveOrganizerBranding(event({ logo: await logoPng(), organizer: { name } }))).toEqual({ ok: false, problem: 'no_name', reason: 'no_name' })
+    for (const name of ['', '   ', '🎉', '東京クラブ']) expect(await resolveOrganizerBranding(event({ logo: await logoPng(), organizer: { name } }))).toEqual({ ok: false, problem: 'no_name', reason: 'no_name' })
   })
   it('every reason has a sentence for the organizer', () => { for (const t of Object.values(BRANDING_PROBLEM_TEXT)) expect(t.length).toBeGreaterThan(20) })
 })
@@ -210,7 +210,9 @@ describe('what the ticket says', () => {
   it('emoji are dropped; text in a script without a font is never half drawn', () => {
     expect(drawableText('  Run 🏃 2027\n  Chennai ')).toBe('Run 2027 Chennai')
     expect(drawableText('தமிழ் हिन्दी Café ₹500')).toBe('தமிழ் हिन्दी Café ₹500')
-    for (const t of ['ಕನ್ನಡ', 'తెలుగు', 'മലയാളം', 'اردو', '東京 Run']) expect(drawableText(t)).toBeNull()
+    // CERT-P4 — the Indian scripts and Urdu have fonts now; a script without one still never half draws.
+    for (const t of ['ಕನ್ನಡ', 'తెలుగు', 'മലയാളം', 'বাংলা', 'ਪੰਜਾਬੀ', 'ગુજરાતી', 'ଓଡ଼ିଆ', 'اردو']) expect(drawableText(t)).toBe(t)
+    for (const t of ['東京 Run', 'Привет', 'Γεια']) expect(drawableText(t)).toBeNull()
     expect([drawableText(undefined), drawableText('🎉')]).toEqual(['', ''])
   })
   it('the switches: only an explicit false turns a surface off; copying keeps real choices only', () => {
@@ -253,7 +255,7 @@ describe('when a ticket is branded', () => {
     const good = event({ logo: await logoPng() })
     expect(await brandedTicketPng('pdf', async () => { throw new Error('read failed') }, FACTS)).toBeNull()
     expect(await brandedTicketPng('pdf', async () => null, FACTS)).toBeNull()
-    expect(await brandedTicketPng('pdf', async () => good, { ...FACTS, eventName: 'ಕನ್ನಡ ಸಮ್ಮೇಳನ' })).toBeNull()
+    expect(await brandedTicketPng('pdf', async () => good, { ...FACTS, eventName: '東京マラソン' })).toBeNull()
     expect(await brandedTicketPng('pdf', async () => good, { ...FACTS, qrValue: 'x'.repeat(5000) })).toBeNull()
     expect(await brandedTicketPdfOrNull(good, { ...FACTS, qrValue: 'x'.repeat(5000) }, { registrationId: ID })).toBeNull()
   }, 30_000)

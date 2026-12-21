@@ -20,10 +20,11 @@ import { adminDb } from '@/lib/firebase/admin'
 import { LICENSE_ORDERS_COLLECTION } from './schema'
 import type { CapacityQuote } from './capacityPricing'
 import type { CapacityChargeSnapshot } from './schema'
-import type { ServiceChargeItem } from './serviceAllowances'
+import type { ServiceChargeItem, ServiceSelection } from './serviceAllowances'
 import {
   createCapacityChangeOrder, attachCapacityRazorpayOrder, supersedeCapacityOrder,
 } from './capacityChange'
+import { EARLIER_PAYMENT_APPLIED_MESSAGE } from './openServiceOrders'
 import type { GatedCombinedCoupon } from './coupons/couponQuote'
 
 /** RD-M3 — three-state capture lookup for a pending order: a response without `items` is unknown. */
@@ -74,9 +75,11 @@ export async function openCapacityCheckout(input: {
   coupon?:       GatedCombinedCoupon | null
   /** RD-COUPON-COMBINED — with a coupon, the total the page showed (a different payable ⇒ QUOTE_CHANGED). */
   expectedTotalPaise?: unknown
+  /** CERT-P1 — the units already purchased when this request was priced (see createCapacityChangeOrder). */
+  purchasedUnits?: ServiceSelection
 }): Promise<OpenCapacityCheckout> {
   const processing = { kind: 'fail' as const, status: 409, code: 'PAYMENT_PROCESSING', message: CAPACITY_ORDER_PROCESSING_MESSAGE }
-  const couponArgs = { coupon: input.coupon ?? null, expectedTotalPaise: input.expectedTotalPaise }
+  const couponArgs = { coupon: input.coupon ?? null, expectedTotalPaise: input.expectedTotalPaise, purchasedUnits: input.purchasedUnits }
 
   // At most TWO decisions: the first, and one more after a successful supersede. Never a loop.
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -111,6 +114,9 @@ export async function openCapacityCheckout(input: {
         if (!(await supersedeCapacityOrder(created.pending.orderId, created.pending.razorpayOrderId))) return processing
         continue
       }
+      // CERT-P1 — an add-on payment for the same service is open (or being opened): nothing was created.
+      if (created.code === 'SERVICE_ORDER_OPEN') return processing
+      if (created.code === 'SERVICE_UNITS_CHANGED') return { kind: 'fail', status: 409, code: 'EARLIER_PAYMENT_APPLIED', message: EARLIER_PAYMENT_APPLIED_MESSAGE }
       // RD-COUPON-COMBINED — a coupon the selection cannot take, or a page total that no longer matches.
       const extra = 'extra' in created ? created.extra : undefined
       if (extra?.quoteChanged) return { kind: 'fail', status: 409, code: 'QUOTE_CHANGED', message: created.message, extra }

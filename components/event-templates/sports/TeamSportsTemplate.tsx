@@ -8,7 +8,8 @@
 import { ExternalLink } from 'lucide-react'
 import type { EventDetailProps } from '@/components/event-templates/types'
 import { EventDetailsFramework } from '@/components/event-templates/EventDetailsFramework'
-import { SectionShell, SectionHeader } from '@/components/event-templates/shared/ui/framework'
+import { SectionShell, SectionHeader, CARD, CARD_HOVER } from '@/components/event-templates/shared/ui/framework'
+import { AttendeeDownloadCards, DOWNLOADS_SECTION_ID } from '@/components/event-templates/shared/registration/AttendeeDownloads'
 import type { TeamSportDetails } from '@/components/wizard/eventDetailsConfig'
 
 function TournamentSection({ td }: { td: Partial<TeamSportDetails> | null }) {
@@ -60,6 +61,21 @@ function TournamentSection({ td }: { td: Partial<TeamSportDetails> | null }) {
   )
 }
 
+// RD-DOWNLOADS-01 · "Participant downloads" — links to the ticket and certificate lookup pages, in
+// the framework's own section and card idiom. Always rendered (see AttendeeDownloads for the rules).
+function DownloadsSection({ slug, lifecycleStatus }: { slug: string; lifecycleStatus: string }) {
+  return (
+    <SectionShell id={DOWNLOADS_SECTION_ID} maxW="4xl">
+      <SectionHeader eyebrow="Downloads" title="Participant downloads" description="Find your ticket before the match and your certificate after the tournament." />
+      <AttendeeDownloadCards
+        slug={slug}
+        lifecycleStatus={lifecycleStatus}
+        styles={{ list: 'gap-3', card: `${CARD} ${CARD_HOVER}`, cardLink: 'hover:shadow-sm' }}
+      />
+    </SectionShell>
+  )
+}
+
 export function TeamSportsTemplate(props: EventDetailProps) {
   const td = props.typeDetails as Partial<TeamSportDetails> | null
   return (
@@ -74,7 +90,10 @@ export function TeamSportsTemplate(props: EventDetailProps) {
       scheduleSubtitle="How the tournament unfolds."
       registrationTargetId="tickets"
       completedMessage="This event has concluded. Thank you to all who participated!"
-      slots={{ beforeRegistration: <TournamentSection td={td} /> }}
+      slots={{
+        beforeRegistration: <TournamentSection td={td} />,
+        beforeEventInfo:    <DownloadsSection slug={props.slug} lifecycleStatus={props.lifecycleStatus} />,
+      }}
     />
   )
 }

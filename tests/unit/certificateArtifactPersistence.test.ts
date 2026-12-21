@@ -23,6 +23,12 @@ let createShouldFail = false
 let createCommittedAnyway = false
 const committed: Record<string, unknown>[] = []
 
+// RD-E360-P5 — no service of these events is restricted (the restriction itself: serviceRestrictions.test.ts and the emulator suites).
+vi.mock('@/lib/events/serviceRestrictionGate', () => ({
+  isServiceRestricted: async () => false,
+  isEmailRestrictedForBulk: async () => false,
+  ServiceRestrictedError: class ServiceRestrictedError extends Error {},
+}))
 vi.mock('@/features/platform-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/platform-storage')>()
   return {
@@ -42,7 +48,8 @@ vi.mock('@/features/platform-storage', async (importOriginal) => {
   }
 })
 
-vi.mock('@/lib/certificates/render', () => ({
+vi.mock('@/lib/certificates/render', async orig => ({
+  ...(await orig<typeof import('@/lib/certificates/render')>()),
   renderCertificatePdf: async () => { events.push('render'); return new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]) },
 }))
 

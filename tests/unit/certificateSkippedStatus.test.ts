@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const types = await import('@/lib/certificates/types')
-const panel = await import('@/components/certificates/hub/RecipientsPanel')
+const delivery = await import('@/lib/certificates/delivery')
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8')
 
 const REASON = 'Certificate emails are turned off in the organizer’s communication settings. Nothing was sent.'
@@ -45,37 +45,29 @@ describe('serializers pass skipped through', () => {
 })
 
 describe('the Recipients panel', () => {
+  // CERT-P4 — one state per channel (lib/certificates/delivery), shared by the list, its filters and the delivery review.
   it('labels: Skipped is its own state — not Failed, Sent or Not sent', () => {
-    expect(panel.deliveryLabel(row({ emailStatus: 'skipped' }))).toEqual({ tone: 'gray', text: 'Skipped' })
-    expect(panel.deliveryLabel(row({ emailStatus: 'sent' }))).toEqual({ tone: 'green', text: 'Sent' })
-    expect(panel.deliveryLabel(row({ emailStatus: 'delivered' }))).toEqual({ tone: 'green', text: 'Delivered' })
-    expect(panel.deliveryLabel(row({ emailStatus: 'failed' }))).toEqual({ tone: 'red', text: 'Failed' })
-    expect(panel.deliveryLabel(row({ emailStatus: null }))).toEqual({ tone: 'gray', text: 'Not sent' })
+    const state = (emailStatus: unknown) => delivery.emailState(row({ emailStatus }) as never)
+    expect([state('skipped'), state('sent'), state('delivered'), state('failed'), state(null), state('unknown')]).toEqual(['skipped', 'sent', 'delivered', 'failed', 'not_sent', 'unknown'])
+    expect(delivery.DELIVERY_STATE_LABEL.skipped).toBe('Skipped')
+    expect(delivery.lastProblem([{ status: 'skipped', error: REASON }] as never, 'skipped')).toBe(REASON)
   })
 
-  it('filters: skipped is never "unsent" or "failed" (so Send unsent / Retry failed leave it), and has its own filter', () => {
+  it('filters: skipped has its own filter, and is never shown as failed or sent', () => {
     const s = row({ emailStatus: 'skipped' })
-    expect(panel.matchesFilter(s, 'unsent')).toBe(false)
-    expect(panel.matchesFilter(s, 'failed')).toBe(false)
-    expect(panel.matchesFilter(s, 'sent')).toBe(false)
-    expect(panel.matchesFilter(s, 'skipped')).toBe(true)
-    expect(panel.matchesFilter(s, 'all')).toBe(true)
-    // existing behaviour unchanged
-    expect(panel.matchesFilter(row({ emailStatus: 'failed' }), 'unsent')).toBe(true)
-    expect(panel.matchesFilter(row({ emailStatus: null }), 'unsent')).toBe(true)
-    expect(panel.matchesFilter(row({ emailStatus: 'sent' }), 'sent')).toBe(true)
-    expect(panel.matchesFilter(row({ emailStatus: 'skipped' }), 'skipped')).toBe(true)
+    const shows = (email: string) => delivery.matchesRecipient(s, { email: 'skipped', whatsapp: 'not_sent' }, { email: email as never })
+    expect([shows('skipped'), shows('failed'), shows('not_sent'), shows('sent')]).toEqual([true, false, false, false])
+    // A skipped email goes out again only in a delivery the organizer reviews and confirms — never by itself.
+    expect(delivery.deliveryIntent('skipped', { includeUnknown: false, includeSent: false })).toBe('send')
+    expect(read('lib/certificates/emailJobs.ts')).not.toMatch(/setInterval|onSnapshot/)
   })
 
-  it('renders the reason under the badge, offers a Skipped filter option, and no new retry action', () => {
+  it('renders the reason under the badge, offers a Skipped filter, and sends nothing except through the delivery review', () => {
     const src = read('components/certificates/hub/RecipientsPanel.tsx')
-    expect(src).toContain('{!revoked && certificateEmailSkipReason(c) && (')
-    expect(src).toContain('<option value="skipped">Skipped</option>')
-    // Retry failed still targets 'failed' only; the row's manual Resend (intent 'resend') stays available
-    expect(src).toContain("onClick={() => startJob('unsent')}")
-    expect(src).toContain("api.emailCertificate(c.certificateId, true, 'resend')")
-    expect(src.match(/startJob\('failed'\)/g)?.length ?? 0).toBeGreaterThanOrEqual(1)
-    expect(src).not.toMatch(/startJob\('skipped'\)|scopeType: 'skipped'/)
+    expect(src).toContain('const note = problem ?? (contact.ok ? null : contact.problem)')
+    expect(src).toContain("(['not_sent', 'sent', 'delivered', 'failed', 'unknown', 'queued', 'skipped'] as const)")
+    expect(src).not.toMatch(/api\.emailCertificate|createEmailJob|startDelivery/)
+    expect(read('components/certificates/hub/DeliverDialog.tsx').match(/api\.startDelivery\(/g)).toHaveLength(1)
   })
 
   it('enforcement stays in emailCertificate — the panel does not decide eligibility', () => {

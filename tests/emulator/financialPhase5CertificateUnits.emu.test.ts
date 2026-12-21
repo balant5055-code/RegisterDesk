@@ -18,7 +18,8 @@ const h = vi.hoisted(() => ({
   renderThrows: 0, uploadThrows: 0, issue: 'normal' as 'normal' | 'throw_before' | 'commit_then_throw',
   settleCrash: 0, deliveryThrows: false, uploads: [] as string[], deletes: [] as string[], delivered: [] as string[],
 }))
-vi.mock('@/lib/certificates/render', () => ({
+vi.mock('@/lib/certificates/render', async orig => ({
+  ...(await orig<typeof import('@/lib/certificates/render')>()),
   renderCertificatePdf: async () => {
     if (h.renderThrows > 0) { h.renderThrows--; throw new Error('render failed') }
     return new Uint8Array([37, 80, 68, 70])
@@ -132,7 +133,7 @@ describeEmu('Phase 5 · every certificate unit ends used, released (proven) or u
   afterAll(wipe, T)
 
   // ═══ the normal path ═════════════════════════════════════════════════════════════════════════════
-  it('SUCCESS · one certificate, one unit used (usage keyed by the certificate), claim marked issued, delivered', async () => {
+  it('SUCCESS · one certificate, one unit used (usage keyed by the certificate), claim marked issued, nothing sent', async () => {
     const e = await event(5), r = await participant(e)
     const out = await issue(e, r)
     expect(out.created).toBe(true)
@@ -140,7 +141,7 @@ describeEmu('Phase 5 · every certificate unit ends used, released (proven) or u
     expect(await ledger(e.d)).toMatchObject({ consumed: 1 })
     expect(await usageIds(e.d)).toEqual([`cert_${id}`])
     expect((await (await claimRef(e, r)).get()).data()).toMatchObject({ certificateId: id, state: 'issued', allowanceDraftId: e.d })
-    expect(h.delivered).toEqual([id])
+    expect(h.delivered).toEqual([])   // CERT-P4 — generating never sends; a confirmed delivery does
   }, T)
 
   it('ALREADY ISSUED + DUPLICATE RETRY + DELAYED RETRY · returns the same certificate; never a second unit', async () => {
@@ -325,5 +326,25 @@ describeEmu('Phase 5 · every certificate unit ends used, released (proven) or u
       const ids = (await certs(e)).map(d => `cert_${d.id}`).sort()
       expect(await usageIds(e.d)).toEqual(ids)
     }
+  }, T)
+
+  it('RD-E360-P5 · certificates restricted by a Super Admin: nothing is claimed, used or created; an issued one stays', async () => {
+    const e = await event(3)
+    const ctl = adminDb.doc(`eventAdminControls/${e.slug}`)
+    try {
+      const first = await participant(e), second = await participant(e)
+      await issue(e, first)
+      await ctl.set({ serviceRestrictions: { certificates: { restricted: true } } })
+      await expect(issue(e, second)).rejects.toMatchObject({ name: 'ServiceRestrictedError', service: 'certificates' })
+      expect((await (await claimRef(e, second)).get()).exists).toBe(false)
+      expect([(await ledger(e.d)).consumed, (await certs(e)).length]).toEqual([1, 1])
+      await issue(e, first)                                                // already issued ⇒ still returned, not a new one
+      const before = (await certs(e))[0]
+      expect(await G.regenerateCertificate(before.id)).toMatchObject({ ok: false, error: expect.stringContaining('restricted') })
+      expect((await certs(e))[0].updateTime!.isEqual(before.updateTime!)).toBe(true)
+      await ctl.set({ serviceRestrictions: { certificates: { restricted: false }, whatsapp: { restricted: true } } })
+      await issue(e, second)                                               // allowed again; another service does not matter
+      expect([(await ledger(e.d)).consumed, (await certs(e)).length]).toEqual([2, 2])
+    } finally { await ctl.delete() }
   }, T)
 })

@@ -12,6 +12,8 @@
 //              F-01 follow-up — settlement holds (kind 'settlement_hold') carry their own kind, are never
 //              counted as open failed refunds (even once approved for refund), and every outstanding one is
 //              returned on EVERY call (`settlementHoldsAwaitingReview`), so the review list shows it by default.
+//   event    — RD-E360-P7: one event's records only (an event slug). The owner is read from the event document on the
+//              server — never from the caller — and a record naming another organizer is excluded. Without it: unchanged.
 //   page    — 1-based page number  (default: 1)
 //   pageSize — records per page     (default: 20, max: 50)
 
@@ -19,6 +21,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireSuperAdmin } from '@/lib/admin/financialGuard'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { FieldPath }                 from 'firebase-admin/firestore'
+import { eventIdentity }             from '@/lib/admin/event360Services'
+import { EVENT_PARAM_RE }            from '@/lib/admin/financeDeepLink'
 
 // ─── Response types (imported by admin finance page) ─────────────────────────
 
@@ -70,6 +74,8 @@ export interface FailedRefundsResponse {
   page:     number
   pageSize: number
   stats:    FailedRefundsStats
+  /** RD-E360-P7 — the event every list and figure in this response is limited to; null = the whole platform. */
+  event:    string | null
   /**
    * F-01 follow-up — EVERY outstanding settlement hold (status 'review'), oldest first, whatever the status filter:
    * the Super Admin review list shows them by default. Capped at SETTLEMENT_HOLD_LIST_CAP (the count is in stats).
@@ -105,8 +111,11 @@ export interface StrandedCaptureReview {
 const STRANDED_REVIEW_LIST_CAP = 100
 const REVIEW_PAGE_MAX = 100
 /** One page of an equality-filtered review list in document-id order (no composite index), after `cursor`. */
-async function reviewPage(collection: string, field: string, value: string, cursor: string | null, size: number) {
-  let q = adminDb.collection(collection).where(field, '==', value).orderBy(FieldPath.documentId()).limit(size + 1)
+async function reviewPage(collection: string, field: string, value: string, cursor: string | null, size: number, event: { field: string; slug: string } | null) {
+  // Equality filters in document-id order: no composite index, with or without the event.
+  let base: FirebaseFirestore.Query = adminDb.collection(collection).where(field, '==', value)
+  if (event) base = base.where(event.field, '==', event.slug)
+  let q = base.orderBy(FieldPath.documentId()).limit(size + 1)
   if (cursor) q = q.startAfter(cursor)
   const snap = await q.get()
   const docs = snap.docs.slice(0, size)
@@ -156,19 +165,32 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const page     = Math.max(1, Number(searchParams.get('page'))     || 1)
   const pageSize = Math.min(50, Math.max(1, Number(searchParams.get('pageSize')) || 20))
 
-  // Fetch all docs ordered by createdAt desc (single-field index, auto-created by Firestore)
-  const allSnap = await adminDb.collection('failedRefunds').orderBy('createdAt', 'desc').get()
+  const eventRaw = searchParams.get('event')
+  if (eventRaw !== null && !EVENT_PARAM_RE.test(eventRaw)) return NextResponse.json({ error: 'Invalid event.' }, { status: 400 })
+  const event = eventRaw === null ? null : await eventIdentity(eventRaw)
+  if (eventRaw !== null && !event) return NextResponse.json({ error: 'Event not found.' }, { status: 404 })
+  /** Older records carry no organizer: the slug alone places them. A record naming ANOTHER organizer is not this event's. */
+  const owned = (organizerUid: unknown): boolean => !event || !organizerUid || organizerUid === event.owner
+
+  // Fetch all docs ordered by createdAt desc (single-field index, auto-created by Firestore). One event: an equality
+  // query (no composite index), put in the same order here.
+  const allSnap = event
+    ? await adminDb.collection('failedRefunds').where('eventSlug', '==', event.slug).get()
+    : await adminDb.collection('failedRefunds').orderBy('createdAt', 'desc').get()
+  const sourceDocs = event
+    ? allSnap.docs.filter(d => owned(d.data().organizerUid)).sort((a, b) => (tsToISO(b.data().createdAt) ?? '').localeCompare(tsToISO(a.data().createdAt) ?? ''))
+    : allSnap.docs
 
   // RD-EVENT-COMMERCE-02 — licensing wrote its failed refunds (coupon-exhausted remainder,
   // stale capacity change) with status 'pending', a value this queue never listed or counted,
   // so they were invisible in the default view and the "require attention" stats. They are open
   // failed refunds; they are READ as 'open' here. Stored records are not rewritten.
-  const allDocs = allSnap.docs.map(doc => {
+  const allDocs = sourceDocs.map(doc => {
     const d = doc.data() as FailedRefundDoc
     return { id: doc.id, ...d, status: d.status === 'pending' ? 'open' : d.status }
   })
 
-  // Compute stats from open docs only (always global, regardless of filter). F-01 follow-up — a settlement hold
+  // Compute stats from open docs only (regardless of the status filter; the whole platform unless one event was asked for). F-01 follow-up — a settlement hold
   // approved for refund is 'open' too, but it is not a failed refund: it is counted under settlementHolds instead.
   const isSettlementHold = (d: { kind?: string }) => d.kind === 'settlement_hold'
   const openDocs = allDocs.filter(d => d.status === 'open' && !isSettlementHold(d))
@@ -222,9 +244,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // PAGINATED by document id (`reviewCursor` / `refusedCursor`, `reviewPageSize` ≤ 100), so every one is reachable.
   const reviewSize = Math.min(REVIEW_PAGE_MAX, Math.max(1, Number(searchParams.get('reviewPageSize')) || STRANDED_REVIEW_LIST_CAP))
   const optional = async <T>(f: () => Promise<T>): Promise<T | null> => { try { return await f() } catch { return null } }   // never fails the list
-  const strandedPage = await optional(() => reviewPage('paymentReconciliationCases', 'strandedState', 'review', searchParams.get('reviewCursor'), reviewSize))
-  const refusedPage = await optional(() => reviewPage('registrationFinancialReconciliation', 'status', 'needs_review', searchParams.get('refusedCursor'), reviewSize))
-  const strandedCaptureReviews: StrandedCaptureReview[] = (strandedPage?.docs ?? []).map(d => {
+  const strandedPage = await optional(() => reviewPage('paymentReconciliationCases', 'strandedState', 'review', searchParams.get('reviewCursor'), reviewSize, event && { field: 'eventSlug', slug: event.slug }))
+  const refusedPage = await optional(() => reviewPage('registrationFinancialReconciliation', 'status', 'needs_review', searchParams.get('refusedCursor'), reviewSize, event && { field: 'ledger.entityId', slug: event.slug }))
+  const strandedCaptureReviews: StrandedCaptureReview[] = (strandedPage?.docs ?? []).filter(d => owned(d.data().organizerUid)).map(d => {
     const c = d.data() as Record<string, unknown>
     return {
       orderId: String(c.orderId ?? d.id), paymentId: typeof c.paymentId === 'string' ? c.paymentId : null,
@@ -234,7 +256,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
   })
 
-  const refusedCreditReviews: RefusedCreditReview[] = (refusedPage?.docs ?? []).map(d => {
+  const refusedCreditReviews: RefusedCreditReview[] = (refusedPage?.docs ?? []).filter(d => owned(d.data().organizerUid ?? (d.data().ledger as { organizerUid?: unknown } | undefined)?.organizerUid)).map(d => {
     const c = d.data() as { ledger?: Record<string, unknown>; refusalEvidence?: { chargedPaise?: unknown }; reviewReason?: unknown; orderId?: unknown; paymentId?: unknown; organizerUid?: unknown; escalatedAt?: unknown }
     const charged = typeof c.refusalEvidence?.chargedPaise === 'number' ? c.refusalEvidence.chargedPaise : null
     const gross = typeof c.ledger?.grossAmountPaise === 'number' ? c.ledger.grossAmountPaise : 0
@@ -246,7 +268,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   })
 
   return NextResponse.json({
-    refunds, total, page, pageSize, stats, settlementHoldsAwaitingReview,
+    refunds, total, page, pageSize, stats, event: event?.slug ?? null, settlementHoldsAwaitingReview,
     strandedCaptureReviews, strandedCaptureReviewsNextCursor: strandedPage?.nextCursor ?? null,
     refusedCreditReviews, refusedCreditReviewsNextCursor: refusedPage?.nextCursor ?? null,
   } satisfies FailedRefundsResponse)

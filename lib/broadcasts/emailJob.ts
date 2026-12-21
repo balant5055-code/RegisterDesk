@@ -315,7 +315,7 @@ export function emailBroadcastStrategy(): JobStrategy<EmailBroadcastJob, EmailJo
           let indeterminate = false
           let suppressed = false
           try {
-            const r = await notificationEngine.send(NotificationType.BROADCAST, { to: item.email, subject: renderedSubject, html: fullHtml, fromName: ctx.fromName, headers: unsubHeaders }, ctx.emailProviderName)
+            const r = await notificationEngine.send(NotificationType.BROADCAST, { to: item.email, subject: renderedSubject, html: fullHtml, fromName: ctx.fromName, headers: unsubHeaders }, ctx.emailProviderName, { eventSlug: job.eventSlug })
             status    = r.success ? 'sent' : 'failed'
             messageId = r.messageId
             if (r.success) { errorMsg = undefined; break }

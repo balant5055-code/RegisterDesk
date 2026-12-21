@@ -15,7 +15,7 @@ type Params = { params: Promise<{ certificateId: string }> }
 
 export interface CertificateVerifyResponse {
   valid:           boolean            // true only when state === 'valid'
-  state:           VerificationState  // valid | revoked | not_found | disabled
+  state:           VerificationState  // valid | revoked | replaced | not_found | disabled
   certificateId:   string
   participantName?: string
   eventName?:      string

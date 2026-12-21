@@ -14,6 +14,17 @@ function fmtDate(iso: string): string {
   })
 }
 
+/** One channel of one certificate, as stored. Blank when nothing was attempted on it. */
+function SendChip({ status }: { status: string | null }) {
+  const [text, cls] =
+    status === 'sent' || status === 'delivered' ? [status === 'sent' ? 'Sent' : 'Delivered', 'bg-emerald-100 text-emerald-700']
+      : status === 'failed' ? ['Failed', 'bg-red-100 text-red-700']
+      : status === 'unknown' || status === 'processing' ? ['Not confirmed', 'bg-amber-100 text-amber-800']
+      : status === 'skipped' ? ['Skipped', 'bg-muted text-muted-foreground']
+      : ['—', 'bg-muted text-muted-foreground']
+  return <span className={`inline-flex rounded-full px-2 py-0.5 text-[12px] font-semibold ${cls}`}>{text}</span>
+}
+
 function StatCard({
   label, value, icon: Icon, color,
 }: {
@@ -131,6 +142,7 @@ export default function CertificatesDashboardPage() {
                         <th className="px-4 py-2.5 text-left font-semibold text-muted-foreground">Issued</th>
                         <th className="px-4 py-2.5 text-center font-semibold text-muted-foreground">Downloads</th>
                         <th className="px-4 py-2.5 text-center font-semibold text-muted-foreground">Email</th>
+                        <th className="px-4 py-2.5 text-center font-semibold text-muted-foreground">WhatsApp</th>
                         <th className="px-4 py-2.5 text-right font-semibold text-muted-foreground">Actions</th>
                       </tr>
                     </thead>
@@ -161,12 +173,10 @@ export default function CertificatesDashboardPage() {
                             {cert.downloadCount}
                           </td>
                           <td className="px-4 py-3 text-center">
-                            {cert.emailStatus === 'sent'
-                              ? <span className="inline-flex rounded-full bg-emerald-100 px-2 py-0.5 text-[12px] font-semibold text-emerald-700">Sent</span>
-                              : cert.emailStatus === 'failed'
-                                ? <span className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[12px] font-semibold text-red-700">Failed</span>
-                                : <span className="inline-flex rounded-full bg-muted px-2 py-0.5 text-[12px] font-semibold text-muted-foreground">—</span>
-                            }
+                            <SendChip status={cert.emailStatus} />
+                          </td>
+                          <td className="px-4 py-3 text-center">
+                            <SendChip status={cert.whatsappStatus} />
                           </td>
                           <td className="px-4 py-3">
                             <div className="flex items-center justify-end gap-2">

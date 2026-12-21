@@ -42,6 +42,8 @@ import { isWhatsAppTicketQrEnabled, prepareTicketQrMessage, recordTicketQrFormat
 import { warmOrganizerLogo } from '@/lib/tickets/brandedTicket'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 import { confirmationPlan, preferenceSkipLogId, WHATSAPP_PREFERENCE_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 
 export interface WhatsAppConfirmationArgs {
@@ -129,15 +131,17 @@ function recordOptedOut(args: WhatsAppConfirmationArgs, email: string, phone: st
  * and never over an existing outcome: a payment-webhook replay or an email retry after the switch is turned back on
  * finds it and sends nothing. Nothing is reserved or charged.
  */
-async function recordPreferenceOff(args: WhatsAppConfirmationArgs, email: string, phone: string, unitKey: string): Promise<void> {
+async function recordPreferenceOff(args: WhatsAppConfirmationArgs, email: string, phone: string, unitKey: string, by: 'organizer' | 'admin' = 'organizer'): Promise<void> {
+  // RD-E360-P5 — 'admin': a Super Admin restricted WhatsApp for this event. Recorded the same way, under its own name.
+  const reason = by === 'admin' ? SERVICE_RESTRICTED_MESSAGE.whatsapp : WHATSAPP_PREFERENCE_SKIP_REASON
   const ref = adminDb.collection('registrations').doc(args.registrationId)
   const recorded = await adminDb.runTransaction(async txn => {
     const cur = await txn.get(ref)
     if (!cur.exists || (cur.data() as { whatsappStatus?: unknown }).whatsappStatus) return false
-    txn.update(ref, { whatsappStatus: 'skipped_by_organizer', whatsappFailureReason: WHATSAPP_PREFERENCE_SKIP_REASON })
+    txn.update(ref, { whatsappStatus: by === 'admin' ? 'skipped_by_admin' : 'skipped_by_organizer', whatsappFailureReason: reason })
     return true
   })
-  if (recorded) logComm(args, email, phone, 'skipped', { error: WHATSAPP_PREFERENCE_SKIP_REASON }, preferenceSkipLogId(unitKey))
+  if (recorded) logComm(args, email, phone, 'skipped', { error: reason }, preferenceSkipLogId(unitKey))
 }
 
 /** Phase 5B — deterministic id of the suppression log row of one message (unit key). */
@@ -249,6 +253,12 @@ async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<
     const phone = reg.attendee.phone?.trim()
     const unitKey = `wa_reg_${args.registrationId}`
 
+    // RD-E360-P5 — WhatsApp restricted for this event by a Super Admin: nothing is reserved, sent or charged.
+    if (await isServiceRestricted(args.eventSlug, 'whatsapp')) {
+      await recordPreferenceOff(args, email, phone ?? '', unitKey, 'admin')
+      return
+    }
+
     // The organizer's preferences for this event, before anything is reserved: text, QR, both or neither.
     const qrAvailable = await isWhatsAppTicketQrEnabled()
     const plan = confirmationPlan(eventData, reg, qrAvailable)
@@ -339,6 +349,12 @@ async function sendBookingConfirmation(args: WhatsAppConfirmationArgs): Promise<
     if (planNow === 'none' || (planNow === 'qr_only' && ticketQr.format !== 'qr')) {
       await giveBack()
       await recordPreferenceOff(args, email, normalizedPhone, unitKey)
+      return
+    }
+    // RD-E360-P5 — restricted meanwhile: the hold goes back too.
+    if (await isServiceRestricted(args.eventSlug, 'whatsapp')) {
+      await giveBack()
+      await recordPreferenceOff(args, email, normalizedPhone, unitKey, 'admin')
       return
     }
     const message = ticketQr.format === 'qr' ? ticketQr.message : resolved.message

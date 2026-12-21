@@ -631,7 +631,7 @@ export async function applyLicenseAction(
     const lRef = licenseRef(eventId)
     const snap = await tx.get(lRef)
     // Every action requires an existing license.
-    if (!snap.exists) throw new LicenseActionError('No license exists for this event', 404)
+    if (!snap.exists) throw new LicenseActionError('No licence exists for this event', 404)
     const doc = { ...(snap.data() as EventLicenseDoc), eventId }
     const organizerUid = doc.organizerUid
     // Stored license doc → resolve its tier against ITS stored version (V1 or V2).
@@ -689,19 +689,19 @@ export async function applyLicenseAction(
     switch (action) {
       // ── Lifecycle ──
       case 'suspend': {
-        if (overlay.lifecycle !== 'active') throw new LicenseActionError(`Cannot suspend a ${overlay.lifecycle} license`, 409)
+        if (overlay.lifecycle !== 'active') throw new LicenseActionError(`Cannot suspend a ${overlay.lifecycle} licence`, 409)
         tx.set(lRef, overlayPayload({ ...overlay, lifecycle: 'suspended' }, adminUid), { merge: true })
         simpleHistory()
         return
       }
       case 'reactivate': {
-        if (overlay.lifecycle === 'active' && !refundedNotRestored) throw new LicenseActionError('License is already active', 409)
+        if (overlay.lifecycle === 'active' && !refundedNotRestored) throw new LicenseActionError('Licence is already active', 409)
         tx.set(lRef, { ...overlayPayload({ ...overlay, lifecycle: 'active' }, adminUid), ...restoreStamp }, { merge: true })
         simpleHistory()
         return
       }
       case 'cancel': {
-        if (overlay.lifecycle === 'cancelled') throw new LicenseActionError('License is already cancelled', 409)
+        if (overlay.lifecycle === 'cancelled') throw new LicenseActionError('Licence is already cancelled', 409)
         tx.set(lRef, overlayPayload({ ...overlay, lifecycle: 'cancelled' }, adminUid), { merge: true })
         simpleHistory()
         return
@@ -965,7 +965,7 @@ async function refundLicense(
   opts: { dryRun?: boolean } = {},
 ): Promise<LicenseAdminActionResponse> {
   const snap = await licenseRef(eventId).get()
-  if (!snap.exists) throw new LicenseActionError('No license exists for this event', 404)
+  if (!snap.exists) throw new LicenseActionError('No licence exists for this event', 404)
   const doc = { ...(snap.data() as EventLicenseDoc), eventId }
   const organizerUid = doc.organizerUid
   const storedVersion = typeof doc.version === 'number' && doc.version >= 1 ? doc.version : 1
@@ -1003,7 +1003,7 @@ async function refundLicense(
   // Already refunded: the licence's own refund marker (RD-COMMS-P1, below), or — for refunds made
   // before that marker existed — the deterministic refund ledger row (F-1).
   if (refundedMarkerOf(snap.data()) || (await refundLedgerRef.get()).exists) {
-    throw new LicenseActionError('This license has already been refunded', 409)
+    throw new LicenseActionError('This licence has already been refunded', 409)
   }
   if ((snap.data() as { refundHold?: unknown }).refundHold != null) {
     throw new LicenseActionError('A refund of this licence is already in progress.', 409)
@@ -1062,9 +1062,9 @@ async function refundLicense(
   const otherCheckouts = await lookupOtherCheckouts(eventId, doc.orderId?.startsWith('lic_') ? doc.orderId.slice(4) : null)
   const claimed = await adminDb.runTransaction<{ ok: true; claim: RefundClaim } | { ok: false; assessment: LicenceRefundAssessment }>(async txn => {
     const lSnap = await txn.get(licenseRef(eventId))
-    if (!lSnap.exists) throw new LicenseActionError('No license exists for this event', 404)
+    if (!lSnap.exists) throw new LicenseActionError('No licence exists for this event', 404)
     const lData = lSnap.data() as Record<string, unknown>
-    if (refundedMarkerOf(lData)) throw new LicenseActionError('This license has already been refunded', 409)
+    if (refundedMarkerOf(lData)) throw new LicenseActionError('This licence has already been refunded', 409)
     if (lData.refundHold != null) throw new LicenseActionError('A refund of this licence is already in progress.', 409)
     const oSnap = orderRef ? await txn.get(orderRef) : null
     const o = oSnap?.exists ? (oSnap.data() as Record<string, unknown>) : null
@@ -1593,7 +1593,7 @@ async function settleLicenceRefund(ctx: {
       const [s, evSnap, cSnap] = await tx.getAll(licenseRef(eventId), evRef, counterRef)
       // RD-COMMS-P1 — the licence's refund marker, claimed in THIS transaction: a refund with no
       // order (so no order claim) racing another one is refused here instead of recording twice.
-      if (refundedMarkerOf(s.data())) throw new LicenseActionError('This license has already been refunded', 409)
+      if (refundedMarkerOf(s.data())) throw new LicenseActionError('This licence has already been refunded', 409)
       const overlay = readOverlay(s.exists ? s.data() as EventLicenseDoc : {})
 
       // RD-SA-COMMERCE-P1 — take the refunded seats off the event, from the capacity and sold count
@@ -1701,7 +1701,7 @@ async function releaseStuckRefundHold(
   respond: (extra?: Partial<LicenseAdminActionResponse>) => LicenseAdminActionResponse,
 ): Promise<LicenseAdminActionResponse> {
   const snap = await licenseRef(eventId).get()
-  if (!snap.exists) throw new LicenseActionError('No license exists for this event', 404)
+  if (!snap.exists) throw new LicenseActionError('No licence exists for this event', 404)
   const lic = snap.data() as Record<string, unknown>
   const hold = (lic.refundHold ?? null) as { orderId?: unknown; attemptId?: unknown; at?: unknown; phase?: unknown; completingAt?: unknown } | null
   const orderId = hold
@@ -1753,7 +1753,7 @@ async function releaseStuckRefundHold(
     if (legacy ? curHold !== null : (!curHold || (curHold.orderId ?? null) !== orderId || (curHold.attemptId ?? null) !== (hold!.attemptId ?? null))) {
       throw new LicenseActionError('The refund hold changed — reload and try again.', 409)
     }
-    if (refundedMarkerOf(cur)) throw new LicenseActionError('This license has already been refunded.', 409)
+    if (refundedMarkerOf(cur)) throw new LicenseActionError('This licence has already been refunded.', 409)
     const o = orderRef ? await tx.get(orderRef) : null
     const lg = draftKey ? await tx.get(serviceLedgerRef(draftKey)) : null
     if ((await tx.get(walletRefundRef)).exists) throw new LicenseActionError('A wallet credit-back for this licence refund exists — money has moved.', 409, { code: 'REFUND_FOUND_IN_WALLET' })
@@ -1801,7 +1801,7 @@ async function completeInterruptedRefund(
   respond: (extra?: Partial<LicenseAdminActionResponse>) => LicenseAdminActionResponse,
 ): Promise<LicenseAdminActionResponse> {
   const snap = await licenseRef(eventId).get()
-  if (!snap.exists) throw new LicenseActionError('No license exists for this event', 404)
+  if (!snap.exists) throw new LicenseActionError('No licence exists for this event', 404)
   const lic = snap.data() as Record<string, unknown>
   const refundedAlready = refundedMarkerOf(lic)
   const doc = { ...(lic as unknown as EventLicenseDoc), eventId }
@@ -2034,7 +2034,7 @@ async function acknowledgeLicenceRefundFailure(
 ): Promise<LicenseAdminActionResponse> {
   await adminDb.runTransaction(async tx => {
     const s = await tx.get(licenseRef(eventId))
-    if (!s.exists) throw new LicenseActionError('No license exists for this event', 404)
+    if (!s.exists) throw new LicenseActionError('No licence exists for this event', 404)
     const l = s.data() as Record<string, unknown>
     const rf = l.refundFailure as { status?: unknown; refundIds?: unknown } | undefined
     if (!rf) throw new LicenseActionError('This licence has no failed refund to acknowledge.', 409)
@@ -2076,7 +2076,7 @@ async function resolveOtherOrderForLicenceRefund(
   if (!outcome) throw new LicenseActionError(`otherOrderOutcome must be one of: ${OTHER_ORDER_OUTCOMES.join(', ')}.`, 400)
   const already = await adminDb.runTransaction(async tx => {
     const [ls, os] = await Promise.all([tx.get(licenseRef(eventId)), tx.get(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(orderId))])
-    if (!ls.exists) throw new LicenseActionError('No license exists for this event', 404)
+    if (!ls.exists) throw new LicenseActionError('No licence exists for this event', 404)
     if (!os.exists) throw new LicenseActionError('Order not found.', 404)
     const l = ls.data() as Record<string, unknown>
     const o = os.data() as Record<string, unknown>

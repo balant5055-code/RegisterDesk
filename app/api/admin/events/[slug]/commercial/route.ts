@@ -22,6 +22,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { requireSuperAdmin } from '@/lib/admin/financialGuard'
+import { REASON_MIN } from '@/lib/admin/financialReason'
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { resolveAdminUid, resolveSuperAdminUid } from '@/lib/admin/auth'
@@ -168,6 +169,7 @@ export async function POST(
   // unexplained change to what an organizer pays is not auditable, whatever else is recorded.
   const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
   if (!reason) return NextResponse.json({ error: 'A reason is required for this action' }, { status: 400 })
+  if (reason.length < REASON_MIN) return NextResponse.json({ error: `The reason must be at least ${REASON_MIN} characters.` }, { status: 400 })
 
   // ── Parse the request (before any read) ────────────────────────────────────
   // RD-PHASE4-S3 · Step 6 — a change is a PATCH over the stored override:

@@ -9,12 +9,17 @@ import { storage } from '@/features/platform-storage'
 import { captureError } from '@/lib/monitoring/sentry'
 import { COLLECTIONS, REVOCATION_REASON_LABELS, BULK_PAGE_SIZE } from './constants'
 import { Timestamp } from 'firebase-admin/firestore'
+import { certificateExclusion } from './eligibility'
+import { MAX_DELIVERY_ATTEMPTS } from './delivery'
+import { rootCertificateId, stageHistory } from './history'
 import { generateTemplateId, generateCertificateId, certificateClaimId, generateJobId } from './id'
 import { txnReadUsage, txnTrimUnits } from '@/lib/licensing/serviceAllowanceLedger'
+import { listTemplateVersions, templateVersionRef, txnCaptureVersion } from './templateVersions'
 import {
   defaultCertificateSettings,
   mergeCertificateSettings,
   settingsToInput,
+  certificateStands,
   CERTIFICATE_SCHEMA_VERSION,
 } from './types'
 import * as jobKernel from '@/lib/jobs/kernel'
@@ -41,6 +46,7 @@ import type {
   CertificateDeliveryScope,
   RevocationReason,
   RevocationHistoryEntry,
+  ReplacementKind,
   CertificateLayout,
 } from './types'
 
@@ -66,21 +72,15 @@ export class CertificateIneligibleError extends Error {
 
 /**
  * Server-side eligibility gate (P7.1). Loads the registration authoritatively and
- * throws CertificateIneligibleError when it must NOT receive a certificate:
- * cancelled / rejected registrations, or refunded payments (a refund leaves
- * status === 'confirmed', so paymentStatus must be checked separately). Called at
- * every generation chokepoint so no path can bypass it.
+ * throws CertificateIneligibleError when it must NOT receive a certificate. The rule
+ * is certificateExclusion (eligibility.ts). Called at every generation chokepoint so
+ * no path can bypass it.
  */
 export async function assertRegistrationEligibleForCertificate(registrationId: string): Promise<void> {
   const snap = await adminDb.collection('registrations').doc(registrationId).get()
   if (!snap.exists) throw new CertificateIneligibleError('not_found')
-  const reg = snap.data() as { status?: string; paymentStatus?: string }
-  if (reg.status === 'cancelled' || reg.status === 'rejected') {
-    throw new CertificateIneligibleError(reg.status)
-  }
-  if (reg.paymentStatus === 'refunded') {
-    throw new CertificateIneligibleError('refunded')
-  }
+  const excluded = certificateExclusion(snap.data())
+  if (excluded) throw new CertificateIneligibleError(excluded)
 }
 
 // ─── Template ─────────────────────────────────────────────────────────────────
@@ -130,9 +130,10 @@ export async function getSettings(eventId: string): Promise<CertificateSettings 
 /** Create-or-replace the full settings document. Returns the stored value. */
 export async function saveSettings(
   eventId: string,
-  input:   CertificateSettingsInput,
+  settings: CertificateSettingsInput,
   uid:     string,
 ): Promise<CertificateSettings> {
+  const input  = { ...settings, enabledSetByOrganizer: true }   // a full save includes the Enable switch
   const ref    = adminDb.collection(COLLECTIONS.SETTINGS).doc(eventId)
   const exists = (await ref.get()).exists
 
@@ -183,6 +184,18 @@ export async function patchSettings(
   })
 
   return (await ref.get()).data() as CertificateSettings
+}
+
+/**
+ * Makes `wanted` the event's active template (null ⇒ none). The template's own `isActive` is what generation reads; the
+ * Settings panel used to write only `settings.activeTemplateId`, so its choice had no effect. Both are changed together
+ * by activateTemplate / deactivateTemplate. Throws CertificateServiceError for a template that is not this event's.
+ */
+export async function setActiveTemplate(eventId: string, uid: string, wanted: string | null): Promise<void> {
+  const current = (await getActiveTemplate(eventId, uid))?.templateId ?? null
+  if (wanted === current) return
+  if (wanted) await activateTemplate(eventId, wanted, uid)
+  else if (current) await deactivateTemplate(eventId, current, uid)
 }
 
 // ─── Templates (Phase 4) ──────────────────────────────────────────────────────
@@ -436,7 +449,8 @@ export async function renameTemplate(
 
 /**
  * Saves the builder layout onto a template (Phase 10). Verifies ownership +
- * event. Stamps layoutUpdatedAt. Does not affect already-issued certificates.
+ * event. Stamps layoutUpdatedAt. Does not affect already-issued certificates: a design
+ * they were issued from is captured as a version first (templateVersions.ts).
  */
 export async function saveTemplateLayout(
   eventId: string,
@@ -444,22 +458,34 @@ export async function saveTemplateLayout(
   uid: string,
   layout: CertificateLayout,
 ): Promise<CertificateTemplateDoc> {
-  const existing = await requireOwnedTemplate(eventId, templateId, uid)
+  await requireOwnedTemplate(eventId, templateId, uid)
   const ref = templatesCol().doc(templateId)
-  await ref.update({
-    layout,
-    layoutUpdatedAt: FieldValue.serverTimestamp(),
-    updatedAt:       FieldValue.serverTimestamp(),
+  const existing = await adminDb.runTransaction(async tx => {
+    const snap = await tx.get(ref)
+    if (!snap.exists) throw new CertificateServiceError('not_found', 'Template not found')
+    const before = snap.data() as CertificateTemplateDoc
+    // Certificates issued before versioning point at the template only. Keep the design they were made with.
+    const mustKeep = !before.baselineVersionId && !!before.layout?.elements?.length
+      && !(await tx.get(certificatesCol().where('templateId', '==', templateId).limit(1))).empty
+    const patch = mustKeep ? (await txnCaptureVersion(tx, before)).patch : null
+    tx.update(ref, {
+      ...patch,
+      layout,
+      layoutUpdatedAt: FieldValue.serverTimestamp(),
+      updatedAt:       FieldValue.serverTimestamp(),
+    })
+    return before
   })
 
   // Reclaim image assets dropped from the layout by this save, unless this
-  // template's new layout (or any other template) still references them. Never
-  // touches the template file. Best-effort — a Storage failure can't fail the save.
+  // template's new layout, any other template or any captured version still references
+  // them. Never touches the template file. Best-effort — a Storage failure can't fail the save.
   const removed = layoutAssetPaths(existing.layout)
   for (const p of layoutAssetPaths(layout)) removed.delete(p)
   if (removed.size > 0) {
     const others = (await listTemplates(eventId, uid)).filter(t => t.templateId !== templateId)
-    await deleteUnreferencedPaths(removed, [...others, { fileUrl: existing.fileUrl, layout }])
+    const versions = await listTemplateVersions(eventId, uid)
+    await deleteUnreferencedPaths(removed, [...others, { fileUrl: existing.fileUrl, layout }, ...versions])
   }
 
   return (await ref.get()).data() as CertificateTemplateDoc
@@ -570,7 +596,7 @@ export async function deactivateTemplate(
 // template must reclaim the Storage objects it no longer references.
 
 /** Storage object paths of a layout's image assets (excludes the template file). */
-function layoutAssetPaths(layout?: CertificateLayout): Set<string> {
+function layoutAssetPaths(layout?: CertificateLayout | null): Set<string> {
   const paths = new Set<string>()
   for (const el of layout?.elements ?? []) {
     if (el.type === 'image' && el.assetUrl) {
@@ -582,7 +608,8 @@ function layoutAssetPaths(layout?: CertificateLayout): Set<string> {
 }
 
 /** Every Storage object a template owns: its file + its layout image assets. */
-function templateStoragePaths(tpl: Pick<CertificateTemplateDoc, 'fileUrl' | 'layout'>): Set<string> {
+type StorageOwner = { fileUrl?: string | null; layout?: CertificateLayout | null }   // a template or a captured version
+function templateStoragePaths(tpl: StorageOwner): Set<string> {
   const paths = layoutAssetPaths(tpl.layout)
   if (tpl.fileUrl) {
     const c = validateStorageUrl(tpl.fileUrl)
@@ -599,7 +626,7 @@ function templateStoragePaths(tpl: Pick<CertificateTemplateDoc, 'fileUrl' | 'lay
  */
 async function deleteUnreferencedPaths(
   candidates: Set<string>,
-  keep:       Array<Pick<CertificateTemplateDoc, 'fileUrl' | 'layout'>>,
+  keep:       StorageOwner[],
 ): Promise<string[]> {
   if (candidates.size === 0) return []
   const referenced = new Set<string>()
@@ -611,7 +638,9 @@ async function deleteUnreferencedPaths(
 }
 
 /**
- * Deletes a template document and clears settings.activeTemplateId if needed,
+ * Deletes a template document and clears settings.activeTemplateId if needed. REFUSED ('conflict') while any
+ * certificate was issued with it — revoked ones too, they can be restored — or a job is still using it: both need the
+ * design. Both checks are read in the deleting transaction. Otherwise,
  * then reclaims its Storage objects (template file + builder image assets) that
  * no other template for the event still references. Storage cleanup runs after
  * the record is gone and is best-effort, so a Storage hiccup never leaves the
@@ -627,7 +656,14 @@ export async function deleteTemplate(
   const settingsRef = adminDb.collection(COLLECTIONS.SETTINGS).doc(eventId)
 
   await adminDb.runTransaction(async tx => {
-    const settingsSnap = await tx.get(settingsRef)
+    const [settingsSnap, issued, running] = await Promise.all([
+      tx.get(settingsRef),
+      tx.get(certificatesCol().where('templateId', '==', templateId).limit(1)),
+      tx.get(jobsCol().where('eventId', '==', eventId).where('status', 'in', ['pending', 'processing'])),
+    ])
+    if (!issued.empty) throw new CertificateServiceError('conflict', 'This template cannot be deleted because certificates were issued with it. To use another design, make another template active.')
+    const uses = (j: Partial<CertificateJob>) => j.templateId === templateId || !!j.programs?.versions?.[templateId]
+    if (running.docs.some(d => uses(d.data()))) throw new CertificateServiceError('conflict', 'This template cannot be deleted while certificates are being generated with it. Try again when the job has finished.')
     tx.delete(tplRef)
     if (settingsSnap.exists && (settingsSnap.data() as CertificateSettings).activeTemplateId === templateId) {
       tx.update(settingsRef, {
@@ -638,9 +674,13 @@ export async function deleteTemplate(
     }
   })
 
-  // The record is now gone; listTemplates returns only the templates to keep.
-  const remaining    = await listTemplates(eventId, uid)
-  const deletedPaths = await deleteUnreferencedPaths(templateStoragePaths(tpl), remaining)
+  // The record is now gone; listTemplates returns only the templates to keep. Its captured versions go with it: no
+  // certificate uses them. Other templates' versions keep whatever file or image they share (after a duplicate).
+  const versions     = await listTemplateVersions(eventId, uid)
+  const own          = versions.filter(v => v.templateId === templateId)
+  await Promise.all(own.map(v => templateVersionRef(v.versionId).delete().catch(() => null)))
+  const remaining    = [...await listTemplates(eventId, uid), ...versions.filter(v => v.templateId !== templateId)]
+  const deletedPaths = await deleteUnreferencedPaths(new Set([tpl, ...own].flatMap(t => [...templateStoragePaths(t)])), remaining)
 
   // RD-CERT-TPL-R2 — an R2-backed template's object is removed here rather than by the
   // client, which has no credentials for it. Same reference guard as the Firebase path: a
@@ -718,6 +758,15 @@ export async function listEventCertificatesPage(
   }
 }
 
+/** One registration's certificates (every type, every member), newest first. Equality only: no index to deploy. */
+export async function listRegistrationCertificates(eventId: string, organizerUid: string, registrationId: string): Promise<Certificate[]> {
+  const snap = await certificatesCol()
+    .where('eventId', '==', eventId).where('organizerUid', '==', organizerUid).where('registrationId', '==', registrationId)
+    .limit(MEMBER_TUPLE_SCAN).get()
+  const at = (c: Certificate) => (c.generatedAt instanceof Timestamp ? c.generatedAt.toMillis() : 0)
+  return snap.docs.map(d => d.data() as Certificate).sort((a, b) => at(b) - at(a))
+}
+
 /** Count of an event's certificates (new collection) — aggregation, no doc reads. */
 export async function countEventCertificates(eventId: string, organizerUid: string): Promise<number> {
   const snap = await certificatesCol()
@@ -783,7 +832,8 @@ export async function getCertificatesByIds(
 
 /**
  * Idempotency lookup: the existing certificate for a given
- * (eventId, registrationId, certificateType) tuple, or null.
+ * (eventId, registrationId, certificateType) tuple, or null. A replaced one is
+ * history, not the participant's certificate: the one that took its place is.
  */
 export async function findCertificate(
   eventId: string,
@@ -798,9 +848,9 @@ export async function findCertificate(
       .where('registrationId',  '==', registrationId)
       .where('certificateType', '==', certificateType)
       .where('memberId',        '==', memberId)
-      .limit(1)
+      .limit(MEMBER_TUPLE_SCAN)
       .get()
-    return snap.empty ? null : (snap.docs[0].data() as Certificate)
+    return (snap.docs.find(d => d.data().status !== 'replaced')?.data() as Certificate | undefined) ?? null
   }
   // The booking-level certificate: never a member's. (A member-model booking can hold one certificate per member
   // under the same registrationId; those carry `memberId` and are skipped here. Individual registrations have none.)
@@ -810,12 +860,13 @@ export async function findCertificate(
     .where('certificateType', '==', certificateType)
     .limit(MEMBER_TUPLE_SCAN)
     .get()
-  const own = snap.docs.find(d => !(d.data() as { memberId?: unknown }).memberId)
+  const own = snap.docs.find(d => !(d.data() as { memberId?: unknown }).memberId && d.data().status !== 'replaced')
   return own ? (own.data() as Certificate) : null
 }
 
-/** Phase 7 — how many records of one (event, registration, type) are read to separate members (a team is ≤ 101). */
-const MEMBER_TUPLE_SCAN = 120
+/** Phase 7 — how many records of one (event, registration, type) are read to separate members (a team is ≤ 101) and
+ *  the certificates that were replaced. Only the records that exist are read. */
+const MEMBER_TUPLE_SCAN = 500
 
 /**
  * Atomically reserves the certificateId for a (eventId, registrationId,
@@ -1021,7 +1072,8 @@ async function txnReadIssuance(tx: FirebaseFirestore.Transaction, c: ClaimDoc): 
   const usage = draftId ? await txnReadUsage(tx, draftId, unitKey) : { exists: false, quantity: 0 }
   return {
     draftId, unitKey, recordSameTuple: sameTuple, recordOtherTuple: !!r && !sameTuple,
-    tupleHasOtherCertificate: tuple.docs.some(d => d.id !== c.certificateId && sameMember(d.data() as { memberId?: unknown })), usage,
+    // A replaced certificate says nothing about this claim's unit: its own chain is closed (reissue.ts).
+    tupleHasOtherCertificate: tuple.docs.some(d => d.id !== c.certificateId && d.data().status !== 'replaced' && sameMember(d.data() as { memberId?: unknown })), usage,
   }
 }
 
@@ -1126,6 +1178,7 @@ function newCertificateDoc(input: CertificateInput): Record<string, unknown> {
     lastDownloadedAt: null,
     emailStatus:       null,
     emailHistory:      [],
+    whatsappStatus:    null,   // explicit: a certificate without the field may have been messaged before CERT-P4
     generatedAt:       FieldValue.serverTimestamp(),
     emailedAt:         null,
     revokedAt:         null,
@@ -1150,10 +1203,68 @@ export async function issueCertificateUnderClaim(input: CertificateInput, certif
     const snap = await tx.get(claimRef)
     const c = snap.exists ? snap.data() as ClaimDoc : null
     if (!c || c.certificateId !== input.certificateId || c.reviewRequired === true) throw new CertificateClaimLostError()
+    // A certificate never points at a design that is gone (its template was deleted while this one was being made).
+    if (input.templateVersionId && !(await tx.get(templateVersionRef(input.templateVersionId))).exists) {
+      throw new CertificateServiceError('conflict', 'The certificate template was deleted. Choose another active template.')
+    }
     tx.create(ref, newCertificateDoc(input))
     tx.update(claimRef, { state: 'issued', issuedAt: FieldValue.serverTimestamp() })
+    stageHistory(tx, input, 'issued', input.issuedBy ?? null, {
+      ...(input.templateVersionId ? { templateVersionId: input.templateVersionId } : {}), ...(input.jobId ? { jobId: input.jobId } : {}),
+    })
   })
   return (await ref.get()).data() as Certificate
+}
+
+/**
+ * Puts a new certificate in the place of an issued one, in ONE transaction: the new record, the old one marked
+ * `replaced`, the links both ways and the history entry. Either all of it happens or the old certificate stays valid.
+ *
+ * NO CREDIT: nothing here reads or writes the allowance. The unit taken for the first certificate of the chain
+ * (`rootCertificateId`) covers its replacements, and only one certificate of the chain is ever valid. The tuple's claim is
+ * removed: it names the old certificate, and findCertificate — not the claim — is what stops a second one from now on.
+ */
+export async function issueReplacement(args: {
+  input: CertificateInput; previousId: string; kind: ReplacementKind; actorUid: string
+  reason?: string; changes: { label: string; from: string; to: string }[]
+  /** The registration's name the new certificate was rendered from (absent for a team member's certificate). */
+  registrationName?: string
+}): Promise<{ created: true } | { created: false; replacedBy: string }> {
+  const { input, previousId } = args
+  const prevRef  = certificatesCol().doc(previousId)
+  const claimRef = adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(input.eventId, input.registrationId, input.certificateType, input.memberId))
+  return adminDb.runTransaction(async tx => {
+    const [prevSnap, claimSnap, regSnap, versionSnap] = await Promise.all([
+      tx.get(prevRef), tx.get(claimRef), tx.get(adminDb.collection('registrations').doc(input.registrationId)),
+      input.templateVersionId ? tx.get(templateVersionRef(input.templateVersionId)) : null,
+    ])
+    const prev = prevSnap.exists ? prevSnap.data() as Certificate : null
+    if (!prev || prev.organizerUid !== input.organizerUid || prev.eventId !== input.eventId) throw new CertificateServiceError('not_found', 'Certificate not found')
+    if (prev.status === 'replaced' && prev.replacedBy) return { created: false as const, replacedBy: prev.replacedBy }
+    if (!certificateStands(prev)) throw new CertificateServiceError('conflict', 'This certificate is revoked. Restore it before replacing it.')
+    const claim = claimSnap.exists ? claimSnap.data() as ClaimDoc : null
+    if (claim && (claim.reviewRequired === true || claim.certificateId !== previousId)) {
+      throw new CertificateServiceError('conflict', 'This certificate is being worked on right now. Try again in a few minutes.')
+    }
+    const excluded = certificateExclusion(regSnap.data())
+    if (excluded) throw new CertificateIneligibleError(excluded)
+    if (args.registrationName !== undefined && regSnap.get('attendee.name') !== args.registrationName) {
+      throw new CertificateServiceError('conflict', 'The registration was changed at the same moment. Check the details and try again.')
+    }
+    if (versionSnap && !versionSnap.exists) throw new CertificateServiceError('conflict', 'The certificate template was deleted. Choose another active template.')
+
+    const root = rootCertificateId(prev)
+    tx.create(certificatesCol().doc(input.certificateId), {
+      ...newCertificateDoc(input), replaces: previousId, replacementKind: args.kind, rootCertificateId: root,
+    })
+    tx.update(prevRef, { status: 'replaced', replacedBy: input.certificateId, replacedAt: FieldValue.serverTimestamp() })
+    if (claimSnap.exists) tx.delete(claimRef)
+    stageHistory(tx, { ...input, rootCertificateId: root }, args.kind === 'correction' ? 'reissued' : 'design_replaced', args.actorUid, {
+      previousCertificateId: previousId, changes: args.changes,
+      ...(args.reason ? { reason: args.reason } : {}), ...(input.templateVersionId ? { templateVersionId: input.templateVersionId } : {}),
+    })
+    return { created: true as const }
+  })
 }
 
 /**
@@ -1214,6 +1325,8 @@ export async function revokeCertificate(
   uid: string,
   reason: RevocationReason,
   customReason?: string,
+  /** Who did it, when that is a team member rather than the workspace owner (`uid`). */
+  actorUid: string = uid,
 ): Promise<Certificate> {
   const ref = certificatesCol().doc(certificateId)
   await adminDb.runTransaction(async tx => {
@@ -1224,6 +1337,7 @@ export async function revokeCertificate(
       throw new CertificateServiceError('forbidden', 'Certificate does not belong to this event')
     }
     if (cert.status === 'revoked') return   // idempotent — no duplicate history
+    if (cert.status === 'replaced') throw new CertificateServiceError('conflict', 'This certificate was replaced and is already no longer valid.')
 
     const reasonText = reason === 'other'
       ? (customReason ?? 'Other')
@@ -1231,7 +1345,7 @@ export async function revokeCertificate(
 
     const entry: RevocationHistoryEntry = {
       action: 'revoked',
-      by:     uid,
+      by:     actorUid,
       at:     new Date().toISOString(),
       reason,
       ...(customReason ? { customReason } : {}),
@@ -1240,10 +1354,11 @@ export async function revokeCertificate(
     tx.update(ref, {
       status:            'revoked',
       revokedAt:         FieldValue.serverTimestamp(),
-      revokedBy:         uid,
+      revokedBy:         actorUid,
       revokeReason:      reasonText,
       revocationHistory: FieldValue.arrayUnion(entry),
     })
+    stageHistory(tx, cert, 'revoked', actorUid, { reason: reasonText })
   })
   return (await ref.get()).data() as Certificate
 }
@@ -1258,6 +1373,7 @@ export async function restoreCertificate(
   eventId: string,
   certificateId: string,
   uid: string,
+  actorUid: string = uid,
 ): Promise<Certificate> {
   const ref = certificatesCol().doc(certificateId)
   await adminDb.runTransaction(async tx => {
@@ -1267,6 +1383,7 @@ export async function restoreCertificate(
     if (cert.organizerUid !== uid || cert.eventId !== eventId) {
       throw new CertificateServiceError('forbidden', 'Certificate does not belong to this event')
     }
+    if (cert.status === 'replaced') throw new CertificateServiceError('conflict', 'This certificate was replaced. Only the certificate that took its place can be valid.')
     if (cert.status !== 'revoked') return   // idempotent — nothing to restore
 
     const restoredStatus =
@@ -1274,7 +1391,7 @@ export async function restoreCertificate(
 
     const entry: RevocationHistoryEntry = {
       action: 'restored',
-      by:     uid,
+      by:     actorUid,
       at:     new Date().toISOString(),
     }
 
@@ -1285,6 +1402,7 @@ export async function restoreCertificate(
       revokeReason:      null,
       revocationHistory: FieldValue.arrayUnion(entry),
     })
+    stageHistory(tx, cert, 'restored', actorUid)
   })
   return (await ref.get()).data() as Certificate
 }
@@ -1303,6 +1421,7 @@ export async function recordCertificateEmail(
     emailHistory: FieldValue.arrayUnion(entry),
     emailStatus:  status,
     emailedAt:    FieldValue.serverTimestamp(),
+    emailMessageId: entry.messageId ?? null,
     // RD-CERT-EMAIL-IDEMPOTENCY — reaching a terminal status ENDS the claim. Clearing the
     // lease here is what makes `processing` + a live lease mean "in flight" and nothing
     // else; a leftover lease would make a finished send look abandoned.
@@ -1354,7 +1473,9 @@ export type EmailClaimIntent = 'send' | 'retry_failed' | 'resend' | 'resend_afte
 export type EmailClaimResult =
   | { ok: true;  certificate: Certificate }
   /** Phase 5E — `suppressed`: the organizer turned certificate emails off; recorded, nothing claimed or sent. */
-  | { ok: false; reason: 'not_found' | 'busy' | 'needs_review' | 'already_sent' | 'not_failed' | 'suppressed' }
+  | { ok: false; reason: 'not_found' | 'not_valid' | 'busy' | 'needs_review' | 'already_sent' | 'not_failed' | 'suppressed'
+    /** CERT-P4 — the event's email switch is off · this attempt was made already · too many attempts. Nothing is written. */
+    | 'channel_off' | 'too_soon' | 'too_many' }
 
 /** Phase 5E — the organizer's preference. Missing / anything but an explicit false ⇒ enabled (existing accounts). */
 export function certificateEmailsDisabled(communications: unknown): boolean {
@@ -1368,7 +1489,13 @@ export const CERTIFICATE_EMAILS_DISABLED_MESSAGE =
 
 export async function claimCertificateEmail(
   certificateId: string,
-  opts: { intent: EmailClaimIntent; leaseMs: number },
+  opts: {
+    intent: EmailClaimIntent; leaseMs: number
+    /** The confirmed delivery asking: it may take one certificate once, whatever is replayed. */
+    jobId?: string
+    /** A resend repeated within this time is the same request again (a double click, a retried request). */
+    minGapMs?: number
+  },
 ): Promise<EmailClaimResult> {
   const ref = certificatesCol().doc(certificateId)
 
@@ -1376,6 +1503,8 @@ export async function claimCertificateEmail(
     const snap = await tx.get(ref)
     if (!snap.exists) return { ok: false as const, reason: 'not_found' as const }
     const cert = snap.data() as Certificate
+    // Revoked or replaced since the caller read it: there is nothing valid to deliver, whatever the intent.
+    if (!certificateStands(cert)) return { ok: false as const, reason: 'not_valid' as const }
 
     const now   = Date.now()
     const lease = cert.emailLeaseExpiresAt instanceof Timestamp
@@ -1387,12 +1516,15 @@ export async function claimCertificateEmail(
       // for EVERY intent, including an operator's review decision: it is a claim, not an
       // override, so two operators can never both proceed.
       if (lease > now) return { ok: false as const, reason: 'busy' as const }
-      // Lease expired: delivery is genuinely unknown (see the note above). Only an
-      // explicit, reviewed operator decision may take it from here; every automatic
-      // sender is turned away.
-      if (opts.intent !== 'resend_after_review') {
-        return { ok: false as const, reason: 'needs_review' as const }
-      }
+    }
+    // This run already took it: whatever came of that, replaying the run sends nothing.
+    if (opts.jobId && cert.emailJobId === opts.jobId) {
+      return { ok: false as const, reason: cert.emailStatus === 'processing' || cert.emailStatus === 'unknown' ? 'needs_review' as const : 'already_sent' as const }
+    }
+    // The lease expired, or the provider never answered: delivery is genuinely unknown (see the note above). Only an
+    // explicit, reviewed operator decision may take it from here; every automatic sender is turned away.
+    if ((cert.emailStatus === 'processing' || cert.emailStatus === 'unknown') && opts.intent !== 'resend_after_review') {
+      return { ok: false as const, reason: 'needs_review' as const }
     }
 
     // A delivered certificate is re-sent ONLY on an explicit operator instruction.
@@ -1402,9 +1534,25 @@ export async function claimCertificateEmail(
       }
     }
 
+    // Only an email that went out counts: a skip (switch or preference off) also stamps emailedAt, and must not block a resend.
+    const wentOut = cert.emailStatus === 'sent' || cert.emailStatus === 'delivered' || cert.emailStatus === 'failed'
+    const last = wentOut && cert.emailedAt instanceof Timestamp ? cert.emailedAt.toMillis() : 0
+    if (opts.minGapMs && now - last < opts.minGapMs && (opts.intent === 'resend' || opts.intent === 'resend_after_review')) {
+      return { ok: false as const, reason: 'too_soon' as const }
+    }
+
     // "Retry failed" means exactly that — it must not sweep up never-attempted ones.
     if (opts.intent === 'retry_failed' && cert.emailStatus !== 'failed') {
       return { ok: false as const, reason: 'not_failed' as const }
+    }
+
+    const attempts = typeof cert.emailAttempts === 'number' ? cert.emailAttempts : 0
+    if (attempts >= MAX_DELIVERY_ATTEMPTS) return { ok: false as const, reason: 'too_many' as const }
+
+    // CERT-P4 — the event's own Email delivery switch: read here for the same reason as the account's, below.
+    if (cert.eventId) {
+      const settings = await tx.get(adminDb.collection(COLLECTIONS.SETTINGS).doc(cert.eventId))
+      if (settings.exists && (settings.data() as Partial<CertificateSettings>).delivery?.email === false) return { ok: false as const, reason: 'channel_off' as const }
     }
 
     // ── Phase 5E · the organizer's certificate-email preference ─────────────────
@@ -1423,7 +1571,7 @@ export async function claimCertificateEmail(
         // A delivered (or review-pending) certificate keeps its status — that record stays true; the refused
         // attempt is added to its history. Anything else becomes 'skipped' (durable, and never selected by an
         // automatic sender again). A certificate already 'skipped' is left as it is (no repeated entries).
-        const keepStatus = cert.emailStatus === 'sent' || cert.emailStatus === 'delivered' || cert.emailStatus === 'processing'
+        const keepStatus = cert.emailStatus === 'sent' || cert.emailStatus === 'delivered' || cert.emailStatus === 'processing' || cert.emailStatus === 'unknown'
         if (keepStatus) tx.update(ref, { emailHistory: FieldValue.arrayUnion(entry) })
         else if (cert.emailStatus !== 'skipped') {
           tx.update(ref, {
@@ -1435,11 +1583,11 @@ export async function claimCertificateEmail(
       }
     }
 
-    const attempts = typeof cert.emailAttempts === 'number' ? cert.emailAttempts : 0
     tx.update(ref, {
       emailStatus:         'processing',
       emailLeaseExpiresAt: Timestamp.fromMillis(now + opts.leaseMs),
       emailAttempts:       attempts + 1,
+      emailJobId:          opts.jobId ?? null,
     })
 
     // The claimed shape, so the caller sends against what it actually reserved.
@@ -1476,8 +1624,8 @@ export async function listCertificatesForDelivery(
 
   const explicit = opts.certificateIds ? new Set(opts.certificateIds) : null
   const certificates = page.certificates.filter(c => {
-    // Revoked certificates are never delivered, on any scope.
-    if (c.status === 'revoked') return false
+    // Revoked and replaced certificates are never delivered, on any scope.
+    if (!certificateStands(c)) return false
     if (scope === 'selected') return explicit ? explicit.has(c.certificateId) : false
     if (scope === 'failed')   return c.emailStatus === 'failed'
     // 'unsent' — never attempted, or attempted and failed. Deliberately excludes
@@ -1496,10 +1644,16 @@ export async function listCertificatesForDelivery(
  */
 export async function recordCertificateRegeneration(
   certificateId: string,
-  patch: { fileKey: string; fileSize: number; templateId: string },
+  patch: {
+    fileKey: string; fileSize: number; templateId: string; templateVersionId?: string
+    design?: 'original' | 'current'; previousVersionId?: string | null
+  },
   actorUid?: string,
 ): Promise<void> {
-  const entry = { at: new Date().toISOString(), templateId: patch.templateId, actorUid: actorUid ?? null }
+  const entry = {
+    at: new Date().toISOString(), templateId: patch.templateId, actorUid: actorUid ?? null,
+    ...(patch.design ? { design: patch.design, templateVersionId: patch.templateVersionId ?? null, previousVersionId: patch.previousVersionId ?? null } : {}),
+  }
   await certificatesCol().doc(certificateId).update({
     // RD-CERT-ARTIFACT-01 — regeneration overwrites the CANONICAL artifact at the same
     // deterministic key, so downloads immediately serve the new render. `fileUrl` is left
@@ -1508,6 +1662,7 @@ export async function recordCertificateRegeneration(
     fileKey:             patch.fileKey,
     fileSize:            patch.fileSize,
     templateId:          patch.templateId,
+    ...(patch.templateVersionId ? { templateVersionId: patch.templateVersionId } : {}),
     regeneratedAt:       FieldValue.serverTimestamp(),
     regenerationCount:   FieldValue.increment(1),
     regenerationHistory: FieldValue.arrayUnion(entry),

@@ -19,6 +19,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getPaymentIntent, getAttemptClaim } from '@/lib/firebase/firestore/paymentIntents'
 import { normalizeIdempotencyKey, attemptClaimId } from '@/lib/registrations/paymentAttempt'
+import { readHeldPaymentPhase, type HeldPaymentPhase } from '@/lib/payments/heldPayment'
 import { resolvePaymentProvider } from '@/lib/payments/providers'
 import { getClientIp }      from '@/lib/rateLimit'
 import { checkDistributedRateLimit } from '@/lib/rateLimit/redis'
@@ -34,8 +35,15 @@ export type PaymentStatusState =
    * must NOT pay again.
    */
   | 'captured_unsettled'
-  /** Terminal and refused. Anything captured has already been refunded. Retry is safe. */
+  /** Terminal and refused, with no captured payment on hold. Retry is safe. */
   | 'failed'
+  /**
+   * RD-E360-P5. Captured, refused and HELD for Super Admin review (lib/payments/heldPayment). Never becomes a
+   * registration, even when registrations reopen, and is NOT retryable: the attendee waits for the review.
+   */
+  | 'on_hold'
+  /** RD-E360-P5. A held payment that has since been refunded in full. A new registration is safe. */
+  | 'refunded'
   /** No payment has been taken against this order. The SAME order may be paid. */
   | 'awaiting_payment'
   /**
@@ -61,6 +69,8 @@ export interface PaymentStatusResponse {
   /** True when the attendee may safely start a NEW payment. Only ever set for terminal states. */
   canRetry:        boolean
   reason?:         string
+  /** Only with `on_hold`: whether the review is still pending or a refund was approved. */
+  hold?:           Exclude<HeldPaymentPhase, 'refunded'>
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse<PaymentStatusResponse>> {
@@ -118,13 +128,25 @@ export async function POST(req: NextRequest): Promise<NextResponse<PaymentStatus
     return NextResponse.json({ state: 'confirmed', registrationId: intent.registrationId, canRetry: false, ...(bookingToken ? { bookingToken } : {}) })
   }
 
-  // Terminal: verify-payment and the webhook both refund BEFORE marking an intent failed,
-  // so a fresh attempt here cannot double-charge.
+  // Terminal. RD-E360-P5 — a captured payment HELD for review is terminal too, and is not a failed payment: it is
+  // answered from its own hold record, first. If that cannot be read, nothing is known — never "pay again".
   if (intent.status === 'registration_failed' || intent.status === 'failed' ||
       intent.refundId !== undefined || intent.refundStatus !== undefined) {
+    let held: HeldPaymentPhase | null
+    try { held = await readHeldPaymentPhase(orderId, intent) }
+    catch (err) {
+      captureFinancialError(err, { scope: 'payment-status.hold_read_failed', detail: 'fail-closed → unknown', orderId })
+      return NextResponse.json({ state: 'unknown', canRetry: false })
+    }
+    const reason = intent.failureReason ? { reason: intent.failureReason } : {}
+    if (held) {
+      return NextResponse.json(held === 'refunded'
+        ? { state: 'refunded', canRetry: true }
+        : { state: 'on_hold', canRetry: false, hold: held, ...reason })
+    }
     return NextResponse.json({
       state: 'failed', canRetry: true,
-      ...(intent.failureReason ? { reason: intent.failureReason } : {}),
+      ...reason,
     })
   }
 

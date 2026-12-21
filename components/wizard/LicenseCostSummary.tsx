@@ -32,7 +32,13 @@ export interface CheckoutQuoteResponse {
     /** RD-COMMS-L2 — the ONE organizer definition (lib/communications/capacityFigures), as on Usage. */
     communication?: { whatsapp: CommunicationCapacityFigures; certificates: CommunicationCapacityFigures }
   } | null
-  published: { currentCapacity: number; sold: number; eligible: boolean } | null
+  published: {
+    currentCapacity: number; sold: number; eligible: boolean
+    /** CERT-P1 — registrations closed / event completed: certificates are the only thing still on sale. */
+    certificatesOnly?: boolean
+    /** CERT-P1 — why this selection cannot be bought for the event in its current state. */
+    blockedReason?: string | null
+  } | null
   /**
    * RD-PHOTO-01 — the event's PAID photo capacity (server). baseCap is always 0 (no free photos);
    * capacity = net paid units; maxTotal = 3,000; maxAdditional = 3,000 − capacity.

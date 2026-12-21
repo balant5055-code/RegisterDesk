@@ -200,4 +200,18 @@ describeEmu('PAID_AT-1 · paidAt on every settlement path (real routes, real emu
     expect(o2.kind).toBe('settled')
     await expectPaidAt(bad, 'settlement')                                                 // a future time is never trusted
   }, T)
+
+  it('RD-E360-P5 · registrations restricted after the attendee paid: no registration, the payment is HELD for review, never refunded', async () => {
+    const orderId = await buy()
+    const payId = capture(orderId)
+    const ctl = db.doc(`eventAdminControls/${slug}`)
+    await ctl.set({ serviceRestrictions: { registrations: { restricted: true } } })
+    try {
+      const out = await settle({ orderId, paymentId: payId, intent: (await getIntent(orderId))!, source: 'webhook' })
+      expect(out).toMatchObject({ kind: 'held', reason: 'REGISTRATIONS_RESTRICTED' })
+      const intent = await intentOf(orderId)
+      expect(intent.status).not.toBe('paid')
+      expect(intent.registrationId ?? null).toBeNull()
+    } finally { await ctl.delete() }
+  }, T)
 })

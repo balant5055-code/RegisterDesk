@@ -51,6 +51,8 @@ const h = vi.hoisted(() => ({
   failRecord: 0, failAttach: 0,
   afterPreCheck: null as null | { n: number; fn: () => Promise<void> },
   preChecks: 0,
+  /** Runs once while a Razorpay order is being created (after it exists at Razorpay, before our record is written). */
+  duringOrderCreate: null as null | (() => Promise<void>),
 }))
 
 vi.mock('@/lib/events/eventTypeAvailabilityServer', async orig => ({
@@ -63,7 +65,9 @@ vi.mock('@/lib/razorpay/client', () => ({
     orders: {
       create: async (o: { amount: number; currency: string; receipt?: string; notes?: Record<string, unknown> }) => {
         const order = { id: `order_orph_${++h.seq}`, amount: o.amount, currency: o.currency, receipt: o.receipt, notes: o.notes }
-        h.orders.push(order); return order
+        h.orders.push(order)
+        if (h.duringOrderCreate) { const f = h.duringOrderCreate; h.duringOrderCreate = null; await f() }
+        return order
       },
       fetch: async (id: string) => {
         h.fetchCalls++
@@ -271,7 +275,7 @@ describeEmu('Orphaned licence-family Razorpay payment · durable webhook backsto
     for (const x of (await adminDb.collection('adminAuditLogs').where('adminUid', '==', SUPER).get()).docs) await x.ref.delete()
     drafts.clear(); slugs.clear(); payments.clear()
     h.orders.length = 0; h.payments.clear(); h.refundCalls = 0; h.fetchPlan = []; h.fetchErrors = {}; h.fetchCalls = 0; h.gatewayRefunds.clear()
-    h.failRecord = 0; h.failAttach = 0; h.afterPreCheck = null; h.preChecks = 0
+    h.failRecord = 0; h.failAttach = 0; h.afterPreCheck = null; h.preChecks = 0; h.duringOrderCreate = null
     h.catalog = { whatsapp: WA, certificates: UNCONFIGURED, media: UNCONFIGURED }
   }
 
@@ -307,7 +311,9 @@ describeEmu('Orphaned licence-family Razorpay payment · durable webhook backsto
 
   it('add-on orphan (real F-04 race): held order_missing, ownership verified, ledger untouched', async () => {
     const d = await paidDraft('add')
-    h.afterPreCheck = { n: 2, fn: async () => { await doPublish(d) } }
+    // CERT-P1 — the checkout claim re-checks the draft before Razorpay is called, so the race that can still leave an
+    // orphan is an event submitted WHILE the Razorpay order is being created.
+    h.duringOrderCreate = async () => { await doPublish(d) }
     const before = h.orders.length
     expect((await purchase(req({ eventId: d, capacity: 800, services: { whatsapp: 500 } }))).status).toBe(409)
     const rz = h.orders[before]
@@ -318,6 +324,15 @@ describeEmu('Orphaned licence-family Razorpay payment · durable webhook backsto
     expect(await webhook({ id: pid, order_id: rz.id, amount: rz.amount })).toBe(200)
     await expectOrphanReview(pid, rz, { purpose: 'addon', ownership: 'verified', organizerUid: UID, eventId: d, eventSlug: slug })
     expect(await grants(d, slug)).toEqual(g0)
+  }, T)
+
+  it('CERT-P1 · an event submitted before the checkout claim is refused with no Razorpay order at all', async () => {
+    const d = await paidDraft('adc')
+    h.afterPreCheck = { n: 2, fn: async () => { await doPublish(d) } }
+    const before = h.orders.length
+    expect((await purchase(req({ eventId: d, capacity: 800, services: { whatsapp: 500 } }))).status).toBe(409)
+    expect(h.afterPreCheck).toBeNull()   // the race really ran
+    expect(h.orders.length).toBe(before)
   }, T)
 
   it('capacity orphan (real failed attach): held order_missing with the live slug; capacity untouched', async () => {

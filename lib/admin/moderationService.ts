@@ -4,7 +4,7 @@
 
 import { FieldValue }            from 'firebase-admin/firestore'
 import { adminDb }               from '@/lib/firebase/admin'
-import { logAdminAction }        from '@/lib/admin/audit'
+import { stageAdminAudit }       from '@/lib/admin/audit'
 import { enqueueOutboxMessage, scheduleOutboxDelivery, type OutboxMessageInput } from '@/lib/notifications/outbox'
 import { effectiveModerationStatus } from '@/lib/admin/moderation'
 import type { ModerationStatus }     from '@/lib/admin/moderation'
@@ -111,6 +111,8 @@ export interface ApplyModerationResult {
   newStatus:    ModerationStatus
   organizerUid: string
   title:        string
+  /** RD-E360-P7 — it already had this status: no write, no audit record. The caller must not notify anyone either. */
+  unchanged?:   boolean
 }
 
 export async function applyModeration(opts: {
@@ -123,32 +125,45 @@ export async function applyModeration(opts: {
   entityType:  AdminAuditEntityType
   titleOf:     (d: Record<string, unknown>) => string
 }): Promise<ApplyModerationResult> {
-  const ref  = adminDb.collection(opts.collection).doc(opts.slug)
-  const snap = await ref.get()
-  if (!snap.exists) {
-    return { ok: false, notFound: true, oldStatus: 'active', newStatus: 'active', organizerUid: '', title: '' }
-  }
-
-  const d         = snap.data() as Record<string, unknown>
-  const oldStatus = effectiveModerationStatus(d.moderationStatus as ModerationStatus | undefined)
+  const ref       = adminDb.collection(opts.collection).doc(opts.slug)
   const newStatus = ACTION_TO_STATUS[opts.action]
 
-  await ref.update({
-    moderationStatus: newStatus,
-    moderationReason: opts.reason || null,
-    moderationBy:     opts.adminUid,
-    moderationAt:     FieldValue.serverTimestamp(),
-    updatedAt:        FieldValue.serverTimestamp(),
+  // RD-E360-P5 — the decision and its audit record commit together: no unaudited moderation. A failed audit write
+  // throws, and nothing was changed (it used to be a detached write whose failure was only logged).
+  const decided = await adminDb.runTransaction(async txn => {
+    const snap = await txn.get(ref)
+    if (!snap.exists) return null
+    const data = snap.data() as Record<string, unknown>
+    const from = effectiveModerationStatus(data.moderationStatus as ModerationStatus | undefined)
+    // RD-E360-P7 — a repeated decision (a double click, two open tabs, a retry) decides nothing new. Read in this
+    // transaction, so of two simultaneous requests exactly one is recorded.
+    if (from === newStatus) return { data, unchanged: true }
+    txn.update(ref, {
+      moderationStatus: newStatus,
+      moderationReason: opts.reason || null,
+      moderationBy:     opts.adminUid,
+      moderationAt:     FieldValue.serverTimestamp(),
+      updatedAt:        FieldValue.serverTimestamp(),
+    })
+    stageAdminAudit(txn, {
+      adminUid:   opts.adminUid,
+      actorRole:  'super_admin',
+      action:     opts.auditAction,
+      entityType: opts.entityType,
+      entityId:   opts.slug,
+      reason:     opts.reason || undefined,
+      changedFields: ['moderationStatus'],
+      before:     { moderationStatus: from },
+      after:      { moderationStatus: newStatus },
+      metadata:   { reason: opts.reason || null, oldStatus: from, newStatus },
+    })
+    return { data, unchanged: false }
   })
-
-  // Fire-and-forget audit (adminUid, entityType, entityId, reason, oldStatus, newStatus).
-  void logAdminAction({
-    adminUid:   opts.adminUid,
-    action:     opts.auditAction,
-    entityType: opts.entityType,
-    entityId:   opts.slug,
-    metadata:   { reason: opts.reason || null, oldStatus, newStatus },
-  }).catch((err: unknown) => console.error('[audit] moderation log failed:', err))
+  if (!decided) {
+    return { ok: false, notFound: true, oldStatus: 'active', newStatus: 'active', organizerUid: '', title: '' }
+  }
+  const { data: d, unchanged } = decided
+  const oldStatus = effectiveModerationStatus(d.moderationStatus as ModerationStatus | undefined)
 
   // RD-STORAGE-04 Phase 2A — a TAKEN-DOWN event's photos are no longer publicly eligible. Delivery
   // already stops at the public gate (isContentTakenDown); this enqueues the event-wide revocation of
@@ -170,6 +185,7 @@ export async function applyModeration(opts: {
     newStatus,
     organizerUid: typeof d.uid === 'string' ? d.uid : '',
     title:        opts.titleOf(d),
+    ...(unchanged ? { unchanged } : {}),
   }
 }
 

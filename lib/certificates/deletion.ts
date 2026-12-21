@@ -10,13 +10,14 @@
 // DELETED — owned by the certificate:
 //   • certificates/{certificateId}                         the record itself
 //   • certificateRecords/{certificateId}                    the legacy MVP twin, if present
-//   • certificateClaims/{hash(eventId,regId,type)}          see RELEASING THE CLAIM below
+//   • certificateClaims/{hash(eventId,regId,type)}          only when it names THIS certificate — see below
 //   • certificatePhotoGrants where certificateId == id      via the grant module
 //   • R2 events/{slug}/certificates/{id}.pdf                the canonical artifact
 //   • R2 cert.attendeePhotoKey                              the certificate-scoped photo
 //   • R2 grant.photoKey[]                                   temporary photos under those grants
 //
 // NOT DELETED — owned by something else, and destroying them would be data loss:
+//   • certificateHistory — what happened to the certificate, this deletion included (written in the same transaction).
 //   • registration.attendeePhotoKey — a DIFFERENT key, owned by the registration and set from
 //     the attendee portal. A certificate never owned those bytes.
 //   • certificateTemplates — shared by every certificate of the event.
@@ -54,6 +55,7 @@ import { certificateClaimId }        from './id'
 import { certificateObjectKey }      from './artifact'
 import { deleteGrantsForCertificate } from './photoGrant'
 import { isValidCertificateId }      from './id'
+import { stageHistory }              from './history'
 import type { Certificate }          from './types'
 
 /** One certificate's outcome. `ok` describes the DELETION, not the storage cleanup. */
@@ -98,6 +100,8 @@ export async function deleteCertificates(
   eventId:        string,
   certificateIds: string[],
   uid:            string,
+  /** Who did it, when that is a team member rather than the workspace owner (`uid`). */
+  actorUid:       string = uid,
 ): Promise<CertificateDeletionResult> {
   // Duplicates collapse here, before any I/O: deleting the same id twice in one request would
   // otherwise report one success and one "already deleted" for a single certificate.
@@ -105,7 +109,7 @@ export async function deleteCertificates(
 
   const results: CertificateDeletionOutcome[] = []
   for (const certificateId of ids) {
-    results.push(await deleteOne(eventId, certificateId, uid))
+    results.push(await deleteOne(eventId, certificateId, uid, actorUid))
   }
 
   return {
@@ -124,7 +128,7 @@ export async function deleteCertificates(
  * same event's documents for no wall-clock benefit an organizer would notice.
  */
 async function deleteOne(
-  eventId: string, certificateId: string, uid: string,
+  eventId: string, certificateId: string, uid: string, actorUid: string,
 ): Promise<CertificateDeletionOutcome> {
   if (!isValidCertificateId(certificateId)) {
     return { certificateId, ok: false, error: 'Invalid certificate ID' }
@@ -181,19 +185,25 @@ async function deleteOne(
   const storageKeys = objectKeysFor(cert, certificateId, tempPhotoKeys)
 
   // ── Firestore, atomically ──────────────────────────────────────────────────
-  // One batch, so the record, its legacy twin and its claim cannot part company. If this
-  // throws, nothing was deleted and re-running is a clean retry.
+  // One transaction, so the record, its legacy twin, its claim and the history entry cannot part company. If this
+  // throws, nothing was deleted and re-running is a clean retry. The claim is read first: after a replacement the same
+  // participant and type can have a claim of a NEWER certificate, which this deletion must not touch.
   try {
-    const batch = adminDb.batch()
-    batch.delete(certRef)
-    if (legacySnap.exists) batch.delete(legacyRef)
-    if (cert.registrationId && cert.certificateType) {
-      batch.delete(
-        adminDb.collection(COLLECTIONS.CLAIMS)
-          .doc(certificateClaimId(cert.eventId, cert.registrationId, cert.certificateType, (cert as { memberId?: string }).memberId)),
-      )
-    }
-    await batch.commit()
+    const claimRef = cert.registrationId && cert.certificateType
+      ? adminDb.collection(COLLECTIONS.CLAIMS).doc(certificateClaimId(cert.eventId, cert.registrationId, cert.certificateType, cert.memberId))
+      : null
+    await adminDb.runTransaction(async tx => {
+      const [now, claim] = await Promise.all([tx.get(certRef), claimRef ? tx.get(claimRef) : null])
+      if (!now.exists) return   // deleted by another request meanwhile
+      tx.delete(certRef)
+      if (legacySnap.exists) tx.delete(legacyRef)
+      if (claimRef && claim?.exists && claim.get('certificateId') === certificateId) tx.delete(claimRef)
+      const was = now.data() as Certificate
+      stageHistory(tx, was, 'deleted', actorUid, {
+        ...(was.replaces ? { previousCertificateId: was.replaces } : {}),
+        reason: was.status === 'revoked' ? 'It was revoked.' : was.status === 'replaced' ? `It had been replaced by ${was.replacedBy}.` : 'It was valid.',
+      })
+    })
   } catch (err) {
     return { certificateId, ok: false, error: message(err) }
   }

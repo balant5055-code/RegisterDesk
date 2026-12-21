@@ -93,6 +93,11 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     } catch { /* ignore — treat as public */ }
   }
 
+  // Replaced: no longer anyone's certificate. Only the organizer still opens the original file, for the record.
+  if (cert.status === 'replaced' && !isOrganizer) {
+    return certificateFileError(req, 'replaced')
+  }
+
   const token = req.nextUrl.searchParams.get('token') ?? ''
 
   // Attendee-facing gating (organizer bypasses).

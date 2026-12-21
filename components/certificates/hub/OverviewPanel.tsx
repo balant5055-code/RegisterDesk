@@ -74,6 +74,8 @@ export default function OverviewPanel({ api, onNav, eventSlug }: {
         <StatCard label="Generated" value={cellText(stats.generated)} />
         <StatCard label="Emailed" value={cellText(stats.emailed)} />
         <StatCard label="Revoked" value={cellText(stats.revoked)} />
+        {/* Shown once there is one: most events never reissue. */}
+        {!!stats.replaced.value && <StatCard label="Replaced" value={cellText(stats.replaced)} />}
         <StatCard label="Downloads" value={cellText(stats.downloads)} />
       </div>
 

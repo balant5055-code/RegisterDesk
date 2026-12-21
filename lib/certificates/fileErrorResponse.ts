@@ -16,7 +16,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
 export type CertificateFileErrorReason =
-  | 'rate_limited' | 'not_found' | 'revoked' | 'downloads_disabled' | 'downloads_restricted'
+  | 'rate_limited' | 'not_found' | 'revoked' | 'replaced' | 'downloads_disabled' | 'downloads_restricted'
   | 'verification_required' | 'photo_access_expired' | 'file_missing' | 'storage_unavailable'
 
 interface ErrorCopy { status: number; json: string; title: string; body: string }
@@ -29,6 +29,8 @@ export const CERTIFICATE_FILE_ERRORS: Readonly<Record<CertificateFileErrorReason
     title: 'Certificate not found', body: 'We could not find this certificate. Check the link, or open your certificates from your attendee account.' },
   revoked:               { status: 410, json: 'This certificate has been revoked',
     title: 'This certificate has been revoked', body: 'It is no longer available for download. Please contact the event organizer if you think this is a mistake.' },
+  replaced:              { status: 410, json: 'This certificate has been replaced and is no longer valid',
+    title: 'This certificate has been replaced', body: 'It is no longer valid. Please ask the event organizer for the current certificate.' },
   downloads_disabled:    { status: 403, json: 'Downloads are disabled for this certificate.',
     title: 'Downloads are turned off', body: 'The organizer has turned off downloads for this certificate.' },
   downloads_restricted:  { status: 403, json: 'Downloads are restricted by the organizer.',

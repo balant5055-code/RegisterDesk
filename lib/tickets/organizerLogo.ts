@@ -77,19 +77,37 @@ function shared(url: string, check: ReturnType<typeof validateStorageUrl>): Prom
   return result
 }
 
-/** A stored logo value: the wizard keeps an uploaded logo inline, Settings keeps a link into our own storage. Never throws. */
-export async function readOrganizerLogo(value: string, ownerUid: string, waitMs: number): Promise<LogoResult> {
+export type LogoSource =
+  | { ok: true; kind: 'inline'; base64: string }
+  | { ok: true; kind: 'storage'; check: ReturnType<typeof validateStorageUrl> }
+  | { ok: false; problem: BrandingProblem; reason: string }
+
+/**
+ * Pure — may this stored value be used as the owner's logo at all, BEFORE anything is downloaded? The same rules
+ * readOrganizerLogo applies first: an inline image within the size limit, or a link into this organizer's own storage
+ * (the rule of lib/printAssets/render/assets), never another site. Whether the file itself is a usable PNG / JPEG is
+ * only known once it is read.
+ */
+export function organizerLogoSource(value: string, ownerUid: string): LogoSource {
   const inline = /^data:image\/[a-z+.-]+;base64,([A-Za-z0-9+/=\s]+)$/i.exec(value)
   if (inline) {
     return inline[1].length > MAX_BYTES * 1.4
       ? { ok: false, problem: 'logo_unusable', reason: 'file_too_large' }
-      : usable(new Uint8Array(Buffer.from(inline[1], 'base64')))
+      : { ok: true, kind: 'inline', base64: inline[1] }
   }
   if (/^data:/i.test(value)) return { ok: false, problem: 'logo_unusable', reason: 'not_png_or_jpeg' }
-  // Only this organizer's own uploads are ever fetched (the rule of lib/printAssets/render/assets), never another site.
   const check = validateStorageUrl(value)
   const own = check.ok && [`organizer-assets/${ownerUid}/`, `event-assets/${ownerUid}/`].some(p => check.objectPath?.startsWith(p))
   if (!own) return { ok: false, problem: 'logo_external', reason: check.ok ? 'not_this_organizers_file' : check.reason ?? 'invalid_url' }
+  return { ok: true, kind: 'storage', check }
+}
+
+/** A stored logo value: the wizard keeps an uploaded logo inline, Settings keeps a link into our own storage. Never throws. */
+export async function readOrganizerLogo(value: string, ownerUid: string, waitMs: number): Promise<LogoResult> {
+  const source = organizerLogoSource(value, ownerUid)
+  if (!source.ok) return source
+  if (source.kind === 'inline') return usable(new Uint8Array(Buffer.from(source.base64, 'base64')))
+  const check = source.check
 
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<LogoResult>(resolve => {

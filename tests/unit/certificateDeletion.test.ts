@@ -44,6 +44,7 @@ const snapOf = (c: string, id: string, ref: unknown) => ({
   id,
   ref,
   data: () => col(c).get(id),
+  get: (f: string) => col(c).get(id)?.[f],
 })
 
 const makeQuery = (c: string, preds: Array<[string, unknown]>) => ({
@@ -82,12 +83,20 @@ const adminDbMock = {
       },
     }
   },
-  runTransaction: async <T,>(fn: (txn: unknown) => Promise<T>): Promise<T> => fn({
-    get:    async (ref: Ref) => snapOf(ref._c, ref._id, ref),
-    set:    (ref: Ref, d: Doc) => { col(ref._c).set(ref._id, { ...d }) },
-    update: (ref: Ref, d: Doc) => { col(ref._c).set(ref._id, { ...(col(ref._c).get(ref._id) ?? {}), ...d }) },
-    delete: (ref: Ref) => { col(ref._c).delete(ref._id) },
-  }),
+  // Writes are applied together when the function returns, or not at all.
+  runTransaction: async <T,>(fn: (txn: unknown) => Promise<T>): Promise<T> => {
+    const ops: Array<() => void> = []
+    const result = await fn({
+      get:    async (ref: Ref) => snapOf(ref._c, ref._id, ref),
+      set:    (ref: Ref, d: Doc) => { ops.push(() => col(ref._c).set(ref._id, { ...d })) },
+      create: (ref: Ref, d: Doc) => { ops.push(() => col(ref._c).set(ref._id, { ...d })) },
+      update: (ref: Ref, d: Doc) => { ops.push(() => col(ref._c).set(ref._id, { ...(col(ref._c).get(ref._id) ?? {}), ...d })) },
+      delete: (ref: Ref) => { ops.push(() => { col(ref._c).delete(ref._id) }) },
+    })
+    if (commitFails) throw new Error('Firestore unavailable')
+    ops.forEach(f => f())
+    return result
+  },
 }
 
 // The factory is hoisted above `adminDbMock`'s declaration, so the object cannot be handed
@@ -519,8 +528,10 @@ describe('template deletion and certificate deletion do not overlap', () => {
     const end = fn.indexOf('\n}\n')
     expect(end).toBeGreaterThan(0)
     const body = fn.slice(0, end)
+    // CERT-P2 — certificates are READ once, to refuse deleting a design they use. Never written.
+    expect(body.match(/certificatesCol\(/g)).toHaveLength(1)
+    expect(body).toMatch(/tx\.get\(certificatesCol\(\)\.where\('templateId', '==', templateId\)\.limit\(1\)\)/)
     expect(body).not.toMatch(/COLLECTIONS\.CERTIFICATES/)
-    expect(body).not.toMatch(/certificatesCol\(/)
   })
 
   it('an existing certificate keeps its own artifact key independent of any template', async () => {

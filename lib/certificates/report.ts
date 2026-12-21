@@ -51,6 +51,8 @@ export interface CertificateReportInput {
   emailedSent?:      number | null
   emailedDelivered?: number | null
   revoked:    number | null
+  /** Superseded by a newer certificate. Absent ⇒ none. */
+  replaced?:  number | null
   failed:     number | null
   downloaded: number | null
   eligible:   number | null
@@ -79,7 +81,7 @@ export type CertificateReport =
     }
 
 /** The eligible population, stated once, in the engine's own terms. */
-export const ELIGIBLE_DESCRIPTION = 'confirmed registrations, excluding refunded payments'
+export const ELIGIBLE_DESCRIPTION = 'confirmed registrations, excluding refunded and pending payments'
 
 /** Subtraction only where both sides are known and the result is not absurd. */
 function difference(a: BibCell, b: BibCell): BibCell {
@@ -103,16 +105,17 @@ export function buildCertificateReport(input: CertificateReportInput): Certifica
   const emailed    = buildCertificateOverview({
     total: input.total, generated: input.generated, emailed: input.emailed,
     emailedSent: input.emailedSent ?? null, emailedDelivered: input.emailedDelivered ?? null,
-    revoked: input.revoked, failed: input.failed, downloadsTotal: null,
+    revoked: input.revoked, replaced: input.replaced, failed: input.failed, downloadsTotal: null,
   }).emailed
   const revoked    = fromCount(input.revoked)
+  const replaced   = fromCount(input.replaced === undefined ? 0 : input.replaced)
   const failed     = fromCount(input.failed)
   const downloaded = fromCount(input.downloaded, DOWNLOADS_UNAVAILABLE_REASON)
 
   /**
    * A STANDING certificate is one that was produced and has not been invalidated:
    *
-   *     total − revoked − failed
+   *     total − revoked − replaced − failed
    *
    * ═══ RD-CERT-01 · WHY THIS CHANGED ═══════════════════════════════════════════
    * It was `generated + emailed`, on the belief that a sent certificate moves to
@@ -127,10 +130,10 @@ export function buildCertificateReport(input: CertificateReportInput): Certifica
    */
   const issuedTotal = (() => {
     const t = fromCount(input.total)
-    if (t.state !== 'known' || revoked.state !== 'known' || failed.state !== 'known') {
+    if (t.state !== 'known' || revoked.state !== 'known' || replaced.state !== 'known' || failed.state !== 'known') {
       return unknownCell('Some certificate states could not be read.')
     }
-    return knownCell(Math.max(0, (t.value ?? 0) - (revoked.value ?? 0) - (failed.value ?? 0)))
+    return knownCell(Math.max(0, (t.value ?? 0) - (revoked.value ?? 0) - (replaced.value ?? 0) - (failed.value ?? 0)))
   })()
   const pending     = difference(eligible, issuedTotal)
   const coverage    = calculateCoverage(issuedTotal, eligible)
@@ -162,7 +165,7 @@ export interface CertificateOverview {
   /**
    * Successfully produced certificates that still stand.
    *
-   * total − revoked − failed. A FAILED certificate is a record of an attempt, not a
+   * total − revoked − replaced − failed. A FAILED certificate is a record of an attempt, not a
    * certificate; the previous client-side calculation was `total − revoked`, which
    * counted failures as generated. A REVOKED one has been invalidated.
    */
@@ -176,6 +179,7 @@ export interface CertificateOverview {
    */
   emailed:   BibCell
   revoked:   BibCell
+  replaced:  BibCell
   failed:    BibCell
   /** Σ downloadCount — download EVENTS, the card's long-standing meaning. */
   downloads: BibCell
@@ -184,14 +188,15 @@ export interface CertificateOverview {
 export function buildCertificateOverview(input: {
   total: number | null; generated: number | null; emailed: number | null
   emailedSent: number | null; emailedDelivered: number | null
-  revoked: number | null; failed: number | null; downloadsTotal: number | null
+  revoked: number | null; replaced?: number | null; failed: number | null; downloadsTotal: number | null
 }): CertificateOverview {
   const total   = fromCount(input.total)
   const revoked = fromCount(input.revoked)
+  const replaced = fromCount(input.replaced === undefined ? 0 : input.replaced)
   const failed  = fromCount(input.failed)
 
-  const standing = total.state === 'known' && revoked.state === 'known' && failed.state === 'known'
-    ? knownCell(Math.max(0, (total.value ?? 0) - (revoked.value ?? 0) - (failed.value ?? 0)))
+  const standing = total.state === 'known' && revoked.state === 'known' && replaced.state === 'known' && failed.state === 'known'
+    ? knownCell(Math.max(0, (total.value ?? 0) - (revoked.value ?? 0) - (replaced.value ?? 0) - (failed.value ?? 0)))
     : unknownCell('Some certificate states could not be read.')
 
   // `sent` and `delivered` are disjoint terminal states, so they add. A legacy
@@ -203,7 +208,7 @@ export function buildCertificateOverview(input: {
     : unknownCell('The delivery state could not be read.')
 
   return {
-    total, generated: standing, emailed, revoked, failed,
+    total, generated: standing, emailed, revoked, replaced, failed,
     downloads: fromCount(input.downloadsTotal),
   }
 }

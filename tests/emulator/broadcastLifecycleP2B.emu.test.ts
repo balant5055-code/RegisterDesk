@@ -323,4 +323,19 @@ describeEmu('RD-COMMS-P2-B · broadcast lifecycle on real Firestore', () => {
     expect(stale.fenced).toBe(true)
     expect((await adminDb.doc(`${col}/${jobId}`).get()).data()!.counts.processed).toBe(0)
   }, T)
+
+  it.each([['whatsapp', 'whatsapp_restricted'], ['email', 'email_restricted']] as const)(
+    'RD-E360-P5 · %s restricted by a Super Admin after scheduling ⇒ refused at start, nothing charged or sent; the other channel starts', async (channel, block) => {
+      const { d, slug } = await event({ prepaid: 10 }); await regs(slug, 2)
+      const id = await campaign(slug, 2, channel === 'email' ? { channel } : {})
+      trees.add(`eventAdminControls/${slug}`)
+      await adminDb.doc(`eventAdminControls/${slug}`).set({ serviceRestrictions: { [channel]: { restricted: true } } })
+      expect(await start(id, 2, channel)).toEqual({ ok: false, reason: 'blocked', block })
+      expect(await camp(id)).toMatchObject({ status: 'failed', failReason: block })
+      expect([await consumed(d), h.sends.length]).toEqual([0, 0])
+      if (channel === 'email') {
+        expect(await start(await campaign(slug, 2), 2)).toMatchObject({ ok: true })
+        expect(h.sends).toHaveLength(2)
+      }
+    }, T)
 })

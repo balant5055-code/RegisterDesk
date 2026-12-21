@@ -1,236 +1,202 @@
 'use client'
 
-// RD-CERT-EMAIL-BULK — Recipients is the SINGLE certificate-delivery surface.
+// Recipients: every certificate of the event, who can be reached, and what each person was sent.
 //
-// Generation lives in Issue & Bulk and no longer sends anything; every send now starts
-// here, where the operator can see what exists, filter it, and retry only what failed.
-//
-// Two properties this file is built around:
-//
-//   1. NOTHING LOADS 10,000 ROWS. The list is cursor-paged (the server always supported it;
-//      the old panel requested one page and silently dropped the rest), and "select all
-//      matching" sends a SCOPE — never a list of ids — so a 100,000-certificate send is the
-//      same request as a 10-certificate one.
-//   2. THE BROWSER IS NOT A WORKER. Bulk delivery is a persisted job; this polls its
-//      progress and stops. Closing the tab, refreshing or navigating away does not pause,
-//      restart or duplicate anything.
+// Search, filters and "select all matching" run on the server over the WHOLE event; the rows here are only the part that
+// has been loaded. Sending goes through DeliverDialog and nothing else: opening, refreshing or leaving this page starts
+// nothing. A confirmed delivery is a job on the server; an open page only helps it along and shows it.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  Download, ShieldCheck, Mail, Ban, RotateCcw, RefreshCw, Search, Loader2, AlertTriangle, Send,
-  Trash2,
-} from 'lucide-react'
+import { Ban, Download, FilePenLine, History, Loader2, RefreshCw, RotateCcw, Search, Send, Trash2, X } from 'lucide-react'
 import { REVOCATION_REASONS, REVOCATION_REASON_LABELS, CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
 import { cn } from '@/lib/utils/cn'
 import { Dialog } from '@/components/ui/Dialog'
 import { Spinner, ErrorBox, Badge, btnGhost, btnPrimary, selectCls, inputCls } from './ui'
-import type { CertApi } from './api'
-import type {
-  SerializedCertificate, RevocationReason, SerializedCertificateEmailJob,
-} from '@/lib/certificates/types'
-import { certificateEmailSkipReason } from '@/lib/certificates/types'
+import { ActionDialog, Facts, HistoryDialog, ReissueDialog, RestoreDialog, Who } from './LifecycleDialogs'
+import { ReplaceDesignDialog } from './ReplaceDesignDialog'
+import { DeliverDialog, num, plural } from './DeliverDialog'
+import { DeliveryChannels } from './DeliveryChannels'
+import { DeliveryProgress, jobActive, type DeliveryJobRow } from './DeliveryProgress'
+import { DELETE_CREDIT_FACT, ORIGINAL_REGENERATION_FACTS, REVOKE_FACTS } from '@/lib/certificates/lifecycleCopy'
+import { CHANNEL_LABEL, DELIVERY_CHANNELS, DELIVERY_STATE_LABEL, isFiltering, OVERALL_DELIVERY_LABEL, overallDelivery, type DeliveryState, type OverallDelivery, type RecipientFilter } from '@/lib/certificates/delivery'
+import { DeliverySummaryView } from './DeliverySummary'
+import type { DeliveryScope } from '@/lib/certificates/deliveryJob'
+import type { CertApi, CertificateRegenerateResponse } from './api'
+import type { CertificateRecord } from '@/app/api/organizer/events/[eventId]/certificates/records/route'
+import type { SerializedCertificate, RevocationReason } from '@/lib/certificates/types'
+import { certificateStands } from '@/lib/certificates/types'
 
 const PAGE_SIZE = 50
 const POLL_MS   = 4_000
+/** What the server takes in one request. */
+const MAX_REGENERATE = 100
+const MAX_DELETE     = 200
 
-/**
- * RD-CERT-UX · what a row is currently doing.
- *
- * ONE map replaces three overlapping flags. `busyId` was a single id with no action identity,
- * so a spinner could not say WHICH operation was running; `regenBusy` and `deleteBusy` were
- * globals, so regenerating one certificate greyed out that action on every other row. Keying
- * the action by certificateId scopes the feedback to the row that earned it and leaves every
- * other row fully interactive.
- */
-type RowAction = 'download' | 'send' | 'retry' | 'regenerate' | 'revoke' | 'restore' | 'delete'
+type RowAction = 'download' | 'regenerate' | 'delete'
 
-const ACTION_LABELS: Record<RowAction, string> = {
-  download:   'Preparing…',
-  send:       'Sending…',
-  retry:      'Retrying…',
-  regenerate: 'Generating…',
-  revoke:     'Revoking…',
-  restore:    'Restoring…',
-  delete:     'Deleting…',
+const STATE_TONE: Record<DeliveryState, Parameters<typeof Badge>[0]['tone']> = {
+  not_sent: 'gray', queued: 'blue', sending: 'blue', sent: 'green', delivered: 'green', failed: 'red', unknown: 'amber', skipped: 'gray',
 }
-
-type StatusFilter = 'all' | 'unsent' | 'sent' | 'failed' | 'processing' | 'needs_review' | 'skipped'
-
-/**
- * `needs_review` is not a stored status — it is `processing` whose claim has lapsed.
- * Deriving it here keeps the certificate document to the states the claim actually writes.
- */
-function isNeedsReview(c: SerializedCertificate): boolean {
-  if (c.emailStatus !== 'processing') return false
-  const lease = c.emailLeaseExpiresAt ? Date.parse(c.emailLeaseExpiresAt) : 0
-  return !lease || lease < Date.now()
+const OVERALL_TONE: Record<OverallDelivery, Parameters<typeof Badge>[0]['tone']> = {
+  sent: 'green', partly_sent: 'amber', not_sent: 'gray', failed: 'red', unconfirmed: 'amber',
 }
+/** The filter menu. One choice answers one question, so the list stays short. */
+const VIEWS: { value: string; label: string; filter: RecipientFilter }[] = [
+  { value: '', label: 'All certificates', filter: {} },
+  ...(['not_sent', 'partly_sent', 'sent', 'failed', 'unconfirmed'] as const).map(o => ({
+    value: `overall:${o}`, label: o === 'not_sent' ? 'Not sent on any channel' : `${OVERALL_DELIVERY_LABEL[o]} (email and WhatsApp)`, filter: { overall: o } as RecipientFilter,
+  })),
+  ...DELIVERY_CHANNELS.flatMap(c => (['not_sent', 'sent', 'delivered', 'failed', 'unknown', 'queued', 'skipped'] as const).map(s => ({
+    value: `${c}:${s}`, label: `${CHANNEL_LABEL[c]}: ${DELIVERY_STATE_LABEL[s].toLowerCase()}`, filter: { [c]: s } as RecipientFilter,
+  }))),
+  { value: 'missing:email', label: 'No valid email address', filter: { missing: 'email' } },
+  { value: 'missing:whatsapp', label: 'No valid phone number', filter: { missing: 'whatsapp' } },
+  { value: 'record:valid', label: 'Valid certificates', filter: { record: 'valid' } },
+  { value: 'record:revoked', label: 'Revoked', filter: { record: 'revoked' } },
+  { value: 'record:replaced', label: 'Replaced', filter: { record: 'replaced' } },
+]
 
-// Exported (Phase 5E.1) for unit tests only — pure, no behaviour change.
-export function deliveryLabel(c: SerializedCertificate): { tone: Parameters<typeof Badge>[0]['tone']; text: string } {
-  if (isNeedsReview(c))                return { tone: 'amber', text: 'Delivery unknown' }
-  if (c.emailStatus === 'processing')  return { tone: 'blue',  text: 'Sending…' }
-  if (c.emailStatus === 'sent')        return { tone: 'green', text: 'Sent' }
-  if (c.emailStatus === 'delivered')   return { tone: 'green', text: 'Delivered' }
-  if (c.emailStatus === 'failed')      return { tone: 'red',   text: 'Failed' }
-  // Phase 5E.1 — suppressed by the organizer's "Certificate emails" setting: deliberately not sent, neither a
-  // failure nor never-attempted. Its reason is shown under the badge.
-  if (c.emailStatus === 'skipped')     return { tone: 'gray',  text: 'Skipped' }
-  return { tone: 'gray', text: 'Not sent' }
-}
-
-export function matchesFilter(c: SerializedCertificate, f: StatusFilter): boolean {
-  switch (f) {
-    case 'all':          return true
-    case 'sent':         return c.emailStatus === 'sent' || c.emailStatus === 'delivered'
-    case 'failed':       return c.emailStatus === 'failed'
-    case 'needs_review': return isNeedsReview(c)
-    case 'processing':   return c.emailStatus === 'processing' && !isNeedsReview(c)
-    case 'unsent':       return c.emailStatus == null || c.emailStatus === 'pending' || c.emailStatus === 'failed'
-    // Phase 5E.1 — never part of "unsent" (or of Retry failed): a skipped email is only ever sent again by an
-    // explicit Resend on its row, which the server still checks against the current setting.
-    case 'skipped':      return c.emailStatus === 'skipped'
-  }
-}
+const message = (e: unknown, fallback: string) => e instanceof Error ? e.message : fallback
 
 export default function RecipientsPanel({ api }: { api: CertApi }) {
-  const [loading, setLoading] = useState(true)
-  const [err, setErr]         = useState<string | null>(null)
-  const [certs, setCerts]     = useState<SerializedCertificate[]>([])
+  const [certs, setCerts]     = useState<CertificateRecord[] | null>(null)
   const [cursor, setCursor]   = useState<string | null>(null)
-  const [hasMore, setHasMore] = useState(false)
-  const [loadingMore, setLoadingMore] = useState(false)
-
-  const [q, setQ]             = useState('')
-  const [filter, setFilter]   = useState<StatusFilter>('all')
-  const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [allMatching, setAllMatching] = useState(false)
-
-  const [rowBusy, setRowBusy] = useState<Record<string, RowAction>>({})
-  /** Certificates awaiting a regeneration confirmation. One entry = a row action, many = bulk.
-   *  Null while no dialog is open — the same shape `revoking` uses, so there is one pattern. */
-  const [regenerating, setRegenerating] = useState<string[] | null>(null)
-  const [regenBusy, setRegenBusy] = useState(false)
-  const [deleting, setDeleting]   = useState<SerializedCertificate[] | null>(null)
-  const [deleteBusy, setDeleteBusy] = useState(false)
-  const [revoking, setRevoking] = useState<SerializedCertificate | null>(null)
-  const [reviewing, setReviewing] = useState<SerializedCertificate | null>(null)
+  const [total, setTotal]     = useState<number | null>(null)
+  const [busyList, setBusyList] = useState<'search' | 'more' | 'select' | null>('search')
+  const [err, setErr]         = useState<string | null>(null)
   const [notice, setNotice]   = useState<string | null>(null)
 
-  const [job, setJob]         = useState<SerializedCertificateEmailJob | null>(null)
-  const [pending, setPending] = useState(0)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  // Guards the drive loop: exactly one chunk request in flight for this panel at a time.
+  const [typed, setTyped]     = useState('')
+  const [view, setView]       = useState('')
+  const [filter, setFilter]   = useState<RecipientFilter>({})
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+
+  const [rowBusy, setRowBusy] = useState<Record<string, RowAction>>({})
+  const [delivering, setDelivering] = useState<{ scope: DeliveryScope; who?: string } | null>(null)
+  const [regenerating, setRegenerating] = useState<string[] | null>(null)
+  const [regenBusy, setRegenBusy] = useState(false)
+  const [deleting, setDeleting]   = useState<string[] | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [revoking, setRevoking] = useState<SerializedCertificate | null>(null)
+  const [restoring, setRestoring] = useState<SerializedCertificate | null>(null)
+  const [reissuing, setReissuing] = useState<SerializedCertificate | null>(null)
+  const [redesigning, setRedesigning] = useState<string[] | null>(null)
+  /** 'all' — the whole event's history. */
+  const [history, setHistory] = useState<SerializedCertificate | 'all' | null>(null)
+
+  const [job, setJob]   = useState<DeliveryJobRow | null>(null)
+  const [past, setPast] = useState<DeliveryJobRow[]>([])
   const drivingRef = useRef(false)
+  /** Answers to an older search are dropped. */
+  const request = useRef(0)
 
-  // No synchronous setState here: `loading` already starts true, and the effect below
-  // must not trigger a cascading render (react-hooks/set-state-in-effect).
-  const loadFirst = useCallback(() => {
-    return api.getRecords({ limit: PAGE_SIZE })
-      .then(r => { setCerts(r.certificates); setCursor(r.nextCursor ?? null); setHasMore(!!r.hasMore) })
-      .catch(e => setErr(e.message))
-      .finally(() => setLoading(false))
-  }, [api])
-
+  // ── The list ──
+  const loadFirst = useCallback(async () => {
+    const mine = ++request.current
+    try {
+      const r = await api.getRecords({ limit: PAGE_SIZE, filter, total: true, delivery: true })
+      if (mine !== request.current) return
+      setCerts(r.certificates); setCursor(r.hasMore ? r.nextCursor : null); setTotal(r.total ?? null)
+    } catch (e) {
+      if (mine === request.current) { setErr(message(e, 'The recipients could not be loaded.')); setCerts(p => p ?? []) }
+    } finally { if (mine === request.current) setBusyList(null) }
+  }, [api, filter])
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- every state change is after the request
   useEffect(() => { void loadFirst() }, [loadFirst])
 
-  // Resume progress for a job already running when the tab opened — progress lives on the
-  // job document, so a refresh or a fresh navigation picks it straight back up.
-  useEffect(() => {
-    api.listEmailJobs()
-      .then(r => {
-        const active = r.jobs.find(j => j.status === 'pending' || j.status === 'processing')
-        if (active) setJob(active)
-      })
-      .catch(() => {})
-  }, [api])
-
-  // DRIVE, then read. The chunk call advances the job; the GET is what the UI trusts.
-  //
-  // The cron driver would finish the job on its own — driving it here just means the organizer
-  // does not wait out a scheduled tick to see anything happen. Same shape ExportZipPanel uses,
-  // for the same reason. The process call is deliberately best-effort: if it fails the job is
-  // untouched (the lease is transactional), the next tick retries, and cron remains the
-  // guarantee for a tab that has been closed.
-  //
-  // Stops on its own at a terminal status, because the effect's own guard below drops out as
-  // soon as the polled status is no longer pending/processing.
-  useEffect(() => {
-    if (!job || (job.status !== 'pending' && job.status !== 'processing')) {
-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
-      return
-    }
-    const jobId = job.jobId
-    let live = true
-
-    const tick = async () => {
-      // ONE chunk in flight at a time. A chunk can outlast POLL_MS on a slow provider, and
-      // overlapping calls would just queue up behind the lease — wasted requests, and a
-      // backlog that keeps firing after the job is done.
-      if (!live || drivingRef.current) return
-      drivingRef.current = true
-      try {
-        await api.processEmailJob(jobId).catch(() => {})   // best-effort; cron is the guarantee
-        const r = await api.getEmailJob(jobId)
-        if (live) { setJob(r.job); setPending(r.pending) }
-      } catch {
-        // Keep polling: a transient read failure must not stop the loop.
-      } finally {
-        drivingRef.current = false
-      }
-    }
-
-    pollRef.current = setInterval(() => { void tick() }, POLL_MS)
-    return () => {
-      live = false
-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
-    }
-  }, [api, job])
+  const apply = (q: string, v: string) => {
+    setBusyList('search'); setErr(null)
+    setFilter({ ...VIEWS.find(x => x.value === v)!.filter, ...(q.trim() ? { q: q.trim() } : {}) })
+  }
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const onType = (q: string) => {
+    setTyped(q)
+    if (searchTimer.current) clearTimeout(searchTimer.current)
+    searchTimer.current = setTimeout(() => apply(q, view), 400)
+  }
+  const onView = (v: string) => {
+    if (searchTimer.current) clearTimeout(searchTimer.current)
+    setView(v); apply(typed, v)
+  }
+  useEffect(() => () => { if (searchTimer.current) clearTimeout(searchTimer.current) }, [])
 
   async function loadMore() {
-    if (!cursor || loadingMore) return
-    setLoadingMore(true)
+    if (!cursor || busyList) return
+    const mine = request.current
+    setBusyList('more')
     try {
-      const r = await api.getRecords({ limit: PAGE_SIZE, cursor })
-      setCerts(prev => [...prev, ...r.certificates])
-      setCursor(r.nextCursor ?? null)
-      setHasMore(!!r.hasMore)
-    } catch (e) { setErr(e instanceof Error ? e.message : 'Failed to load more') }
-    finally { setLoadingMore(false) }
+      const r = await api.getRecords({ limit: PAGE_SIZE, cursor, filter, delivery: true })
+      if (mine !== request.current) return
+      setCerts(p => { const have = new Set((p ?? []).map(c => c.certificateId)); return [...p ?? [], ...r.certificates.filter(c => !have.has(c.certificateId))] })
+      setCursor(r.hasMore ? r.nextCursor : null)
+    } catch (e) { setErr(message(e, 'More recipients could not be loaded.')) }
+    finally { if (mine === request.current) setBusyList(null) }
   }
 
-  /**
-   * Runs one action against one row, marking that row busy for its duration.
-   *
-   * The `if (busy) return` guard is the duplicate-submit protection: React sets state
-   * asynchronously, so a fast double-click can dispatch the second handler before the
-   * disabled attribute has painted. Checking the ref-like current value first makes the
-   * second click a no-op rather than a second request.
-   *
-   * `finally` clears the row unconditionally, so a failure restores the action instead of
-   * stranding it in a permanent spinner.
-   */
-  async function act(id: string, kind: RowAction, fn: () => Promise<unknown>) {
-    let already = false
-    setRowBusy(prev => {
-      if (prev[id]) { already = true; return prev }
-      return { ...prev, [id]: kind }
-    })
-    if (already) return
+  /** The real list of every match, from the server — not the rows that happen to be loaded. */
+  async function selectAllMatching() {
+    const mine = request.current
+    setBusyList('select'); setErr(null); setNotice(null)
+    try {
+      const r = await api.getRecordIds(filter)
+      if (mine !== request.current) return
+      setSelected(new Set(r.ids))
+      if (r.truncated) setNotice(`The first ${num(r.ids.length)} matches are selected. Deliver these, then select the rest.`)
+    } catch (e) { setErr(message(e, 'The matching recipients could not be selected.')) }
+    finally { if (mine === request.current) setBusyList(null) }
+  }
 
-    setErr(null); setNotice(null)
-    try { await fn(); await loadFirst() }
-    catch (e) { setErr(e instanceof Error ? e.message : 'Action failed') }
-    finally {
-      setRowBusy(prev => {
-        const next = { ...prev }
-        delete next[id]
-        return next
-      })
+  // ── The delivery in progress ──
+  const applyJobs = useCallback((jobs: DeliveryJobRow[]) => {
+    setPast(jobs)
+    setJob(p => jobs.find(jobActive) ?? (p ? jobs.find(j => j.jobId === p.jobId) ?? p : null))
+  }, [])
+  const loadJobs = useCallback(async () => {
+    const r = await api.listEmailJobs().catch(() => null)
+    if (r) applyJobs(r.jobs)
+  }, [api, applyJobs])
+  useEffect(() => {
+    let live = true
+    api.listEmailJobs().then(r => { if (live) applyJobs(r.jobs) }).catch(() => {})
+    return () => { live = false }
+  }, [api, applyJobs])
+
+  // Only a delivery that was confirmed is ever here. Cron would finish it alone; an open page saves the wait.
+  const jobId = job && jobActive(job) ? job.jobId : null
+  const finished = useRef<() => void>(() => {})
+  const [summaryKey, setSummaryKey] = useState(0)
+  useEffect(() => { finished.current = () => { void loadFirst(); void loadJobs(); setSummaryKey(k => k + 1) } }, [loadFirst, loadJobs])
+  useEffect(() => {
+    if (!jobId) return
+    let live = true
+    const tick = async () => {
+      if (!live || drivingRef.current) return   // one request at a time: a chunk can outlast the interval
+      drivingRef.current = true
+      try {
+        await api.processEmailJob(jobId).catch(() => {})
+        const { job: now } = await api.getEmailJob(jobId)
+        if (!live) return
+        setJob(p => ({ ...now, startedBy: p?.startedBy }))
+        if (!jobActive(now)) finished.current()
+      } catch { /* a failed read does not stop the loop */ }
+      finally { drivingRef.current = false }
     }
+    void tick()
+    const timer = setInterval(() => { void tick() }, POLL_MS)
+    return () => { live = false; clearInterval(timer) }
+  }, [api, jobId])
+
+  async function stopDelivery() {
+    if (!job) return
+    try {
+      await api.cancelDelivery(job.jobId)
+      const { job: now } = await api.getEmailJob(job.jobId)
+      setJob(p => ({ ...now, startedBy: p?.startedBy }))
+      await loadFirst()
+    } catch (e) { setErr(message(e, 'The delivery could not be stopped.')) }
   }
 
-  /** Marks rows busy for a bulk operation, so each affected row shows its own state. */
+  // ── Actions on certificates ──
   function markRows(ids: string[], kind: RowAction | null) {
     setRowBusy(prev => {
       const next = { ...prev }
@@ -239,413 +205,190 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
     })
   }
 
-  /**
-   * Regenerates the given certificates in place.
-   *
-   * THE ROUTE ANSWERS 200 EVEN WHEN EVERY ITEM FAILED — it reports per-item outcomes in
-   * `results`. Treating `res.ok` as success is precisely how a fully-failed batch reads as
-   * "done" and a stale certificate looks regenerated. So the outcome here is derived from
-   * `results[].ok`, and any `error` the server returned is surfaced verbatim.
-   */
-  async function runRegenerate(ids: string[]) {
+  async function download(id: string) {
+    if (rowBusy[id]) return
+    setErr(null); markRows([id], 'download')
+    try { window.open(await api.downloadCertificateObjectUrl(id), '_blank', 'noopener') }
+    catch (e) { setErr(message(e, 'The certificate could not be downloaded.')) }
+    finally { markRows([id], null) }
+  }
+
+  /** The route answers 200 even when every item failed: `results[].ok` is what says whether anything worked. */
+  function reportRegenerated(r: CertificateRegenerateResponse, ids: string[], design: 'original' | 'current') {
+    const failures = r.results.filter(x => !x.ok)
+    const done = design === 'current' ? 'replaced by new ones. Nobody was notified' : 'regenerated'
+    if (failures.length === 0) {
+      setNotice(ids.length === 1 && design === 'original' ? 'Certificate regenerated successfully.' : `${plural(r.succeeded, 'certificate')} ${done}.`)
+      return
+    }
+    const detail = failures.map(f => `${f.certificateId}: ${regenerateError(f.error)}`).join('; ')
+    setErr(ids.length === 1 ? `Certificate regeneration failed: ${regenerateError(failures[0].error)}` : `${failures.length} failed — ${detail}`)
+    if (r.succeeded > 0) setNotice(`${r.succeeded} certificates ${done}.`)
+  }
+
+  /** Makes each certificate's file again in place. (Another design makes NEW certificates: ReplaceDesignDialog.) */
+  async function runRegenerate(ids: string[], design: 'original') {
     setRegenBusy(true); setErr(null); setNotice(null)
     markRows(ids, 'regenerate')
     try {
-      const r = await api.regenerate(ids)
-      const failures = r.results.filter(x => !x.ok)
-
-      if (failures.length === 0) {
-        setNotice(ids.length === 1
-          ? 'Certificate regenerated successfully.'
-          : `${r.succeeded} certificates regenerated.`)
-      } else {
-        // Name the certificate and quote the server's reason — "no_active_template" is the
-        // one an organizer can actually act on, and hiding it is what makes this silent.
-        const detail = failures.map(f => `${f.certificateId}: ${f.error ?? 'failed'}`).join('; ')
-        setErr(ids.length === 1
-          ? `Certificate regeneration failed: ${failures[0].error ?? 'unknown error'}`
-          : `${r.succeeded} regenerated. ${failures.length} failed — ${detail}`)
-        if (r.succeeded > 0) setNotice(`${r.succeeded} certificates regenerated.`)
-      }
-
+      reportRegenerated(await api.regenerate(ids, design), ids, design)
       setRegenerating(null)
       await loadFirst()
-    } catch (e) {
-      // Transport / auth failure — the request never produced per-item results.
-      setErr(e instanceof Error ? e.message : 'Regeneration failed')
-    } finally {
-      setRegenBusy(false)
-      markRows(ids, null)
-    }
+    } catch (e) { setErr(message(e, 'Regeneration failed')) }
+    finally { setRegenBusy(false); markRows(ids, null) }
   }
 
-  /**
-   * Permanently deletes the given certificates.
-   *
-   * THE DELETED ROWS ARE DROPPED LOCALLY RATHER THAN REFETCHED. `loadFirst()` would collapse
-   * the list back to page one, so an operator who had paged through three pages to find a
-   * certificate would lose all of it the moment they deleted one row. Removing the succeeded
-   * ids from the loaded set instead keeps pagination, the active filter, the search term and
-   * the remaining selection exactly as they were — and the panel's counts derive from that
-   * same list, so they fall immediately with no counter to update.
-   *
-   * Only the ids the SERVER confirmed are dropped. A failed row stays on screen with its
-   * reason, which is the whole point of reading `results[].ok` rather than the HTTP status.
-   */
-  async function runDelete(certificates: SerializedCertificate[]) {
-    const ids = certificates.map(c => c.certificateId)
+  /** Permanently deletes. Only the ids the SERVER confirmed leave the list; the rest of the list stays where it was. */
+  async function runDelete(ids: string[]) {
     setDeleteBusy(true); setErr(null); setNotice(null)
     markRows(ids, 'delete')
     try {
       const r = await api.remove(ids)
-      const deletedIds = new Set(r.results.filter(x => x.ok).map(x => x.certificateId))
-      const failures   = r.results.filter(x => !x.ok)
-
-      if (deletedIds.size > 0) {
-        setCerts(prev => prev.filter(c => !deletedIds.has(c.certificateId)))
-        setSelected(prev => {
-          const n = new Set(prev)
-          deletedIds.forEach(id => n.delete(id))
-          return n
-        })
-        setAllMatching(false)
+      const gone = new Set(r.results.filter(x => x.ok).map(x => x.certificateId))
+      const failures = r.results.filter(x => !x.ok)
+      if (gone.size) {
+        setCerts(p => (p ?? []).filter(c => !gone.has(c.certificateId)))
+        setSelected(p => new Set([...p].filter(id => !gone.has(id))))
+        setTotal(t => t === null ? null : Math.max(0, t - gone.size))
+        // Storage residue is NOT a failed deletion, but it is never silently accepted.
+        setNotice((gone.size === 1 ? 'Certificate deleted.' : `${num(gone.size)} certificates deleted.`)
+          + (r.orphanedKeys > 0 ? ` ${r.orphanedKeys} storage object(s) could not be removed and were reported.` : ''))
       }
-
-      if (failures.length === 0) {
-        // Storage residue is NOT a failed deletion — the certificates are gone. It is
-        // surfaced anyway so unreferenced objects are never silently accepted.
-        const orphanNote = r.orphanedKeys > 0
-          ? ` ${r.orphanedKeys} storage object(s) could not be removed and were reported.`
-          : ''
-        setNotice((ids.length === 1
-          ? 'Certificate deleted.'
-          : `${r.succeeded} certificates deleted.`) + orphanNote)
-      } else {
-        const detail = failures.map(f => `${f.certificateId}: ${f.error ?? 'failed'}`).join('; ')
-        setErr(ids.length === 1
-          ? `Deletion failed: ${failures[0].error ?? 'unknown error'}`
-          : `${r.succeeded} deleted. ${failures.length} failed — ${detail}`)
-        if (r.succeeded > 0) setNotice(`${r.succeeded} certificates deleted.`)
-      }
-
+      if (failures.length) setErr(`${failures.length} could not be deleted — ${failures.map(f => `${f.certificateId}: ${f.error ?? 'failed'}`).join('; ')}`)
       setDeleting(null)
-    } catch (e) {
-      // Transport / auth failure — nothing was reported per item, so nothing is removed.
-      setErr(e instanceof Error ? e.message : 'Deletion failed')
-    } finally {
-      setDeleteBusy(false)
-      // Rows that were deleted are already gone from `certs`; clearing by id is harmless
-      // for those and restores the action on any row whose deletion failed.
-      markRows(ids, null)
-    }
+    } catch (e) { setErr(message(e, 'Deletion failed')) }
+    finally { setDeleteBusy(false); markRows(ids, null) }
   }
 
-  /**
-   * Enqueue a delivery job and then actually START it.
-   *
-   * ═══ WHY THE SECOND STEP EXISTS ═══════════════════════════════════════════
-   * Creating the job only writes a `pending` document; something has to run it. This used to
-   * stop after the POST and announce "Delivery started", which was not true: the only thing
-   * that could advance the job was the scheduled cron, observed in production at 20–56 minute
-   * gaps despite declaring a five-minute cron. The organizer pressed the button, saw a success message,
-   * and nothing was sent for half an hour.
-   *
-   * Generation (IssueBulkPanel) and ZIP export (ExportZipPanel) have always driven their own
-   * jobs from the open tab. Delivery now does the same, through the SAME existing route the
-   * cron uses. Nothing is bypassed: the route takes the job lease, and each certificate is
-   * still guarded by its own transactional claim, so a tab-driven chunk and a cron chunk can
-   * never send the same certificate twice.
-   *
-   * The two steps are reported separately on purpose. The job is durable the moment the POST
-   * succeeds — cron will finish it even if this tab dies — but only the second step justifies
-   * telling the operator that delivery has begun.
-   */
-  async function startJob(scopeType: 'unsent' | 'failed' | 'selected') {
-    setErr(null); setNotice(null)
+  if (certs === null) return <Spinner />
 
-    let created: SerializedCertificateEmailJob
-    try {
-      const body = scopeType === 'selected'
-        ? { scopeType, certificateIds: [...selected] }
-        : { scopeType }
-      const r = await api.createEmailJob(body)
-      created = r.job
-      setJob(created)
-      setSelected(new Set()); setAllMatching(false)
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Failed to start delivery')
-      return                                   // nothing was enqueued; nothing to drive
-    }
-
-    // The job now EXISTS. Whatever happens next, it is safe: it is visible to the cron
-    // driver and will be completed there if this tab cannot do it.
-    try {
-      const { job: after } = await api.processEmailJob(created.jobId)
-      if (after) {
-        setJob(prev => prev && prev.jobId === after.jobId
-          ? { ...prev, status: after.status, counts: after.counts, needsReview: after.needsReview, error: after.error }
-          : prev)
-      }
-      setNotice('Delivery started. It continues on the server — you can close this tab.')
-    } catch {
-      // Deliberately NOT the success message. The work is queued and recoverable, but it has
-      // not begun, and saying otherwise is what made the original bug invisible. The poll loop
-      // below keeps trying while the tab is open; cron is the guarantee if it is not.
-      setErr('Delivery is queued but has not started yet. This tab will keep trying, and the server will pick it up automatically.')
-    }
-  }
-
-  if (loading) return <Spinner />
-
-  const term = q.trim().toLowerCase()
-  const rows = certs
-    .filter(c => matchesFilter(c, filter))
-    .filter(c => !term
-      || c.attendeeName.toLowerCase().includes(term)
-      || c.attendeeEmail.toLowerCase().includes(term)
-      || c.certificateId.toLowerCase().includes(term))
-
-  const pageIds = rows.map(r => r.certificateId)
-  const allPageSelected = pageIds.length > 0 && pageIds.every(id => selected.has(id))
-  const active = job && (job.status === 'pending' || job.status === 'processing')
+  const active    = jobActive(job)
+  const pageIds   = certs.map(c => c.certificateId)
+  const onPage    = pageIds.filter(id => selected.has(id)).length
+  const pageAll   = pageIds.length > 0 && onPage === pageIds.length
+  const filtering = isFiltering(filter)
+  const setMany   = (ids: string[], on: boolean) => setSelected(p => { const n = new Set(p); ids.forEach(id => { if (on) n.add(id); else n.delete(id) }); return n })
+  const actions   = (c: CertificateRecord) => (
+    <RowActions
+      c={c} busy={rowBusy[c.certificateId]} locked={active}
+      onDeliver={() => setDelivering({ scope: { kind: 'ids', ids: [c.certificateId] }, who: `${c.attendeeName} · ${c.certificateId}` })}
+      onDownload={() => void download(c.certificateId)} onReissue={() => setReissuing(c)} onRegenerate={() => setRegenerating([c.certificateId])}
+      onRevoke={() => setRevoking(c)} onRestore={() => setRestoring(c)} onHistory={() => setHistory(c)} onDelete={() => setDeleting([c.certificateId])}
+    />
+  )
+  const check = (c: CertificateRecord, size: string) => (
+    <input type="checkbox" className={size} aria-label={`Select ${c.attendeeName}`} checked={selected.has(c.certificateId)} onChange={e => setMany([c.certificateId], e.target.checked)} />
+  )
 
   return (
     <div className="space-y-4">
-      {/* ── Delivery progress. Server-owned, so it survives a refresh. ── */}
-      {job && (
-        <div className="rounded-xl border border-border bg-card p-4">
-          <div className="flex items-center justify-between gap-3">
-            <h3 className="text-[14px] font-semibold text-foreground">
-              Certificate Delivery {active ? '— in progress' : `— ${job.status}`}
-            </h3>
-            {active && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
-          </div>
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
-            <Stat label="Total"        value={job.counts?.total ?? 0} />
-            <Stat label="Processed"    value={job.counts?.processed ?? 0} />
-            <Stat label="Sent"         value={job.counts?.succeeded ?? 0} />
-            <Stat label="Failed"       value={job.counts?.failed ?? 0} />
-            <Stat label="Needs review" value={job.needsReview ?? 0} />
-          </div>
-          <p className="mt-2 text-[12px] text-muted-foreground">
-            {pending} pending · runs on the server, so closing this tab will not stop it.
-          </p>
-          {job.error && <div className="mt-3"><ErrorBox message={job.error} /></div>}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-[16px] font-semibold text-foreground">Deliver certificates</h2>
+          <p className="text-[13px] text-muted-foreground">Certificates are never sent by themselves. Review, confirm, then they go out.</p>
         </div>
-      )}
-
-      {/* ── Toolbar ── */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative max-w-xs flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input className={cn(inputCls, 'pl-9')} placeholder="Search name, email or ID" value={q} onChange={e => setQ(e.target.value)} />
-        </div>
-        <select className={cn(selectCls, 'max-w-[190px]')} value={filter} onChange={e => { setFilter(e.target.value as StatusFilter); setSelected(new Set()); setAllMatching(false) }}>
-          <option value="all">All</option>
-          <option value="unsent">Not sent</option>
-          <option value="sent">Sent</option>
-          <option value="failed">Failed</option>
-          <option value="processing">Sending</option>
-          <option value="needs_review">Delivery unknown</option>
-          <option value="skipped">Skipped</option>
-        </select>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className={btnPrimary} disabled={!!active} onClick={() => startJob('unsent')}>
-            <Send className="size-3.5" /> Send all not sent
-          </button>
-          <button type="button" className={btnGhost} disabled={!!active} onClick={() => startJob('failed')}>
-            <RotateCcw className="size-3.5" /> Retry failed
-          </button>
-          {selected.size > 0 && (
-            <button type="button" className={btnGhost} disabled={!!active} onClick={() => startJob('selected')}>
-              <Mail className="size-3.5" /> Send {selected.size} selected
-            </button>
-          )}
-          {selected.size > 0 && (
-            <button type="button" className={btnGhost} disabled={!!active || regenBusy}
-              onClick={() => setRegenerating([...selected])}>
-              <RefreshCw className="size-3.5" /> Regenerate {selected.size} selected
-            </button>
-          )}
-          {/* Destructive, so it is styled apart from the send/regenerate cluster and never
-              adopts the primary treatment. Resolved from the LOADED set, not the visible
-              rows — a selection made before a filter changed is still a real selection. */}
-          {selected.size > 0 && (
-            <button type="button" className={cn(btnGhost, 'text-red-600 hover:bg-red-50')}
-              disabled={!!active || deleteBusy}
-              onClick={() => setDeleting(certs.filter(c => selected.has(c.certificateId)))}>
-              <Trash2 className="size-3.5" /> Delete {selected.size} selected
-            </button>
-          )}
-        </div>
+        <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-10')} disabled={active}
+          onClick={() => setDelivering({ scope: selected.size ? { kind: 'ids', ids: [...selected] } : { kind: 'all' } })}>
+          <Send className="size-4" aria-hidden /> {selected.size ? `Deliver ${num(selected.size)} selected` : 'Deliver certificates'}
+        </button>
       </div>
 
-      {notice && <p className="text-[13px] text-emerald-600">{notice}</p>}
-      {err && <ErrorBox message={err} />}
+      <DeliverySummaryView api={api} refresh={summaryKey} />
+      <DeliveryChannels api={api} />
+      <DeliveryProgress job={job} past={past} onStop={stopDelivery} />
 
-      {/* ── Selection banner: "all matching" is a SCOPE, never a list of ids. ── */}
-      {allPageSelected && (
-        <div className="rounded-lg border border-border bg-muted/30 px-4 py-2 text-[13px] text-muted-foreground">
-          {allMatching
-            ? <>All certificates matching <strong className="text-foreground">{filter === 'all' ? 'this event' : filter}</strong> will be sent — no per-row selection is stored.{' '}
-                <button type="button" className="underline" onClick={() => setAllMatching(false)}>Clear</button></>
-            : <>All {pageIds.length} on this page selected.{' '}
-                <button type="button" className="underline" onClick={() => setAllMatching(true)}>Select all matching instead</button></>}
+      {/* ── Search and filter: over every certificate of the event ── */}
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <input type="search" aria-label="Search all recipients" className={cn(inputCls, 'h-11 pl-9 sm:h-9')} placeholder="Search name, email or certificate number" value={typed} maxLength={100} onChange={e => onType(e.target.value)} />
+        </div>
+        <select aria-label="Filter recipients" className={cn(selectCls, 'h-11 sm:h-9 sm:w-60')} value={view} onChange={e => onView(e.target.value)}>
+          {VIEWS.map(v => <option key={v.value} value={v.value}>{v.label}</option>)}
+        </select>
+        <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9')} onClick={() => setHistory('all')}><History className="size-3.5" aria-hidden /> History</button>
+      </div>
+
+      {notice && <p role="status" className="text-[13px] text-emerald-700">{notice}</p>}
+      {err && <div role="alert"><ErrorBox message={err} /></div>}
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px] text-muted-foreground">
+        <span aria-live="polite" data-testid="recipient-count">
+          {busyList === 'search' ? 'Searching…' : total === null ? `${num(certs.length)} shown`
+            : `${plural(total, filtering ? 'match' : 'certificate', filtering ? 'matches' : 'certificates')}${total > certs.length ? `, ${num(certs.length)} shown` : ''}`}
+        </span>
+        {total !== null && total > 0 && busyList !== 'search' && (
+          <button type="button" className="min-h-8 font-medium text-primary hover:underline disabled:opacity-50" disabled={busyList !== null} onClick={() => void selectAllMatching()}>
+            {busyList === 'select' ? 'Selecting…' : `Select all ${num(total)}${filtering ? ' matching' : ''}`}
+          </button>
+        )}
+      </div>
+
+      {selected.size > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary/30 bg-card px-3.5 py-2.5 text-[13px]" data-testid="selection-bar">
+          <span className="mr-auto text-foreground"><span className="font-semibold">{num(selected.size)} selected</span>{onPage !== selected.size && <span className="text-muted-foreground">, {num(onPage)} of them in this list</span>}</span>
+          <button type="button" className={cn(btnGhost, 'min-h-9')} disabled={active || regenBusy || selected.size > MAX_REGENERATE} onClick={() => setRegenerating([...selected])}><RefreshCw className="size-3.5" aria-hidden /> Regenerate</button>
+          <button type="button" className={cn(btnGhost, 'min-h-9 text-red-600 hover:bg-red-50')} disabled={active || deleteBusy || selected.size > MAX_DELETE} onClick={() => setDeleting([...selected])}><Trash2 className="size-3.5" aria-hidden /> Delete</button>
+          <button type="button" className={cn(btnGhost, 'min-h-9')} onClick={() => setSelected(new Set())}><X className="size-3.5" aria-hidden /> Clear</button>
+          {selected.size > MAX_REGENERATE && <p className="w-full text-[12px] text-muted-foreground">Regenerate works on up to {MAX_REGENERATE} at a time{selected.size > MAX_DELETE ? `, delete on up to ${MAX_DELETE}` : ''}. Deliver takes them all.</p>}
         </div>
       )}
 
-      {rows.length === 0 ? (
-        <p className="py-8 text-center text-[13px] text-muted-foreground">No certificates match.</p>
+      {certs.length === 0 ? (
+        <p className="py-10 text-center text-[13px] text-muted-foreground">{filtering ? 'No certificates match.' : 'No certificates yet. Generate them first, then deliver them here.'}</p>
       ) : (
-        <div className="overflow-hidden rounded-xl border border-border">
-          <table className="w-full text-left text-[13px]">
-            <thead className="bg-muted/40 text-muted-foreground">
-              <tr>
-                <th className="w-10 px-3 py-2">
-                  <input
-                    type="checkbox" aria-label="Select page" checked={allPageSelected}
-                    onChange={e => {
-                      setSelected(prev => {
-                        const n = new Set(prev)
-                        pageIds.forEach(id => { if (e.target.checked) n.add(id); else n.delete(id) })
-                        return n
-                      })
-                      if (!e.target.checked) setAllMatching(false)
-                    }}
-                  />
-                </th>
-                <th className="px-3 py-2">Recipient</th>
-                <th className="px-3 py-2">Type</th>
-                <th className="px-3 py-2">Delivery</th>
-                <th className="px-3 py-2 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {rows.map(c => {
-                const revoked = c.status === 'revoked'
-                const review  = isNeedsReview(c)
-                const badge   = deliveryLabel(c)
-                // Scoped to THIS row: another row's action never disables this one.
-                const busy    = rowBusy[c.certificateId]
-                return (
-                  <tr key={c.certificateId} className="hover:bg-muted/20">
-                    <td className="px-3 py-2">
-                      <input
-                        type="checkbox" aria-label={`Select ${c.attendeeName}`}
-                        checked={selected.has(c.certificateId)}
-                        onChange={e => setSelected(prev => {
-                          const n = new Set(prev)
-                          if (e.target.checked) n.add(c.certificateId); else n.delete(c.certificateId)
-                          return n
-                        })}
-                      />
-                    </td>
-                    <td className="px-3 py-2">
-                      <div className="truncate font-medium text-foreground">{c.attendeeName}</div>
-                      <div className="truncate text-[12px] text-muted-foreground">{c.attendeeEmail}</div>
-                    </td>
-                    <td className="px-3 py-2 text-muted-foreground">{CERTIFICATE_TYPE_LABELS[c.certificateType]}</td>
-                    <td className="px-3 py-2">
-                      {revoked ? <Badge tone="red">Revoked</Badge> : <Badge tone={badge.tone}>{badge.text}</Badge>}
-                      {!revoked && certificateEmailSkipReason(c) && (
-                        <div className="mt-1 max-w-[240px] text-[11px] leading-snug text-muted-foreground">
-                          {certificateEmailSkipReason(c)}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3 py-2">
-                      <div className="flex items-center justify-end gap-1">
-                        <button type="button" className={btnGhost} title="Download"
-                          disabled={!!busy}
-                          onClick={() => act(c.certificateId, 'download', async () => {
-                            const url = await api.downloadCertificateObjectUrl(c.certificateId)
-                            window.open(url, '_blank', 'noopener')
-                          })}>
-                          {busy === 'download'
-                            ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.download}</>
-                            : <Download className="size-3.5" />}
-                        </button>
+        <>
+          {/* Phones and tablets: cards, so no action is ever cut off at the side. */}
+          <ul className={cn('space-y-2.5 lg:hidden', busyList === 'search' && 'opacity-60')}>
+            {certs.map(c => (
+              <li key={c.certificateId} className="rounded-xl border border-border bg-card p-3.5">
+                <label className="flex items-start gap-3">{check(c, 'mt-1 size-5 shrink-0')}<Recipient c={c} /></label>
+                <div className="mt-3 space-y-2 border-t border-border pt-3"><Delivery c={c} /></div>
+                <div className="mt-3 flex flex-wrap gap-1.5">{actions(c)}</div>
+              </li>
+            ))}
+          </ul>
 
-                        {/* An unknown delivery is NEVER handled by the ordinary resend —
-                            it opens a dialog that states the risk first. */}
-                        {!revoked && review && (
-                          <button type="button" className={cn(btnGhost, 'text-amber-700')}
-                            title="Delivery unknown — review & send"
-                            disabled={!!busy}
-                            onClick={() => setReviewing(c)}>
-                            {busy === 'retry'
-                              ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.retry}</>
-                              : <><AlertTriangle className="size-3.5" /> Review</>}
-                          </button>
-                        )}
-                        {!revoked && !review && (
-                          <button type="button" className={btnGhost} title="Resend email"
-                            disabled={!!busy}
-                            onClick={() => act(c.certificateId, 'send',
-                              () => api.emailCertificate(c.certificateId, true, 'resend'))}>
-                            {busy === 'send'
-                              ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.send}</>
-                              : <Mail className="size-3.5" />}
-                          </button>
-                        )}
-
-                        {/* Regeneration re-renders against the CURRENT active template. Hidden
-                            for revoked certificates — the engine refuses them anyway, and the
-                            server stays the authority; this only avoids offering a dead action. */}
-                        {!revoked && (
-                          <button type="button" className={btnGhost} title="Regenerate"
-                            aria-label="Regenerate"
-                            disabled={!!busy}
-                            onClick={() => setRegenerating([c.certificateId])}>
-                            {busy === 'regenerate'
-                              ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.regenerate}</>
-                              : <RefreshCw className="size-3.5" />}
-                          </button>
-                        )}
-
-                        {revoked
-                          ? <button type="button" className={btnGhost} title="Restore" disabled={!!busy}
-                              onClick={() => act(c.certificateId, 'restore', () => api.restore(c.certificateId))}>
-                              {busy === 'restore'
-                                ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.restore}</>
-                                : <RotateCcw className="size-3.5" />}
-                            </button>
-                          : <button type="button" className={btnGhost} title="Revoke" disabled={!!busy}
-                              onClick={() => setRevoking(c)}>
-                              {busy === 'revoke'
-                                ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.revoke}</>
-                                : <Ban className="size-3.5" />}
-                            </button>}
-
-                        {/* Deliberately set apart by a rule: this is the one irreversible
-                            action in the row, and it must not sit flush against Resend or
-                            Regenerate where a mis-tap lands on it. */}
-                        <button type="button"
-                          className={cn(btnGhost, 'ml-1 border-l border-border pl-2 text-red-600 hover:bg-red-50')}
-                          title="Delete permanently" aria-label="Delete permanently"
-                          disabled={!!busy}
-                          onClick={() => setDeleting([c])}>
-                          {busy === 'delete'
-                            ? <><Loader2 className="size-3.5 animate-spin" /> {ACTION_LABELS.delete}</>
-                            : <Trash2 className="size-3.5" />}
-                        </button>
-                      </div>
-                    </td>
+          <div className={cn('hidden overflow-x-auto rounded-xl border border-border bg-card lg:block', busyList === 'search' && 'opacity-60')}>
+            <table className="w-full text-left text-[13px]">
+              <thead className="border-b border-border text-[12px] text-muted-foreground">
+                <tr>
+                  <th className="w-10 px-3 py-2.5"><input type="checkbox" aria-label={`Select the ${pageIds.length} shown`} checked={pageAll} onChange={e => setMany(pageIds, e.target.checked)} /></th>
+                  <th className="px-3 py-2.5 font-medium">Recipient</th>
+                  <th className="px-3 py-2.5 font-medium">Delivery</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {certs.map(c => (
+                  <tr key={c.certificateId} className="align-top hover:bg-muted/20">
+                    <td className="px-3 py-3">{check(c, '')}</td>
+                    <td className="max-w-[260px] px-3 py-3"><Recipient c={c} /></td>
+                    <td className="space-y-1.5 px-3 py-3"><Delivery c={c} /></td>
+                    <td className="px-3 py-3"><div className="flex flex-wrap items-center justify-end gap-1">{actions(c)}</div></td>
                   </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
 
-      {hasMore && (
+      {cursor && (
         <div className="flex justify-center">
-          <button type="button" className={btnGhost} disabled={loadingMore} onClick={loadMore}>
-            {loadingMore ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
-            Load more
+          <button type="button" className={cn(btnGhost, 'min-h-10 px-4')} disabled={busyList !== null} onClick={() => void loadMore()}>
+            {busyList === 'more' && <Loader2 className="size-3.5 animate-spin" aria-hidden />} Show more
           </button>
         </div>
+      )}
+
+      {delivering && (
+        <DeliverDialog
+          api={api} scope={delivering.scope} who={delivering.who}
+          title={delivering.who ? 'Deliver this certificate' : delivering.scope.kind === 'ids' ? `Deliver ${plural(delivering.scope.ids.length, 'certificate')}` : 'Deliver certificates'}
+          onClose={() => setDelivering(null)}
+          onStarted={started => { setDelivering(null); setSelected(new Set()); setNotice(null); setErr(null); setJob(started); void loadFirst() }}
+        />
       )}
 
       {regenerating && (
@@ -653,13 +396,15 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
           certificateIds={regenerating}
           busy={regenBusy}
           onClose={() => setRegenerating(null)}
-          onConfirm={() => void runRegenerate(regenerating)}
+          onConfirm={design => void runRegenerate(regenerating, design)}
+          onReplace={() => { setRedesigning(regenerating); setRegenerating(null) }}
         />
       )}
 
       {deleting && (
         <DeleteDialog
-          certificates={deleting}
+          count={deleting.length}
+          certificates={certs.filter(c => deleting.includes(c.certificateId))}
           busy={deleteBusy}
           onClose={() => setDeleting(null)}
           onConfirm={() => void runDelete(deleting)}
@@ -670,93 +415,144 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
         <RevokeDialog
           certificate={revoking}
           onClose={() => setRevoking(null)}
-          onConfirm={(reason, custom) => act(revoking.certificateId, 'revoke', async () => {
-            await api.revoke(revoking.certificateId, reason, custom); setRevoking(null)
-          })}
+          onConfirm={async (reason, custom) => {
+            await api.revoke(revoking.certificateId, reason, custom)
+            setRevoking(null); setNotice('Certificate revoked.'); await loadFirst()
+          }}
         />
       )}
 
-      {reviewing && (
-        <ReviewSendDialog
-          certificate={reviewing}
-          onClose={() => setReviewing(null)}
-          onConfirm={() => act(reviewing.certificateId, 'retry', async () => {
-            await api.emailCertificate(reviewing.certificateId, true, 'resend_after_review')
-            setReviewing(null)
-          })}
+      {restoring && (
+        <RestoreDialog
+          certificate={restoring} onClose={() => setRestoring(null)}
+          onConfirm={async () => {
+            await api.restore(restoring.certificateId)
+            setRestoring(null); setNotice('Certificate restored. It is valid again.'); await loadFirst()
+          }}
         />
       )}
+
+      {reissuing && (
+        <ReissueDialog
+          api={api} certificate={reissuing} onClose={() => setReissuing(null)}
+          onDone={async created => {
+            setReissuing(null); setNotice(`New certificate ${created.certificateId} made for ${created.attendeeName}. It has not been sent.`); await loadFirst()
+          }}
+        />
+      )}
+
+      {redesigning && (
+        <ReplaceDesignDialog
+          api={api} certificateIds={redesigning} onClose={() => setRedesigning(null)}
+          certificate={redesigning.length === 1 ? certs.find(c => c.certificateId === redesigning[0]) : undefined}
+          onConfirm={async (approved, reason) => {
+            setErr(null); setNotice(null)
+            if (redesigning.length === 1) {
+              const { certificate: made } = await api.reissue(redesigning[0], 'design', reason, approved)
+              setNotice(`New certificate ${made.certificateId} made for ${made.attendeeName}. It has not been sent.`)
+            } else {
+              reportRegenerated(await api.regenerate(redesigning, 'current', approved), redesigning, 'current')
+            }
+            setRedesigning(null); await loadFirst()
+          }}
+        />
+      )}
+
+      {history && <HistoryDialog api={api} certificate={history === 'all' ? null : history} onClose={() => setHistory(null)} />}
     </div>
   )
 }
 
-function Stat({ label, value }: { label: string; value: number }) {
+// ─── One recipient ───────────────────────────────────────────────────────────
+
+function Recipient({ c }: { c: CertificateRecord }) {
   return (
-    <div className="rounded-lg border border-border bg-muted/20 px-3 py-2">
-      <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</div>
-      <div className="text-[18px] font-semibold text-foreground">{value}</div>
-    </div>
+    <span className="block min-w-0 flex-1 text-[13px]">
+      <span className="block break-words font-medium text-foreground">{c.attendeeName}</span>
+      <span className="block break-all text-[12.5px] text-muted-foreground">{c.attendeeEmail || 'No email address'}</span>
+      <span className="block text-[12px] text-muted-foreground">{CERTIFICATE_TYPE_LABELS[c.certificateType]} · {c.certificateId}</span>
+    </span>
   )
 }
 
-/**
- * The one dialog that asks the operator to accept a risk.
- *
- * A certificate reaches this state when a worker claimed it and then died: the provider may
- * or may not have accepted the message, and nothing in the system can tell which. Sending
- * again may deliver a duplicate — so the history is shown BEFORE the button, and the button
- * says what it does.
- */
-function ReviewSendDialog({
-  certificate, onClose, onConfirm,
-}: { certificate: SerializedCertificate; onClose: () => void; onConfirm: () => void }) {
-  const history = certificate.emailHistory ?? []
-  const last = history[history.length - 1]
+function Delivery({ c }: { c: CertificateRecord }) {
+  if (c.status === 'revoked') return <Badge tone="red">Revoked</Badge>
+  if (!certificateStands(c)) return <><Badge tone="gray">Replaced</Badge>{c.replacedBy && <p className="text-[12px] text-muted-foreground">By {c.replacedBy}. No longer valid.</p>}</>
+  const d = c.delivery
+  if (!d) return <span className="text-[12.5px] text-muted-foreground">Not available</span>
+  const overall = overallDelivery(d.email.state, d.whatsapp.state)
   return (
-    <Dialog open onClose={onClose} title="Delivery unknown — review & send">
-      <div className="space-y-3 text-[13px]">
-        <p className="text-muted-foreground">
-          A previous attempt claimed this certificate but never recorded an outcome. The email
-          provider <strong className="text-foreground">may already have accepted it</strong>.
-          Sending again could deliver a duplicate.
-        </p>
-        <dl className="grid grid-cols-3 gap-y-1 rounded-lg border border-border bg-muted/20 px-3 py-2">
-          <dt className="col-span-1 text-muted-foreground">Recipient</dt>
-          <dd className="col-span-2 truncate text-foreground">{certificate.attendeeEmail}</dd>
-          <dt className="col-span-1 text-muted-foreground">Certificate</dt>
-          <dd className="col-span-2 text-foreground">{certificate.certificateId}</dd>
-          <dt className="col-span-1 text-muted-foreground">Attempts</dt>
-          <dd className="col-span-2 text-foreground">{certificate.emailAttempts ?? 0}</dd>
-          <dt className="col-span-1 text-muted-foreground">Last attempt</dt>
-          <dd className="col-span-2 text-foreground">{last ? `${last.status} · ${last.timestamp}` : '—'}</dd>
-          {last?.error && (<>
-            <dt className="col-span-1 text-muted-foreground">Error</dt>
-            <dd className="col-span-2 text-foreground">{last.error}</dd>
-          </>)}
-        </dl>
-        <div className="flex justify-end gap-2 pt-1">
-          <button type="button" className={btnGhost} onClick={onClose}>Cancel</button>
-          <button type="button" className={btnPrimary} onClick={onConfirm}>Send anyway</button>
-        </div>
-      </div>
-    </Dialog>
+    <>
+      <div className="mb-1"><Badge tone={OVERALL_TONE[overall]}>{OVERALL_DELIVERY_LABEL[overall]}</Badge></div>
+      {DELIVERY_CHANNELS.map(channel => {
+        const { state, at, problem } = d[channel], contact = d.contact[channel]
+        const note = problem ?? (contact.ok ? null : contact.problem)
+        return (
+          <div key={channel} className="flex gap-2 text-[12.5px]">
+            <span className="w-[68px] shrink-0 pt-0.5 text-muted-foreground">{CHANNEL_LABEL[channel]}</span>
+            <span className="min-w-0">
+              <Badge tone={STATE_TONE[state]}>{DELIVERY_STATE_LABEL[state]}</Badge>
+              {at && <span className="ml-1.5 text-[12px] text-muted-foreground">{new Date(at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</span>}
+              {channel === 'whatsapp' && d.contact.whatsapp.masked && <span className="ml-1.5 text-[12px] text-muted-foreground">{d.contact.whatsapp.masked}</span>}
+              {note && <span className="block max-w-[300px] leading-snug text-muted-foreground">{note}</span>}
+            </span>
+          </div>
+        )
+      })}
+      {d.contact.excluded && <p className="text-[12.5px] text-amber-700">{d.contact.excluded} It will not be sent.</p>}
+    </>
   )
 }
 
+function RowActions({ c, busy, locked, onDeliver, onDownload, onReissue, onRegenerate, onRevoke, onRestore, onHistory, onDelete }: {
+  c: CertificateRecord; busy: RowAction | undefined
+  /** A delivery is running: another cannot start. */
+  locked: boolean
+  onDeliver: () => void; onDownload: () => void; onReissue: () => void; onRegenerate: () => void; onRevoke: () => void; onRestore: () => void; onHistory: () => void; onDelete: () => void
+}) {
+  const valid = certificateStands(c), spin = <Loader2 className="size-3.5 animate-spin" aria-hidden />
+  const icon = (label: string, node: React.ReactNode, onClick: () => void, extra?: string) => (
+    <button type="button" className={cn(btnGhost, 'size-10 p-0 lg:size-8', extra)} title={label} aria-label={`${label}: ${c.attendeeName}`} disabled={!!busy} onClick={onClick}>{node}</button>
+  )
+  return (
+    <>
+      {valid && <button type="button" className={cn(btnGhost, 'h-10 px-3 lg:h-8')} disabled={!!busy || locked} onClick={onDeliver}><Send className="size-3.5" aria-hidden /> Deliver</button>}
+      {icon('Download', busy === 'download' ? spin : <Download className="size-3.5" aria-hidden />, onDownload)}
+      {/* Corrected details make a NEW certificate; this one becomes "Replaced". */}
+      {valid && icon('Reissue corrected certificate', <FilePenLine className="size-3.5" aria-hidden />, onReissue)}
+      {valid && icon('Regenerate', busy === 'regenerate' ? spin : <RefreshCw className="size-3.5" aria-hidden />, onRegenerate)}
+      {c.status === 'revoked' ? icon('Restore', <RotateCcw className="size-3.5" aria-hidden />, onRestore) : valid && icon('Revoke', <Ban className="size-3.5" aria-hidden />, onRevoke)}
+      {icon('History', <History className="size-3.5" aria-hidden />, onHistory)}
+      {icon('Delete permanently', busy === 'delete' ? spin : <Trash2 className="size-3.5" aria-hidden />, onDelete, 'text-red-600 hover:bg-red-50')}
+    </>
+  )
+}
+
+const REGENERATE_ERRORS: Record<string, string> = {
+  no_active_template:          'no active template with a design',
+  original_design_unavailable: 'the original design is no longer available — choose “Replace with the current design”',
+  revoked:                     'it is revoked',
+  replaced:                    'it was already replaced',
+  not_found:                   'it no longer exists',
+}
+const regenerateError = (code?: string) => (code && REGENERATE_ERRORS[code]) ?? code ?? 'failed'
+
 /**
- * Confirms an in-place regeneration. Destructive in one specific way — it REPLACES the stored
- * PDF — while leaving identity untouched, so the copy states both halves rather than a generic
- * "are you sure".
+ * Two different things, so the consequences shown follow the choice: making the same certificate's file again (its identity
+ * is untouched), or replacing it with a new certificate in the current design, which has its own confirmation: the design is
+ * previewed and approved there first.
  */
 function RegenerateDialog({
-  certificateIds, busy, onClose, onConfirm,
+  certificateIds, busy, onClose, onConfirm, onReplace,
 }: {
   certificateIds: string[]
   busy:      boolean
   onClose:   () => void
-  onConfirm: () => void
+  onConfirm: (design: 'original') => void
+  onReplace: () => void
 }) {
   const many = certificateIds.length > 1
+  const [design, setDesign] = useState<'original' | 'current'>('original')
   return (
     <Dialog
       open
@@ -764,22 +560,24 @@ function RegenerateDialog({
       title={many ? `Regenerate ${certificateIds.length} certificates?` : `Regenerate ${certificateIds[0]}`}
     >
       <div className="space-y-3">
-        <p className="text-[13px] text-muted-foreground">
-          {many
-            ? 'These certificates will be re-rendered using the event’s current active template.'
-            : 'Regenerate this certificate using the event’s current active template?'}
-        </p>
-        <ul className="list-disc space-y-1 pl-5 text-[13px] text-muted-foreground">
-          <li>The stored PDF is replaced.</li>
-          <li>The certificate ID stays the same.</li>
-          <li>The verification link stays the same.</li>
-          <li>No additional certificate is created.</li>
-        </ul>
+        <fieldset className="space-y-2" disabled={busy}>
+          <legend className="sr-only">Design</legend>
+          {([
+            ['original', 'Make the same file again', 'Same details and the design it was issued with, even if the template was edited later.'],
+            ['current', 'Replace with the current design', 'A new certificate takes the place of the current one, which stops being valid.'],
+          ] as const).map(([value, label, hint]) => (
+            <label key={value} className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border px-3 py-2 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
+              <input type="radio" name="regenerate-design" className="mt-1" checked={design === value} onChange={() => setDesign(value)} />
+              <span className="text-[13px]"><span className="font-medium text-foreground">{label}</span><span className="block text-muted-foreground">{hint}</span></span>
+            </label>
+          ))}
+        </fieldset>
+        {design === 'original' ? <Facts items={ORIGINAL_REGENERATION_FACTS} /> : <p className="text-[13px] text-muted-foreground">You preview and approve the design before anything is replaced.</p>}
         <div className="flex justify-end gap-2 pt-1">
           <button type="button" className={btnGhost} disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="button" className={btnPrimary} disabled={busy} onClick={onConfirm}>
+          <button type="button" className={btnPrimary} disabled={busy} onClick={() => (design === 'current' ? onReplace() : onConfirm(design))}>
             {busy ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-            Regenerate
+            {design === 'original' ? 'Regenerate' : 'Continue'}
           </button>
         </div>
       </div>
@@ -799,15 +597,17 @@ function RegenerateDialog({
  * double submission from issuing a second batch.
  */
 function DeleteDialog({
-  certificates, busy, onClose, onConfirm,
+  count, certificates, busy, onClose, onConfirm,
 }: {
+  count:        number
+  /** Those of them that are loaded here: shown by name. */
   certificates: SerializedCertificate[]
   busy:         boolean
   onClose:      () => void
   onConfirm:    () => void
 }) {
-  const many  = certificates.length > 1
-  const first = certificates[0]
+  const many  = count > 1
+  const first = certificates[0] as SerializedCertificate | undefined
   // A long selection is summarised rather than rendered in full — a 200-row dialog scrolls
   // the buttons off screen, and the exact count is the number that matters.
   const shown = certificates.slice(0, 8)
@@ -816,36 +616,38 @@ function DeleteDialog({
     <Dialog
       open
       onClose={onClose}
-      title={many ? `Delete ${certificates.length} certificates?` : `Delete ${first.certificateId}?`}
+      title={many ? `Delete ${count} certificates?` : `Delete ${first?.certificateId ?? 'this certificate'}?`}
     >
       <div className="space-y-3">
-        {!many && (
+        {!many && first && (
           <p className="text-[13px] text-foreground">
             {first.attendeeName}
             <span className="text-muted-foreground"> · {first.attendeeEmail}</span>
           </p>
         )}
-        {many && (
+        {many && shown.length > 0 && (
           <div className="max-h-40 overflow-y-auto rounded-lg border border-border bg-muted/20 px-3 py-2 text-[12px]">
             {shown.map(c => (
               <div key={c.certificateId} className="truncate text-muted-foreground">
                 <span className="text-foreground">{c.attendeeName}</span> · {c.certificateId}
               </div>
             ))}
-            {certificates.length > shown.length && (
+            {count > shown.length && (
               <div className="pt-1 text-muted-foreground">
-                …and {certificates.length - shown.length} more
+                …and {count - shown.length} more
               </div>
             )}
           </div>
         )}
         <p className="text-[13px] text-muted-foreground">
           This permanently removes the certificate record and every asset it owns — the
-          generated PDF and any uploaded participant photo.
+          generated PDF and any uploaded participant photo. The participant is not notified.
         </p>
         <ul className="list-disc space-y-1 pl-5 text-[13px] text-muted-foreground">
+          <li><strong className="text-foreground">{DELETE_CREDIT_FACT}</strong></li>
           <li><strong className="text-foreground">This cannot be undone.</strong></li>
-          <li>The verification link stops working, including copies already emailed.</li>
+          <li>The verification link and QR code stop working, including copies already emailed or printed.</li>
+          <li>Your certificate history keeps a record of this certificate and of its deletion.</li>
           <li>The attendee&rsquo;s registration and their portal photo are not affected.</li>
           <li>The event&rsquo;s certificate template is not affected.</li>
           <li>To keep the record and only invalidate it, use Revoke instead.</li>
@@ -861,7 +663,7 @@ function DeleteDialog({
             {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
             {busy
               ? 'Deleting…'
-              : many ? `Delete ${certificates.length} certificates` : 'Delete certificate'}
+              : many ? `Delete ${count} certificates` : 'Delete certificate'}
           </button>
         </div>
       </div>
@@ -874,30 +676,29 @@ function RevokeDialog({
 }: {
   certificate: SerializedCertificate
   onClose: () => void
-  onConfirm: (reason: RevocationReason, custom?: string) => void
+  onConfirm: (reason: RevocationReason, custom?: string) => Promise<unknown>
 }) {
   const [reason, setReason] = useState<RevocationReason>('duplicate')
   const [custom, setCustom] = useState('')
   return (
-    <Dialog open onClose={onClose} title={`Revoke ${certificate.certificateId}`}>
-      <div className="space-y-3">
+    <ActionDialog
+      title="Revoke this certificate?" confirmLabel="Revoke certificate" busyLabel="Revoking…" tone="danger"
+      disabled={reason === 'other' && !custom.trim()} onClose={onClose} onConfirm={() => onConfirm(reason, custom || undefined)}
+    >
+      <Who certificate={certificate} />
+      <Facts items={REVOKE_FACTS} />
         <div>
-          <label className="mb-1 block text-[13px] text-muted-foreground">Reason</label>
-          <select className={selectCls} value={reason} onChange={e => setReason(e.target.value as RevocationReason)}>
+          <label htmlFor="revoke-reason" className="mb-1 block text-[13px] text-muted-foreground">Reason (shown on the verification page)</label>
+          <select id="revoke-reason" className={selectCls} value={reason} onChange={e => setReason(e.target.value as RevocationReason)}>
             {REVOCATION_REASONS.map(r => <option key={r} value={r}>{REVOCATION_REASON_LABELS[r]}</option>)}
           </select>
         </div>
         {reason === 'other' && (
           <div>
-            <label className="mb-1 block text-[13px] text-muted-foreground">Details</label>
-            <input className={inputCls} value={custom} onChange={e => setCustom(e.target.value)} />
+            <label htmlFor="revoke-details" className="mb-1 block text-[13px] text-muted-foreground">Details</label>
+            <input id="revoke-details" className={inputCls} value={custom} onChange={e => setCustom(e.target.value)} />
           </div>
         )}
-        <div className="flex justify-end gap-2 pt-1">
-          <button type="button" className={btnGhost} onClick={onClose}>Cancel</button>
-          <button type="button" className={btnPrimary} onClick={() => onConfirm(reason, custom || undefined)}>Revoke</button>
-        </div>
-      </div>
-    </Dialog>
+    </ActionDialog>
   )
 }

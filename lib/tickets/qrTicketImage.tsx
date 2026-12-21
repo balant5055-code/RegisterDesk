@@ -10,7 +10,8 @@
 
 import { ImageResponse } from 'next/og'
 import { qrModules } from '@/lib/qr/draw'
-import { hasIndicText, shapeIndicWords, type TextRun } from './indicText'
+import { hasIndicText, hasRightToLeftText, shapeIndicWords, shapeRightToLeftLines, UnsupportedTicketTextError, type TextRun } from './indicText'
+import { drawableText } from './ticketBranding'
 
 export const QR_TICKET_IMAGE_SIZE = 1080
 /** ISO/IEC 18004 — four clear modules on every side. */
@@ -56,7 +57,7 @@ export function qrTicketEventName(raw: string): string {
 export function qrTicketHolderLine(holder: QrTicketImageInput['holder']): string {
   if (!holder) return 'Ticket code'
   const name = qrTicketEventName(holder.name)
-  return name && name.length <= 60 && /^[\u0020-\u024F\u0900-\u097F\u0B80-\u0BFF\u200C\u200D\u2019.…]+$/u.test(name) ? `${name} · ${holder.position}` : holder.position
+  return name && name.length <= 60 && /^[\u0020-\u024F\u0900-\u0D7F\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFE\u200C\u200D\u2019.…]+$/u.test(name) ? `${name} · ${holder.position}` : holder.position
 }
 
 // ─── Text in any script ───────────────────────────────────────────────────────
@@ -66,7 +67,7 @@ const LATIN_EM = 0.56                       // average advance, only to choose a
 
 const runWidth = (r: TextRun) => r.kind === 'path' ? r.widthEm : [...r.text].length * LATIN_EM
 
-/** A line of text that wraps (centred unless told otherwise); Tamil and Devanagari words are drawn from shaped outlines. */
+/** A line of text that wraps (centred unless told otherwise); words in the Indian scripts and Urdu are drawn from shaped outlines. */
 export async function textLine(text: string, sizes: { width: number; max: number; lines: number; color: string; align?: 'center' | 'flex-start' }) {
   const words = hasIndicText(text) ? await shapeIndicWords(text) : null
   if (!words) return null
@@ -74,9 +75,22 @@ export async function textLine(text: string, sizes: { width: number; max: number
   // 0.9: a word that does not fit leaves part of its line empty.
   const size = Math.max(22, Math.min(sizes.max, Math.floor((sizes.width * sizes.lines * 0.9) / total)))
   const box  = (ASCENT + DESCENT) * size
+  if (hasRightToLeftText(text)) {
+    const lines = await shapeRightToLeftLines(text, sizes.width / size, runs => 0.26 + runs.reduce((a, r) => a + runWidth(r), 0))
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', width: sizes.width, color: sizes.color }}>
+        {lines.map((line, i) => <div key={i} style={{ display: 'flex', justifyContent: sizes.align ?? 'center', width: sizes.width }}>{drawWords(line)}</div>)}
+      </div>
+    )
+  }
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: sizes.align ?? 'center', width: sizes.width, color: sizes.color }}>
-      {words.map((runs, w) => (
+      {drawWords(words)}
+    </div>
+  )
+
+  function drawWords(list: TextRun[][]) {
+    return list.map((runs, w) => (
         <div key={w} style={{ display: 'flex', height: box, marginLeft: size * 0.13, marginRight: size * 0.13 }}>
           {runs.map((r, i) => {
             if (r.kind === 'text') return <div key={i} style={{ display: 'flex', fontSize: size, lineHeight: 1, marginTop: size * (ASCENT - LATIN_BASELINE) }}>{r.text}</div>
@@ -86,9 +100,8 @@ export async function textLine(text: string, sizes: { width: number; max: number
             return <img key={i} alt="" width={width} height={box} src={`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`} />
           })}
         </div>
-      ))}
-    </div>
-  )
+    ))
+  }
 }
 /** Where next/og's built-in font puts the baseline in a line of height 1 (em from the top). */
 const LATIN_BASELINE = 0.855
@@ -112,6 +125,8 @@ export function qrSvgDataUri(value: string, box = QR_BOX): { src: string; sizePx
 
 /** Renders the ticket image and returns PNG bytes. Throws when it cannot be rendered. */
 export async function renderQrTicketPng(input: QrTicketImageInput): Promise<Uint8Array> {
+  // A letter no bundled font has would come out blank, or from a font fetched by the letters of the name.
+  if (drawableText(input.eventName) === null) throw new UnsupportedTicketTextError()
   const qr   = qrSvgDataUri(input.qrValue)
   const name = qrTicketEventName(input.eventName)
   const left = Math.round((QR_TICKET_IMAGE_SIZE - qr.sizePx) / 2)

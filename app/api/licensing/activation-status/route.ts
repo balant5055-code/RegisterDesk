@@ -18,6 +18,8 @@ import { authorizeWorkspace } from '@/lib/team/workspace'
 import { summarizeActivationOrder, NO_ACTIVATION } from '@/lib/licensing/activationStatus'
 import { readDraftCoverage } from '@/lib/licensing/draftCoverage'
 import { EMPTY_SELECTION } from '@/lib/licensing/serviceAllowances'
+import { pendingCapacityOrderSelling } from '@/lib/licensing/pendingServicePayment'
+import { millisOfTs } from '@/lib/licensing/licenceOrderExpiry'
 import { readPurchaseHistory } from '@/lib/licensing/purchaseHistory'
 import { adminDb } from '@/lib/firebase/admin'
 
@@ -32,6 +34,7 @@ const EMPTY = {
   paidCapacity: null,
   services: { purchased: { ...EMPTY_SELECTION }, consumed: { ...EMPTY_SELECTION }, remaining: { ...EMPTY_SELECTION } },
   pendingAddon: null,
+  pendingPayment: null,
   purchases: [],
 }
 
@@ -61,9 +64,17 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const purchases = draftSnap?.exists
     ? await readPurchaseHistory({ draftId: eventId, slug, organizerUid: ctx.workspaceUid }).catch(() => [])
     : []
+  // CERT-P1 — the unfinished service payment of a live event, whichever kind of order carries it.
+  const capacityOrder = slug ? await pendingCapacityOrderSelling(slug, ctx.workspaceUid).catch(() => null) : null
+  const open = coverage.pendingAddon?.razorpayOrderId ? coverage.pendingAddon : capacityOrder
+  const pendingPayment = open?.razorpayOrderId ? {
+    orderId: open.orderId, amountPaise: open.razorpayAmountPaise ?? open.amountPaise,
+    startedAt: (ms => (ms === null ? null : new Date(ms).toISOString()))(millisOfTs(open.createdAt)),
+    services: (open.serviceItems ?? []).map(i => ({ service: i.service, quantity: i.quantity })),
+  } : null
   const owner = coverage.activation?.organizerUid ?? coverage.pendingAddon?.organizerUid ?? null
   if (owner !== ctx.workspaceUid) {
-    return NextResponse.json({ ...EMPTY, purchases }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
+    return NextResponse.json({ ...EMPTY, pendingPayment, purchases }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
   }
 
   const activation = summarizeActivationOrder(coverage.activation, ctx.workspaceUid)
@@ -74,6 +85,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     pendingAddon: coverage.pendingAddon
       ? { orderId: coverage.pendingAddon.orderId, amountPaise: coverage.pendingAddon.amountPaise, selection: coverage.pendingAddon.selection ?? null }
       : null,
+    pendingPayment,
     purchases,
   }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
 }

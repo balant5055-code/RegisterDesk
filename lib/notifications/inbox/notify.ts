@@ -117,12 +117,14 @@ export function notifyCertificateJobComplete(args: {
   eventName:    string
   issued:       number
   failed:       number
+  /** Participants who already had a certificate of this type; the run left those alone. */
+  alreadyIssued?: number
 }): Promise<string> {
-  const { workspaceUid, jobId, eventId, eventName, issued, failed } = args
+  const { workspaceUid, jobId, eventId, eventName, issued, failed, alreadyIssued = 0 } = args
   return writeNotification({
     workspaceUid, category: 'certificate', type: 'CERTIFICATE_JOB_COMPLETE',
-    title: failed > 0 ? 'Certificate job finished' : 'Certificates ready',
-    body:  `${issued} certificate${issued === 1 ? '' : 's'} issued for “${eventName}”.${failed > 0 ? ` ${failed} failed.` : ''}`,
+    title: failed > 0 || issued === 0 ? 'Certificate job finished' : 'Certificates ready',
+    body:  `${issued}${alreadyIssued ? ' new' : ''} certificate${issued === 1 ? '' : 's'} issued for “${eventName}”.${alreadyIssued ? ` ${alreadyIssued} already existed.` : ''}${failed > 0 ? ` ${failed} not generated.` : ''}`,
     severity: failed > 0 ? 'warning' : 'success',
     link: eventLink(eventId, 'certificates'),
     eventId: eventId ?? null, eventName,

@@ -365,7 +365,7 @@ describe('POST /api/licensing/checkout/quote', async () => {
     h.draftStatus = 'published'; h.catalog = { whatsapp: CONFIGURED, certificates: CONFIGURED, media: CONFIGURED }
     const r = await (await post({ eventId: 'draftA', capacity: 600, services: { whatsapp: 200 } })).json()
     expect(r.mode).toBe('published')
-    expect(r.published).toEqual({ currentCapacity: 437, sold: 120, eligible: true })
+    expect(r.published).toEqual({ currentCapacity: 437, sold: 120, eligible: true, certificatesOnly: false, blockedReason: null })
     expect(r.capacity.quote).toMatchObject({ kind: 'increase', previousCapacity: 437, capacity: 600, chargeableCapacity: 163, basePaise: 24_450 })
     const wa = priceServiceItem('whatsapp', 200, CONFIGURED)
     expect(r.payable).toMatchObject({ kind: 'capacity_change', totalPaise: r.capacity.quote.totalPaise + wa.totalPaise })
@@ -494,8 +494,8 @@ describe('the License page holds everything; Review takes no money', () => {
   })
   it('the WhatsApp and certificate switches REVEAL their quantity panels; switching off stops buying', () => {
     // RD-EVENT-COMMERCE-05E — a submitted event's quantity panels also need "Unlock to edit".
-    expect(lic).toContain('open={payg.whatsappEnabled && !locked}')
-    expect(lic).toContain('open={payg.certEnabled && !locked}')
+    expect(lic).toContain('open={payg.whatsappEnabled && !locked && !certificatesOnly}')
+    expect(lic).toContain('open={(payg.certEnabled || certificatesOnly) && !locked}')
     expect(lic).toContain("if (!value && field === 'whatsappEnabled') setQty('whatsapp', 0)")
     expect(lic).toContain("if (!value && field === 'certEnabled') setQty('certificates', 0)")
   })
@@ -642,7 +642,9 @@ describe('COMMERCE-03 · server guarantees', () => {
   it('published purchase: submitted-only, owned, live, sold floor, stale guard, quantities only', () => {
     expect(pub).toContain("if (!isSubmittedDraftStatus(draftSnap.get('status'))) {")
     expect(pub).toContain('if (!ev || ev.uid !== uid) return fail(404')
-    expect(pub).toContain('if (!isPurchaseEligibleLifecycle(ev)) return fail(409')
+    // CERT-P1 — not live ⇒ refused, except certificates only after registrations close / completion
+    expect(pub).toContain('const certificatesOnly = !isPurchaseEligibleLifecycle(ev)')
+    expect(pub).toContain('if (certificatesOnly && !isCertificatePurchaseLifecycle(ev.lifecycleStatus)) return fail(409')
     expect(pub).toContain("if (q.quote.capacity < sold) {")
     // RD-COUPON-COMBINED — without a coupon the list total is compared here; with one, each branch compares the
     // discounted payable itself (purchaseAddon / createCapacityChangeOrder) before any Razorpay order exists.
@@ -676,7 +678,7 @@ describe('COMMERCE-03 · server guarantees', () => {
     // v1: capacity + services at list; v2 (combined coupon): the engine's verified payable over the same lines.
     expect(cap).toContain('const payablePaise = v2Fields ? v2Fields.amountPaise : quote.totalPaise + servicesTotal')
     expect(cap).toContain('const razorpayAmountPaise = payablePaise')
-    expect(cap).toContain('txnApplyServiceItems(txn, ledgerSnap, { draftId: order.allowanceDraftId, organizerUid, orderId, items: serviceItems })')
+    expect(cap).toContain('txnApplyServiceItems(txn, ledgerSnap, { draftId: order.allowanceDraftId, organizerUid, orderId, items: serviceItems, clearPendingAddon: twinAddon !== null })')
     expect(code('app/api/licensing/capacity/confirm/route.ts')).toContain('const orderTotal = v2 ? (v2.ok ? v2.payablePaise : -1) : charge.totalPaise + sumServiceItems(serviceItems)')
   })
   it('RD-PHOTO-01 · paid media units ARE the photo capacity at the upload boundary (transactional gate)', () => {

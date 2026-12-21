@@ -77,9 +77,10 @@ const Money = ({ v, est }: { v: number | null; est?: boolean }) =>
 
 type Loaded = { ok: true; data: SettlementQueueResponse } | { ok: false; error: string; status: number }
 
-export default function SettlementQueuePage() {
-  const [draft, setDraft] = useState<Filters>(DEFAULTS)
-  const [applied, setApplied] = useState<Filters>(DEFAULTS)
+export default function SettlementQueuePage({ initialEvent = null }: { initialEvent?: string | null } = {}) {
+  const start: Filters = initialEvent ? { ...DEFAULTS, event: { id: initialEvent, label: initialEvent } } : DEFAULTS
+  const [draft, setDraft] = useState<Filters>(start)
+  const [applied, setApplied] = useState<Filters>(start)
   const [data, setData] = useState<SettlementQueueResponse | null>(null)
   const [rows, setRows] = useState<QueueRow[]>([])
   const [error, setError] = useState<{ text: string; validation: boolean } | null>(null)

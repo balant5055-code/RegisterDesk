@@ -49,6 +49,8 @@ import { deriveStoredEventCapacity } from '@/lib/registrations/capacity'
 import { effectiveCapacityUnit, capacityUnitsFor, bookingHeadcount, exceedsCapacity } from '@/lib/registrations/capacityUnit'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock, LICENCE_INACTIVE } from '@/lib/licensing/licenceRegistrationBlock'
+import { eventControlsRef, isRestrictedIn } from '@/lib/events/serviceRestrictionGate'
+import { REGISTRATIONS_RESTRICTED } from '@/lib/events/serviceRestrictions'
 import { deletionGateRef, settlementRefusedByDeletionGate, EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import { preSettlementRefundEvidence, pendingPreSettlementRefunds, reconcilePendingPreSettlementRefunds, REFUNDED_BEFORE_SETTLEMENT, REFUND_PENDING_AT_GATEWAY } from '@/lib/payments/preSettlementRefund'
 import { checkRegistrationGate }     from '@/lib/registrations/gate'
@@ -577,9 +579,10 @@ export async function settleCapturedRegistration(args: {
         // Phase 2: the base counter is deliberately NOT read here (GA-7C P1-4) — it is read
         // below only when a capacity limit actually gates this registration, so uncapped
         // settlements don't abort each other on a single hot document.
-        const [eventSnap, licenceSnap, emailClaimSnap, ticketClaimSnap, deletionGateSnap] = await Promise.all([
+        const [eventSnap, licenceSnap, emailClaimSnap, ticketClaimSnap, deletionGateSnap, controlsSnap] = await Promise.all([
           txn.get(eventRef), txn.get(licenceRef), txn.get(emailClaimRef), txn.get(ticketCodeClaimRef),
           deletionGate ? txn.get(deletionGate) : Promise.resolve(null),
+          txn.get(eventControlsRef(intent.eventSlug)),
         ])
         // F-01 follow-up — no new registration while the event is being permanently deleted. The deletion commits
         // its gate BEFORE it reads or deletes anything, and this read conflicts with that write: a settlement
@@ -591,6 +594,8 @@ export async function settleCapturedRegistration(args: {
         // THIS transaction; the refusal parks the captured payment for Super Admin review (never an
         // automatic refund), exactly like a full event.
         if (licenceRegistrationBlock(licenceSnap.data())) throw new CapacityExceededError(LICENCE_INACTIVE)
+        // RD-E360-P5 — new registrations paused by a Super Admin: the same refusal, the same hold for review.
+        if (isRestrictedIn(controlsSnap?.data(), 'registrations')) throw new CapacityExceededError(REGISTRATIONS_RESTRICTED)
         const phoneClaimSnap = phoneClaimRef ? await txn.get(phoneClaimRef) : null
         const couponSnap     = couponRef     ? await txn.get(couponRef)     : null
         // RD-REG-DOCS-01 — the documents verified at create-order (permission checked there, before

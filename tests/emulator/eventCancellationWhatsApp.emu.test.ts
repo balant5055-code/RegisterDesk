@@ -778,4 +778,18 @@ describeEmu('Phase 5F.2 · event cancellation WhatsApp (real Firestore, Meta stu
     }
     expect((await adminView()).body.monitoring.breakdown.partial).toBe(false)   // back to exact below the limit
   }, T)
+
+  it('RD-E360-P5 · WhatsApp restricted by a Super Admin: the cancellation email goes, no WhatsApp and no charge', async () => {
+    await setPlatform(record())
+    const slug = `${P}-restricted`
+    await seedEvent(slug, { cancelSwitch: true })
+    const a = await seedReg(slug)
+    await db.doc(`eventAdminControls/${slug}`).set({ serviceRestrictions: { whatsapp: { restricted: true } } })
+    await statusCancel(slug)
+    await drainAll()
+    expect(emailsTo(a.email)).toHaveLength(1)
+    expect(waFor(a.phone)).toHaveLength(0)
+    expect(await ledger(slug)).toMatchObject({ purchased: 10, consumed: 0 })
+    await db.doc(`eventAdminControls/${slug}`).delete()
+  }, T)
 })

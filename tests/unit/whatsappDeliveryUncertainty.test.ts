@@ -88,6 +88,15 @@ function providerResult(): Doc {
     case 'throw':            throw new Error('socket hang up')
   }
 }
+// CERT-P4 — the certificate's own claim (whatsappClaim) is exercised against real Firestore in
+// tests/emulator/certificateDelivery.emu.test.ts; here it is always granted as a first attempt, so this file keeps
+// testing what it was written for: the hold and log handling around Meta.
+vi.mock('@/lib/certificates/whatsappClaim', async orig => ({
+  ...(await orig<typeof import('@/lib/certificates/whatsappClaim')>()),
+  claimCertificateWhatsApp: async (certificateId: string) => ({ ok: true, claim: { unitKey: `wa_cert_${certificateId}`, certificate: {}, previous: null } }),
+  undoWhatsAppClaim: async () => {},
+  recordCertificateWhatsApp: async () => {},
+}))
 vi.mock('@/lib/whatsapp', () => ({
   getMetaProvider: async () => ({
     phoneNumberId: 'PN', apiVersion: 'v21.0',

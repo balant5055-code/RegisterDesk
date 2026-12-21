@@ -269,10 +269,8 @@ describeEmu('Team Registration 2.0 · Phase 7 — member tickets, notifications 
     certs = await certsOf(R.team)
     expect(certs).toHaveLength(3)
     expect(((await db.doc(`eventServiceAllowances/${D}`).get()).data()!.certificates as Json).consumed).toBe(3)
-    // The automatic WhatsApp never fires for a member certificate (no verified phone) — except member 1's own: the
-    // lead IS the booking holder and the booking's phone is theirs (final-audit H3).
-    expect(h.waCerts.filter(id => certs.some(c => c.certificateId === id)))
-      .toEqual(certs.filter(c => c.memberId === `${R.team}_m1`).map(c => c.certificateId))
+    // CERT-P4 — generating sends no WhatsApp at all (a confirmed delivery does, still only to the holder: member 1).
+    expect(h.waCerts).toEqual([])
   }, T)
 
   it('CERTIFICATE ELIGIBILITY · attendance is the member’s own; a refunded booking gets none', async () => {
@@ -289,7 +287,7 @@ describeEmu('Team Registration 2.0 · Phase 7 — member tickets, notifications 
     expect(r.created).toBe(true)
     expect(r.certificate).not.toHaveProperty('memberId')
     expect((await C.findCertificate(D, R.solo, 'participation'))!.certificateId).toBe(r.certificate.certificateId)
-    expect(h.waCerts).toContain(r.certificate.certificateId)   // the individual WhatsApp path is unchanged
+    expect(h.waCerts).not.toContain(r.certificate.certificateId)   // CERT-P4 — generating sends nothing
     expect(await C.findCertificate(D, R.team, 'participation')).toBeNull()
     expect((await C.findCertificate(D, R.team, 'participation', `${R.team}_m2`))!.attendeeName).toBe('Bala Member')
   }, T)

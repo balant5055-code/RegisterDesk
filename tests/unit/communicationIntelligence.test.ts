@@ -387,7 +387,9 @@ describe('RD-ANALYTICS-12-28 · reminder and certificate coverage', () => {
   })
 
   it('42 · certificates issued is an aggregate; downloaded is withheld past the cap, not the first CAP rows', () => {
-    expect(ENGINE).toMatch(/collection\(CERT_COLLECTIONS\.CERTIFICATES\)\s*\.where\('eventId', '==', eventId\)\.count\(\)\.get\(\)/)
+    // CERT-P3 — two aggregates: every certificate, less those another one took the place of.
+    expect(ENGINE).toMatch(/Promise\.all\(\[certCount\(certBase\), certCount\(certBase\.where\('status', '==', 'replaced'\)\)\]\)/)
+    expect(ENGINE).toContain('q.count().get()')
     expect(ENGINE).toContain(".where('eventId', '==', eventId).limit(CAP + 1).get()")
     expect(ENGINE).toMatch(/if \(certs\.docs\.length > CAP\) \{\s*certComplete = false\s*certDownloaded = null/)
     expect(ENGINE).not.toContain(".where('eventId', '==', eventId).limit(CAP).get()")

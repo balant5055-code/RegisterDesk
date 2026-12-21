@@ -26,6 +26,7 @@ import { CustomHero } from './CustomHero'
 import { CustomRegisterCard } from './CustomRegisterCard'
 import { CustomAdmission } from './CustomAdmission'
 import { CustomMobileBar } from './CustomMobileBar'
+import { CustomDownloads } from './CustomDownloads'
 import {
   AboutBlock, FilmBlock, ProgrammeBlock, SpeakersBlock, VenueBlock, OrganizerBlock,
   GalleryBlock, SponsorsBlock, EssentialsBlock, FaqBlock,
@@ -107,6 +108,9 @@ export function CustomTemplate(props: EventDetailProps) {
             )}
 
             {showSponsors && <SponsorsBlock sponsors={sponsors} />}
+
+            {/* RD-DOWNLOADS-01: always rendered — links to the ticket and certificate lookup pages. */}
+            <CustomDownloads slug={slug} lifecycleStatus={props.lifecycleStatus} />
 
             <EssentialsBlock
               language={props.language}

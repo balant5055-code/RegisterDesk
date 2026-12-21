@@ -15,6 +15,12 @@ const h = vi.hoisted(() => ({
   script: [] as Array<Record<string, unknown> | 'throw'>,
   calls: 0, hooks: [] as string[], provider: 'ses' as 'ses' | 'resend',
 }))
+// RD-E360-P5 — no service of these events is restricted (the restriction itself: serviceRestrictions.test.ts and the emulator suites).
+vi.mock('@/lib/events/serviceRestrictionGate', () => ({
+  isServiceRestricted: async () => false,
+  isEmailRestrictedForBulk: async () => false,
+  ServiceRestrictedError: class ServiceRestrictedError extends Error {},
+}))
 vi.mock('@/lib/notifications/providerResolver', () => ({
   resolveProvider: () => ({
     sendCustomEmail: async () => {

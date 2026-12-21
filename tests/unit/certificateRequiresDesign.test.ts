@@ -34,6 +34,13 @@ const DESIGNED = {
   }],
 }
 
+// RD-E360-P5 — no service of these events is restricted (the restriction itself: serviceRestrictions.test.ts and the emulator suites).
+vi.mock('@/lib/events/serviceRestrictionGate', () => ({
+  isServiceRestricted: async () => false,
+  isEmailRestrictedForBulk: async () => false,
+  ServiceRestrictedError: class ServiceRestrictedError extends Error {},
+}))
+vi.mock('@/lib/certificates/eventGate', () => ({ isEventCancelled: async () => false, EventCancelledError: class EventCancelledError extends Error {} }))
 vi.mock('@/lib/firebase/admin', () => ({
   adminDb: { doc: () => ({ get: async () => ({ exists: false }) }), collection: () => ({}) },
   adminAuth: {},
@@ -166,6 +173,6 @@ describe('re-render guards', () => {
     activeTemplate = template({ version: 1, canvas: { width: 800, height: 600 }, elements: [] })
 
     await expect(regenerateCertificate('RDC-2026-OLD'))
-      .resolves.toMatchObject({ ok: false, error: 'no_active_template' })
+      .resolves.toMatchObject({ ok: false, error: 'original_design_unavailable' })
   })
 })

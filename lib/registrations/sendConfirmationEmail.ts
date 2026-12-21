@@ -235,7 +235,7 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
       feeBreakdown: buildAttendeeFeeBreakdown(financials) ?? undefined,
       meetingAccess: meetingAccess ?? undefined,
       teamTickets,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: eventSlug })
 
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) {

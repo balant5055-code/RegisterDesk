@@ -195,8 +195,10 @@ describe('7 & 12 · captured payment can never produce a second order', () => {
       .join('\n')
     const retryLines = code.split('\n').filter(l => l.includes('canRetry: true'))
     // 'failed' (already refunded) · 'awaiting_payment' (the provider holds nothing) ·
-    // 'no_order' (the attempt never claimed an order, so checkout never opened).
-    expect(retryLines.length).toBe(3)
+    // 'no_order' (the attempt never claimed an order, so checkout never opened) ·
+    // RD-E360-P5 'refunded' (a held payment that went back in full, proven by the hold record).
+    expect(retryLines.length).toBe(4)
+    expect(code).toMatch(/held === 'refunded'\s*\? \{ state: 'refunded', canRetry: true \}\s*: \{ state: 'on_hold', canRetry: false/)
     // RD-PAYMENT-CASHFREE-CHECKOUT-06 — a payment IN FLIGHT is not one of them. Cashfree's
     // PENDING must never be offered as retryable, or the attendee is invited to pay twice.
     expect(code).toMatch(/state: 'payment_pending', canRetry: false/)
@@ -357,7 +359,7 @@ describe('CRITICAL · no path from "payment may have succeeded" to a second orde
   })
 
   it('the unresolved card offers only "check status" — no control that can create an order', () => {
-    const card = src.slice(src.indexOf('{unresolvedPayment ? ('), src.indexOf('paymentRecovery ? ('))
+    const card = src.slice(src.indexOf('{unresolvedPayment?.hold ? ('), src.indexOf('paymentRecovery ? ('))
     // Comments explain the card; only CODE can create an order, so strip them first.
     const code = card.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     expect(card).toMatch(/checkPaymentStatus\(\)/)
@@ -380,7 +382,7 @@ describe('CRITICAL · no path from "payment may have succeeded" to a second orde
   })
 
   it('a 409 PAYMENT_IN_PROGRESS from create-order parks instead of surfacing a retry', () => {
-    expect(src).toMatch(/orderJson\?\.reason === 'PAYMENT_IN_PROGRESS'[\s\S]{0,240}rememberPayment\(\{/)
+    expect(src).toMatch(/orderJson\?\.reason === 'PAYMENT_IN_PROGRESS'[\s\S]{0,240}const parked: ParkedPayment = \{[\s\S]{0,240}rememberPayment\(parked\)\s*await checkPaymentStatus\(parked\)[^\n]*\s*return/)
   })
 
   it('alreadyRegistered routes to the ticket, never to Razorpay', () => {

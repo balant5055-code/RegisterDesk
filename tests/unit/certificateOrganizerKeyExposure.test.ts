@@ -31,6 +31,9 @@ vi.mock('@/lib/certificates/generate', () => ({
   generateCertificate: async () => ({ certificate: stored, created: true }),
   CertificateInProgressError: class extends Error {}, CertificateTemplateNotDesignedError: class extends Error {}, CertificateAllowanceExhaustedError: class extends Error {},
 }))
+vi.mock('@/lib/certificates/templateVersions', () => ({ ensureTemplateVersion: async () => ({ templateId: 't', versionId: 't_1' }) }))
+vi.mock('@/lib/certificates/templateValidation', () => ({ templateDesignIssues: () => [], TEMPLATE_INVALID_CODE: 'x' }))
+vi.mock('@/lib/certificates/typeConflict', () => ({ findTypeConflict: async () => null, typeConflictBody: () => ({}) }))
 vi.mock('@/lib/certificates/memberCertificates', () => ({ memberCertificateTargets: async () => h.members, memberCertificateInput: (b: object) => b }))
 vi.mock('@/lib/config/resolveFeatureFlags', () => ({ getFeatureFlags: async () => ({ certificates: true }) }))
 

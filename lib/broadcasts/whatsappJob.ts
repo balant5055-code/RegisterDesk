@@ -13,6 +13,8 @@
 
 import { whatsappBroadcastSendBlock, WHATSAPP_SKIP_REASONS, type WhatsAppBroadcastBlock } from '@/lib/whatsapp/broadcastConsent'
 import { isBroadcastOff, WHATSAPP_PREFERENCE_SKIP_REASON } from '@/lib/whatsapp/notificationPreferences'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE, restrictedSkipReason } from '@/lib/events/serviceRestrictions'
 import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 import { recipientPhoneKeyFields } from '@/lib/whatsapp/recipientKey'
 import { FieldPath, FieldValue } from 'firebase-admin/firestore'
@@ -345,12 +347,16 @@ export function whatsAppBroadcastStrategy(): JobStrategy<WhatsAppBroadcastJob, W
 
       // The organizer's preference as it is NOW: turned off while the job runs ⇒ everyone left is skipped (final, like
       // STOP) and settlement returns their units. Cannot read ⇒ not sent.
-      let typeOff: boolean
-      try { typeOff = isBroadcastOff(await freshEventForPreferences(job.eventSlug), job) }
+      // RD-E360-P5 — a Super Admin's restriction, likewise.
+      let typeOff: boolean, restricted: boolean
+      try {
+        const [ev, r] = await Promise.all([freshEventForPreferences(job.eventSlug), isServiceRestricted(job.eventSlug, 'whatsapp')])
+        typeOff = isBroadcastOff(ev, job); restricted = r
+      }
       catch { return { ok: false, error: 'WhatsApp preferences could not be checked; not sent' } }
-      if (typeOff) {
-        await recipientRef.update({ skipped: true, skipReason: 'organizer_disabled' }).catch(() => undefined)
-        await writeBroadcastLog(`bcskip_${job.jobId}_${item.__id}`, { ...baseLog, status: 'skipped', error: WHATSAPP_PREFERENCE_SKIP_REASON, costPaise: 0 })
+      if (typeOff || restricted) {
+        await recipientRef.update({ skipped: true, skipReason: restricted ? restrictedSkipReason('whatsapp') : 'organizer_disabled' }).catch(() => undefined)
+        await writeBroadcastLog(`bcskip_${job.jobId}_${item.__id}`, { ...baseLog, status: 'skipped', error: restricted ? SERVICE_RESTRICTED_MESSAGE.whatsapp : WHATSAPP_PREFERENCE_SKIP_REASON, costPaise: 0 })
         return { ok: true, skipped: true }
       }
 

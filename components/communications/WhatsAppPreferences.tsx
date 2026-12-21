@@ -34,7 +34,7 @@ const GROUPS: { title: string; hint?: string; items: { key: WhatsAppCategory; la
   },
   {
     title: 'Certificates',
-    items: [{ key: 'certificateReady', label: 'Certificate ready', description: 'When a new certificate is created and you switch the notification on as you generate, with a link to the certificate page.' }],
+    items: [{ key: 'certificateReady', label: 'Certificate ready', description: 'When you deliver certificates from the event’s certificate Recipients, with a link to the certificate page. Generating certificates sends nothing.' }],
   },
   {
     title: 'Event cancellation',

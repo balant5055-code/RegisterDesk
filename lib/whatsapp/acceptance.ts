@@ -44,7 +44,8 @@ export const WHATSAPP_BROADCAST_JOBS_COLLECTION = 'whatsappBroadcastJobs'
 export type AcceptanceRef =
   | { kind: 'broadcast'; jobId: string; recipientId: string }
   | { kind: 'registration'; registrationId: string; unitKey?: string }
-  | { kind: 'certificate'; certificateId: string; registrationId: string }
+  /** `unitKey` — CERT-P4: the attempt's own hold, when it is not the certificate's first. */
+  | { kind: 'certificate'; certificateId: string; registrationId: string; unitKey?: string }
   /**
    * Phase 5A.1 — a FREE platform → organizer message. It names the ONE log row the sender wrote
    * (id `waorg_…`), so Meta's status webhook can settle that row's unknown outcome. It never points
@@ -68,7 +69,7 @@ export function callbackDataFor(ref: AcceptanceRef): string {
   switch (ref.kind) {
     case 'broadcast':    return `rd1:bc:${ref.jobId}:${ref.recipientId}`
     case 'registration': return `rd1:reg:${ref.registrationId}${ref.unitKey ? `:${ref.unitKey}` : ''}`
-    case 'certificate':  return `rd1:cert:${ref.certificateId}:${ref.registrationId}`
+    case 'certificate':  return `rd1:cert:${ref.certificateId}:${ref.registrationId}${ref.unitKey ? `:${ref.unitKey}` : ''}`
     case 'organizer':    return `rd1:org:${ref.logId}`
     case 'event_cancel': return `rd1:evc:${ref.registrationId}:${ref.cancelledAtMs}`
     case 'member_ticket': return `rd1:mem:${ref.registrationId}:${ref.memberId}`
@@ -83,7 +84,9 @@ export function parseCallbackData(raw: unknown): AcceptanceRef | null {
   if (p[1] === 'reg' && (p.length === 3 || p.length === 4) && SAFE.test(p[2]) && (p.length === 3 || SAFE.test(p[3]))) {
     return { kind: 'registration', registrationId: p[2], ...(p.length === 4 ? { unitKey: p[3] } : {}) }
   }
-  if (p[1] === 'cert' && p.length === 4 && SAFE.test(p[2]) && SAFE.test(p[3])) return { kind: 'certificate', certificateId: p[2], registrationId: p[3] }
+  if (p[1] === 'cert' && (p.length === 4 || p.length === 5) && SAFE.test(p[2]) && SAFE.test(p[3]) && (p.length === 4 || SAFE.test(p[4]))) {
+    return { kind: 'certificate', certificateId: p[2], registrationId: p[3], ...(p.length === 5 ? { unitKey: p[4] } : {}) }
+  }
   if (p[1] === 'org' && p.length === 3 && SAFE.test(p[2]) && p[2].startsWith(ORGANIZER_WA_LOG_PREFIX)) return { kind: 'organizer', logId: p[2] }
   if (p[1] === 'mem' && p.length === 4 && SAFE.test(p[2]) && SAFE.test(p[3])) return { kind: 'member_ticket', registrationId: p[2], memberId: p[3] }
   if (p[1] === 'evc' && p.length === 4 && SAFE.test(p[2]) && /^[1-9][0-9]{0,15}$/.test(p[3]) && Number.isSafeInteger(Number(p[3]))) {

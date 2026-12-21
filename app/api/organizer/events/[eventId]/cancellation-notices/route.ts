@@ -16,6 +16,7 @@ import { eventSlugForDraft } from '@/lib/registrations/eventCancellationProtecti
 import { getEventCancellationNoticeSummary } from '@/lib/notifications/cancellationMonitoring'
 import { recoverFailedCancellationEmails } from '@/lib/notifications/cancellationEmailRecovery'
 import { cancellationWhatsAppPlatformProblem } from '@/lib/whatsapp/eventCancellation'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const
 
@@ -79,6 +80,10 @@ export async function POST(req: NextRequest, context: { params: Promise<{ eventI
     return NextResponse.json({ success: false, error: 'This event is not cancelled, so there are no cancellation emails to resend.' }, { status: 409, headers: NO_STORE })
   }
   try {
+    // RD-E360-P5 — while a Super Admin restricts email nothing would go out: say so, and re-arm nothing
+    if (await isServiceRestricted(slug, 'email')) {
+      return NextResponse.json({ success: false, error: 'Email has been restricted for this event by RegisterDesk, so nothing was sent. You can resend these emails once it is allowed again.' }, { status: 409, headers: NO_STORE })
+    }
     const r = await recoverFailedCancellationEmails(slug, at.toMillis(), authz.callerUid || uid)
     return NextResponse.json({ success: true, found: r.found, resent: r.armed, refused: r.refused, more: r.more }, { headers: NO_STORE })
   } catch (err) {

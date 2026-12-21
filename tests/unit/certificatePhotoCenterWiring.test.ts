@@ -183,7 +183,9 @@ describe('the session tells the client whether a photo can appear at all', () =>
   })
 
   it('resolves the template with the SAME precedence the renderer uses', () => {
-    expect(src).toMatch(/cert\.templateId[\s\S]{0,200}getTemplateById\(cert\.templateId\)[\s\S]{0,120}getActiveTemplate\(/)
+    // CERT-P2 — one resolver for both: the version the certificate was issued with.
+    expect(src).toContain('await resolveIssuedTemplate(cert)')
+    expect(readFileSync(resolve(process.cwd(), 'lib/certificates/generate.ts'), 'utf8')).toContain('await resolveIssuedTemplate(existing)')
   })
 
   it('returns photoSupported alongside the grant', () => {

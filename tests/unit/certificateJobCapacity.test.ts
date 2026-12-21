@@ -35,7 +35,7 @@ describe('RD-CERT-JOB-CAPACITY-01 · certificateJobCapacityDecision', () => {
 describe('RD-CERT-JOB-CAPACITY-01 · route contract', () => {
   const route = read('app/api/organizer/events/[eventId]/certificates/jobs/route.ts')
   it('checks BEFORE creating the job, refuses with 402, and treats an unreadable ledger as "accept" (reservation decides)', () => {
-    const check = route.indexOf('certificateJobCapacityDecision(capacity, needAtLeast)')
+    const check = route.indexOf('certificateJobCapacityDecision(capacity, needAtLeast, limitToCredits)')
     expect(check).toBeGreaterThan(-1)
     expect(check).toBeLessThan(route.indexOf('const job = await createJob('))
     expect(route).toContain('if (!decision.ok) return NextResponse.json(decision.body, { status: 402 })')

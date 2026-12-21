@@ -2350,7 +2350,11 @@ describeEmu('RD-EVENT-COMMERCE-02 · prepaid services on real Firestore', () => 
       await seedPublished(d, slug, { capacity: 437 }); await setPhotos(d, 500)
       const a = await buy(d, 2000)
       const oA = lastOrder()
+      // CERT-P1 — the purchase route no longer opens a second order for the same service, so two open orders exist only if
+      // they were opened before that rule: the add-on is hidden from the route while the capacity order is made.
+      await adminDb.doc(`eventServiceAllowances/${d}`).update({ pendingAddonOrderId: null })
       const b = await json(await pubPurchase(req({ eventId: d, capacity: 600, services: { media: 2000 } })))
+      await adminDb.doc(`eventServiceAllowances/${d}`).update({ pendingAddonOrderId: a.body.orderId })
       const oB = lastOrder()
       expect(a.status).toBe(200); expect(b.status).toBe(200); expect(b.body.confirmVia).toBe('capacity')
       expect((await pay(oA, d, a.body.orderId as string)).status).toBe(200)
@@ -2364,7 +2368,9 @@ describeEmu('RD-EVENT-COMMERCE-02 · prepaid services on real Firestore', () => 
       await seedPublished(e, slugE, { capacity: 437 }); await setPhotos(e, 500)
       const a2 = await buy(e, 2000)
       const oA2 = lastOrder()
+      await adminDb.doc(`eventServiceAllowances/${e}`).update({ pendingAddonOrderId: null })
       const b2 = await json(await pubPurchase(req({ eventId: e, capacity: 600, services: { media: 2000 } })))
+      await adminDb.doc(`eventServiceAllowances/${e}`).update({ pendingAddonOrderId: a2.body.orderId })
       const oB2 = lastOrder()
       expect((await payCap(oB2, e, b2.body.orderId as string)).status).toBe(200)
       expect(await photosOf(e)).toBe(2500)

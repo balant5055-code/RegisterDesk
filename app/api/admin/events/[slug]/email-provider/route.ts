@@ -8,7 +8,7 @@
 // authorities behind one contract. This route does exactly one thing.
 //
 // ═══ TRUST BOUNDARY ══════════════════════════════════════════════════════════
-// The body may carry ONE key with ONE of two enum values. It can never supply an API
+// The body may carry ONE setting with ONE of two enum values (and a reason for the audit). It can never supply an API
 // key, a provider URL, a credential or an arbitrary provider name — `isEmailProviderName`
 // is the only thing that decides what is acceptable, and it is the same guard the send
 // path uses. Nothing about provider credentials is read or returned here.
@@ -23,8 +23,8 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
-import { resolveAdminUid }           from '@/lib/admin/auth'
-import { logAdminAction }            from '@/lib/admin/audit'
+import { parseFinancialReason, reasonErrorResponse, requireSuperAdmin } from '@/lib/admin/financialGuard'
+import { stageAdminAudit }           from '@/lib/admin/audit'
 import {
   isEmailProviderName, parseEmailProviderName, type EmailProviderName,
 } from '@/lib/email/providerName'
@@ -37,6 +37,7 @@ interface RouteContext {
 
 interface PatchBody {
   emailProvider?: unknown
+  reason?: unknown
 }
 
 export interface AdminEmailProviderPatchResponse {
@@ -45,8 +46,8 @@ export interface AdminEmailProviderPatchResponse {
 }
 
 export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
-  const adminUid = await resolveAdminUid(req.headers.get('authorization'))
-  if (!adminUid) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  const guard = await requireSuperAdmin(req)
+  if (guard.response) return guard.response
 
   const { slug } = await ctx.params
 
@@ -63,24 +64,37 @@ export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextRe
     )
   }
 
-  const ref  = adminDb.collection('events').doc(slug)
-  const snap = await ref.get()
-  if (!snap.exists) return NextResponse.json({ error: 'Event not found' }, { status: 404 })
+  // RD-E360-P7 — a reason is required, and recorded with the change.
+  const given = parseFinancialReason(body.reason)
+  if (!given.ok) return reasonErrorResponse(given)
 
-  // Recorded before the write so the audit trail carries the real transition. Read through
-  // the shared parser, so a legacy event with no stored value audits honestly as 'ses'.
-  const previous = parseEmailProviderName((snap.data() as { emailProvider?: unknown } | undefined)?.emailProvider)
-
-  // Single-field update. Never set() — that would overwrite the whole event document.
-  await ref.update({ emailProvider })
-
-  void logAdminAction({
-    adminUid,
-    action:     'event.email_provider_changed',
-    entityType: 'event',
-    entityId:   slug,
-    metadata:   { from: previous, to: emailProvider },
-  }).catch((err: unknown) => console.error('[audit] email-provider log failed:', err))
+  const ref = adminDb.collection('events').doc(slug)
+  let found: boolean
+  try {
+    // The change and its audit record commit together: a failed audit write changes nothing.
+    found = await adminDb.runTransaction(async txn => {
+      const snap = await txn.get(ref)
+      if (!snap.exists) return false
+      // The real transition, read through the shared parser so an event with no stored value is honestly
+      // reported as having been on 'ses'.
+      const previous = parseEmailProviderName(snap.data()?.emailProvider)
+      txn.update(ref, { emailProvider })
+      stageAdminAudit(txn, {
+        adminUid: guard.uid,
+        actorRole: 'super_admin',
+        action:     'event.email_provider_changed',
+        entityType: 'event',
+        entityId:   slug,
+        reason:     given.reason,
+        metadata:   { from: previous, to: emailProvider },
+      })
+      return true
+    })
+  } catch (err) {
+    console.error('[admin/events/email-provider] update failed', err instanceof Error ? err.name : typeof err)
+    return NextResponse.json({ error: 'Could not save the change. Nothing was changed.' }, { status: 500 })
+  }
+  if (!found) return NextResponse.json({ error: 'Event not found' }, { status: 404 })
 
   return NextResponse.json({
     slug,

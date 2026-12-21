@@ -91,11 +91,14 @@ type Params = { params: Promise<{ certificateId: string }> }
  * and produce byte-identical content, so the second PutObject is a harmless overwrite. No
  * lock, no claim, no lease.
  *
+ * THE DESIGN VERSION is part of it once the certificate records one, so replacing the design replaces this file too.
+ * Certificates from before versioning keep the key (and the file) they already have.
+ *
  * The key is hashed rather than embedding the raw photo key so the path cannot leak the photo
  * object's location, and stays a safe single path segment.
  */
-function personalizedArtifactKey(eventSlug: string, certificateId: string, attendeePhotoKey: string): string {
-  const photoVersion = createHash('sha256').update(attendeePhotoKey).digest('hex').slice(0, 16)
+function personalizedArtifactKey(eventSlug: string, certificateId: string, attendeePhotoKey: string, templateVersionId?: string | null): string {
+  const photoVersion = createHash('sha256').update(templateVersionId ? `${attendeePhotoKey}|${templateVersionId}` : attendeePhotoKey).digest('hex').slice(0, 16)
   return buildObjectKey({
     type:      'event-certificate',
     eventSlug,
@@ -144,6 +147,9 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
   // Revoked is always blocked — for organizer and attendee alike.
   if (cert.status === 'revoked') {
     return NextResponse.json({ error: 'This certificate has been revoked' }, { status: 410 })
+  }
+  if (cert.status === 'replaced') {
+    return NextResponse.json({ error: 'This certificate has been replaced and is no longer valid' }, { status: 410 })
   }
 
   // Is this an authenticated request from the owning organizer?
@@ -201,7 +207,7 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
   // The key comes from the certificate record loaded above — NEVER from the request. A
   // caller cannot name the bytes that get embedded, only the certificate they have already
   // proved they may download.
-  const artifactKey = personalizedArtifactKey(cert.eventSlug, certificateId, cert.attendeePhotoKey)
+  const artifactKey = personalizedArtifactKey(cert.eventSlug, certificateId, cert.attendeePhotoKey, cert.templateVersionId)
 
   // ── Already rendered for THIS photo? Serve it without touching pdf-lib. ────
   // `exists` distinguishes NOT_FOUND from a credential/bucket fault: it returns false only

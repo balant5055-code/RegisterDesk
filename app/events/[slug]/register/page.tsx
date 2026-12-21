@@ -23,6 +23,7 @@ import { resolvePlatformPricing } from '@/lib/platform/pricing/resolver'
 import { PassPrice }          from './PassPrice'
 import { ageRangeLabel }      from '@/lib/registrations/ageEligibility'
 import { WaitlistJoinClient }  from './WaitlistJoinClient'
+import { HeldPaymentNotice }   from './HeldPaymentCard'
 // RD-RT4.0 — presentation only. `registerTheme` is intentionally NOT a client module, so
 // these are real strings here rather than client references; CheckoutTopBar is the one
 // client component the server screens render.
@@ -174,6 +175,8 @@ function BlockedScreen({
           </div>
           <h1 className="text-fs-lg font-bold tracking-tight text-foreground">{title}</h1>
           <p className="mx-auto mt-2 max-w-sm text-fs-base leading-relaxed text-muted-foreground">{label}</p>
+          {/* RD-E360-P5 — someone whose payment is on hold for this event still sees its status after a refresh. */}
+          <HeldPaymentNotice eventSlug={eventSlug} />
           <Link
             href={`/events/${eventSlug}`}
             className={`${buttonVariants({ variant: 'primary', size: 'lg' })} mt-6 w-full`}

@@ -27,12 +27,15 @@ import { isContentTakenDown } from '@/lib/admin/moderation'
 import { effectiveLifecycleStatus } from '@/lib/events/listingTabs'
 import { getCommunicationConfig } from '@/lib/communications/resolveCommunicationConfig'
 import type { ModerationStatus } from '@/lib/admin/moderation'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
 import { isBroadcastOff } from '@/lib/whatsapp/notificationPreferences'
 
 export type BroadcastBlockReason =
   | 'organizer_suspended' | 'broadcasts_disabled'
   | 'event_unavailable' | 'event_cancelled' | 'event_not_live'
   | 'whatsapp_disabled' | 'whatsapp_type_disabled' | 'email_disabled'
+  // RD-E360-P5 — a Super Admin restricted this channel for this event (lib/events/serviceRestrictions)
+  | 'whatsapp_restricted' | 'email_restricted'
 
 /** Lifecycle states in which an event's attendees must not be broadcast to (beyond `cancelled`). */
 const NOT_LIVE = new Set(['pending_review', 'changes_requested', 'draft', 'unpublished', 'archived'])
@@ -71,6 +74,9 @@ export async function broadcastExecutionBlock(args: {
   const ev = snap?.exists ? snap.data() as Record<string, unknown> : null
   const eventBlock = eventExecutionBlock(ev, args.organizerUid)
   if (eventBlock) return eventBlock
+  if ((args.channel === 'whatsapp' || args.channel === 'email') && await isServiceRestricted(args.eventSlug, args.channel)) {
+    return args.channel === 'whatsapp' ? 'whatsapp_restricted' : 'email_restricted'
+  }
 
   const comm = await getCommunicationConfig()
   if (args.channel === 'whatsapp') {

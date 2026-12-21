@@ -29,7 +29,8 @@ const firebaseDeletes: string[] = []
 const capturedErrors:  string[] = []
 
 // A fake Firestore just large enough for deleteTemplate: a templates collection that answers
-// the two equality filters listTemplates uses, plus a settings doc.
+// the two equality filters listTemplates uses, plus a settings doc. Certificates, jobs and design versions: none
+// here (the refusals are covered by tests/emulator/certificateTemplateSafety.emu.test.ts).
 function makeDb() {
   const snapOf = (docs: Tpl[]) => ({ docs: docs.map(d => ({ data: () => d })), empty: docs.length === 0 })
   const query = (filters: Array<[string, unknown]>) => ({
@@ -39,7 +40,7 @@ function makeDb() {
   })
   return {
     collection: (name: string) => ({
-      ...query([]),
+      ...(name === 'certificateTemplates' ? query([]) : query([['templateId', '(none)']])),
       doc: (id: string) => ({
         id,
         get: async () => {

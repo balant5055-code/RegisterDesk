@@ -319,8 +319,8 @@ function SupportLookup() {
                   <div key={c.certificateId} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2">
                     <div className="min-w-0"><div className="truncate text-[13px] font-medium text-foreground">{c.attendeeName} · {c.certificateType}</div><div className="truncate text-[11.5px] text-muted-foreground">{c.certificateId}</div></div>
                     <div className="flex items-center gap-1.5">
-                      <StatusPill tone={c.status === 'revoked' ? 'danger' : 'success'}>{c.status}</StatusPill>
-                      <button type="button" disabled={busy === c.certificateId || c.status === 'revoked'} onClick={() => void resend(`/api/admin/certificates/${c.certificateId}/resend-email`, c.certificateId, 'Certificate email')}
+                      <StatusPill tone={c.status === 'revoked' ? 'danger' : c.status === 'replaced' ? 'neutral' : 'success'}>{c.status}</StatusPill>
+                      <button type="button" disabled={busy === c.certificateId || c.status === 'revoked' || c.status === 'replaced'} onClick={() => void resend(`/api/admin/certificates/${c.certificateId}/resend-email`, c.certificateId, 'Certificate email')}
                         className="rounded-md border border-border px-2 py-1 text-[12px] font-medium text-foreground hover:bg-muted disabled:opacity-50">{busy === c.certificateId ? '…' : 'Resend certificate'}</button>
                     </div>
                   </div>

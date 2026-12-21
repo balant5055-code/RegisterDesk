@@ -51,6 +51,7 @@ export type CertificateStatus =
   | 'generated'   // file is ready
   | 'emailed'     // delivered to the attendee by email
   | 'revoked'     // invalidated by the organizer (Phase 9)
+  | 'replaced'    // a newer certificate (`replacedBy`) took its place: kept with its file and history, never valid again
   | 'failed'      // generation failed
 
 /**
@@ -147,6 +148,11 @@ export function defaultTemplateInput(): CertificateTemplateInput {
 export interface CertificateSettings {
   eventId:          string
   enabled:          boolean
+  /**
+   * Set when an organizer saves the Enable switch. Before this field existed the switch did nothing and every event was
+   * created with `enabled: false`, so `false` counts as OFF only together with it (certificatesSwitchedOff).
+   */
+  enabledSetByOrganizer?: boolean
   defaultType:      CertificateType
   trigger:          CertificateTrigger
   activeTemplateId: string | null      // certificateTemplates doc id, or null
@@ -173,6 +179,9 @@ export interface CertificateSettings {
     subject: string
     message: string
   }
+
+  /** The organizer's email switch for this event. Absent ⇒ on. WhatsApp's is the event's `certificateReady` preference. */
+  delivery?: { email: boolean }
 
   /** Download access rules (Phase 5/8). */
   download: {
@@ -244,6 +253,7 @@ export interface CertificateSettingsPatch {
   verification?:     Partial<CertificateSettings['verification']>
   autoEmail?:        Partial<CertificateSettings['autoEmail']>
   download?:         Partial<CertificateSettings['download']>
+  delivery?:         { email: boolean }
   assignmentRules?:  import('./assignment').AssignmentRule[]
 }
 
@@ -258,18 +268,30 @@ export function mergeCertificateSettings(
 ): CertificateSettingsInput {
   return {
     enabled:          patch.enabled          ?? base.enabled,
+    ...(patch.enabled !== undefined || base.enabledSetByOrganizer ? { enabledSetByOrganizer: true } : {}),
     defaultType:      patch.defaultType      ?? base.defaultType,
     trigger:          patch.trigger          ?? base.trigger,
     activeTemplateId: patch.activeTemplateId !== undefined ? patch.activeTemplateId : base.activeTemplateId,
     verification: { ...base.verification, ...patch.verification },
     autoEmail:    { ...base.autoEmail,    ...patch.autoEmail },
     download:     { ...base.download,     ...patch.download },
+    ...(patch.delivery ?? base.delivery ? { delivery: patch.delivery ?? base.delivery } : {}),
     // Only include the key when a value exists (Firestore rejects `undefined`).
     ...(patch.assignmentRules !== undefined || base.assignmentRules !== undefined
       ? { assignmentRules: patch.assignmentRules ?? base.assignmentRules ?? [] }
       : {}),
   }
 }
+
+/** True only when an organizer switched certificates off for this event (see `enabledSetByOrganizer`). */
+export function certificatesSwitchedOff(s: Pick<CertificateSettings, 'enabled' | 'enabledSetByOrganizer'> | null | undefined): boolean {
+  return !!s && s.enabled === false && s.enabledSetByOrganizer === true
+}
+
+/** The ONE wording, wherever generation is refused because the organizer switched certificates off: the API (409),
+ *  the eligibility review, reissue, a stopped run, Issue & Bulk and the check-in bulk bar. */
+export const CERTIFICATES_SWITCHED_OFF_MESSAGE =
+  'Certificates are currently disabled for this event. Please enable Certificates in Settings to generate new certificates.'
 
 /** Strips server-managed metadata from a stored settings doc back to its input shape. */
 export function settingsToInput(settings: CertificateSettings): CertificateSettingsInput {
@@ -316,6 +338,11 @@ export type CertificateEmailStatus = 'pending' | 'processing' | 'sent' | 'delive
    * resends it on its own; only an explicit Send / Resend may, once the preference allows it.
    */
   | 'skipped'
+  /** The provider gave no definite answer: it may have arrived. Only the organizer's reviewed decision sends it again. */
+  | 'unknown'
+
+/** The WhatsApp channel of a certificate. `processing` is a claim with a lease, exactly as for email. */
+export type CertificateWhatsAppStatus = 'processing' | 'sent' | 'delivered' | 'failed' | 'unknown'
 
 /**
  * Which certificates a delivery run targets. Resolved SERVER-SIDE from this scope — the
@@ -334,6 +361,33 @@ export type RevocationReason =
   | 'requested_by_organizer'
   | 'other'
 
+/** 'correction' — the participant's details were corrected. 'design' — the organizer chose another design. */
+export type ReplacementKind = 'correction' | 'design'
+
+export type CertificateHistoryAction = 'issued' | 'reissued' | 'design_replaced' | 'revoked' | 'restored' | 'deleted'
+
+/** certificateHistory — one lifecycle change (lib/certificates/history.ts). Organizer-only; never shown publicly. */
+export interface CertificateHistoryEntry {
+  action:            CertificateHistoryAction
+  certificateId:     string
+  /** The first certificate of its chain of replacements: the one whose credit covers them all. */
+  rootCertificateId: string
+  /** On a replacement: the certificate it took the place of. */
+  previousCertificateId?: string
+  eventId:           string
+  organizerUid:      string
+  registrationId:    string
+  memberId?:         string
+  certificateType:   CertificateType
+  participantName:   string
+  actorUid:          string | null
+  reason?:           string
+  changes?:          { label: string; from: string; to: string }[]
+  templateVersionId?: string
+  jobId?:            string
+  at:                unknown            // Firestore Timestamp (server time)
+}
+
 /** Append-only audit entry for a revoke / restore action. */
 export interface RevocationHistoryEntry {
   action:       'revoked' | 'restored'
@@ -347,10 +401,24 @@ export interface RevocationHistoryEntry {
 export interface EmailHistoryEntry {
   recipient:  string
   provider:   string            // e.g. "ses"; 'none' for a suppressed attempt (Phase 5E)
-  status:     'sent' | 'delivered' | 'failed' | 'skipped'
+  status:     'sent' | 'delivered' | 'failed' | 'skipped' | 'unknown'
   timestamp:  string            // ISO 8601 (array-safe — not a Firestore Timestamp)
   messageId?: string
   error?:     string
+  /** Who started the attempt. Absent on a report from the provider and on entries from before it was recorded. */
+  actorUid?:  string
+  jobId?:     string
+}
+
+/** One entry in a certificate's WhatsApp delivery history. No phone number: only its last digits. */
+export interface WhatsAppHistoryEntry {
+  recipient:  string            // "…1234"
+  status:     'sent' | 'delivered' | 'failed' | 'unknown'
+  timestamp:  string
+  messageId?: string
+  error?:     string
+  actorUid?:  string
+  jobId?:     string
 }
 
 /** Schema version stamped on every new-model document, for safe migrations. */
@@ -380,6 +448,17 @@ export interface CertificateEmailJob extends Job {
    */
   certificateIds: string[] | null
   /**
+   * CERT-P4 — a delivery the organizer confirmed: exactly the certificates (and the channels of each) that were counted
+   * on the confirmation, stored apart from this document. A certificate made later is never part of it. Absent ⇒ a job
+   * from before, resolved from its scope.
+   */
+  targetSet?:    string
+  channels?:     { email: boolean; whatsapp: boolean }
+  /** How many messages the organizer confirmed, per channel. */
+  confirmed?:    { email: number; whatsapp: number }
+  /** Per channel outcome, added up with the progress: email_sent, whatsapp_failed, … (lib/jobs/kernel commitChunk). */
+  results?:      Record<string, number>
+  /**
    * Certificates whose previous delivery outcome is UNKNOWN (claimed, then the worker died
    * before recording). Counted separately because it is neither a success nor a failure:
    * it is the one state that needs a human decision, and it must never be auto-retried.
@@ -391,7 +470,7 @@ export interface CertificateEmailJob extends Job {
 
 /** Shape used to enqueue a delivery job; the server fills id/status/counts/timestamps. */
 export type CertificateEmailJobInput = Pick<CertificateEmailJob,
-  'eventId' | 'organizerUid' | 'createdBy' | 'scopeType' | 'certificateIds'
+  'eventId' | 'organizerUid' | 'createdBy' | 'scopeType' | 'certificateIds' | 'targetSet' | 'channels' | 'confirmed'
 >
 
 /** Serialized for API responses (Timestamps → ISO strings). */
@@ -448,6 +527,8 @@ export interface Certificate {
   eventDate:         string               // human-readable, e.g. "15 June 2026"
   certificateType:   CertificateType
   templateId:        string | null        // CertificateTemplateDoc used, if any
+  /** The exact immutable design it was issued with (templateVersions.ts). Absent on certificates from before versioning. */
+  templateVersionId?: string | null
   /** LEGACY stored asset — a Firebase Storage download URL from the pre-R2 pipeline. */
   fileUrl:           string | null
   /** RD-CERT-ARTIFACT-01 — the canonical PDF's object KEY in platform storage. A KEY,
@@ -471,6 +552,20 @@ export interface Certificate {
   emailLeaseExpiresAt?: unknown | null    // Firestore Timestamp
   /** Delivery attempts made, including the one in flight. Bounds retry loops. */
   emailAttempts?:    number
+  /** The provider's id of the latest email: how its delivery report finds this certificate. */
+  emailMessageId?:   string | null
+  /** The delivery run that last claimed this channel. One run never sends one certificate twice. */
+  emailJobId?:       string | null
+  // ── WhatsApp: the same shape, independent of email. Absent ⇒ never sent by a delivery (null on new certificates). ──
+  whatsappStatus?:   CertificateWhatsAppStatus | null
+  whatsappHistory?:  WhatsAppHistoryEntry[]
+  whatsappLeaseExpiresAt?: unknown | null
+  whatsappAttempts?: number
+  whatsappAt?:       unknown | null       // Firestore Timestamp — the latest change of state
+  whatsappMessageId?: string | null
+  whatsappJobId?:    string | null
+  /** The message allowance record of the latest attempt (lib/whatsapp/funding). */
+  whatsappUnitKey?:  string | null
   generatedAt:       unknown              // Firestore Timestamp
   emailedAt:         unknown | null
   revokedAt:         unknown | null       // Phase 9
@@ -478,6 +573,15 @@ export interface Certificate {
   revokeReason:      string | null        // resolved human-readable reason text
   revocationHistory?: RevocationHistoryEntry[]   // append-only revoke/restore log
   jobId:             string | null        // owning bulk job (Phase 7), if any
+  // ── Replacement (lib/certificates/reissue.ts). Both ends are written in one transaction. ──
+  /** On a replaced certificate: the one that took its place. */
+  replacedBy?:       string
+  replacedAt?:       unknown              // Firestore Timestamp
+  /** On a replacement: the certificate it took the place of. */
+  replaces?:         string
+  replacementKind?:  ReplacementKind
+  /** On a replacement: the first certificate of the chain. ITS credit covers every replacement after it. */
+  rootCertificateId?: string
   /**
    * RD-CERT-PHOTO-04 — the attendee photo PERSISTED against this certificate.
    *
@@ -492,12 +596,15 @@ export interface Certificate {
   legacy?:           boolean
 }
 
+/** A certificate that can be downloaded, delivered and verified: neither revoked nor replaced by a newer one. */
+export const certificateStands = (c: { status?: unknown }): boolean => c.status !== 'revoked' && c.status !== 'replaced'
+
 /** Fields required to create a certificate; the rest are defaulted server-side. */
 export type CertificateInput = Pick<Certificate,
   | 'certificateId' | 'verificationToken' | 'eventId' | 'eventSlug'
   | 'organizerUid' | 'issuedBy' | 'registrationId' | 'attendeeName' | 'attendeeEmail'
   | 'eventName' | 'eventDate' | 'certificateType' | 'templateId'
-  | 'fileUrl' | 'fileKey' | 'fileSize' | 'source' | 'data' | 'jobId' | 'memberId'
+  | 'fileUrl' | 'fileKey' | 'fileSize' | 'source' | 'data' | 'jobId' | 'memberId' | 'templateVersionId'
 >
 
 /**
@@ -506,12 +613,15 @@ export type CertificateInput = Pick<Certificate,
  */
 export interface SerializedCertificate
   extends Omit<Certificate,
-    'verificationToken' | 'generatedAt' | 'emailedAt' | 'revokedAt' | 'lastDownloadedAt' | 'emailLeaseExpiresAt'> {
+    'verificationToken' | 'generatedAt' | 'emailedAt' | 'revokedAt' | 'replacedAt' | 'lastDownloadedAt' | 'emailLeaseExpiresAt' | 'whatsappLeaseExpiresAt' | 'whatsappAt' | 'whatsappUnitKey'> {
   generatedAt:      string | null
+  replacedAt?:      string | null
   emailedAt:        string | null
   revokedAt:        string | null
   lastDownloadedAt: string | null
   emailLeaseExpiresAt: string | null
+  whatsappLeaseExpiresAt?: string | null
+  whatsappAt?:      string | null
 }
 
 // ─── certificateTemplates/{templateId} ────────────────────────────────────────
@@ -664,13 +774,34 @@ export interface CertificateTemplateDoc {
   usageCount?:   number                      // times a certificate was generated from it
   lastUsedAt?:   unknown                     // Firestore Timestamp
   thumbnailUrl?: string
-  version?:      number                      // template revision (bumped on layout save)
+  version?:      number                      // the version number, on a template frozen to one (templateVersions.ts)
+  /** Set only on a template frozen to one version; never stored on the template document. */
+  versionId?:    string
+  versionCount?: number                      // how many versions of this template exist
+  /** The first captured design: what certificates from before versioning are rendered with. */
+  baselineVersionId?: string
   layout?:       CertificateLayout         // builder design (Phase 10); default layout used when absent
   layoutUpdatedAt?: unknown                // Firestore Timestamp — last layout save
   schemaVersion: number
   createdAt:     unknown                   // Firestore Timestamp
   updatedAt:     unknown                   // Firestore Timestamp
   createdBy:     string                    // organizer uid
+}
+
+/** certificateTemplateVersions/{versionId} — one immutable design. Written once, never updated (templateVersions.ts). */
+export interface CertificateTemplateVersionDoc {
+  versionId:    string
+  templateId:   string
+  eventId:      string
+  organizerUid: string
+  version:      number                    // 1, 2, 3… per template, for display
+  name:         string                    // the template's name when captured
+  templateType: TemplateType
+  fileKey?:     string | null
+  fileUrl?:     string | null
+  dimensions:   CertificateDimensions | null
+  layout:       CertificateLayout | null
+  createdAt:    unknown
 }
 
 /** Shape used to create a template; server fills id/timestamps/createdBy. */
@@ -708,29 +839,60 @@ export type CertificateJobScope = 'single' | 'selected' | 'checked_in' | 'all'
 export interface CertificateJob extends Job {
   eventId:         string
   templateId:      string | null          // active template at enqueue time
+  /** The design version every certificate of this job is rendered with. Absent only on jobs from before versioning. */
+  templateVersionId?: string | null
+  templateVersion?:   number | null       // its number, for display
+  templateName?:      string | null       // the template's name when the job was created
+  /** What happened, per CERTIFICATE (`counts` is per registration). Absent on older jobs. */
+  results?:        CertificateJobResults
+  /** The first failures, for the organizer. Bounded (JOB_FAILURE_SAMPLE). */
+  failures?:       CertificateJobFailure[]
+  /** The organizer confirmed issuing only as many as the credits allow. */
+  limitToCredits?: boolean
   certificateType: CertificateType
   scope:           CertificateJobScope
   /** Explicit targets for `single`/`selected`; null for `all`/`checked_in`. */
   registrationIds: string[] | null
   autoEmail:       boolean
   /**
-   * The one-time "Send certificate WhatsApp notification" choice, for this job only (the job runs in steps, some of
-   * them from the cron). Not a preference: no other run reads it. Absent (older jobs) ⇒ no message.
-   */
-  sendWhatsApp?:   boolean
-  /**
    * "Generate by program" filter (GA-6 S3). When set, a query-scope job issues ONLY to
    * participants matching this rule (evaluated in-memory, O(1) per attendee), using the
    * job's own `templateId` (the program). Absent → every scoped participant (unchanged).
    */
   assignmentFilter?: import('./assignment').AssignmentRule | null
+  /**
+   * The event's Programs rules, as they were when the job was created, and the design version of each program's template.
+   * Each participant gets the program that matches them; nobody matching gets `templateId` + `certificateType`.
+   */
+  programs?:       JobPrograms | null
   schemaVersion:   number
 }
+
+export interface JobPrograms {
+  rules:    import('./assignment').AssignmentRule[]
+  /** templateId → the version fixed for this job. A rule whose template is not here falls back to the job's own. */
+  versions: Record<string, string>
+}
+
+/** Per-certificate outcome of a job, added up with the progress (lib/jobs/kernel commitChunk). Absent field ⇒ 0. */
+export interface CertificateJobResults {
+  created?:          number   // new certificates — each used one credit
+  alreadyIssued?:    number   // had this certificate type already: kept, no credit
+  alreadyRevoked?:   number   // had one that is revoked: left revoked, no credit
+  notEligible?:      number   // cancelled, refunded, not confirmed, or not part of this event
+  failed?:           number   // could not be produced
+  noCredits?:        number   // no certificate credits were left
+  creditsReturned?:  number   // reserved for a certificate that failed, and given back
+  creditsRemaining?: number   // left on the event when the job finished
+}
+
+export interface CertificateJobFailure { registrationId: string; name: string; reason: string }
 
 /** Shape used to enqueue a job; server fills id/status/counts/timestamps. */
 export type CertificateJobInput = Pick<CertificateJob,
   | 'eventId' | 'organizerUid' | 'createdBy' | 'templateId'
-  | 'certificateType' | 'scope' | 'registrationIds' | 'autoEmail' | 'sendWhatsApp' | 'assignmentFilter'
+  | 'certificateType' | 'scope' | 'registrationIds' | 'autoEmail' | 'assignmentFilter'
+  | 'templateVersionId' | 'templateVersion' | 'templateName' | 'limitToCredits' | 'programs'
 >
 
 /** Serialized for API responses (Timestamps → ISO strings). */
@@ -790,16 +952,19 @@ export function certificateEmailSkipReason(c: { emailStatus?: unknown; emailHist
 }
 
 export function serializeCertificate(c: Certificate): SerializedCertificate {
-  const { verificationToken: _permanentKey, ...record } = c
-  void _permanentKey
+  const { verificationToken: _permanentKey, replacedAt: _ts, whatsappUnitKey: _unit, ...record } = c
+  void _permanentKey; void _ts; void _unit
   return {
     ...record,
     generatedAt:      toIsoString(c.generatedAt),
     emailedAt:        toIsoString(c.emailedAt),
     revokedAt:        toIsoString(c.revokedAt),
+    ...(c.replacedAt ? { replacedAt: toIsoString(c.replacedAt) } : {}),
     lastDownloadedAt: toIsoString(c.lastDownloadedAt),
     // Spread above would otherwise hand the raw Firestore Timestamp to the client.
     emailLeaseExpiresAt: toIsoString(c.emailLeaseExpiresAt ?? null),
+    whatsappLeaseExpiresAt: toIsoString(c.whatsappLeaseExpiresAt ?? null),
+    whatsappAt:       toIsoString(c.whatsappAt ?? null),
   }
 }
 

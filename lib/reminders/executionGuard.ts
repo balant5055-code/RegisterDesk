@@ -23,6 +23,7 @@
 import { adminDb } from '@/lib/firebase/admin'
 import { isModerated } from '@/lib/admin/organizerStatus'
 import { eventExecutionBlock } from '@/lib/broadcasts/executionGuard'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
 
 import type { ReminderSettings } from './config'
 import { REMINDER_KINDS, type ReminderDocData, type ReminderKind } from './types'
@@ -32,6 +33,7 @@ export type ReminderBlockReason =
   | 'invalid_reminder' | 'reminders_disabled' | 'kind_disabled' | 'organizer_suspended'
   | 'email_disabled' | 'event_unavailable' | 'event_cancelled' | 'event_not_live'
   | 'event_reminders_off' | 'event_rescheduled'
+  | 'email_restricted'   // RD-E360-P5 — a Super Admin restricted email for this event (attendee reminders only)
 
 /** The job fields the gate reads (anchorMs is absent on jobs created before RD-COMMS-P2-E). */
 export type ReminderJobData = ReminderDocData & {
@@ -72,6 +74,7 @@ export async function reminderExecutionBlock(
     event = snap.exists ? snap.data() as Record<string, unknown> : null
     const eventBlock = eventExecutionBlock(event, data.organizerUid)
     if (eventBlock) return { block: eventBlock }
+    if (data.audience === 'attendees' && await isServiceRestricted(data.eventId, 'email')) return { block: 'email_restricted' }
 
     if (auto) {
       // Read directly (not isEventRemindersEnabled, which fails OPEN for the scheduler): a read

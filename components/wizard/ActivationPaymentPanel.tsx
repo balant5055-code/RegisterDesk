@@ -18,6 +18,10 @@
 // order); a CAPTURED payment whose confirmation was lost is detected and settled on the next
 // attempt (no second charge); a paid selection returns `alreadyPaid`.
 //
+// CERT-P1 — a click never opens a second payment while an earlier one may still arrive: the server asks
+// Razorpay first and answers PAYMENT_PROCESSING / EARLIER_PAYMENT_APPLIED / EARLIER_PAYMENT_HELD. Those are
+// shown as what they are (wait / already added / under review), never as "failed, retry".
+//
 // Payment never submits or publishes the event: that is the Review step's action.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -26,7 +30,7 @@ import type { PublishAgreementInput } from '@/lib/legal/organizerAgreement'
 import { cn } from '@/lib/utils/cn'
 import { auth } from '@/lib/firebase/auth'
 import { formatPaise } from '@/lib/licensing/capacityPricing'
-import { SERVICE_LABELS, type ServiceSelection } from '@/lib/licensing/serviceAllowances'
+import { SERVICE_LABELS, type ServiceKind, type ServiceSelection } from '@/lib/licensing/serviceAllowances'
 import type { PurchaseHistoryEntry } from '@/lib/licensing/purchaseHistory'
 
 type RazorpayResponse = { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string }
@@ -42,6 +46,8 @@ export interface PayableNow {
 interface StatusView {
   state:        'none' | 'pending' | 'paid' | 'failed' | 'refunded'
   pendingAddon: { orderId: string; amountPaise: number } | null
+  /** CERT-P1 — the unfinished service payment of this event (server record), when there is one. */
+  pendingPayment?: { orderId: string; amountPaise: number; startedAt: string | null; services: Array<{ service: ServiceKind; quantity: number }> } | null
   /** RD-EVENT-COMMERCE-05 — the event's PAID licensing purchases, newest first (server records). */
   purchases?:   PurchaseHistoryEntry[]
 }
@@ -53,6 +59,8 @@ export interface ActivationPaymentPanelProps {
   draftId:      string | null
   capacity:     number
   services:     ServiceSelection
+  /** CERT-P1 — published mode: the units the page shows as already purchased; the server refuses the purchase if they changed. */
+  purchasedSeen?: ServiceSelection | null
   /** null while quoting, or when any selected item cannot be quoted (payment refused). */
   payable:      PayableNow | null
   /** The amount the summary shows as payable now (after the coupon the server accepted, if any). */
@@ -91,7 +99,7 @@ export type PayOutcome = 'paid' | 'cancelled' | 'failed' | 'pending' | 'busy'
 
 export function ActivationPaymentPanel({
   mode = 'draft', draftId, capacity, services, payable, amountPaise, blockedReason, couponCode, activationPaid, onSettle, onSettled,
-  onRegisterPay, hidePayButton = false, coveredNote,
+  onRegisterPay, hidePayButton = false, coveredNote, purchasedSeen = null,
 }: ActivationPaymentPanelProps) {
   const [status,   setStatus]   = useState<StatusView | null>(null)
   const [payState, setPayState] = useState<'idle' | 'paying' | 'confirming'>('idle')
@@ -111,7 +119,7 @@ export function ActivationPaymentPanel({
       })
       if (!res.ok) return
       const data = await res.json() as StatusView
-      setStatus({ state: data.state, pendingAddon: data.pendingAddon ?? null, purchases: Array.isArray(data.purchases) ? data.purchases : [] })
+      setStatus({ state: data.state, pendingAddon: data.pendingAddon ?? null, pendingPayment: data.pendingPayment ?? null, purchases: Array.isArray(data.purchases) ? data.purchases : [] })
     } catch { /* status unknown → panel stays as it is */ }
   }, [draftId])
 
@@ -121,6 +129,30 @@ export function ActivationPaymentPanel({
   }, [refreshStatus])
 
   const refreshAll = useCallback(async () => { await refreshStatus(); onSettled() }, [refreshStatus, onSettled])
+
+  // CERT-P1 — asks the SERVER to look the unfinished payment up at Razorpay (and to apply it if it was captured).
+  const [checking, setChecking] = useState(false)
+  const checkPending = useCallback(async () => {
+    if (inFlight.current || !draftId) return
+    inFlight.current = true
+    setChecking(true)
+    try {
+      const token = await auth.currentUser?.getIdToken()
+      const res = await fetch('/api/licensing/pending-payment', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ eventId: draftId }),
+      })
+      const r = await res.json().catch(() => ({})) as { state?: string; message?: string; error?: string }
+      if (!res.ok || !r.message) throw new Error()
+      setNotice({ kind: r.state === 'applied' ? 'paid' : r.state === 'held' ? 'failed' : 'verifying', message: r.message })
+    } catch {
+      setNotice({ kind: 'verifying', message: 'The payment status could not be checked right now. Please don’t pay again — try the check again in a moment.' })
+    } finally {
+      inFlight.current = false
+      setChecking(false)
+      await refreshAll()
+    }
+  }, [draftId, refreshAll])
 
   const confirm = useCallback(async (orderId: string | null, rzp?: RazorpayResponse, via: 'checkout' | 'capacity' = 'checkout') => {
     setPayState('confirming')
@@ -138,10 +170,10 @@ export function ActivationPaymentPanel({
       const verified = res.ok && json.success === true
       setNotice(verified
         ? { kind: 'paid', message: 'Payment verified by RegisterDesk.' }
-        : { kind: 'failed', message: `${json.error ?? 'We could not confirm the payment.'} If money left your account it is matched to this event automatically — paying again will not charge you twice.` })
+        : { kind: 'failed', message: `${json.error ?? 'We could not confirm the payment.'} If money left your account, please don’t pay again — it is matched to this event automatically. Check the payment status in a few minutes.` })
       finish(verified ? 'paid' : 'failed')
     } catch {
-      setNotice({ kind: 'verifying', message: 'We could not reach the server to confirm your payment. Refresh the status in a moment — you will not be charged twice.' })
+      setNotice({ kind: 'verifying', message: 'We could not reach the server to confirm your payment. If you paid, please don’t pay again — check the payment status in a moment and RegisterDesk will match it to this event.' })
       finish('pending')
     } finally {
       setPayState('idle'); inFlight.current = false
@@ -174,6 +206,7 @@ export function ActivationPaymentPanel({
           ...(couponCode ? { couponCode } : {}),
           ...(amountPaise !== null ? { expectedTotalPaise: amountPaise } : {}),
           ...(mode === 'draft' && agreement ? { agreement } : {}),
+          ...(mode === 'published' && purchasedSeen ? { purchasedSeen } : {}),
         }),
       })
       const purchase = await pRes.json().catch(() => ({})) as {
@@ -190,6 +223,10 @@ export function ActivationPaymentPanel({
         // RD-COUPON-COMBINED — the server refused the coupon at purchase (e.g. paused, exhausted): nothing was created.
         setNotice({ kind: 'failed', message: `${purchase.message ?? purchase.error ?? 'This coupon can no longer be applied.'} Nothing was charged — remove the coupon or try again.` })
         release(); await refreshAll(); finish('failed'); return
+      }
+      if (purchase.code === 'PAYMENT_PROCESSING' || purchase.code === 'EARLIER_PAYMENT_APPLIED' || purchase.code === 'EARLIER_PAYMENT_HELD') {
+        setNotice({ kind: purchase.code === 'EARLIER_PAYMENT_HELD' ? 'failed' : 'verifying', message: purchase.message ?? 'An earlier payment for this event is still being processed. Please don’t pay again.' })
+        release(); await refreshAll(); finish('pending'); return
       }
       if (!pRes.ok || !purchase.ok) throw new Error(purchase.message ?? purchase.error ?? 'Could not start payment')
       if (purchase.applied) {
@@ -236,7 +273,7 @@ export function ActivationPaymentPanel({
       setNotice({ kind: 'failed', message: `${msg} Nothing was charged.` })
       release(); void refreshStatus(); finish('failed')
     }
-  }, [mode, draftId, payable, amountPaise, onSettle, capacity, services, couponCode, confirm, refreshAll, refreshStatus, finish])
+  }, [mode, draftId, payable, amountPaise, onSettle, capacity, services, couponCode, purchasedSeen, confirm, refreshAll, refreshStatus, finish])
 
   // RD-EVENT-COMMERCE-05B — the awaitable pay() the final step's "Pay & Submit Event" uses.
   const payAndWait = useCallback((agreement?: PublishAgreementInput): Promise<PayOutcome> => new Promise<PayOutcome>(resolve => {
@@ -246,7 +283,8 @@ export function ActivationPaymentPanel({
   }), [pay])
   useEffect(() => { onRegisterPay?.(payAndWait) }, [onRegisterPay, payAndWait])
 
-  const busy = payState !== 'idle'
+  const busy = payState !== 'idle' || checking
+  const pendingPayment = status?.pendingPayment ?? null
   const covered = payable?.kind === 'covered'
   const pendingOrder = status?.state === 'pending' || !!status?.pendingAddon
 
@@ -265,6 +303,20 @@ export function ActivationPaymentPanel({
       </div>
 
       <div className="flex flex-col gap-3 px-5 py-4" aria-live="polite">
+        {pendingPayment && payState === 'idle' && (
+          <Line tone="warning" icon={Info}>
+            <p>
+              <span className="font-semibold">Unfinished payment of {formatPaise(pendingPayment.amountPaise)}</span>
+              {pendingPayment.services.length > 0 && <> for {pendingPayment.services.map(s => `${s.quantity.toLocaleString('en-IN')} ${SERVICE_LABELS[s.service]?.units ?? s.service}`).join(', ')}</>}
+              {pendingPayment.startedAt && <>, started {new Date(pendingPayment.startedAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</>}.
+            </p>
+            <p className="mt-1">If you completed it, don’t pay again — check its status. If you closed it without paying, you can pay below: RegisterDesk checks this payment first and won’t start another while it may still go through.</p>
+            <button type="button" onClick={() => { void checkPending() }} disabled={busy}
+              className="mt-2 inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-amber-300 bg-card px-3 text-[12.5px] font-semibold text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60">
+              <RefreshCw className={cn('size-3.5', checking && 'animate-spin')} aria-hidden />{checking ? 'Checking…' : 'Check payment status'}
+            </button>
+          </Line>
+        )}
         {!payable ? (
           blockedReason
             ? <Line tone="error" icon={XCircle} role="alert">{blockedReason}</Line>
@@ -284,7 +336,7 @@ export function ActivationPaymentPanel({
                 You’ve already paid for part of this selection. Pay the difference below to continue.
               </Line>
             )}
-            {pendingOrder && (
+            {pendingOrder && !pendingPayment && (
               <Line tone="muted" icon={Info}>
                 A checkout was started earlier and not completed. Paying reuses it when the selection is
                 unchanged — you won’t be charged twice.
@@ -296,13 +348,13 @@ export function ActivationPaymentPanel({
               disabled={busy || !draftId || amountPaise === null}
               className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 text-[13.5px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-60"
             >
-              {busy
+              {payState !== 'idle'
                 ? <><Loader2 className="size-4 animate-spin" aria-hidden />{payState === 'confirming' ? 'Verifying payment…' : 'Processing…'}</>
                 : <><CreditCard className="size-4" aria-hidden />{notice?.kind === 'failed' || notice?.kind === 'cancelled' ? 'Retry payment' : `Pay ${formatPaise(amountPaise ?? payable.totalPaise)} via Razorpay`}</>}
             </button>}
             {hidePayButton && (
               <p className="text-[13px] font-semibold text-foreground tabular-nums">
-                {busy ? (payState === 'confirming' ? 'Verifying payment…' : 'Processing payment…') : <>Payable now {formatPaise(amountPaise ?? payable.totalPaise)} — {mode === 'published' ? 'pay with the payment button below.' : <>pay with “Pay &amp; Publish Event” below.</>}</>}
+                {payState !== 'idle' ? (payState === 'confirming' ? 'Verifying payment…' : 'Processing payment…') : <>Payable now {formatPaise(amountPaise ?? payable.totalPaise)} — {mode === 'published' ? 'pay with the payment button below.' : <>pay with “Pay &amp; Publish Event” below.</>}</>}
               </p>
             )}
             <p className="text-[11.5px] leading-relaxed text-muted-foreground">

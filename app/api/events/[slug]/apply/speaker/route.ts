@@ -110,7 +110,7 @@ export async function POST(req: NextRequest, { params }: Ctx): Promise<NextRespo
         to: email, applicantName: name,
         eventName, applicationType: 'speaker',
         eventUrl: eventEmailUrl(slug),
-      }, emailProviderName)
+      }, emailProviderName, { eventSlug: slug })
     }
   } catch { /* email must not break submission */ }
 

@@ -2,10 +2,13 @@
 // No new endpoints (except the read-only /records list). All calls carry the
 // organizer Bearer token.
 
-import type { CertificateRecordsResponse } from '@/app/api/organizer/events/[eventId]/certificates/records/route'
+import type { CertificateIdsResponse, CertificateRecordsResponse } from '@/app/api/organizer/events/[eventId]/certificates/records/route'
 import type { WhatsAppPreferencesResponse } from '@/app/api/organizer/events/[eventId]/whatsapp-preferences/route'
 import type { CertificateStatsResponse }   from '@/app/api/organizer/events/[eventId]/certificates/stats/route'
-import type { EmailJobCreateResponse, EmailJobsListResponse } from '@/app/api/organizer/events/[eventId]/certificates/email-jobs/route'
+import type { DeliveryOverviewResponse, DeliveryReviewResponse, DeliveryStartResponse, DeliverySummaryResponse } from '@/app/api/organizer/events/[eventId]/certificates/delivery/route'
+import { recipientFilterParams, type DeliveryOptions, type RecipientFilter } from '@/lib/certificates/delivery'
+import type { DeliveryScope } from '@/lib/certificates/deliveryJob'
+import type { EmailJobsListResponse } from '@/app/api/organizer/events/[eventId]/certificates/email-jobs/route'
 import type { EmailJobResponse } from '@/app/api/organizer/events/[eventId]/certificates/email-jobs/[jobId]/route'
 import type { SettingsResponse }           from '@/app/api/organizer/events/[eventId]/certificates/settings/route'
 import type { TemplatesListResponse }      from '@/app/api/organizer/events/[eventId]/certificates/templates/route'
@@ -16,10 +19,16 @@ import type { RegistrationsApiResponse }   from '@/app/api/organizer/events/[eve
 import type {
   CertificateSettingsInput, CertificateSettingsPatch,
   SerializedCertificateTemplateDoc, SerializedCertificate, SerializedCertificateJob,
-  CertificateType, TemplateType, CertificateJobScope, RevocationReason, CertificateDeliveryScope,
+  CertificateType, TemplateType, CertificateJobScope, RevocationReason, ReplacementKind,
 } from '@/lib/certificates/types'
 // Type-only, so both are erased at build — no server module is pulled into the bundle. Same
 // idiom the route-type imports above already rely on.
+import type { GenerationAcceptance, GenerationChoices } from '@/lib/certificates/generationConfirm'
+import type { EligibilityListResponse, EligibilitySummaryResponse } from '@/app/api/organizer/events/[eventId]/certificates/eligibility/route'
+import type { CertificateHistoryResponse } from '@/app/api/organizer/events/[eventId]/certificates/history/route'
+import type { ReissuePreviewResponse, ReissueResponse } from '@/app/api/organizer/events/[eventId]/certificates/reissue/route'
+import type { ReplacementDesignsResponse } from '@/app/api/organizer/events/[eventId]/certificates/regenerate/route'
+import { DESIGN_NOT_APPROVED_CODE, type ReviewGroup } from '@/lib/certificates/eligibility'
 import type { ProcessResult } from '@/lib/jobs/runner'
 import type { JobCounts, JobStatus } from '@/lib/jobs/types'
 
@@ -81,6 +90,9 @@ export interface ZipJobResponse {
   error: string | null
 }
 
+/** Who a generation would reach: the scope, the type, and whether programs decide. */
+export interface EligibilityQuery { scope: 'all' | 'checked_in'; type: CertificateType; programs: boolean }
+
 export type HubTab = 'overview' | 'settings' | 'templates' | 'programs' | 'brandkit' | 'issue' | 'recipients'
 
 /**
@@ -94,7 +106,7 @@ export type HubTab = 'overview' | 'settings' | 'templates' | 'programs' | 'brand
 export interface CertificateRegenerateResponse {
   succeeded: number
   failed:    number
-  results:   Array<{ certificateId: string; ok: boolean; error?: string }>
+  results:   Array<{ certificateId: string; ok: boolean; error?: string; replacedBy?: string }>
 }
 
 /**
@@ -157,14 +169,26 @@ export interface GlobalTemplateItem {
   thumbnailUrl?: string
 }
 
+const eligibilityParams = (q: EligibilityQuery) =>
+  new URLSearchParams({ scope: q.scope, type: q.type, ...(q.programs ? {} : { programs: '0' }) })
+
 function base(eventId: string) {
   return `/api/organizer/events/${eventId}/certificates`
 }
 
+/** A refused request, with the server's answer: some refusals are questions (generationConfirm.generationQuestion). */
+export class CertApiError extends Error {
+  constructor(message: string, readonly body: unknown) { super(message) }
+}
+
+/** The design is not the version that was approved: it has to be previewed and approved again. */
+export const designNotApproved = (e: unknown): boolean =>
+  e instanceof CertApiError && (e.body as { code?: string } | null)?.code === DESIGN_NOT_APPROVED_CODE
+
 async function jsonOrThrow<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const body = await res.json().catch(() => null) as { error?: string } | null
-    throw new Error(body?.error ?? `Request failed (${res.status})`)
+    throw new CertApiError(body?.error ?? `Request failed (${res.status})`, body)
   }
   return res.json() as Promise<T>
 }
@@ -179,12 +203,21 @@ export function makeCertApi(eventId: string, token: string) {
     // Cursor-paginated. The server has always returned hasMore/nextCursor; the client now
     // uses them, so a 10,000-certificate event is paged instead of silently truncated to
     // the first response.
-    getRecords: (opts: { limit?: number; cursor?: string | null } = {}) => {
-      const q = new URLSearchParams()
+    // `filter` runs on the server over the whole event; `total` counts every match.
+    getRecords: (opts: { limit?: number; cursor?: string | null; filter?: RecipientFilter; total?: boolean; delivery?: boolean } = {}) => {
+      const q = recipientFilterParams(opts.filter ?? {})
+      if (opts.total) q.set('total', '1')
+      if (opts.delivery) q.set('delivery', '1')
       if (opts.limit) q.set('limit', String(opts.limit))
       if (opts.cursor) q.set('cursor', opts.cursor)
       const suffix = q.toString() ? `?${q}` : ''
       return fetch(`${B}/records${suffix}`, { headers: auth }).then(jsonOrThrow<CertificateRecordsResponse>)
+    },
+    /** The ids of EVERY certificate that matches, not only the loaded ones. */
+    getRecordIds: (filter: RecipientFilter) => {
+      const q = recipientFilterParams(filter)
+      q.set('ids', '1')
+      return fetch(`${B}/records?${q}`, { headers: auth }).then(jsonOrThrow<CertificateIdsResponse>)
     },
 
     /**
@@ -200,12 +233,20 @@ export function makeCertApi(eventId: string, token: string) {
     getStats: () =>
       fetch(`${B}/stats`, { headers: auth }).then(jsonOrThrow<CertificateStatsResponse>),
 
-    // ── Bulk delivery (RD-CERT-EMAIL-BULK) ──
-    // "Select all matching" sends a SCOPE, never a list of ids, so the payload is the same
-    // size for 10 certificates and for 100,000.
-    createEmailJob: (body: { scopeType: CertificateDeliveryScope; certificateIds?: string[] }) =>
-      fetch(`${B}/email-jobs`, { method: 'POST', headers: jsonAuth, body: JSON.stringify(body) })
-        .then(jsonOrThrow<EmailJobCreateResponse>),
+    // ── Delivery ── reviewing only counts; `startDelivery` is the one call that sends, and only what was confirmed.
+    getDelivery: () => fetch(`${B}/delivery`, { headers: auth, cache: 'no-store' }).then(jsonOrThrow<DeliveryOverviewResponse>),
+    /** Email and WhatsApp together, over every valid certificate of the event. Reads only. */
+    getDeliverySummary: () => fetch(`${B}/delivery?summary=1`, { headers: auth, cache: 'no-store' }).then(jsonOrThrow<DeliverySummaryResponse>),
+    reviewDelivery: (body: { scope: DeliveryScope } & DeliveryOptions) =>
+      fetch(`${B}/delivery`, { method: 'POST', headers: jsonAuth, body: JSON.stringify(body) }).then(jsonOrThrow<DeliveryReviewResponse>),
+    startDelivery: (body: { scope: DeliveryScope; confirm: { email: number; whatsapp: number }; requestKey: string } & DeliveryOptions) =>
+      fetch(`${B}/delivery`, { method: 'POST', headers: jsonAuth, body: JSON.stringify(body) }).then(jsonOrThrow<DeliveryStartResponse>),
+    cancelDelivery: (jobId: string) =>
+      fetch(`${B}/email-jobs/${jobId}/cancel`, { method: 'POST', headers: auth }).then(jsonOrThrow<{ status: string }>),
+    /** The event's own switch for certificate messages; the other WhatsApp messages are not touched. */
+    setCertificateWhatsApp: (on: boolean) =>
+      fetch(`/api/organizer/events/${eventId}/whatsapp-preferences`, { method: 'PUT', headers: jsonAuth, body: JSON.stringify({ categories: { certificateReady: on } }) })
+        .then(jsonOrThrow<unknown>),
     listEmailJobs: () => fetch(`${B}/email-jobs`, { headers: auth }).then(jsonOrThrow<EmailJobsListResponse>),
     // Progress is READ from the job document, so it survives a closed tab, a refresh and a
     // navigation. This is the authoritative state — `processEmailJob` advances the work, but
@@ -217,7 +258,7 @@ export function makeCertApi(eventId: string, token: string) {
      *
      * WHY THIS EXISTS. Creating the job only enqueues it; something has to run it. Generation
      * (`processJob`) and ZIP export (`processZipJob`) have always been driven by the open tab,
-     * with cron as the safety net. Delivery had no such method, so "Send all not sent" left the
+     * with cron as the safety net. Delivery had no such method, so starting a delivery left the
      * job `pending` until the next scheduled tick — observed in production at 20–56 minute
      * intervals, because GitHub throttles scheduled workflows regardless of the five-minute cron expression they declare.
      * The organizer saw a button that appeared to do nothing.
@@ -233,7 +274,8 @@ export function makeCertApi(eventId: string, token: string) {
 
     // ── Settings ──
     getSettings: () => fetch(`${B}/settings`, { headers: auth }).then(jsonOrThrow<SettingsResponse>),
-    putSettings: (input: CertificateSettingsInput) =>
+    /** Leave `activeTemplateId` out to keep the event's active template. */
+    putSettings: (input: Omit<CertificateSettingsInput, 'activeTemplateId'> & { activeTemplateId?: string | null }) =>
       fetch(`${B}/settings`, { method: 'PUT', headers: jsonAuth, body: JSON.stringify(input) })
         .then(jsonOrThrow<{ success: boolean }>),
     patchSettings: (patch: CertificateSettingsPatch) =>
@@ -286,12 +328,32 @@ export function makeCertApi(eventId: string, token: string) {
       fetch(`${B}/resolve`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ registrationId }) })
         .then(jsonOrThrow<CertResolveResponse>),
 
+    // ── The guided flow: who would get a certificate, and how it looks. Both read-only. ──
+    getEligibility: (q: EligibilityQuery) =>
+      fetch(`${B}/eligibility?${eligibilityParams(q)}`, { headers: auth, cache: 'no-store' }).then(jsonOrThrow<EligibilitySummaryResponse>),
+    listEligibility: (q: EligibilityQuery, group: ReviewGroup | null, cursor?: string | null) => {
+      const p = eligibilityParams(q)
+      p.set('list', '1')
+      if (group) p.set('group', group)
+      if (cursor) p.set('cursor', cursor)
+      return fetch(`${B}/eligibility?${p}`, { headers: auth, cache: 'no-store' }).then(jsonOrThrow<EligibilityListResponse>)
+    },
+    /** The real renderer, with this event's details and the given name. Returns an object URL; the caller revokes it. */
+    previewTemplateUrl: async (templateId: string, name: string, versionId?: string): Promise<string> => {
+      const res = await fetch(`${B}/templates/${templateId}/preview`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ name, event: true, versionId }) })
+      if (!res.ok) {
+        const body = await res.json().catch(() => null) as { error?: string } | null
+        throw new CertApiError(body?.error ?? `The preview could not be made (${res.status})`, body)
+      }
+      return URL.createObjectURL(await res.blob())
+    },
+
     // ── Issue + Bulk jobs ──
-    /** `sendWhatsApp` — the one-time choice for this request; left out ⇒ the server sends no message. */
-    issue: (registrationId: string, certificateType?: CertificateType, sendWhatsApp?: boolean) =>
-      fetch(`${B}/issue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ registrationId, certificateType, sendWhatsApp }) })
+    /** Generating only: nothing is sent. Delivery is `deliver` below. */
+    issue: (registrationId: string, certificateType?: CertificateType, accepted?: GenerationAcceptance & GenerationChoices) =>
+      fetch(`${B}/issue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ registrationId, certificateType, ...accepted }) })
         .then(jsonOrThrow<{ success: boolean; created: boolean; certificate: SerializedCertificate }>),
-    createJob: (body: { scope: CertificateJobScope; certificateType?: CertificateType; registrationIds?: string[] | null; sendWhatsApp?: boolean }) =>
+    createJob: (body: { scope: CertificateJobScope; certificateType?: CertificateType; registrationIds?: string[] | null } & GenerationAcceptance & GenerationChoices) =>
       fetch(`${B}/jobs`, { method: 'POST', headers: jsonAuth, body: JSON.stringify(body) })
         .then(jsonOrThrow<{ success: boolean; job: SerializedCertificateJob }>),
     listJobs: () => fetch(`${B}/jobs`, { headers: auth }).then(jsonOrThrow<JobsListResponse>),
@@ -315,17 +377,6 @@ export function makeCertApi(eventId: string, token: string) {
     cancelJob: (jobId: string) =>
       fetch(`${B}/jobs/${jobId}/cancel`, { method: 'POST', headers: auth }).then(jsonOrThrow<{ status: string }>),
 
-    // ── Email ──
-    // `intent` is how "Review & Send" is distinguished from an ordinary resend: only
-    // `resend_after_review` can take a certificate whose delivery outcome is unknown.
-    emailCertificate: (
-      certificateId: string,
-      resend: boolean,
-      intent?: 'send' | 'resend' | 'resend_after_review',
-    ) =>
-      fetch(`${B}/email`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId, resend, intent }) })
-        .then(jsonOrThrow<{ success: boolean; skipped: boolean }>),
-
     // ── Revocation ──
     revoke: (certificateId: string, reason: RevocationReason, customReason?: string) =>
       fetch(`${B}/revoke`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId, reason, customReason }) })
@@ -334,18 +385,37 @@ export function makeCertApi(eventId: string, token: string) {
       fetch(`${B}/restore`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId }) })
         .then(jsonOrThrow<{ success: boolean; certificate: SerializedCertificate }>),
 
-    // ── In-place regeneration (GA-4 S2) ──
-    // Re-renders EXISTING certificates against the event's current active template. The
-    // certificateId and verificationToken are preserved and no new record is created — this
-    // is deliberately NOT the issue/generate endpoint, which is idempotent per
-    // (eventId, registrationId, certificateType) and would silently return the old record.
+    // ── Replacement ── a NEW certificate takes the place of an issued one; no credit, nobody notified.
+    previewReissue: (certificateId: string, kind: ReplacementKind) =>
+      fetch(`${B}/reissue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId, kind, preview: true }) })
+        .then(jsonOrThrow<ReissuePreviewResponse>),
+    /** `approvedVersionIds` — for another design: the version previewed and approved. */
+    reissue: (certificateId: string, kind: ReplacementKind, reason?: string, approvedVersionIds?: string[]) =>
+      fetch(`${B}/reissue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId, kind, reason, approvedVersionIds }) })
+        .then(jsonOrThrow<ReissueResponse>),
+    getHistory: (opts: { certificateId?: string; cursor?: string | null } = {}) => {
+      const p = new URLSearchParams()
+      if (opts.certificateId) p.set('certificateId', opts.certificateId)
+      if (opts.cursor) p.set('cursor', opts.cursor)
+      return fetch(`${B}/history?${p}`, { headers: auth, cache: 'no-store' }).then(jsonOrThrow<CertificateHistoryResponse>)
+    },
+
+    // ── Regeneration (GA-4 S2) ──
+    // 'original' makes the file of EXISTING certificates again in place: same id, same
+    // details, same design. 'current' replaces each one with a new certificate in the current
+    // design (a batch of the replacement above). Neither is the issue/generate endpoint.
     //
     // The route answers 200 even when every item failed, so the caller MUST read
     // `results[].ok` rather than trusting the HTTP status. The shape below is the route's
     // own, unchanged.
-    regenerate: (certificateIds: string[]) =>
-      fetch(`${B}/regenerate`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateIds }) })
+    /** `design` — 'original' keeps each certificate exactly as it was issued; 'current' replaces each one with a new certificate in the current design. */
+    regenerate: (certificateIds: string[], design: 'original' | 'current' = 'original', approvedVersionIds?: string[]) =>
+      fetch(`${B}/regenerate`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateIds, design, approvedVersionIds }) })
         .then(jsonOrThrow<CertificateRegenerateResponse>),
+    /** The design versions replacing these certificates would use: what has to be approved first. Creates nothing. */
+    previewReplacementDesigns: (certificateIds: string[]) =>
+      fetch(`${B}/regenerate`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateIds, design: 'current', preview: true }) })
+        .then(jsonOrThrow<ReplacementDesignsResponse>),
 
     // ── Permanent deletion (one endpoint for one certificate or many) ──
     // Individual delete is a batch of one, so the browser never fires N independent deletion
@@ -366,7 +436,7 @@ export function makeCertApi(eventId: string, token: string) {
       return URL.createObjectURL(await res.blob())
     },
 
-    // ── Attendees (reuse existing registrations endpoint) ──
+    // ── Attendees (reuse existing registrations endpoint; Programs preview only) ──
     getConfirmedAttendees: () =>
       fetch(`/api/organizer/events/${eventId}/registrations?all=true`, { headers: auth })
         .then(jsonOrThrow<RegistrationsApiResponse>),

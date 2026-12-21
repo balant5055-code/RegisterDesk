@@ -26,6 +26,7 @@ import { uploadCertificateArtifact } from './artifact'
 import {
   COLLECTIONS, BACKFILL_PAGE_SIZE, BULK_TIME_BUDGET_MS, BULK_LEASE_MS, BULK_CONCURRENCY,
 } from './constants'
+import { certificateStands } from './types'
 import type { Certificate } from './types'
 
 export type CertificateBackfillJob = Job
@@ -40,8 +41,8 @@ async function backfillOne(cert: Certificate): Promise<{ ok: boolean; error?: st
   // success, not work. This is what makes re-runs and resumes free.
   if (typeof cert.fileKey === 'string' && cert.fileKey) return { ok: true }
 
-  // Revoked certificates are never rendered or served, so there is nothing to persist.
-  if (cert.status === 'revoked') return { ok: true }
+  // Revoked and replaced certificates are never rendered or served, so there is nothing to persist.
+  if (!certificateStands(cert)) return { ok: true }
 
   const rendered = await renderCertificateOnDemand(cert.certificateId).catch(() => null)
   if (!rendered || !rendered.ok) {

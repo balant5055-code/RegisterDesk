@@ -16,19 +16,20 @@
 // Selection is IDs only (owned by the parent). Large work runs as background jobs;
 // progress lives in the existing surfaces (Print Operations Center / Activity feed).
 
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { auth } from '@/lib/firebase/auth'
 import { useToast } from '@/components/ui/Toast'
 import { buttonVariants } from '@/components/ui'
 import {
-  UserCheck, Undo2, IdCard, Award, Send, MessageSquare, Download, X, Loader2, ExternalLink, Printer,
+  UserCheck, Undo2, IdCard, Award, Send, MessageSquare, Download, X, Loader2, ExternalLink, Printer, AlertTriangle,
 } from 'lucide-react'
 import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId]/registrations/route'
 import type { PrintTemplate } from '@/lib/printAssets/types'
 import { isPrintableTemplateStatus, printTemplatePickerLabel } from '@/lib/printAssets/types'
 import { csvCell } from '@/lib/utils/csv'
-import { CertificateWhatsAppChoice } from '@/components/certificates/CertificateWhatsAppChoice'
+import { CHECKIN_GENERATION_FACTS, generationQuestion, type GenerationAcceptance } from '@/lib/certificates/generationConfirm'
+import { CERTIFICATES_SWITCHED_OFF_MESSAGE } from '@/lib/certificates/types'
 import { useFocusTrap } from '@/lib/hooks/useFocusTrap'
 import { useWorkspacePermissions } from '@/lib/hooks/useWorkspacePermissions'
 import { useBadgeGeneration } from '@/components/print-assets/badges/useBadgeGeneration'
@@ -82,6 +83,26 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
   const n = selected.length
 
   const headers = useCallback(async () => ({ Authorization: `Bearer ${await auth.currentUser?.getIdToken() ?? ''}`, 'Content-Type': 'application/json' }), [])
+
+  // Enable Certificates switched off ⇒ the Certificates action is disabled with the reason beside it, instead of a
+  // confirmation the server would then refuse. Read once per event while the bar shows. A failed read changes
+  // nothing here: the server still refuses (409 CERTIFICATES_SWITCHED_OFF), which also turns this on.
+  const [certsOff, setCertsOff] = useState<{ eventId: string; off: boolean } | null>(null)
+  const visible = n > 0
+  useEffect(() => {
+    if (!visible || certsOff?.eventId === eventId) return
+    let live = true
+    void (async () => {
+      try {
+        const res = await fetch(`/api/organizer/events/${encodeURIComponent(eventId)}/certificates/settings`, { headers: await headers(), cache: 'no-store' })
+        if (!res.ok) return
+        const d = await res.json() as { settings?: { enabled?: boolean } | null; defaults?: { enabled?: boolean } }
+        if (live) setCertsOff({ eventId, off: (d.settings ?? d.defaults)?.enabled === false })
+      } catch { /* unknown: the server decides */ }
+    })()
+    return () => { live = false }
+  }, [visible, eventId, certsOff?.eventId, headers])
+  const certificatesDisabled = certsOff?.eventId === eventId && certsOff.off
   const run = useCallback(async (key: string, fn: () => Promise<void>) => {
     setBusy(key); setJobLink(null)
     try { await fn() } catch (e) { showToast(e instanceof Error ? e.message : 'Action failed', 'error') } finally { setBusy(''); setProgress('') }
@@ -144,16 +165,17 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
   })
 
   // ── Generate Certificates — BACKGROUND JOB (RD-CERT-SCALE P1-1) ──────────────
-  // The dialog's one-time WhatsApp switch: off each time it opens, sent with that one request only.
-  const certWhatsApp = useRef(false)
-  const certificates = () => { certWhatsApp.current = false; setConfirm({
+  // Generating sends nothing: delivery is confirmed separately in the event's certificate Recipients.
+  const certificates = () => certificatesDisabled ? undefined : setConfirm({
     title: 'Generate certificates', confirmLabel: 'Generate',
     // Scrolls inside the dialog on a short screen, so Cancel and Generate always stay reachable.
     body: <div className="max-h-[55dvh] overflow-y-auto">
       <p>Generate certificates for <b>all eligible</b> registrations in this event that don’t have one yet? (The certificate engine is event-wide; the current selection is not used.)</p>
-      <CertificateWhatsAppChoice eventId={eventId} onChange={send => { certWhatsApp.current = send }} />
+      <ul className="mt-3 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed">{CHECKIN_GENERATION_FACTS.map(fact => <li key={fact}>{fact}</li>)}</ul>
     </div>,
-    onConfirm: () => { setConfirm(null); void run('certs', async () => {
+    onConfirm: () => startCertificates({}),
+  })
+  const startCertificates = (accepted: GenerationAcceptance) => { setConfirm(null); void run('certs', async () => {
       // This used to POST /certificates/generate, which loads EVERY confirmed registration
       // with an unbounded .get() and then generates synchronously inside the request. At 10k
       // that is 10,000 documents in one function and a loop that cannot finish within the
@@ -168,17 +190,23 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
       const res = await fetch(`/api/organizer/events/${eventId}/certificates/jobs`, {
         method:  'POST',
         headers: { ...(await headers()), 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ scope: 'all', sendWhatsApp: certWhatsApp.current }),
+        body:    JSON.stringify({ scope: 'all', ...accepted }),
       })
       const data = await res.json().catch(() => ({})) as
         { success?: boolean; job?: { counts?: { total?: number } }; error?: string }
+      // A second certificate type, or fewer credits than needed: asked, never assumed.
+      const question = res.ok ? null : generationQuestion(data, true)
+      if (question) {
+        setConfirm({ title: question.title, body: question.message, confirmLabel: question.confirmLabel, onConfirm: () => startCertificates({ ...accepted, ...question.accept }) })
+        return
+      }
+      if (res.status === 409 && (data as { code?: string }).code === 'CERTIFICATES_SWITCHED_OFF') { setCertsOff({ eventId, off: true }); return }
       if (!res.ok || !data.success) { showToast(data.error ?? 'Certificate generation failed', 'error'); return }
       const total = data.job?.counts?.total ?? 0
-      showToast(`Generating ${total} certificate${total === 1 ? '' : 's'} in the background`, 'success')
+      showToast(`Certificate generation started for ${total} registration${total === 1 ? '' : 's'}`, 'success')
       setJobLink({ href: `/dashboard/events/${eventId}?tab=certificates`, label: 'Track in Certificate Center' })
       onRefresh()
-    }) },
-  }) }
+    }) }
 
   // ── Send Ticket Email (legacy bulk, ≤200 sync) ───────────────────────────────
   const sendEmail = () => setConfirm({
@@ -210,12 +238,19 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
         <BAB icon={UserCheck} label="Check in" busy={busy === 'checkin'} onClick={checkIn} />
         <BAB icon={Undo2} label={progress && busy === 'undo' ? `Undo ${progress}` : 'Undo'} busy={busy === 'undo'} onClick={undo} />
         <BAB icon={IdCard} label="Badges" busy={busy === 'badges-load' || (badgeDialog && (gen.state.phase === 'quoting' || gen.state.phase === 'submitting'))} onClick={badges} />
-        <BAB icon={Award} label="Certificates" busy={busy === 'certs'} onClick={certificates} />
+        <BAB icon={Award} label="Certificates" busy={busy === 'certs'} onClick={certificates} disabled={certificatesDisabled} describedBy={certificatesDisabled ? 'checkin-certificates-disabled' : undefined} />
         <BAB icon={Send} label="Ticket email" busy={busy === 'email'} onClick={sendEmail} />
         <Link href="/dashboard/communications/broadcasts" className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-[12px] font-medium text-foreground hover:bg-muted"><MessageSquare className="size-3.5 text-muted-foreground" /> WhatsApp</Link>
         <BAB icon={Download} label="Export" onClick={exportCsv} />
         {jobLink && <Link href={jobLink.href} className="inline-flex items-center gap-1 rounded-lg bg-primary/10 px-2.5 py-1.5 text-[12px] font-semibold text-primary hover:bg-primary/20"><Printer className="size-3.5" /> {jobLink.label} <ExternalLink className="size-3" /></Link>}
         <button onClick={onClear} className="ml-auto inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" /> Clear</button>
+        {certificatesDisabled && (
+          <p id="checkin-certificates-disabled" role="status" data-testid="checkin-certificates-disabled"
+            className="flex basis-full items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-[12.5px] leading-relaxed text-amber-900">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <span className="min-w-0">{CERTIFICATES_SWITCHED_OFF_MESSAGE}</span>
+          </p>
+        )}
       </div>
 
       <BadgeQuoteDialog
@@ -250,10 +285,12 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
   )
 }
 
-function BAB({ icon: Icon, label, onClick, busy }: { icon: React.ElementType; label: string; onClick: () => void; busy?: boolean }) {
+function BAB({ icon: Icon, label, onClick, busy, disabled, describedBy }: {
+  icon: React.ElementType; label: string; onClick: () => void; busy?: boolean; disabled?: boolean; describedBy?: string
+}) {
   return (
-    <button type="button" onClick={onClick} disabled={busy}
-      className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50">
+    <button type="button" onClick={onClick} disabled={busy || disabled} aria-describedby={describedBy}
+      className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50">
       {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Icon className="size-3.5 text-muted-foreground" />} {label}
     </button>
   )

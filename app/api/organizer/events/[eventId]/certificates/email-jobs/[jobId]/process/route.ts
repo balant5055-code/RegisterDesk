@@ -37,6 +37,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       status:      after.status,
       counts:      after.counts,
       needsReview: after.needsReview ?? 0,
+      results:     after.results ?? {},
       error:       after.error,
     } : null,
   }, { headers: { 'Cache-Control': 'no-store' } })

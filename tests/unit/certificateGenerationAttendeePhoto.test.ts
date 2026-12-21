@@ -28,6 +28,12 @@ let downloadShouldFail = false
 let certificateDoc: Record<string, unknown> | null = null
 let activeTemplate: unknown = null
 
+// RD-E360-P5 — no service of these events is restricted (the restriction itself: serviceRestrictions.test.ts and the emulator suites).
+vi.mock('@/lib/events/serviceRestrictionGate', () => ({
+  isServiceRestricted: async () => false,
+  isEmailRestrictedForBulk: async () => false,
+  ServiceRestrictedError: class ServiceRestrictedError extends Error {},
+}))
 vi.mock('@/features/platform-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/platform-storage')>()
   return {
@@ -261,11 +267,11 @@ describe('10 · the designed-template guard is intact', () => {
     expect(() => assertTemplateIsDesigned(templateWith(PHOTO_EL))).not.toThrow()
   })
 
-  it('regeneration still refuses an undesigned active template', async () => {
+  it('regeneration still refuses an undesigned template', async () => {
     certificateDoc = { certificateId: 'RDC-2026-AB12CD', eventId: 'draft-1', eventSlug: 's',
       organizerUid: 'org-1', status: 'generated', templateId: 'TPL-1', data: {} }
     activeTemplate = templateWith()
-    expect(await regenerateCertificate('RDC-2026-AB12CD')).toEqual({ ok: false, error: 'no_active_template' })
+    expect(await regenerateCertificate('RDC-2026-AB12CD')).toEqual({ ok: false, error: 'original_design_unavailable' })
   })
 })
 

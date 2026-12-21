@@ -213,7 +213,12 @@ export function LicenseServicesStep({
   // Existing memoization could not be preserved" and drops memoization for the whole component,
   // which on this step means re-rendering the quote panel on every keystroke.
   const [editing, setEditing] = useState(false)
-  const locked = isSubmitted && !editing
+  const [quote, setQuote]     = useState<CheckoutQuoteResponse | null>(null)
+  // CERT-P1 — the server sells nothing for this event now (cancelled, archived, …): no purchase action is offered,
+  // and a link that opens the purchase controls leaves them locked.
+  const nothingOnSale = isSubmitted && lifecycle?.reviewClosed !== true && !!quote?.published && !quote.published.eligible && quote.published.certificatesOnly !== true
+  const unlocked = editing && !nothingOnSale
+  const locked = isSubmitted && !unlocked
   const isPendingReview = draftStatus === 'pending_review'
   // RD-REVIEW-02 — a closed review is final: no purchase is offered (the server refuses one anyway).
   const reviewClosed     = lifecycle?.reviewClosed === true
@@ -272,7 +277,6 @@ export function LicenseServicesStep({
   }
 
   // ── The ONE server quote (debounced) ─────────────────────────────────────────────
-  const [quote, setQuote]     = useState<CheckoutQuoteResponse | null>(null)
   const [quoting, setQuoting] = useState(false)
   const [networkError, setNetworkError] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -358,14 +362,17 @@ export function LicenseServicesStep({
     }, 0)
     return () => clearTimeout(t)
   }, [draftId, isSubmitted])
+  // CERT-P1 — registrations closed / event completed: only certificates are still on sale (the server's verdict).
+  const certificatesOnly = isSubmitted && quote?.published?.certificatesOnly === true
+  const closedTone = reviewClosed || (nothingOnSale && !changesRequested)
   const unlockAndFocus = useCallback(() => {
     setEditing(true)
     // After the controls render: bring the capacity control into view and focus it.
     setTimeout(() => {
-      document.getElementById('license-capacity-heading')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      document.getElementById(certificatesOnly ? 'license-service-certificates' : 'license-capacity-heading')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
       document.getElementById('capacity-input')?.focus({ preventScroll: true })
     }, 60)
-  }, [])
+  }, [certificatesOnly])
   /** Discards ONLY the pending purchase selection. Writes nothing, anywhere. */
   const cancelEditing = useCallback(() => {
     if (purchaseInFlight.current) return
@@ -382,7 +389,7 @@ export function LicenseServicesStep({
   const blockedReason = networkError
     ?? (quote && !quote.capacity.ok ? quote.capacity.error : null)
     ?? (quote ? (SERVICE_KINDS.map(k => { const r = quote.services[k]; return r.ok ? null : r.error }).find(e => e !== null) ?? null) : null)
-    ?? (quote?.published && !quote.published.eligible ? 'This event is no longer live, so nothing can be bought for it.' : null)
+    ?? (quote?.published ? quote.published.blockedReason ?? (!quote.published.eligible && !certificatesOnly ? 'This event is no longer live, so nothing can be bought for it.' : null) : null)
 
   const canContinue = isSubmitted || (quoteMatches && !quoting && payable?.kind === 'covered')
 
@@ -473,6 +480,8 @@ export function LicenseServicesStep({
   // organizer edit, and leaving it uncorrected is what produces failed sends.
   const goDone = () => {
     if (!coverage) { router.push(ROUTES.DASHBOARD_EVENTS); return }
+    // CERT-P1 — a closed event's switches are not edited here (the server refuses the save).
+    if (certificatesOnly) { router.push(ROUTES.DASHBOARD_EVENTS); return }
 
     const off: string[] = []
     const next = { ...payg }
@@ -512,7 +521,7 @@ export function LicenseServicesStep({
   const fm = submittedPurchaseFooter({
     locked, paying: purchaseStage !== null, quoting, quoteReady: ctxReady,
     payableKind: payable?.kind ?? null, payablePaise: ctxPayable, blocked: !!blockedReason,
-    eligible: !quote?.published || quote.published.eligible,
+    eligible: !quote?.published || quote.published.eligible || certificatesOnly,
   })
   // A closed event's only action is leaving — `goDone` would try to save PAYG switches the server
   // now refuses for a closed event.
@@ -555,35 +564,39 @@ export function LicenseServicesStep({
       {isSubmitted && liveStatus && (
         // RD-REVIEW-02 — a review-closed event gets the same ONE banner in a neutral tone, with no purchase action.
         <div role="status" className={cn('mt-4 flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3.5 shadow-sm',
-          reviewClosed ? 'border-border bg-muted/50' : isPendingReview ? 'border-amber-200/70 bg-amber-50/60' : 'border-emerald-200/60 bg-emerald-50/60')}>
-          <div className={cn('flex size-8 shrink-0 items-center justify-center rounded-full', reviewClosed ? 'bg-muted' : isPendingReview ? 'bg-amber-100' : 'bg-emerald-100')}>
-            {reviewClosed ? <Lock className="size-4 text-muted-foreground" aria-hidden />
+          closedTone ? 'border-border bg-muted/50' : isPendingReview ? 'border-amber-200/70 bg-amber-50/60' : 'border-emerald-200/60 bg-emerald-50/60')}>
+          <div className={cn('flex size-8 shrink-0 items-center justify-center rounded-full', closedTone ? 'bg-muted' : isPendingReview ? 'bg-amber-100' : 'bg-emerald-100')}>
+            {closedTone ? <Lock className="size-4 text-muted-foreground" aria-hidden />
               : isPendingReview ? <Clock className="size-4 text-amber-600" aria-hidden /> : <Globe className="size-4 text-emerald-600" aria-hidden />}
           </div>
           <div className="min-w-0 flex-1 basis-56">
-            <p className={cn('text-[13.5px] font-bold', reviewClosed ? 'text-foreground' : isPendingReview ? 'text-amber-800' : 'text-emerald-800')}>
-              {reviewClosed ? 'Event closed' : changesRequested ? 'Changes requested — update the event and resubmit' : isPendingReview ? 'Submitted — awaiting approval' : 'Event is Live'}
+            <p className={cn('text-[13.5px] font-bold', closedTone ? 'text-foreground' : isPendingReview ? 'text-amber-800' : 'text-emerald-800')}>
+              {reviewClosed ? 'Event closed' : nothingOnSale && !changesRequested ? 'Nothing can be bought for this event' : certificatesOnly ? (lifecycle?.status === 'completed' ? 'Event completed — certificates can still be bought' : 'Registrations closed — certificates can still be bought') : changesRequested ? 'Changes requested — update the event and resubmit' : isPendingReview ? 'Submitted — awaiting approval' : 'Event is Live'}
             </p>
-            <p className={cn('text-[12px]', reviewClosed ? 'text-muted-foreground' : isPendingReview ? 'text-amber-700' : 'text-emerald-700')}>
+            <p className={cn('text-[12px]', closedTone ? 'text-muted-foreground' : isPendingReview ? 'text-amber-700' : 'text-emerald-700')}>
               {reviewClosed
                 ? 'This event’s review is closed, so capacity and services can no longer be bought for it. Purchases you already made are listed below.'
+                : nothingOnSale
+                ? 'Capacity and services are not on sale while the event is in its current state. Purchases you already made are listed below.'
+                : certificatesOnly
+                ? 'Buying certificates doesn’t reopen registrations or change the event. Registration capacity and other services are no longer on sale for it.'
                 : 'Buying capacity or services adds to this event — it doesn’t create a new event or republish it.'}
             </p>
           </div>
           {!reviewClosed && (
           <div className="flex w-full flex-wrap gap-2 sm:w-auto">
-            {!isPendingReview && liveStatus.publicHref && (
+            {!isPendingReview && !closedTone && liveStatus.publicHref && (
               <Link href={liveStatus.publicHref} target="_blank" rel="noopener noreferrer"
                 className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12.5px] font-medium text-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
                 <ExternalLink className="size-3.5" aria-hidden />View Live
               </Link>
             )}
-            <button type="button"
+            {!nothingOnSale && <button type="button"
               // RD-EVENT-COMMERCE-05E — the same single unlock; the current selection is kept.
               onClick={unlockAndFocus}
               className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12.5px] font-medium text-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-              <ShoppingCart className="size-3.5" aria-hidden />Buy capacity or services
-            </button>
+              <ShoppingCart className="size-3.5" aria-hidden />{certificatesOnly ? 'Buy certificates' : 'Buy capacity or services'}
+            </button>}
           </div>
           )}
         </div>
@@ -602,7 +615,7 @@ export function LicenseServicesStep({
           {/* RD-EVENT-COMMERCE-05E — what this event ACTUALLY has, from server records only. */}
           {isSubmitted && (
             <PurchasedPanel
-              editing={editing}
+              editing={unlocked}
               capacity={quote?.published ? { total: quote.published.currentCapacity, used: quote.published.sold } : null}
               coverage={coverage}
               media={{ purchased: mediaCapacity, base: 0, used: mediaUsed }}
@@ -612,7 +625,7 @@ export function LicenseServicesStep({
           )}
 
           {/* 1 · Registration capacity (a submitted event: only while unlocked) */}
-          {!locked && <section aria-labelledby="license-capacity-heading">
+          {!locked && !certificatesOnly && <section aria-labelledby="license-capacity-heading">
             <h2 id="license-capacity-heading" className={sectionHeading}>Registration capacity</h2>
             {isSubmitted && quote?.published && (
               <p className="mb-3 text-[12px] text-muted-foreground">
@@ -642,7 +655,7 @@ export function LicenseServicesStep({
           {/* 2 · WhatsApp */}
           <section aria-labelledby="license-whatsapp-heading">
             <h2 id="license-whatsapp-heading" className={sectionHeading}>WhatsApp messages</h2>
-            <ServiceCard anchor="license-service-whatsapp" icon={MessageSquare} title="WhatsApp notifications" open={payg.whatsappEnabled && !locked}
+            <ServiceCard anchor="license-service-whatsapp" icon={MessageSquare} title="WhatsApp notifications" open={payg.whatsappEnabled && !locked && !certificatesOnly}
               badge={<Badge tone="opt">Optional</Badge>}
               description={<>Registration confirmations and updates on WhatsApp, sent from the WhatsApp messages you buy here. Without WhatsApp capacity, attendees receive email only.</>}
               // RD-LICENSE-LOCK-01 · `disabled={locked}` was missing here (and on certificates),
@@ -652,7 +665,7 @@ export function LicenseServicesStep({
               // persisted that to the draft immediately. The documented rule for submitted mode is
               // one read-only panel until Unlock, so the flag belongs behind the same gate as the
               // quantity it controls.
-              control={<Switch checked={payg.whatsappEnabled} disabled={locked} onChange={v => setFlag('whatsappEnabled', v)} label={`${payg.whatsappEnabled ? 'Disable' : 'Enable'} WhatsApp notifications`} />}>
+              control={<Switch checked={payg.whatsappEnabled} disabled={locked || certificatesOnly} onChange={v => setFlag('whatsappEnabled', v)} label={`${payg.whatsappEnabled ? 'Disable' : 'Enable'} WhatsApp notifications`} />}>
               <ServiceQuantitySelector
                 title="Prepaid WhatsApp messages" unit="message" units="messages" mode={qtyMode}
                 usageRule={`One message is used when WhatsApp accepts a message to an attendee — a registration confirmation, a certificate-ready notice, a retry of a failed confirmation, or one per recipient when a broadcast starts. A message WhatsApp rejects is not counted.${policy('whatsapp')}`}
@@ -694,11 +707,11 @@ export function LicenseServicesStep({
           {/* 5 · Certificates */}
           <section aria-labelledby="license-certs-heading">
             <h2 id="license-certs-heading" className={sectionHeading}>Certificates</h2>
-            <ServiceCard anchor="license-service-certificates" icon={Award} title="Participation certificates" open={payg.certEnabled && !locked}
+            <ServiceCard anchor="license-service-certificates" icon={Award} title="Participation certificates" open={(payg.certEnabled || certificatesOnly) && !locked}
               badge={<Badge tone="opt">Optional</Badge>}
               description={<>Issue certificates from the event’s Certificates tab. Each certificate uses one unit of the certificate capacity you buy here — certificates cannot be issued without it.</>}
               // RD-LICENSE-LOCK-01 · see the WhatsApp switch above — same missing gate.
-              control={<Switch checked={payg.certEnabled} disabled={locked} onChange={v => setFlag('certEnabled', v)} label={`${payg.certEnabled ? 'Disable' : 'Enable'} participation certificates`} />}>
+              control={<Switch checked={payg.certEnabled} disabled={locked || certificatesOnly} onChange={v => setFlag('certEnabled', v)} label={`${payg.certEnabled ? 'Disable' : 'Enable'} participation certificates`} />}>
               <ServiceQuantitySelector
                 title="Prepaid certificates" unit="certificate" units="certificates" mode={qtyMode}
                 usageRule={`One is used when a certificate is issued to a participant. Re-downloading, emailing or re-issuing the same certificate uses nothing.${policy('certificates')}`}
@@ -712,10 +725,10 @@ export function LicenseServicesStep({
           {/* 6 · Media */}
           <section aria-labelledby="license-media-heading">
             <h2 id="license-media-heading" className={sectionHeading}>Photo storage</h2>
-            <ServiceCard anchor="license-service-media" icon={ImageIcon} title="Event photo capacity" open={mediaOpen && !locked}
+            <ServiceCard anchor="license-service-media" icon={ImageIcon} title="Event photo capacity" open={mediaOpen && !locked && !certificatesOnly}
               badge={quote && !quote.catalog.media.purchasable ? <Badge tone="warn">{SALE_STATE_BADGE[quote.catalog.media.state ?? 'not_configured']}</Badge> : <Badge tone="opt">Optional</Badge>}
               description={<>Paid photo capacity for this event. Every photo uploaded in Media Studio uses one unit — there are no free photos. Maximum {mediaMaxTotal.toLocaleString('en-IN')} photos per event.</>}
-              control={<Switch checked={mediaOpen && !locked} disabled={locked} onChange={v => { setMediaOpen(v); if (!v) setQty('media', 0) }} label={`${mediaOpen ? 'Hide' : 'Show'} event photo capacity`} />}>
+              control={<Switch checked={mediaOpen && !locked && !certificatesOnly} disabled={locked || certificatesOnly} onChange={v => { setMediaOpen(v); if (!v) setQty('media', 0) }} label={`${mediaOpen ? 'Hide' : 'Show'} event photo capacity`} />}>
               <ServiceQuantitySelector
                 title="Photos to purchase" unit="photo" units="photos" mode={qtyMode}
                 usageRule="Each unit lets this event store one photo in Media Studio. Used = photos stored for the event (and uploads in progress); deleting a photo frees its place. Only unused paid photos can be refunded."
@@ -753,6 +766,7 @@ export function LicenseServicesStep({
             draftId={draftId}
             capacity={isSubmitted ? (target ?? 0) : capacity}
             services={selection}
+            purchasedSeen={isSubmitted ? coverage?.purchased ?? null : null}
             payable={quoting ? null : payable}
             amountPaise={payNowPaise}
             blockedReason={blockedReason}
@@ -766,6 +780,8 @@ export function LicenseServicesStep({
               ? <>Nothing to pay. This event is closed, so no more capacity or services can be bought.</>
               : locked
               ? <>Nothing to pay. Your purchases are locked — select “Unlock to edit” below to buy more capacity or services.</>
+              : certificatesOnly
+              ? <>Nothing to pay yet. Choose how many certificates to add.</>
               : <>Nothing to pay yet. Raise the capacity or add service units above.</>}
           />
         </div>

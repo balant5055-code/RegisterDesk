@@ -102,7 +102,7 @@ export async function prepareTicketImageMessage(args: TicketImageArgs): Promise<
   })
   const work = build(args).catch((err: unknown): TicketImagePreparation => {
     console.error(`[whatsapp-qr] could not prepare the QR ticket for ${args.ref}:`, err)
-    return { format: 'text', reason: 'QR ticket image could not be generated' }
+    return { format: 'text', reason: err instanceof Error && err.name === 'UnsupportedTicketTextError' ? err.message : 'QR ticket image could not be generated' }
   })
   const result = await Promise.race([work, timeout])
   clearTimeout(timer)

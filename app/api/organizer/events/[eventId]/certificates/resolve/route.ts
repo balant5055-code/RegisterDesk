@@ -12,7 +12,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { getActiveTemplate, getTemplateById, getSettings } from '@/lib/certificates/firestore'
-import { buildAssignmentContext, resolveAssignment } from '@/lib/certificates/assignment'
+import { buildAssignmentContext }    from '@/lib/certificates/assignment'
+import { programFor, usableProgramTemplates } from '@/lib/certificates/programs'
 import type { RegistrationDocument }  from '@/lib/registrations/types'
 
 type Params = { params: Promise<{ eventId: string }> }
@@ -39,11 +40,8 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const [settings, activeTemplate] = await Promise.all([getSettings(eventId), getActiveTemplate(eventId, uid)])
   const fallbackType = settings?.defaultType ?? 'participation'
   const context = buildAssignmentContext(reg)
-  const res = resolveAssignment(
-    settings?.assignmentRules,
-    context,
-    { templateId: activeTemplate?.templateId ?? '', certificateType: fallbackType },
-  )
+  const usable = await usableProgramTemplates(settings?.assignmentRules, eventId, uid)
+  const res = programFor(settings?.assignmentRules, reg, { templateId: activeTemplate?.templateId ?? '', certificateType: fallbackType }, id => usable.has(id))
 
   // Resolve the program template name for display (active or a rule's target).
   let templateName = activeTemplate?.name ?? null

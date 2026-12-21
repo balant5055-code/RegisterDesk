@@ -2,9 +2,11 @@
 // Produces A4-landscape (842 × 595 pt) PDF certificates using pdf-lib.
 // No canvas module required — QR is drawn as filled rectangles.
 
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type RGB } from 'pdf-lib'
 import { drawQrToPdf }                       from '@/lib/qr/draw'
 import { validateStorageUrl, safeFetchBytes } from './urlGuard'
+import { buildFontSet }                       from './fonts'
+import { buildCertificateFonts }              from './certificateText'
 import type { CertificateTemplate, CertificateRecord } from './types'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -71,6 +73,20 @@ export async function generateCertificatePdf(
   const fontI = await doc.embedFont(StandardFonts.HelveticaOblique)
 
   const page = doc.addPage([W, H])
+
+  // A centred line of the participant's or event's own words. Plain Latin is drawn as it always was; any other script with
+  // the fonts new certificates use (it used to be left blank), made smaller only when it would not fit.
+  const fonts = buildCertificateFonts(doc, await buildFontSet(doc))
+  async function centred(text: string, o: { y: number; size: number; font: PDFFont; color: RGB }): Promise<void> {
+    const room = W - 160
+    if (sanitize(text) === text) {
+      page.drawText(text, { ...o, x: (W - Math.min(o.font.widthOfTextAtSize(text, o.size), room)) / 2, maxWidth: room })
+      return
+    }
+    const t    = await fonts.prepare({ family: 'helvetica', style: { bold: true }, text, lenient: true })
+    const size = Math.min(o.size, o.size * room / Math.max(1, t.measure(t.text, o.size)))
+    t.draw(page, t.text, { x: (W - t.measure(t.text, size)) / 2, y: o.y, size, color: o.color, opacity: 1, rotateDeg: 0 })
+  }
 
   // ── Optional background image ─────────────────────────────────────────────
   const bgBytes = await fetchImageBytes(template.backgroundUrl)
@@ -152,16 +168,7 @@ export async function generateCertificatePdf(
   })
 
   // ── Participant name (large, centered) ───────────────────────────────────
-  const nameRaw  = sanitize(record.attendeeName)
-  const nameSize = 30
-  const nameW    = fontB.widthOfTextAtSize(nameRaw, nameSize)
-  page.drawText(nameRaw, {
-    x: (W - Math.min(nameW, W - 160)) / 2, y: H - 218,
-    size:     nameSize,
-    font:     fontB,
-    color:    C_DARK,
-    maxWidth: W - 160,
-  })
+  await centred(record.attendeeName, { y: H - 218, size: 30, font: fontB, color: C_DARK })
 
   // ── Body text (participation / completion) ────────────────────────────────
   const bodyText = sanitize(
@@ -176,16 +183,7 @@ export async function generateCertificatePdf(
   })
 
   // ── Event name ────────────────────────────────────────────────────────────
-  const eventName = sanitize(record.eventName).slice(0, 60)
-  const enSize    = 17
-  const enW       = fontB.widthOfTextAtSize(eventName, enSize)
-  page.drawText(eventName, {
-    x: (W - Math.min(enW, W - 160)) / 2, y: H - 288,
-    size:     enSize,
-    font:     fontB,
-    color:    C_DARK,
-    maxWidth: W - 160,
-  })
+  await centred([...record.eventName].slice(0, 60).join(''), { y: H - 288, size: 17, font: fontB, color: C_DARK })
 
   // ── Event date ────────────────────────────────────────────────────────────
   if (record.eventDate) {

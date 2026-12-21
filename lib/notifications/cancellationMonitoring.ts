@@ -8,6 +8,7 @@
 // Counts only — never a name, address, phone or message body. Nothing here writes.
 
 import { adminDb } from '@/lib/firebase/admin'
+import { restrictedSkipReason } from '@/lib/events/serviceRestrictions'
 import {
   CANCELLATION_EMAIL_NOTIFICATION, CANCELLATION_WHATSAPP_NOTIFICATION, emptyNoticeCounts, emptyWhatsAppNoticeCounts, tallyNotices,
   skipBreakdownCoverage, type NoticeCounts, type WhatsAppNoticeCounts, type SkipBreakdownCoverage,
@@ -68,7 +69,8 @@ export async function getCancellationNoticeHealth(): Promise<CancellationNoticeH
 export interface EventCancellationNoticeSummary {
   /** The cancellation the counts belong to (the event's CURRENT one); null when the event is not cancelled. */
   cancelledAtMs: number | null
-  email:    NoticeCounts
+  /** RD-E360-P5 — `restricted`: of the skipped ones, those a Super Admin's email restriction stopped (they can be resent) */
+  email:    NoticeCounts & { restricted?: number }
   whatsapp: WhatsAppNoticeCounts
 }
 
@@ -84,7 +86,8 @@ export async function getEventCancellationNoticeSummary(slug: string, cancelledA
   const e = tallyNotices(emailRows)
   return {
     cancelledAtMs,
-    email: { total: e.total, pending: e.pending, sent: e.sent, failed: e.failed, unconfirmed: e.unconfirmed, skipped: e.skipped },
+    email: { total: e.total, pending: e.pending, sent: e.sent, failed: e.failed, unconfirmed: e.unconfirmed, skipped: e.skipped,
+      restricted: emailRows.filter(r => r.status === 'skipped' && r.skipReason === restrictedSkipReason('email')).length },
     whatsapp: tallyNotices(waRows),
   }
 }

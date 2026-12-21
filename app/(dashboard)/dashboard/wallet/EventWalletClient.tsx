@@ -23,6 +23,7 @@ import { cn } from '@/lib/utils/cn'
 import { InfoTip } from '@/components/wallet/InfoTip'
 import { COMMUNICATION_BALANCE_HREF } from '@/lib/wallet/communicationBalance'
 import { increaseLimitHref } from '@/lib/wallet/purchaseIntent'
+import { mayOfferPurchase } from '@/lib/licensing/certificatePurchaseRules'
 import {
   REQUEST_KIND_LABEL, REQUEST_STATUS_LABEL, REQUEST_STATUS_TONE, SERVICE_LABEL, SERVICE_UNIT, CARRYABLE_SERVICES,
   refundWindowLabel, REFUND_WINDOW_HOURS, REFUND_DEDUCTION_PERCENT,
@@ -94,8 +95,10 @@ function Valuation({ parts }: { parts: ValuationPart[] }) {
 }
 
 // ─── service card ──────────────────────────────────────────────────────────────
-function ServiceCard({ svc, detail, closed, canSubmit, onRefund, onCarry }: {
+export function ServiceCard({ svc, detail, closed, canSubmit, certificateRequestOpen, onRefund, onCarry }: {
   svc: EventServiceView; detail: WalletEventDetail; closed: boolean; canSubmit: boolean
+  /** CERT-P1 — a refund / carry-forward request for this event's CERTIFICATES awaits a decision: no more are sold until then. */
+  certificateRequestOpen: boolean
   onRefund: () => void; onCarry: () => void
 }) {
   const s = svc.state
@@ -116,7 +119,11 @@ function ServiceCard({ svc, detail, closed, canSubmit, onRefund, onCarry }: {
   const ended = detail.event.phase === 'completed'
   // RD-PHOTO-01 — photo capacity is capped at 3,000 per event: no "Increase limit" once reached.
   const photoMaxed = s.service === 'media' && photos.state === 'limited' && photos.maxAdditional <= 0
-  const canIncrease = !closed && !donation && !photoMaxed && !(ended && s.service === 'registrations')
+  // CERT-P1 — offered only where the server sells it: certificates also after registrations close and after completion;
+  // never for a cancelled / archived event. (ID badges have their own purchase rule, unchanged.)
+  const onSale = s.service === 'print_badges' ? !closed : mayOfferPurchase(detail.event.lifecycle, s.service)
+  const paused = s.service === 'certificates' && certificateRequestOpen && onSale
+  const canIncrease = onSale && !paused && !donation && !photoMaxed && !(ended && s.service === 'registrations')
   const refundable = svc.refund.eligible ? svc.refund : null
   return (
     <Card variant="elevated" padded={false} className="flex min-w-0 flex-col gap-3 p-4 sm:p-5">
@@ -137,7 +144,7 @@ function ServiceCard({ svc, detail, closed, canSubmit, onRefund, onCarry }: {
               className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 text-[12.5px] font-semibold text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
               Increase limit<ArrowUpRight className="size-3.5" aria-hidden />
             </Link>
-          : <span className="shrink-0 text-[11.5px] text-muted-foreground">{closed ? 'Event closed' : photoMaxed ? 'Maximum photo capacity reached' : ended && s.service === 'registrations' ? 'Event ended' : ''}</span>}
+          : <span className="shrink-0 text-[11.5px] text-muted-foreground">{paused ? 'Paused — request awaiting a decision' : closed ? 'Event closed' : detail.event.lifecycle === 'registration_closed' && !onSale ? 'Registrations closed' : photoMaxed ? 'Maximum photo capacity reached' : ended && s.service === 'registrations' ? 'Event ended' : ''}</span>}
       </div>
 
       {used !== null && total !== null && total > 0 && (
@@ -439,6 +446,7 @@ export function EventWalletClient() {
           <section aria-label="Services" className="grid gap-4 lg:grid-cols-2">
             {services.map(s => (
               <ServiceCard key={s.state.service} svc={s} detail={current.detail} closed={current.view.closed} canSubmit={current.view.canSubmit}
+                certificateRequestOpen={current.view.requests.some(r => r.service === 'certificates' && r.status === 'submitted')}
                 onRefund={() => setRefundOf([s])} onCarry={() => setCarryOf(s)} />
             ))}
           </section>

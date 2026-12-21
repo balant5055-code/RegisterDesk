@@ -137,7 +137,7 @@ export async function PATCH(req: NextRequest, { params }: Ctx): Promise<NextResp
         status,
         eventUrl:        eventEmailUrl(meta.slug),
         note,
-      }, emailProviderName)
+      }, emailProviderName, { eventSlug: meta.slug })
     }
   } catch { /* email must not break review */ }
 

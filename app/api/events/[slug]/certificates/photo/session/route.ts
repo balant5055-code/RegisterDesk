@@ -10,7 +10,8 @@
 // No account and no emailed code is needed. Rules, proofs and the accepted limit: lib/certificates/photoAccess.ts.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { getCertificate, getTemplateById, getActiveTemplate } from '@/lib/certificates/firestore'
+import { getCertificate } from '@/lib/certificates/firestore'
+import { resolveIssuedTemplate } from '@/lib/certificates/templateVersions'
 import { isValidCertificateId }      from '@/lib/certificates/id'
 import { layoutHasAttendeePhoto }    from '@/lib/certificates/attendeePhotoLayout'
 import { createCertificatePhotoGrant, GRANT_TTL_MS } from '@/lib/certificates/photoGrant'
@@ -53,7 +54,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   const cert = await getCertificate(certificateId)
   if (!cert || cert.eventSlug !== slug) return INVALID()
-  if (cert.status === 'revoked' || cert.revokedAt) return INVALID()
+  if (cert.status === 'revoked' || cert.status === 'replaced' || cert.revokedAt) return INVALID()
 
   // Server-derived or nothing. THE anchor of the whole design: a family sharing one mobile
   // and one email is separated here, and only here, by which certificate was selected.
@@ -62,9 +63,9 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   // ═══ CAN THIS CERTIFICATE ACTUALLY PRINT A PHOTO? ═══════════════════════════
   //
-  // Template precedence is deliberately the SAME as renderCertificateOnDemand's — pin to the
-  // certificate's own templateId, fall back to the event's active template — so the answer
-  // the Center is given describes the template the download will actually render against.
+  // The design is resolved by the SAME function renderCertificateOnDemand uses — the version the
+  // certificate was issued with — so the answer the Center is given describes the design the
+  // download will actually render, whatever the organizer has edited since.
   // The detection itself is the ONE shared predicate; this route does not restate it.
   //
   // A failure reports `false` rather than throwing: hiding the upload is recoverable, while
@@ -73,9 +74,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   let photoSupported = false
   let ticketCodeAllowed = false
   try {
-    const template = cert.templateId
-      ? (await getTemplateById(cert.templateId)) ?? await getActiveTemplate(cert.eventId, cert.organizerUid)
-      : await getActiveTemplate(cert.eventId, cert.organizerUid)
+    const template = (await resolveIssuedTemplate(cert))?.template
     photoSupported = layoutHasAttendeePhoto(template?.layout)
     ticketCodeAllowed = photoSupported && !layoutRevealsTicket(template?.layout)
   } catch { /* both stay false — see above */ }

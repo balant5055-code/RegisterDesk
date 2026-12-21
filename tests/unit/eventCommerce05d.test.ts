@@ -31,7 +31,7 @@ describe('the live-status banner moved from Review to License & Services', () =>
   })
   it('View Live uses the canonical public URL; Buy stays on this step and focuses the purchase controls', () => {
     expect(LSS).toContain('<Link href={liveStatus.publicHref} target="_blank" rel="noopener noreferrer"')
-    expect(LSS).toContain("document.getElementById('license-capacity-heading')?.scrollIntoView")
+    expect(LSS).toContain("document.getElementById(certificatesOnly ? 'license-service-certificates' : 'license-capacity-heading')?.scrollIntoView")
     expect(LSS).toContain("document.getElementById('capacity-input')?.focus")
     expect(LSS).toContain('doesn’t create a new event or republish it')
     expect(PAGE).toContain('const livePublicHref = typeof liveSlug === \'string\' && liveSlug ? buildEventHref(liveSlug) : null')

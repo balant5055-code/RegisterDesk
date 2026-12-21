@@ -36,8 +36,8 @@ export function explicitTicketBranding(event: unknown): Partial<Record<TicketSur
 // ─── Text the ticket image can draw ──────────────────────────────────────────────────────────────────────────────────
 
 // The renderer downloads a font (or an emoji) for any character it has none for, which would send a person's name to a
-// third party. So only characters covered by the bundled fonts reach it: Latin, Devanagari, Tamil and common signs.
-const DRAWABLE = /[\u0020-\u007E\u00A0-\u024F\u0900-\u097F\u0B80-\u0BFF\u200C\u200D\u2013\u2014\u2018\u2019\u201C\u201D\u2022\u2026\u20B9]/u
+// third party. So only characters covered by the bundled fonts reach it: Latin, the Indian scripts, Urdu and common signs.
+const DRAWABLE = /[\u0020-\u007E\u00A0-\u024F\u0900-\u0D7F\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFE\u200C\u200D\u2013\u2014\u2018\u2019\u201C\u201D\u2022\u2026\u20B9]/u
 
 /**
  * One tidy line without emoji and unusual signs; '' when nothing is left. Null when it contains LETTERS that cannot be

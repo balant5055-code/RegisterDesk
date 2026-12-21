@@ -4,18 +4,18 @@
 // The registrationId is the capability token (non-guessable UUID from Firestore).
 //
 // Flow:
-//  1. Load registration
-//  2. Load certificate template for the event
-//  3. Check eligibility (template.enabled, type, check-in status)
-//  4. Find the issued certificate (modern → redirect; legacy record → serve). Never creates one.
-//  5. Render and return the PDF of an issued legacy record
+//  1. Load registration (access, status, refund)
+//  2. A certificate issued by the Certificate Center → its file route (CERT-P4: looked for FIRST, and without needing the
+//     old certificate settings record, which events set up there do not have)
+//  3. Otherwise the old way: the event's legacy template, its rules, and an issued legacy record. Never creates one.
+//
+// ?certificate=CERT-… picks one when the registration has several; only its own are ever found.
 
 import { NextRequest, NextResponse }         from 'next/server'
 import { adminDb }                           from '@/lib/firebase/admin'
 import {
   getTemplate,
   getCertificateByRegistrationId,
-  findCertificate,
   incrementDownloadCount,
   getSettings,
 }                                            from '@/lib/certificates/firestore'
@@ -27,6 +27,7 @@ import type { RegistrationDocument }         from '@/lib/registrations/types'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { bookingAccessAllowed } from '@/lib/tickets/bookingAccess'
 import { authorizeWorkspace } from '@/lib/team/workspace'
+import { registrationCertificates } from '@/lib/certificates/registrationDownload'
 
 type Params = { params: Promise<{ registrationId: string }> }
 
@@ -97,6 +98,26 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     return NextResponse.json({ eligible: false, reason: 'refunded' } satisfies CertificateEligibilityResponse, { status: 403 })
   }
 
+  // ═══ RD-CERT-03 · THE MODERN CERTIFICATE COMES FIRST ═══════════════════════
+  // When one exists it IS the certificate: the canonical `/file` route serves the stored file, applies verification and
+  // photo rules, and counts the download on the right document. Nothing is created and no credit is used here.
+  const { standing, withdrawn } = await registrationCertificates(registrationId, reg)
+  if (withdrawn === 'revoked') return NextResponse.json({ eligible: false, reason: 'revoked' } satisfies CertificateEligibilityResponse, { status: 410 })
+  if (withdrawn === 'replaced') return NextResponse.json({ eligible: false, reason: 'not_issued' } satisfies CertificateEligibilityResponse, { status: 404 })
+  if (standing.length) {
+    const wanted = req.nextUrl.searchParams.get('certificate')
+    const modern = wanted ? standing.find(c => c.certificateId === wanted) : standing[0]
+    if (!modern) return NextResponse.json({ eligible: false, reason: 'not_found' } satisfies CertificateEligibilityResponse, { status: 404 })
+    const settings = (await getSettings(modern.eventId))?.download ?? defaultCertificateSettings().download
+    // The same attendee rule as below. (The organizer downloads from the Certificate Center, where `/file` lets them through.)
+    if (!settings.enabled || !settings.allowAttendee) {
+      return NextResponse.json({ eligible: false, reason: 'downloads_disabled' } satisfies CertificateEligibilityResponse, { status: 403 })
+    }
+    const token = req.nextUrl.searchParams.get('token')
+    // 307 preserves the method and lets `/file` own the artifact and the download counter — one implementation, not two.
+    return NextResponse.redirect(new URL(`/api/certificates/${encodeURIComponent(modern.certificateId)}/file${token ? `?token=${encodeURIComponent(token)}` : ''}`, req.nextUrl.origin), 307)
+  }
+
   // Load draft to get eventId — need to find the organizer's draft for this event
   // Since RegistrationDocument has organizerUid + eventSlug, we need the eventId (draftId).
   // We do a reverse-lookup via the draft's seo.urlSlug matching reg.eventSlug.
@@ -145,52 +166,6 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     if (!recToken || token !== recToken) {
       return NextResponse.json({ eligible: false, reason: 'verification_required' } satisfies CertificateEligibilityResponse, { status: 403 })
     }
-  }
-
-  // ═══ RD-CERT-03 · THE MODERN CERTIFICATE COMES FIRST ═══════════════════════
-  //
-  // ═══ THE DEFECT THIS CLOSES ═════════════════════════════════════════════════
-  // This route did find-or-create against `certificateRecords` ALONE. It is reached
-  // from the attendee's own ticket page and from the organizer's check-in drawer, so
-  // an attendee whose certificate had already been issued through the modern engine
-  // clicked "Download" and:
-  //
-  //   • their real certificate was not found (wrong collection),
-  //   • a SECOND certificate was created for them in the legacy collection,
-  //   • with a DIFFERENT certificateId — so the PDF they received carried a
-  //     verification id the organizer had never issued and Reports had never seen,
-  //   • and the download was counted against that phantom record.
-  //
-  // One participant, two certificates, two inventories, and the two surfaces
-  // permanently disagreeing. A public button forked the certificate inventory.
-  //
-  // So: if a modern certificate exists for this registration, it IS the certificate.
-  // The attendee is redirected to the canonical `/file` route, which serves the
-  // stored R2 artifact, applies the same download settings, and increments the
-  // download on the RIGHT document.
-  //
-  // The legacy find-or-create below is untouched and still runs for events that only
-  // ever used the MVP path — no migration, no behaviour change for them.
-  // Team Registration 2.0 · Phase 7 — a member-model booking's holder is its leader (member 1): their own certificate.
-  const modern = await findCertificate(eventId, registrationId, template.type)
-    ?? ((reg as { memberModel?: string }).memberModel === 'v2'
-      ? await findCertificate(eventId, registrationId, template.type, `${registrationId}_m1`)
-      : null)
-  if (modern) {
-    // Revoked is refused here rather than by redirecting into a 410, so the attendee
-    // sees this route's own vocabulary.
-    if (modern.status === 'revoked') {
-      return NextResponse.json(
-        { eligible: false, reason: 'revoked' } satisfies CertificateEligibilityResponse,
-        { status: 410 },
-      )
-    }
-    const token = req.nextUrl.searchParams.get('token')
-    const target = `/api/certificates/${encodeURIComponent(modern.certificateId)}/file`
-      + (token ? `?token=${encodeURIComponent(token)}` : '')
-    // 307 preserves the method and lets `/file` own the artifact, the settings gate
-    // and the download counter — one implementation, not two.
-    return NextResponse.redirect(new URL(target, req.nextUrl.origin), 307)
   }
 
   // RD-CERT-BILL-01 — a legacy (MVP) record ALREADY issued is still served, exactly as before.

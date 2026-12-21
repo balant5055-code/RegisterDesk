@@ -276,8 +276,9 @@ describe('the personalized artifact is rendered at most once per photo version',
 
 describe('the cache key is derived from the certificate AND the photo', () => {
   it('includes attendeePhotoKey — this is the invalidation strategy', () => {
-    expect(pcode).toMatch(/function personalizedArtifactKey\(eventSlug: string, certificateId: string, attendeePhotoKey: string\)/)
-    expect(pcode).toMatch(/createHash\('sha256'\)\.update\(attendeePhotoKey\)/)
+    expect(pcode).toMatch(/function personalizedArtifactKey\(eventSlug: string, certificateId: string, attendeePhotoKey: string, templateVersionId\?: string \| null\)/)
+    // CERT-P2 — with a recorded design version the key covers it too; without one it is exactly what it was.
+    expect(pcode).toContain('.update(templateVersionId ? `${attendeePhotoKey}|${templateVersionId}` : attendeePhotoKey)')
   })
 
   it('is built with the shared key builder under the event prefix', () => {
@@ -292,7 +293,7 @@ describe('the cache key is derived from the certificate AND the photo', () => {
   })
 
   it('is called with the photo key from the RECORD, never from the request', () => {
-    expect(pcode).toMatch(/personalizedArtifactKey\(cert\.eventSlug, certificateId, cert\.attendeePhotoKey\)/)
+    expect(pcode).toMatch(/personalizedArtifactKey\(cert\.eventSlug, certificateId, cert\.attendeePhotoKey, cert\.templateVersionId\)/)
   })
 })
 

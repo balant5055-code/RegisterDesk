@@ -6,42 +6,45 @@
 import { Loader2 } from 'lucide-react'
 import { Dialog } from '@/components/ui'
 import { btnGhost, btnPrimary } from './ui'
-import { CertificateWhatsAppSwitch } from '../CertificateWhatsAppSwitch'
 import { CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
 import type { CertificateType } from '@/lib/certificates/types'
 import {
-  GENERATION_SCOPE_LABELS, generationCountText, generationFacts, type CertificateWhatsAppState, type GenerationRequest, type ScopeTotals,
+  GENERATION_SCOPE_LABELS, generationCountText, generationFacts, type GenerationRequest, type ScopeTotals,
 } from '@/lib/certificates/generationConfirm'
 
 interface Props {
   request:         GenerationRequest
   certificateType: CertificateType
   totals:          ScopeTotals
-  /** The event's saved preference for certificate messages. */
-  whatsapp:        CertificateWhatsAppState
-  /** The one-time choice for this generation. */
-  sendWhatsApp:    boolean
-  onSendWhatsApp:  (next: boolean) => void
+  /** The active template's name; undefined while it is not known. */
+  templateName?:   string
+  /** The event's programs decide the template and type where they match. */
+  programs?:       boolean
+  /** From the review: how many would be new, and what is left after them. */
+  expected?:       { created: number; exact: boolean; creditsLeft: number | null; short?: number }
   /** true from the click on "Yes, generate" until the existing flow answers. */
   processing:      boolean
   onCancel:        () => void
   onConfirm:       () => void
 }
 
-export default function GenerateConfirmDialog({ request, certificateType, totals, whatsapp, sendWhatsApp, onSendWhatsApp, processing, onCancel, onConfirm }: Props) {
+export default function GenerateConfirmDialog({ request, certificateType, totals, templateName, programs = false, expected, processing, onCancel, onConfirm }: Props) {
   // While the request is on its way there is nothing to cancel: closing would only hide it.
   const cancel = () => { if (!processing) onCancel() }
   const rows: [string, string][] = [
     ['Recipients', GENERATION_SCOPE_LABELS[request.kind]],
     request.kind === 'single' ? ['Attendee', request.attendeeName] : ['Registrations', generationCountText(request, totals)],
-    ['Certificate type', CERTIFICATE_TYPE_LABELS[certificateType]],
+    ['Certificate type', `${CERTIFICATE_TYPE_LABELS[certificateType]}${programs ? ', or the program’s type' : ''}`],
+    ...(templateName ? [['Template', `${templateName}${programs ? ', or the program’s template' : ''}`] as [string, string]] : []),
+    ...(expected ? [['New certificates', `${expected.exact ? '' : 'About '}${expected.created.toLocaleString('en-IN')}${expected.short ? ` now. ${expected.short.toLocaleString('en-IN')} more need credits.` : ''}`] as [string, string]] : []),
+    ...(expected && expected.creditsLeft !== null ? [['Credits left afterwards', `${expected.exact ? '' : 'About '}${expected.creditsLeft.toLocaleString('en-IN')}`] as [string, string]] : []),
   ]
   return (
     <Dialog
       open onClose={cancel} title="Generate certificates?"
       footer={
         <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
-          <button type="button" className={`${btnGhost} min-h-11 disabled:opacity-60 sm:min-h-9 sm:px-4`} disabled={processing} onClick={cancel}>Cancel</button>
+          <button type="button" className={`${btnGhost} min-h-11 sm:min-h-9 sm:px-4`} disabled={processing} onClick={cancel}>Cancel</button>
           <button type="button" className={`${btnPrimary} min-h-11 whitespace-nowrap max-sm:px-2 sm:min-h-9`} disabled={processing} aria-busy={processing} onClick={onConfirm}>
             {processing && <Loader2 className="size-4 animate-spin" aria-hidden />}
             {processing ? 'Starting…' : 'Yes, generate'}
@@ -59,11 +62,10 @@ export default function GenerateConfirmDialog({ request, certificateType, totals
             </div>
           ))}
         </dl>
-        <CertificateWhatsAppSwitch state={whatsapp} checked={sendWhatsApp} disabled={processing} onChange={onSendWhatsApp} />
         <div>
           <p className="text-[13px] font-semibold text-foreground">What happens next</p>
           <ul className="mt-1.5 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed text-muted-foreground">
-            {generationFacts(request, whatsapp, sendWhatsApp).map(fact => <li key={fact}>{fact}</li>)}
+            {generationFacts(request, programs).map(fact => <li key={fact}>{fact}</li>)}
           </ul>
         </div>
       </div>

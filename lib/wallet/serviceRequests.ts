@@ -89,6 +89,11 @@ const col = () => adminDb.collection(SERVICE_REQUESTS_COLLECTION)
  */
 const lockRef = (draftId: string, service: RequestableService) =>
   adminDb.collection(`${SERVICE_REQUESTS_COLLECTION}Locks`).doc(`${draftId}__${service}`)
+/** CERT-P1 — is a refund / carry-forward request for this service still undecided? Its quantity and value were fixed on the
+ *  units bought so far, so nothing more of that service is sold until it is decided. */
+export async function hasOpenServiceRequest(draftId: string, service: RequestableService): Promise<boolean> {
+  return (await lockRef(draftId, service).get()).exists
+}
 const draftRef = (uid: string, draftId: string) => adminDb.doc(`users/${uid}/eventDrafts/${draftId}`)
 const ID = /^[A-Za-z0-9_-]{1,128}$/
 export const isRequestId = (v: unknown): v is string => typeof v === 'string' && ID.test(v)

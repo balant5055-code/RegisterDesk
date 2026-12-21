@@ -1100,9 +1100,11 @@ export async function getEventAnalytics(
    * CAP + 1 so an overflow is visible, and withholds `downloaded` rather than publishing
    * the first CAP rows' figure as the event's; `limits.certificates` says so.
    */
-  const certIssuedAgg = await adminDb.collection(CERT_COLLECTIONS.CERTIFICATES)
-    .where('eventId', '==', eventId).count().get()
-    .then(s => s.data().count as number).catch(() => null)
+  // A replaced certificate is not a second one: its participant is counted through the one that took its place.
+  const certCount = (q: FirebaseFirestore.Query) => q.count().get().then(s => s.data().count as number)
+  const certBase = adminDb.collection(CERT_COLLECTIONS.CERTIFICATES).where('eventId', '==', eventId)
+  const certIssuedAgg = await Promise.all([certCount(certBase), certCount(certBase.where('status', '==', 'replaced'))])
+    .then(([all, replaced]) => all - replaced).catch(() => null)
   let certDownloaded: number | null = 0
   const certOk = certIssuedAgg !== null
   let certComplete = true
@@ -1116,8 +1118,8 @@ export async function getEventAnalytics(
         // Count DISTINCT certificates downloaded at least once (people), not total
         // download events — so the funnel stage stays monotonic (never exceeds
         // "Checked in").
-        const dc = (d.data() as { downloadCount?: number }).downloadCount
-        if (typeof dc === 'number' && dc > 0) certDownloaded++
+        const { downloadCount: dc, status } = d.data() as { downloadCount?: number; status?: string }
+        if (status !== 'replaced' && typeof dc === 'number' && dc > 0) certDownloaded++
       }
     }
   } catch { certDownloaded = null; certComplete = false }

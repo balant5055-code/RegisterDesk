@@ -33,7 +33,12 @@ const iso = (v: unknown): string | null =>
 /** The event's switch as stored (absent document ⇒ coupons not disabled for the event). */
 export async function getEventCouponSwitch(eventSlug: string): Promise<EventCouponSwitch> {
   const snap = await adminDb.collection(EVENT_ADMIN_CONTROLS).doc(eventSlug).get()
-  const d = (snap.exists ? snap.data() : {}) as { couponsDisabled?: unknown; couponsUpdatedBy?: unknown; couponsUpdatedAt?: unknown; couponsReason?: unknown }
+  return eventCouponSwitchFrom(snap.exists ? snap.data() : undefined)
+}
+
+/** Pure — the switch from an `eventAdminControls/{slug}` document already read (absent ⇒ not disabled). */
+export function eventCouponSwitchFrom(data: unknown): EventCouponSwitch {
+  const d = (data && typeof data === 'object' ? data : {}) as { couponsDisabled?: unknown; couponsUpdatedBy?: unknown; couponsUpdatedAt?: unknown; couponsReason?: unknown }
   return {
     disabled:  d.couponsDisabled === true,
     updatedBy: typeof d.couponsUpdatedBy === 'string' ? d.couponsUpdatedBy : null,

@@ -23,6 +23,7 @@ import { ConferenceVenue }       from './ConferenceVenue'
 import { ConferenceSponsors }    from './ConferenceSponsors'
 import { ConferenceOrganizer }   from './ConferenceOrganizer'
 import { ConferenceFAQ }         from './ConferenceFAQ'
+import { ConferenceDownloads }   from './ConferenceDownloads'
 import { ConfSection, SectionHead, CARD, FIELD, HEAD_GAP, type Tone } from './editorial/primitives'
 
 // ─── Template ──────────────────────────────────────────────────────────────────
@@ -92,6 +93,8 @@ export function ConferenceTemplate(props: EventDetailProps) {
   const order = [
     'tickets', showSpeakerB && 'speakers', showAbout && 'about', showAgendaB && 'schedule', 'networking',
     showGalleryB && 'gallery', showVenueB && 'venue', showSponsorB && 'sponsors', showOrgB && 'organizer',
+    // RD-DOWNLOADS-01: always rendered — links to the ticket and certificate lookup pages.
+    'downloads',
     showFaqB && 'faq',
   ].filter(Boolean) as string[]
   const n = (key: string) => { const i = order.indexOf(key); return i < 0 ? undefined : i }
@@ -103,7 +106,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
   const NAV_LABEL: Record<string, string> = {
     about: 'Overview', speakers: 'Speakers', schedule: 'Programme', tickets: 'Passes',
     // Without questions that band is the organizer's support contacts (see ConferenceFAQ).
-    venue: 'Venue', sponsors: 'Partners', faq: faqUrl ? 'FAQ' : 'Support',
+    venue: 'Venue', sponsors: 'Partners', downloads: 'Downloads', faq: faqUrl ? 'FAQ' : 'Support',
   }
   const navItems: ConfNavItem[] = order.filter(k => NAV_LABEL[k]).map(k => ({ id: k, label: NAV_LABEL[k]! }))
   const activePassCount = passes.filter(p => p.status !== 'inactive').length
@@ -280,6 +283,8 @@ export function ConferenceTemplate(props: EventDetailProps) {
       {showOrgB && organizer && (
         <ConferenceOrganizer organizer={organizer} showSocial={showSocial} index={n('organizer')} tone={tone('organizer')} />
       )}
+
+      <ConferenceDownloads slug={slug} lifecycleStatus={props.lifecycleStatus} index={n('downloads')} tone={tone('downloads')} />
 
       <ConferenceFAQ
         faqUrl={faqUrl}

@@ -43,7 +43,7 @@ export async function sendCancellationEmailOutcome(registrationId: string): Prom
       ticketCode:   reg.ticketCode,
       reason,
       branding,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: reg.eventSlug })
     providerMessageId = result.messageId
     outcome = result.success ? { kind: 'sent' }
       : result.suppressed ? { kind: 'suppressed' }

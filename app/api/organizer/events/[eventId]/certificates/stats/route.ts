@@ -9,6 +9,10 @@ import { AggregateField }                  from 'firebase-admin/firestore'
 import { authorizeWorkspace }              from '@/lib/team/workspace'
 import type { SerializedCertificateRecord, CertificateRecord } from '@/lib/certificates/types'
 import { LEGACY_CERTIFICATE_RECORDS, COLLECTIONS } from '@/lib/certificates/constants'
+import { hasOpenServiceRequest } from '@/lib/wallet/serviceRequests'
+import { mayOfferPurchase } from '@/lib/licensing/certificatePurchaseRules'
+import { hasOpenOrderSelling } from '@/lib/licensing/pendingServicePayment'
+import { readServiceAllowances } from '@/lib/licensing/serviceAllowanceLedger'
 import { readCertificateCapacity, type CertificateCapacityStatus } from '@/lib/certificates/capacity'
 
 export type { CertificateCapacityStatus }
@@ -80,6 +84,8 @@ export interface CurrentCertificateStats {
   emailedSent:      number | null
   emailedDelivered: number | null
   revoked:   number | null
+  /** Superseded by a newer certificate: history, never counted as one the participant holds. */
+  replaced:  number | null
   failed:    number | null
   /**
    * RD-CERT-01 · Σ `downloadCount` — total download EVENTS, which is what the
@@ -116,7 +122,7 @@ export interface CurrentCertificateStats {
    * client renders "—". It is never reported as 0.
    */
   downloaded: number | null
-  /** Confirmed registrations, minus those whose payment was refunded. See below. */
+  /** Confirmed registrations, minus those whose payment was refunded or is pending. See below. */
   eligible:  number | null
   /** Confirmed registrations whose payment was refunded — excluded from `eligible`. */
   refunded:  number | null
@@ -235,8 +241,8 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
     .catch(() => null)
 
   const [
-    tplSnap, cTotal, cGenerated, cEmailed, cSent, cDelivered, cRevoked, cFailed,
-    cDownloaded, cDownloadsTotal, cNoArtifact, rConfirmed, rRefunded,
+    tplSnap, cTotal, cGenerated, cEmailed, cSent, cDelivered, cRevoked, cReplaced, cFailed,
+    cDownloaded, cDownloadsTotal, cNoArtifact, rConfirmed, rRefunded, rPaymentPending,
   ] = await Promise.all([
       adminDb.collection('certificateTemplates').doc(eventId).get().catch(() => null),
       count(certs),
@@ -245,6 +251,7 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
       count(certs.where('emailStatus', '==', 'sent')),
       count(certs.where('emailStatus', '==', 'delivered')),
       count(certs.where('status', '==', 'revoked')),
+      count(certs.where('status', '==', 'replaced')),
       count(certs.where('status', '==', 'failed')),
       count(certs.where('downloadCount', '>', 0)),
       sumDownloads,
@@ -253,24 +260,40 @@ export async function GET(req: NextRequest, { params }: Params): Promise<NextRes
       count(certs.where('fileKey', '==', null)),
       roster ? count(roster) : Promise.resolve(null),
       roster ? count(roster.where('paymentStatus', '==', 'refunded')) : Promise.resolve(null),
+      roster ? count(roster.where('paymentStatus', '==', 'pending')) : Promise.resolve(null),
     ])
 
-  const eligible = rConfirmed === null || rRefunded === null ? null : rConfirmed - rRefunded
+  const eligible = rConfirmed === null || rRefunded === null || rPaymentPending === null ? null : rConfirmed - rRefunded - rPaymentPending
 
   const current: CurrentCertificateStats = {
     enabled: (tplSnap?.exists && (tplSnap.data() as { enabled?: unknown } | undefined)?.enabled === true) || false,
     total: cTotal, generated: cGenerated, emailed: cEmailed,
     emailedSent: cSent, emailedDelivered: cDelivered,
-    revoked: cRevoked, failed: cFailed,
+    revoked: cRevoked, replaced: cReplaced, failed: cFailed,
     downloaded: cDownloaded, downloadsTotal: cDownloadsTotal,
     withoutArtifact: cNoArtifact,
     eligible, refunded: rRefunded,
   }
 
   // RD-CERT-CAPACITY-UX-01 — the ledger is keyed by this draft id (the caller's own, proven above).
-  const certificateCapacity: CertificateCapacityStatus | null = await readCertificateCapacity(eventId).catch(() => null)
+  // CERT-P1 — with whether the event's status still allows buying more (no live event yet ⇒ the draft flow sells them;
+  // an unreadable event ⇒ left out, the purchase page decides).
+  // An undecided refund / carry-forward request for certificates pauses buying them (the purchase route refuses it).
+  const [capacity, live, requestOpen, purchasePending] = await Promise.all([
+    readCertificateCapacity(eventId).catch(() => null),
+    slug ? adminDb.collection('events').doc(slug).get().catch(() => undefined) : Promise.resolve(null),
+    hasOpenServiceRequest(eventId, 'certificates').catch(() => false),
+    readServiceAllowances(eventId).then(l => hasOpenOrderSelling(l?.pendingAddonOrderId, slug, uid, ['certificates'])).catch(() => false),
+  ])
+  const ownLive = live?.exists && live.get('uid') === uid ? live : null
+  const certificateCapacity: CertificateCapacityStatus | null = capacity && live !== undefined
+    ? (mayOfferPurchase(ownLive ? ownLive.get('lifecycleStatus') : 'draft', 'certificates')
+        ? { ...capacity, ...(requestOpen ? { canPurchase: false, purchasePaused: 'request_open' as const } : { canPurchase: true }) }
+        : { ...capacity, canPurchase: false })
+    : capacity && requestOpen ? { ...capacity, canPurchase: false, purchasePaused: 'request_open' } : capacity
 
   return NextResponse.json({
-    generated, downloaded, emailed, pending, recent, current, certificateCapacity,
+    generated, downloaded, emailed, pending, recent, current,
+    certificateCapacity: certificateCapacity && purchasePending ? { ...certificateCapacity, purchasePending } : certificateCapacity,
   } satisfies CertificateStatsResponse)
 }

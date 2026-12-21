@@ -122,6 +122,7 @@ describeEmu('RD-PHASE4-S3 · event-specific pricing & inheritance', () => {
     expect((await adminDb.doc(`events/${SLUG}`).get()).data()!.commercial).toBeUndefined()
     h.admin = SUPER
     expect((await commercial({ terms: { attendeeTransactionFeePercent: 1.5 } })).status).toBe(400)   // reason required
+    expect((await commercial({ terms: { attendeeTransactionFeePercent: 1.5 }, reason: 'ok' })).status).toBe(400)   // … and too short is refused (RD-E360-P7)
     const ok = await commercial({ terms: { attendeeTransactionFeePercent: 1.5 }, reason: 'negotiated rate' })
     expect(ok.status).toBe(200)
     expect(ok.body.changedFields).toEqual(['attendeeTransactionFeePercent'])
@@ -141,14 +142,14 @@ describeEmu('RD-PHASE4-S3 · event-specific pricing & inheritance', () => {
 
   it('partial overrides MERGE; one term is cleared with null (inherits); an invalid MERGED result is refused, nothing stored', async () => {
     h.admin = SUPER
-    expect((await commercial({ terms: { attendeeTransactionFeePercent: 1.5 }, reason: 'a' })).status).toBe(200)
-    expect((await commercial({ terms: { maximumEventCapacity: 1000 }, reason: 'b' })).status).toBe(200)
+    expect((await commercial({ terms: { attendeeTransactionFeePercent: 1.5 }, reason: 'change a' })).status).toBe(200)
+    expect((await commercial({ terms: { maximumEventCapacity: 1000 }, reason: 'change b' })).status).toBe(200)
     expect((await adminDb.doc(`events/${SLUG}`).get()).data()!.commercial).toEqual({ attendeeTransactionFeePercent: 1.5, maximumEventCapacity: 1000 })
     // free capacity above the event's own maximum: valid alone, invalid MERGED → refused
-    const bad = await commercial({ terms: { freeRegistrationCapacity: 5000 }, reason: 'c' })
+    const bad = await commercial({ terms: { freeRegistrationCapacity: 5000 }, reason: 'change c' })
     expect(bad.status).toBe(422)
     expect((await adminDb.doc(`events/${SLUG}`).get()).data()!.commercial).toEqual({ attendeeTransactionFeePercent: 1.5, maximumEventCapacity: 1000 })
-    expect((await commercial({ terms: { attendeeTransactionFeePercent: 'x' }, reason: 'd' })).status).toBe(422)
+    expect((await commercial({ terms: { attendeeTransactionFeePercent: 'x' }, reason: 'change d' })).status).toBe(422)
     // clear ONE term
     const clr = await commercial({ terms: { attendeeTransactionFeePercent: null }, reason: 'back to global' })
     expect(clr.status).toBe(200)
@@ -157,15 +158,15 @@ describeEmu('RD-PHASE4-S3 · event-specific pricing & inheritance', () => {
       .find(a => (a.metadata as { reason: string }).reason === 'back to global')!
     expect(last.metadata).toMatchObject({ before: { attendeeTransactionFeePercent: 1.5, maximumEventCapacity: 1000 }, after: { maximumEventCapacity: 1000 }, changedFields: ['attendeeTransactionFeePercent'] })
     // clearing the last term removes the override entirely
-    expect((await commercial({ terms: { maximumEventCapacity: null }, reason: 'e' })).status).toBe(200)
+    expect((await commercial({ terms: { maximumEventCapacity: null }, reason: 'change e' })).status).toBe(200)
     expect((await adminDb.doc(`events/${SLUG}`).get()).data()!.commercial).toBeUndefined()
   }, T)
 
   it('CONCURRENT changes of different terms both survive; a FAILED audit write commits nothing', async () => {
     h.admin = SUPER
     const [a, b] = await Promise.all([
-      commercial({ terms: { attendeeTransactionFeePercent: 2 }, reason: 'x' }),
-      commercial({ terms: { capacityDecreaseFeePercent: 3 }, reason: 'y' }),
+      commercial({ terms: { attendeeTransactionFeePercent: 2 }, reason: 'change x' }),
+      commercial({ terms: { capacityDecreaseFeePercent: 3 }, reason: 'change y' }),
     ])
     expect([a.status, b.status]).toEqual([200, 200])
     expect((await adminDb.doc(`events/${SLUG}`).get()).data()!.commercial).toEqual({ attendeeTransactionFeePercent: 2, capacityDecreaseFeePercent: 3 })
@@ -176,7 +177,7 @@ describeEmu('RD-PHASE4-S3 · event-specific pricing & inheritance', () => {
       return (orig as (...x: unknown[]) => unknown).apply(this, args) as never
     })
     try {
-      await expect(commercial({ terms: { attendeeTransactionFeePercent: 9 }, reason: 'z' })).rejects.toThrow(/injected audit failure/)
+      await expect(commercial({ terms: { attendeeTransactionFeePercent: 9 }, reason: 'change z' })).rejects.toThrow(/injected audit failure/)
     } finally { spy.mockRestore() }
     expect((await adminDb.doc(`events/${SLUG}`).get()).data()!.commercial).toEqual({ attendeeTransactionFeePercent: 2, capacityDecreaseFeePercent: 3 })
   }, T)

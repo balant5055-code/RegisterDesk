@@ -247,6 +247,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     // Revoked certificates are omitted entirely — and omitted the same way a non-existent
     // one is, so the response cannot confirm that a revoked certificate ever existed.
     if (c.status === 'revoked' || c.revokedAt) continue
+    if (c.status === 'replaced') continue   // the certificate that took its place is the one to find
     if (!c.certificateId) continue
 
     results.push({

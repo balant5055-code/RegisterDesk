@@ -15,10 +15,10 @@ import { serializeCertificate }      from '@/lib/certificates/types'
 
 type Params = { params: Promise<{ eventId: string }> }
 
-async function authUid(req: NextRequest): Promise<{ uid: string } | { error: NextResponse }> {
+async function authUid(req: NextRequest): Promise<{ uid: string; actorUid: string } | { error: NextResponse }> {
   const authz = await authorizeWorkspace(req, 'certificates')
   if (!authz.ok) return { error: NextResponse.json({ error: authz.error }, { status: authz.status }) }
-  return { uid: authz.workspaceUid }
+  return { uid: authz.workspaceUid, actorUid: authz.callerUid ?? authz.workspaceUid }
 }
 
 export async function POST(req: NextRequest, { params }: Params): Promise<NextResponse> {
@@ -43,7 +43,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   try {
     const certificate = await revokeCertificate(
-      eventId, certificateId, auth.uid, parsed.value.reason, parsed.value.customReason,
+      eventId, certificateId, auth.uid, parsed.value.reason, parsed.value.customReason, auth.actorUid,
     )
     return NextResponse.json({ success: true, certificate: serializeCertificate(certificate) })
   } catch (err) {

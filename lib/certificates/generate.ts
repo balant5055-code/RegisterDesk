@@ -5,14 +5,14 @@
 // Reused by manual single generation (Phase 5) and bulk jobs (Phase 7).
 
 import { generateVerificationToken } from './id'
-import { renderCertificatePdf }     from './render'
+import { renderCertificatePdf, CertificateImageError } from './render'
+import { CertificateTextError } from './certificateText'
+import { designHash, resolveIssuedTemplate } from './templateVersions'
 import {
   findCertificate,
   issueCertificateUnderClaim,
   settleFailedIssuance,
   getCertificate,
-  getActiveTemplate,
-  getTemplateById,
   recordCertificateRegeneration,
   reserveCertificateId,
   releaseCertificateClaim,
@@ -22,13 +22,14 @@ import {
 } from './firestore'
 
 import { reserveServiceUnits, draftIdForEventSlug } from '@/lib/licensing/serviceAllowanceLedger'
-import { sendCertificateWhatsApp } from './whatsapp'
-import { runAfterResponse } from '@/lib/server/afterResponse'
 import { uploadCertificateArtifact, deleteCertificateArtifact } from './artifact'
 import { safeFetchBytes, validateEventTemplateUrl, validateGlobalTemplateUrl } from './urlGuard'
-import { loadTemplateBytes, templateSourceIdentity } from './templateAsset'
+import { loadTemplateBytes } from './templateAsset'
 import { layoutHasAttendeePhoto }   from './attendeePhotoLayout'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
+import { isServiceRestricted, ServiceRestrictedError } from '@/lib/events/serviceRestrictionGate'
+import { isEventCancelled, EventCancelledError } from './eventGate'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { enqueueWebhook }           from '@/lib/integrations/webhooks'
 import { crmRecordCertificate }     from '@/lib/crm/service'
 import { captureError } from '@/lib/monitoring/sentry'
@@ -95,7 +96,7 @@ export interface GenerateContextInput {
  * omitting it. Returns undefined when the layout has no attendeePhoto element, so an event
  * that does not use the feature performs no storage read at all.
  */
-async function loadAttendeePhotoBytes(
+export async function loadAttendeePhotoBytes(
   layout: CertificateLayout | null | undefined,
   photoKey: string | undefined,
 ): Promise<Uint8Array | undefined> {
@@ -115,6 +116,7 @@ export interface GenerateCertificateParams {
   input:           GenerateContextInput
   certificateType: CertificateType
   source:          CertificateSource
+  /** Frozen to one design version by the caller (templateVersions.ts); the certificate records that version. */
   template:        CertificateTemplateDoc
   jobId?:          string | null
   /** Operator who triggered issuance (attribution). Defaults to the workspace
@@ -125,12 +127,6 @@ export interface GenerateCertificateParams {
    * enabled. `true`/`false` ⇒ explicit override (bulk passes the job's choice).
    */
   email?:          boolean
-  /**
-   * The operator's one-time choice for THIS generation: only an explicit `true` lets a newly created certificate
-   * start its WhatsApp message. It can only restrict: the sender (./whatsapp) still checks the platform, the event,
-   * the saved preference, STOP and the message balance.
-   */
-  sendWhatsApp?:   boolean
   /**
    * Pre-fetched template + asset bytes (R-5). When provided (bulk passes one
    * fetch per chunk), the engine skips fetching. Omit for single generation.
@@ -145,7 +141,7 @@ export interface GenerateCertificateResult {
   charged?:    boolean   // true when the wallet was debited for this certificate (GA-4 S2)
 }
 
-function formatToday(): string {
+export function formatToday(): string {
   return new Date().toLocaleDateString('en-IN', {
     day: 'numeric', month: 'long', year: 'numeric',
   })
@@ -189,12 +185,38 @@ export async function loadRenderAssets(
     if (el.type === 'image' && el.assetUrl) urls.add(el.assetUrl)
   }
   await Promise.all([...urls].map(async url => {
-    // Asset fetch is best-effort: a blocked/failed asset is skipped, not fatal.
-    const bytes = await safeFetchBytes(url, checkTemplateUrl(url)).catch(() => null)
+    // Not fatal HERE: an image that could not be fetched is simply absent from the map. A new certificate is then
+    // refused by the renderer (CertificateImageError); see missingPlacedImages. One retry for a passing network fault.
+    const get = () => safeFetchBytes(url, checkTemplateUrl(url))
+    const bytes = await get().catch(get).catch(() => null)
     if (bytes) assets.set(url, bytes)
   }))
 
   return { templateBytes, assets }
+}
+
+/** The images the organizer placed whose bytes are not in `assets`, by role ('logo', 'signature', 'image'…). */
+export function missingPlacedImages(layout: CertificateLayout | null | undefined, assets: Map<string, Uint8Array>): string[] {
+  return (layout?.elements ?? []).flatMap(el =>
+    el.type === 'image' && el.source !== 'attendeePhoto' && !assets.has(el.assetUrl) ? [el.role ?? 'image'] : [])
+}
+
+/** Failures whose reserved credit was given back, so a run can report it without changing what is thrown. */
+const returnedCredit = new WeakSet<object>()
+export const creditWasReturned = (err: unknown): boolean => typeof err === 'object' && err !== null && returnedCredit.has(err)
+
+/**
+ * One credit reservation at a time per event IN THIS PROCESS. Every certificate of an event updates the same ledger
+ * document; a run's parallel workers would otherwise lock each other out ("Transaction lock timeout") and fail people who
+ * had a credit. Only an optimisation: the transaction stays the authority, between servers too.
+ */
+const reserving = new Map<string, Promise<unknown>>()
+function inTurn<R>(draftId: string, work: () => Promise<R>): Promise<R> {
+  const mine = (reserving.get(draftId) ?? Promise.resolve()).then(work, work)
+  const tail = mine.catch(() => undefined)
+  reserving.set(draftId, tail)
+  void tail.then(() => { if (reserving.get(draftId) === tail) reserving.delete(draftId) })
+  return mine
 }
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
@@ -269,7 +291,7 @@ export function assertTemplateIsDesigned(
 }
 
 /** Resolves the full placeholder context for a certificate. */
-function buildContext(
+export function buildContext(
   input: GenerateContextInput,
   certificateId: string,
   issueDate: string,
@@ -294,7 +316,7 @@ function buildContext(
 }
 
 /** Snapshot of non-empty resolved placeholder values, stored on the record. */
-function snapshotData(context: PlaceholderContext): Record<string, string | number> {
+export function snapshotData(context: PlaceholderContext): Record<string, string | number> {
   const out: Record<string, string | number> = {}
   for (const [k, v] of Object.entries(context)) {
     if (v !== '' && v !== null && v !== undefined) out[k] = v as string | number
@@ -322,6 +344,12 @@ export async function generateCertificate(
   //    pre-claim records). Strongly consistent Firestore query.
   const existing = await findCertificate(eventId, registrationId, certificateType, memberId)
   if (existing) return { certificate: existing, created: false }
+
+  // 1a. RD-E360-P5 — certificates restricted for this event by a Super Admin. AFTER the fast path (an issued certificate
+  //     stays retrievable) and BEFORE the claim and the allowance (nothing is reserved or used).
+  //     The same place, for the same reasons, for an event that was cancelled.
+  if (await isServiceRestricted(input.eventSlug, 'certificates')) throw new ServiceRestrictedError('certificates')
+  if (await isEventCancelled(input.eventSlug)) throw new EventCancelledError()
 
   // 1b. RD-CERT-2E — the template must actually carry a design. Placed AFTER the fast path
   //     on purpose: an already-issued certificate stays retrievable even if its template was
@@ -353,7 +381,14 @@ export async function generateCertificate(
   const certUnitKey = `cert_${certificateId}`
   let fromAllowance = false
   if (allowanceDraftId) {
-    const outcome = await reserveServiceUnits({ draftId: allowanceDraftId, service: 'certificates', unitKey: certUnitKey, source: source })
+    // A busy ledger can still fail the transaction (another server). The unit is keyed by this certificate: asking again
+    // never takes a second one. If it fails again, the claim is settled like any other failure; left behind, it would refuse every later attempt until the stale-claim sweep.
+    const reserve = () => inTurn(allowanceDraftId, () => reserveServiceUnits({ draftId: allowanceDraftId, service: 'certificates', unitKey: certUnitKey, source: source }))
+    const outcome = await reserve().catch(reserve).catch(async err => {
+      const settled = await settleFailedIssuance({ eventId, registrationId, certificateType, certificateId, memberId }).catch(() => null)
+      if (settled === 'released' && typeof err === 'object' && err !== null) returnedCredit.add(err)
+      throw err
+    })
     fromAllowance = outcome.mode === 'allowance'
   }
   if (!fromAllowance) {
@@ -429,6 +464,7 @@ export async function generateCertificate(
       eventDate:      input.eventDate,
       certificateType,
       templateId:     template.templateId,
+      ...(template.versionId ? { templateVersionId: template.versionId } : {}),
       fileUrl:        null,      // legacy Firebase Storage field — never written any more
       fileKey,                   // the canonical artifact, already uploaded above
       fileSize,
@@ -467,23 +503,8 @@ export async function generateCertificate(
     // Overview stat keep compiling and reading.
     const emailed = false
 
-    // WhatsApp delivery (GA-4 S2) — after successful generation, and only when the operator asked for it this time.
-    // Reuses the Notification/WhatsApp engine + certificate_ready template. Never throws (a
-    // delivery problem must not fail generation). Scheduled with after() so it is not frozen
-    // with the response (lib/server/afterResponse); outside a request it runs inline.
-    // Team Registration 2.0 · Phase 7 — NOT for a member's certificate: the only phone on file is the booking's (the
-    // leader's) or one the leader typed for the member — neither is a verified contact of this member
-    // (lib/registrations/memberContact.memberWhatsAppDelivery). No message, no charge.
-    // Final-audit H3 — member 1 is the booking holder: the booking's phone is THEIR own, so their certificate is sent to
-    // it exactly as before members existed (same engine, same consent rules, same charge). No other member's is.
-    if (params.sendWhatsApp === true && (!memberId || memberId === `${registrationId}_m1`)) await runAfterResponse(`certificate-whatsapp ${certificateId}`, () => sendCertificateWhatsApp({
-      certificateId,
-      registrationId,
-      organizerUid:  input.organizerUid,
-      eventSlug:     input.eventSlug,
-      attendeeName:  input.attendeeName,
-      eventName:     input.eventName,
-    }))
+    // CERT-P4 — no WhatsApp either. Generating NEVER sends anything: the certificate is "Not sent" until the organizer
+    // confirms a delivery (lib/certificates/deliveryJob.ts). There is no option here that could make it send.
 
     // Organizer webhook (fire-and-forget; no-op when no webhook configured).
     void enqueueWebhook(input.organizerUid, 'certificate.issued', {
@@ -509,7 +530,10 @@ export async function generateCertificate(
   } catch (err) {
     // Render/upload/persist failure — alert (same helpers as payment/webhook paths).
     // Retry is unaffected: the claim is still released and the error still re-thrown.
-    captureError(err, { scope: 'certificate_generation', area: 'certificate', eventId, registrationId, certificateType })
+    // A name or an image that cannot be printed is the organizer's to fix, not a fault to alert on.
+    if (!(err instanceof CertificateTextError || err instanceof CertificateImageError)) {
+      captureError(err, { scope: 'certificate_generation', area: 'certificate', eventId, registrationId, certificateType })
+    }
     // P2-5 — never release on the error alone (a timed-out commit may have issued the certificate):
     // decide from the records, in one transaction with the claim.
     let settled: Awaited<ReturnType<typeof settleFailedIssuance>> | 'unknown'
@@ -527,6 +551,7 @@ export async function generateCertificate(
       const cert = await getCertificate(certificateId)
       if (cert) return { certificate: cert, created: true, emailed: false, charged: false }
     }
+    if (settled === 'released' && typeof err === 'object' && err !== null) returnedCredit.add(err)
     // No certificate references the artifact (released / nothing / not ours any more) ⇒ remove it.
     // Best-effort: its key is deterministic, so a failed delete costs storage, never correctness.
     if (uploadedFileKey && (settled === 'released' || settled === 'nothing' || settled === 'not_owned')) {
@@ -551,25 +576,6 @@ function contextFromSnapshot(data: Record<string, string | number> | undefined, 
   }
 }
 
-/**
- * Regenerates an EXISTING certificate in place (GA-4 S2) — re-renders it against the
- * event's CURRENT active template (i.e. after a template/layout update) and OVERWRITES
- * the stored PDF at the same path. The certificateId + verificationToken are preserved,
- * so verification (URL / QR / public page) is unaffected, and NO duplicate record is
- * created. Revoked certificates are never regenerated. Not re-billed (already charged).
- */
-/** GA-7C S2: resolve the event's active template + render assets ONCE so a batch
- *  regenerate can reuse them across every certificate (same RenderAssets cache the
- *  bulk generator uses) instead of re-fetching the template file + images per cert. */
-export async function prefetchRegenAssets(
-  eventId: string,
-  organizerUid: string,
-): Promise<{ template: CertificateTemplateDoc; render: RenderAssets } | null> {
-  const template = await getActiveTemplate(eventId, organizerUid)
-  if (!template) return null
-  return { template, render: await loadRenderAssets(template) }
-}
-
 // ─── On-demand rendering (download path) ─────────────────────────────────────
 
 /**
@@ -583,11 +589,10 @@ const TEMPLATE_ASSET_TTL_MS = 5 * 60_000
 const TEMPLATE_ASSET_MAX    = 8
 const _assetCache = new Map<string, { at: number; assets: RenderAssets }>()
 
-async function cachedRenderAssets(template: CertificateTemplateDoc): Promise<RenderAssets> {
-  // RD-CERT-TPL-R2 — keyed on the resolved STORAGE SOURCE, not on fileUrl. A template
-  // re-uploaded to R2 keeps its templateId while its bytes change; keying on the old field
-  // would serve the superseded design from cache until the TTL lapsed.
-  const key = `${template.templateId}:${templateSourceIdentity(template)}`
+export async function cachedRenderAssets(template: CertificateTemplateDoc): Promise<RenderAssets> {
+  // Keyed on the DESIGN (stored file and layout): certificates of two versions of one template place different images,
+  // and one version's images must never be used to draw another.
+  const key = `${template.templateId}:${designHash(template)}`
   const hit = _assetCache.get(key)
   if (hit && Date.now() - hit.at < TEMPLATE_ASSET_TTL_MS) return hit.assets
 
@@ -607,7 +612,7 @@ export function __clearCertificateAssetCache(): void { _assetCache.clear() }
 
 export type OnDemandRender =
   | { ok: true;  bytes: Uint8Array; filename: string }
-  | { ok: false; error: 'not_found' | 'revoked' | 'no_template' | 'render_failed' }
+  | { ok: false; error: 'not_found' | 'revoked' | 'replaced' | 'no_template' | 'render_failed' }
 
 /**
  * Renders an EXISTING certificate to PDF bytes WITHOUT touching Storage — the canonical
@@ -619,10 +624,9 @@ export type OnDemandRender =
  * bib, finish time, position, and crucially `issueDate` — comes from that snapshot, so a
  * re-render never drifts to today's date or to changed registration data.
  *
- * Template resolution PINS to the certificate's own `templateId` when present, falling back
- * to the event's active template only for pre-templateId records. That is deliberately
- * stricter than `regenerateCertificate`, which intentionally re-renders against the CURRENT
- * active template: a download must reproduce what was issued, not adopt a later redesign.
+ * The design is the version the certificate was issued with (resolveIssuedTemplate), never a later edit of the same
+ * template: a download must reproduce what was issued. A certificate from before versioning uses the template's first
+ * captured design and is rendered leniently, exactly as it always was.
  *
  * Does NOT upload, does NOT write the certificate record, and does NOT base64-encode.
  * Caller owns the bytes; they are garbage-collected once the response is written.
@@ -646,14 +650,14 @@ export async function renderCertificateOnDemand(
   const existing = await getCertificate(certificateId)
   if (!existing) return { ok: false, error: 'not_found' }
   if (existing.status === 'revoked') return { ok: false, error: 'revoked' }
+  if (existing.status === 'replaced') return { ok: false, error: 'replaced' }
 
-  const template = existing.templateId
-    ? (await getTemplateById(existing.templateId)) ?? await getActiveTemplate(existing.eventId, existing.organizerUid)
-    : await getActiveTemplate(existing.eventId, existing.organizerUid)
+  const issued   = await resolveIssuedTemplate(existing)
+  const template = issued?.template
   // A template stripped of its design after issuance would re-render as a bare background —
   // the same silent-blank outcome the issuance guard exists to prevent. Reported through the
   // existing `no_template` code, which every caller already handles, rather than a new one.
-  if (!template || !templateHasDesign(template)) return { ok: false, error: 'no_template' }
+  if (!issued || !template || !templateHasDesign(template)) return { ok: false, error: 'no_template' }
 
   try {
     const { templateBytes, assets } = await cachedRenderAssets(template)
@@ -676,6 +680,7 @@ export async function renderCertificateOnDemand(
       layout:       template.layout ?? null,
       assets,
       attendeePhoto,
+      lenient:      !issued.exact,
     })
     return { ok: true, bytes, filename: `certificate-${certificateId}.pdf` }
   } catch (err) {
@@ -684,27 +689,31 @@ export async function renderCertificateOnDemand(
   }
 }
 
+/**
+ * Makes an EXISTING certificate's file again (GA-4 S2): the same saved details in the same design it was issued with, at
+ * the same storage path. Identity is untouched, no record is created and no credit is used. It never changes what a
+ * certificate says or looks like — corrected details or another design make a NEW certificate (./reissue).
+ */
 export async function regenerateCertificate(
   certificateId: string,
-  opts?: { actorUid?: string; prefetched?: { template: CertificateTemplateDoc; render: RenderAssets } },
+  opts?: { actorUid?: string },
 ): Promise<{ ok: true; certificate: Certificate } | { ok: false; error: string }> {
   const existing = await getCertificate(certificateId)
   if (!existing) return { ok: false, error: 'not_found' }
   if (existing.status === 'revoked') return { ok: false, error: 'revoked' }
+  if (existing.status === 'replaced') return { ok: false, error: 'replaced' }
+  // RD-E360-P5 — regeneration replaces the issued file: refused while certificates are restricted.
+  if (await isServiceRestricted(existing.eventSlug, 'certificates')) return { ok: false, error: SERVICE_RESTRICTED_MESSAGE.certificates }
 
-  // GA-7C S2: reuse a caller-supplied template + render-asset cache when provided
-  // (batch regenerate), falling back to a per-cert fetch for the single-cert path —
-  // identical rendering either way.
-  const template = opts?.prefetched?.template ?? await getActiveTemplate(existing.eventId, existing.organizerUid)
+  const template = (await resolveIssuedTemplate(existing))?.template
   // Same rule as the on-demand path: a regeneration must not quietly replace a good artifact
   // with a bare background.
-  if (!template || !templateHasDesign(template)) return { ok: false, error: 'no_active_template' }
+  if (!template || !templateHasDesign(template)) return { ok: false, error: 'original_design_unavailable' }
 
   const verifyUrl = `${getEmailAppUrl()}/verify/certificate/${certificateId}`
   const context   = contextFromSnapshot(existing.data, certificateId)
-  const { templateBytes, assets } = opts?.prefetched?.render ?? await loadRenderAssets(template)
-  // Regeneration re-renders against the CURRENT template but the SAME data — that is its
-  // documented contract — so it uses the SNAPSHOTTED photo, not the live registration.
+  const { templateBytes, assets } = await cachedRenderAssets(template)
+  // Regeneration re-renders the SAME data — that is its documented contract — so it uses the SNAPSHOTTED photo, not the live registration.
   // Without this, regenerating would silently strip the photo off a certificate that was
   // issued with one, and overwrite the stored artifact with the photo-less version.
   const attendeePhoto = await loadAttendeePhotoBytes(
@@ -723,9 +732,14 @@ export async function regenerateCertificate(
   })
 
   const { fileKey, fileSize } = await uploadCertificateArtifact(existing.eventSlug, certificateId, pdfBytes)
-  await recordCertificateRegeneration(certificateId, { fileKey, fileSize, templateId: template.templateId }, opts?.actorUid)
+  // A certificate from before versioning keeps no version when its original design was not captured: none is guessed.
+  const version = template.versionId ? { templateVersionId: template.versionId } : {}
+  await recordCertificateRegeneration(certificateId, {
+    fileKey, fileSize, templateId: template.templateId, ...version,
+    design: 'original', previousVersionId: existing.templateVersionId ?? null,
+  }, opts?.actorUid)
 
-  return { ok: true, certificate: { ...existing, fileKey, fileSize, templateId: template.templateId } }
+  return { ok: true, certificate: { ...existing, fileKey, fileSize, templateId: template.templateId, ...version } }
 }
 
 // Re-export for callers that want the placeholder key type without a second import.

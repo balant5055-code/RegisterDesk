@@ -42,7 +42,7 @@ export async function sendRejectionEmailOutcome(registrationId: string): Promise
       eventName:    reg.eventName,
       ticketCode:   reg.ticketCode,
       reason,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: reg.eventSlug })
     providerMessageId = result.messageId
     outcome = result.success ? { kind: 'sent' }
       : result.suppressed ? { kind: 'suppressed' }

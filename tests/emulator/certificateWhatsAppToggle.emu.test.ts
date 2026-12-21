@@ -1,4 +1,4 @@
-// The one-time "Send certificate WhatsApp notification" choice, end to end on the Firestore emulator: the REAL issue,
+// CERT-P4 — generating certificates NEVER sends anything, end to end on the Firestore emulator: the REAL issue,
 // job and process routes, the cron driver, the generation engine, the WhatsApp sender, the saved preferences and the
 // message credits. Meta, email, PDF rendering and file storage are STUBBED: nothing leaves the machine.
 
@@ -25,7 +25,7 @@ vi.mock('@/lib/notifications', async orig => ({
   ...(await orig<typeof import('@/lib/notifications')>()),
   notificationEngine: { isAvailable: () => true, send: async () => { h.emails++; return { success: true, messageId: 'stub' } } },
 }))
-vi.mock('@/lib/certificates/render', () => ({ renderCertificatePdf: async () => new Uint8Array([37, 80, 68, 70]) }))
+vi.mock('@/lib/certificates/render', async orig => ({ ...(await orig<typeof import('@/lib/certificates/render')>()), renderCertificatePdf: async () => new Uint8Array([37, 80, 68, 70]) }))
 vi.mock('@/lib/certificates/templateAsset', async orig => ({ ...(await orig<object>()), loadTemplateBytes: async () => new Uint8Array([1]) }))
 vi.mock('@/lib/certificates/artifact', () => ({
   uploadCertificateArtifact: async (slug: string, id: string) => { const fileKey = `events/${slug}/certificates/${id}.pdf`; h.uploads.push(fileKey); return { fileKey, fileSize: 4 } },
@@ -38,8 +38,7 @@ vi.mock('@/lib/team/access', async orig => ({
   verifyCaller: async () => (h.caller ? { uid: h.caller, email: `${h.caller}@rd.test` } : null),
 }))
 
-const LAYOUT = { version: 1, canvas: { width: 800, height: 600 }, elements: [{ id: 't1', type: 'text', content: '{{participantName}}', zIndex: 1, x: 0.1, y: 0.4, fontFamily: 'helvetica', fontSizeFrac: 0.05, weight: 'normal', color: '#111', align: 'center' }] }
-const INBOUND = (phone: string) => ({ wamid: `wamid.${P}.stop`, from: phone.replace('+', ''), type: 'text', text: 'STOP', metaTimestampMs: Date.now() })
+const LAYOUT = { version: 1, canvas: { width: 800, height: 600, unit: 'px' }, elements: [{ id: 't1', type: 'text', content: '{{participantName}}', zIndex: 1, x: 0.1, y: 0.4, fontFamily: 'helvetica', fontSizeFrac: 0.05, weight: 'normal', color: '#111111', align: 'center' }] }
 type Action = 'all' | 'checked_in' | 'selected' | 'single'
 const ACTIONS: Action[] = ['all', 'checked_in', 'selected', 'single']
 
@@ -65,7 +64,7 @@ describeEmu('certificate WhatsApp toggle: real routes, stubbed Meta', () => {
     await db.doc(`events/${slug}`).set({ uid: UID, draftId: d, slug, totalCapacity: 500, ...shared })
     await db.doc(`users/${UID}/eventDrafts/${d}`).set({ id: d, uid: UID, eventType: 'sports', publishedAt: new Date(), publishedSlug: slug, ...shared })
     await db.doc(`eventServiceAllowances/${d}`).set({ draftId: d, organizerUid: UID, whatsapp: { purchased: o.credits ?? 20, consumed: 0, onExhausted: 'block' }, certificates: { purchased: 50, consumed: 0, onExhausted: 'block' } })
-    await db.doc(`certificateTemplates/${P}-t${k}`).set({ templateId: `${P}-t${k}`, eventId: d, organizerUid: UID, isActive: true, name: 'T', templateType: 'image', dimensions: { width: 800, height: 600 }, layout: LAYOUT })
+    await db.doc(`certificateTemplates/${P}-t${k}`).set({ templateId: `${P}-t${k}`, eventId: d, organizerUid: UID, isActive: true, name: 'T', templateType: 'png', fileKey: 'events/x/t.png', dimensions: { width: 800, height: 600 }, layout: LAYOUT })
     const ids: string[] = []
     for (let i = 0; i < 2; i++) ids.push(await attendee(slug))
     return { d, slug, ids }
@@ -124,76 +123,34 @@ describeEmu('certificate WhatsApp toggle: real routes, stubbed Meta', () => {
     for (const p of [...trees, `users/${UID}`]) await db.recursiveDelete(db.doc(p)).catch(() => null)
   }, T)
 
+  // An old screen may still send `sendWhatsApp: true`: it is ignored. Delivery is a separate, confirmed step
+  // (certificateDelivery.emu.test.ts).
   describe.each(ACTIONS)('%s', action => {
-    it.each([['OFF', false], ['left out', undefined], ['not a real true', 'true']] as const)('%s ⇒ certificates are made and stored, no message, no credit, no email', async (_name, send) => {
+    it.each([['true', true], ['false', false], ['left out', undefined]] as const)('sendWhatsApp %s ⇒ certificates are made, no message, no email, no message credit', async (_name, send) => {
       const e = await event()
+      const before = await prefsDocs(e)
+      await generate(action, e, send)
       await generate(action, e, send)
       expect([await certs(e.d), h.uploads.length]).toEqual([expected(action), expected(action)])
       expect([h.sends.length, h.emails, await used(e.d)]).toEqual([0, 0, { whatsapp: 0, certificates: expected(action) }])
-    }, T)
-    it('ON ⇒ one message per new certificate; generating again, either way, sends nothing more', async () => {
-      const e = await event()
-      const before = await prefsDocs(e)
-      await generate(action, e, true)
-      expect([await certs(e.d), h.sends.length, h.emails]).toEqual([expected(action), expected(action), 0])
-      expect(h.sends.every(m => m.templateName === 'certificate_ready_v2')).toBe(true)
-      expect(new Set(h.sends.map(m => m.to)).size).toBe(expected(action))
-      await generate(action, e, true); await generate(action, e, false)
-      expect([h.sends.length, await used(e.d)]).toEqual([expected(action), { whatsapp: expected(action), certificates: expected(action) }])
-      expect(await prefsDocs(e)).toBe(before)                                   // no event, draft or account setting written
-    }, T)
-    it.each([
-      ['the event’s certificate messages are off', { off: ['certificateReady'] }, true],
-      ['the event’s WhatsApp is off',              { eventWhatsApp: false },      true],
-      ['the platform’s WhatsApp is off',           {},                            false],
-      ['no message balance is left',               { credits: 0 },                true],
-    ] as const)('ON, but %s ⇒ no message; the certificates are still made', async (_name, o, platform) => {
-      h.platform = platform
-      const e = await event({ ...o, off: 'off' in o ? [...o.off] : undefined })
-      await generate(action, e, true)
-      expect([await certs(e.d), h.sends.length, (await used(e.d)).whatsapp]).toEqual([expected(action), 0, 0])
+      expect(await prefsDocs(e)).toBe(before)
+      const states = (await db.collection('certificates').where('eventId', '==', e.d).get()).docs.map(x => [x.get('emailStatus') ?? null, x.get('whatsappStatus') ?? null])
+      expect(states.every(([m, w]) => m === null && w === null)).toBe(true)        // "Generated — Not sent"
     }, T)
   })
 
-  it('ON ⇒ an attendee who sent STOP gets a certificate and no message', async () => {
-    const e = await event()
-    const { applyInboundOptCommands, whatsappPhoneKey, WHATSAPP_OPT_OUTS } = await import('@/lib/whatsapp/broadcastConsent')
-    const phone = (await db.doc(`registrations/${e.ids[0]}`).get()).data()!.attendee.phone as string
-    trees.add(`${WHATSAPP_OPT_OUTS}/${whatsappPhoneKey(phone)}`)
-    expect((await applyInboundOptCommands([INBOUND(phone)])).applied).toBe(1)
-    await generate('all', e, true)
-    expect([await certs(e.d), h.sends.length]).toEqual([2, 1])
-  }, T)
-
-  it('repeated and concurrent confirmations: one certificate and one message each', async () => {
-    const e = await event()
-    await Promise.allSettled([1, 2, 3].map(() => issue.POST(request({ registrationId: e.ids[0], sendWhatsApp: true }), { params: Promise.resolve({ eventId: e.d }) })))
-    const [a, b] = [await enqueue(e.d, { scope: 'all', sendWhatsApp: true }), await enqueue(e.d, { scope: 'all', sendWhatsApp: true })]
-    await Promise.all([runJob(e.d, a), runJob(e.d, b)])
-    expect([await certs(e.d), h.sends.length, await used(e.d)]).toEqual([2, 2, { whatsapp: 2, certificates: 2 }])
-  }, T)
-
-  it.each([[true, 2], [false, 0]] as const)('the tab is closed: the cron finishes the job with the choice made (%s)', async (send, messages) => {
+  it.each([true, false])('the tab is closed: the cron finishes generating and still sends nothing (%s)', async send => {
     const e = await event()
     const jobId = await enqueue(e.d, { scope: 'all', sendWhatsApp: send })
     expect((await cron.GET(request(undefined, { authorization: 'Bearer emulator-only' }))).status).toBe(200)
-    expect([(await db.doc(`certificateJobs/${jobId}`).get()).data()?.status, await certs(e.d), h.sends.length]).toEqual(['completed', 2, messages])
+    expect([(await db.doc(`certificateJobs/${jobId}`).get()).data()?.status, await certs(e.d), h.sends.length, h.emails]).toEqual(['completed', 2, 0, 0])
   }, T)
 
-  it('the choice belongs to one run: the next run starts off again', async () => {
+  it('a generation job stored before this change with sendWhatsApp: true sends nothing', async () => {
     const e = await event()
-    await generate('all', e, true)
-    await attendee(e.slug)
-    await generate('all', e)                                                    // a new attendee, nothing chosen
-    expect([await certs(e.d), h.sends.length]).toEqual([3, 2])
-  }, T)
-
-  it('a job created before this choice existed sends nothing', async () => {
-    const e = await event()
-    const jobId = await enqueue(e.d, { scope: 'all', sendWhatsApp: true })
-    const { FieldValue } = await import('firebase-admin/firestore')
-    await db.doc(`certificateJobs/${jobId}`).update({ sendWhatsApp: FieldValue.delete() })
+    const jobId = await enqueue(e.d, { scope: 'all' })
+    await db.doc(`certificateJobs/${jobId}`).update({ sendWhatsApp: true })
     await runJob(e.d, jobId)
-    expect([await certs(e.d), h.sends.length]).toEqual([2, 0])
+    expect([await certs(e.d), h.sends.length, h.emails]).toEqual([2, 0, 0])
   }, T)
 })

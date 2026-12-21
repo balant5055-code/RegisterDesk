@@ -51,6 +51,11 @@ export interface ChunkCommit {
    * `counts.skipped`, so a job type that does not report skips never gains the field.
    */
   deltaSkipped?:  number
+  /**
+   * OPT-IN. Feature-specific counters, added to `results.*` in the same transaction as the cursor. Omitted or empty ⇒
+   * the kernel writes nothing, so other job types never gain the field.
+   */
+  tally?:         Record<string, number>
   cursor:         string | null
   lastError:      string | null
   finished:       boolean          // no more items remain

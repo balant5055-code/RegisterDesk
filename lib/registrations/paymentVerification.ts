@@ -82,8 +82,20 @@ const FINAL_REASONS = new Set([
   'EVENT_CANCELLED',      // 409 — gate-blocked, refunded
   'REGISTRATION_CLOSED',
   'EVENT_UNAVAILABLE',
+  'REGISTRATIONS_RESTRICTED', // RD-E360-P5 — held for review, like a taken-down event
   'EVENT_NOT_PUBLISHED',
 ])
+
+/** Refusals where nothing was taken for this order. Any other reasoned refusal may have left a payment on hold. */
+const NOTHING_TAKEN = new Set(['INVALID_SIGNATURE', 'INTENT_NOT_FOUND', 'PAYMENT_FAILED'])
+
+/**
+ * RD-E360-P5 — after this FINAL refusal, must payment-status be asked whether the payment is on hold before the form is
+ * released? The hold itself is never inferred here: only the server's hold record decides it.
+ */
+export function refusalMayHoldPayment(reason: string | undefined): boolean {
+  return !!reason && !NOTHING_TAKEN.has(reason)
+}
 
 const TRANSIENT_MESSAGE =
   'We are confirming your payment. Do not pay again — if you were charged, your registration will be completed automatically.'

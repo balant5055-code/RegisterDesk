@@ -7,6 +7,7 @@
 //   4. Registration + counter increment happen inside a Firestore transaction.
 //   5. Capacity double-checked inside the transaction (closes TOCTOU race).
 
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { NextRequest, NextResponse } from 'next/server'
 import { adminAuth }                from '@/lib/firebase/admin'
 import { checkDuplicateRegistration, findDuplicateWarning, resolveDuplicatePolicy } from '@/lib/registrations/duplicateCheck'
@@ -596,7 +597,9 @@ export async function POST(
         {
           success: false,
           reason:  err.reason,
-          error:   err.reason === 'LICENCE_INACTIVE'
+          error:   err.reason === 'REGISTRATIONS_RESTRICTED'
+            ? SERVICE_RESTRICTED_MESSAGE.registrations
+            : err.reason === 'LICENCE_INACTIVE'
             ? 'This event is not accepting registrations right now.'
             : err.reason === 'EVENT_CAPACITY_FULL'
             ? 'This event is now full.'

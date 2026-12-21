@@ -11,10 +11,12 @@ export type ReviewListKind = 'stranded' | 'refused'
  * The query string for the NEXT page of one review list. `reviewPageSize` is the review-list page size (100);
  * `pageSize` only sizes the failed-refunds table the same response also carries, which this request does not use.
  */
-export function reviewPageQuery(kind: ReviewListKind, cursor: string): URLSearchParams {
+/** `event` keeps the page inside the event the list is filtered to. */
+export function reviewPageQuery(kind: ReviewListKind, cursor: string, event: string | null = null): URLSearchParams {
   return new URLSearchParams({
     status: 'open', pageSize: '1', reviewPageSize: String(REVIEW_PAGE_SIZE),
     [kind === 'stranded' ? 'reviewCursor' : 'refusedCursor']: cursor,
+    ...(event ? { event } : {}),
   })
 }
 

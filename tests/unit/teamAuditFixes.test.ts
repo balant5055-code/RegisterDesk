@@ -167,7 +167,9 @@ describe('H2 · member certificate data isolation', () => {
 describe('H3 · the lead’s certificate delivery', () => {
   it('email: member 1 with the booking’s own address is the booking holder; WhatsApp: member 1 uses the booking phone', () => {
     expect(src('lib/certificates/email.ts')).toContain("certificate.memberId === `${certificate.registrationId}_m1`")
-    expect(src('lib/certificates/generate.ts')).toContain('if (params.sendWhatsApp === true && (!memberId || memberId === `${registrationId}_m1`)) await runAfterResponse(')
+    // CERT-P4 — the WhatsApp is sent by a confirmed delivery, still only to the booking holder (member 1 included)
+    expect(src('lib/certificates/deliveryRecipients.ts')).toContain('!c.memberId || c.memberId === `${c.registrationId}_m1`')
+    expect(src('lib/certificates/whatsapp.ts')).toContain('if (!isHolderCertificate(args)) return skipped(')
   })
 })
 

@@ -38,6 +38,8 @@ import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from '@
 import { isWhatsAppTicketQrEnabled, prepareTicketQrMessage, recordTicketQrFormat } from '@/lib/registrations/whatsappTicketQr'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from '@/lib/whatsapp/broadcastConsent'
 import { confirmationPlan } from '@/lib/whatsapp/notificationPreferences'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { freshEventForPreferences } from '@/lib/whatsapp/notificationPreferenceGate'
 import { whatsappConfirmationSkipReason, confirmationRefusalMessage, type NoticeRegistration } from '@/lib/registrations/confirmationEligibility'
 
@@ -64,6 +66,7 @@ export type WhatsAppRetryResult =
         | 'allowance_required'    // RD-COMMS-P1 — no WhatsApp capacity (and no legacy balance covers it)
         | 'opted_out'             // Phase 5B — the number replied STOP: suppressed, Meta not called, nothing charged
         | 'preference_off'        // the organizer turned this confirmation off for the event: nothing sent or charged
+        | 'admin_restricted'      // RD-E360-P5 — a Super Admin restricted WhatsApp for the event: nothing sent or charged
         | 'qr_unavailable'        // only the QR ticket is wanted and it could not be prepared: no text fallback
         | 'registration_ineligible' // Batch 7.2 (H-1) — cancelled / refunded / not confirmed NOW: suppressed, nothing charged
       /** Normalized, organizer-safe message. Never contains credentials. */
@@ -95,6 +98,9 @@ export interface WhatsAppRetryOptions {
    */
   attemptNonce?: string
 }
+
+/** RD-E360-P5 — shown when a Super Admin's restriction stops a retry. */
+export const RETRY_RESTRICTED_MESSAGE = `${SERVICE_RESTRICTED_MESSAGE.whatsapp}. Nothing was sent or charged. Contact RegisterDesk support.`
 
 /** Shown when the organizer's own preference stops a retry. */
 export const RETRY_PREFERENCE_OFF_MESSAGE =
@@ -172,6 +178,9 @@ export async function retryWhatsAppConfirmation(
     return { ok: false, reason: 'registration_missing', error: 'Registration not found.' }
   }
   const reg = regSnap.data() as RegistrationDocument
+
+  // RD-E360-P5 — a retry never gets around a Super Admin's restriction.
+  if (await isServiceRestricted(args.eventSlug, 'whatsapp')) return { ok: false, reason: 'admin_restricted', error: RETRY_RESTRICTED_MESSAGE }
 
   // The organizer's preference, before anything is reserved: a retry never sends what the organizer turned off.
   const qrAvailable = await isWhatsAppTicketQrEnabled()
@@ -281,6 +290,10 @@ export async function retryWhatsAppConfirmation(
   if (planNow === 'none' || (planNow === 'qr_only' && ticketQr.format !== 'qr')) {
     await giveBack()
     return { ok: false, reason: 'preference_off', error: RETRY_PREFERENCE_OFF_MESSAGE }
+  }
+  if (await isServiceRestricted(args.eventSlug, 'whatsapp').catch(async (err: unknown) => { await giveBack(); throw err })) {
+    await giveBack()
+    return { ok: false, reason: 'admin_restricted', error: RETRY_RESTRICTED_MESSAGE }
   }
   const message = ticketQr.format === 'qr' ? ticketQr.message : resolved.message
 

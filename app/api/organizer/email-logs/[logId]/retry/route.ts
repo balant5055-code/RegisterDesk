@@ -20,6 +20,8 @@ import type { EmailLog }               from '@/lib/email-logs/types'
 import type { RegistrationDocument }   from '@/lib/registrations/types'
 import { rearmConfirmationForRetry, deliverAttendeeNow } from '@/lib/notifications/attendeeOutbox'
 import { confirmationSkipReason, confirmationRefusalMessage } from '@/lib/registrations/confirmationEligibility'
+import { isServiceRestricted }         from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE }  from '@/lib/events/serviceRestrictions'
 
 export interface RetryEmailLogResponse {
   success: boolean
@@ -103,6 +105,10 @@ async function resend(logId: string, log: EmailLog, uid: string, callerUid: stri
   if (reg.organizerUid !== uid) return refuse('failed', 403, 'Forbidden', 'forbidden')
   const ineligible = confirmationSkipReason(reg as unknown as Record<string, unknown>)
   if (ineligible) return refuse('skipped', 409, confirmationRefusalMessage(ineligible), ineligible)
+  // RD-E360-P5 — email restricted for this event: refused with that reason, and the row stays 'failed' so it can still be
+  // retried once email is allowed again (delivery would settle it 'skipped', which is never retryable).
+  const restricted = () => refuse('failed', 409, SERVICE_RESTRICTED_MESSAGE.email, 'email_restricted')
+  if (await isServiceRestricted(reg.eventSlug, 'email')) return restricted()
 
   // ── 7. ONE logical notification: the registration's outbox message `reg_confirm_{id}`. The retry re-arms it and delivers
   //       THAT message — so a confirmation the outbox already delivered is never sent twice, a retry never runs alongside
@@ -126,6 +132,7 @@ async function resend(logId: string, log: EmailLog, uid: string, callerUid: stri
     await updateEmailLog(logId, 'sent', { retry: { by: callerUid, via: 'outbox', outcome, outboxId: rearm.id } })
     return NextResponse.json({ success: true })
   }
+  if (outcome === 'skipped' && await isServiceRestricted(reg.eventSlug, 'email')) return restricted()   // restricted meanwhile
   if (outcome === 'skipped') return refuse('skipped', 409, 'This registration is no longer eligible for a confirmation, so it was not sent.', outcome, { outboxId: rearm.id })
   if (outcome === 'unconfirmed') {
     return refuse('failed', 502, 'The email provider gave no definite answer, so the confirmation is not resent automatically.', outcome, { deliveryUnknown: true, outboxId: rearm.id })

@@ -8,6 +8,7 @@
 // certificates — the Recipients list, emailing, downloading, regenerating, revoking, attendee
 // download/lookup and public verification — are never gated here.
 
+import { CERTIFICATE_REQUEST_OPEN_MESSAGE } from '@/lib/licensing/certificatePurchaseRules'
 import type { CertificateCapacityStatus } from '@/app/api/organizer/events/[eventId]/certificates/stats/route'
 
 export interface CertificateIssueGate {
@@ -26,6 +27,16 @@ export const EXISTING_CERTIFICATES_NOTE =
  * @param capacity `undefined` = still loading · `null` = the server could not read it (unknown).
  */
 export function certificateIssueGate(capacity: CertificateCapacityStatus | null | undefined): CertificateIssueGate {
+  const gate = gateFor(capacity)
+  // CERT-P1 — never link to a purchase the server refuses for this event (cancelled, archived, …).
+  if (capacity?.canPurchase !== false) return gate
+  if (capacity.purchasePaused === 'request_open') return { ...gate, href: null, message: `${gate.message} ${CERTIFICATE_REQUEST_OPEN_MESSAGE}` }
+  return { ...gate, href: null, message: gate.blocked ? `${gate.message} ${CANNOT_BUY_NOTE}` : gate.message }
+}
+
+export const CANNOT_BUY_NOTE = 'More certificates can’t be bought for this event in its current status.'
+
+function gateFor(capacity: CertificateCapacityStatus | null | undefined): CertificateIssueGate {
   if (capacity === undefined) return { blocked: false, tone: 'none', message: null, href: null }
   if (capacity === null) {
     // Unknown is NOT "available": say so, but don't block on a guess — the server still decides.

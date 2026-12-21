@@ -15,7 +15,7 @@
 //                 → GET .../items → .../items/[id]/download   (PA-4, unchanged)
 //                 RD-PRINT-BILL-P6 — the create goes through useBadgeGeneration (quote first; a PAID
 //                 event confirms the server quote — a reprint of a billed attendee is free).
-//   certificate→ GET  /api/certificates/download/[id]   (find-or-create, unchanged)
+//   certificate→ GET  /api/certificates/download/[id]   (an issued certificate; never creates one)
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
@@ -45,6 +45,19 @@ const rupees = (paise?: number) => (typeof paise === 'number' ? `₹${(paise / 1
 const fmt = (iso?: string | null) => (iso ? new Date(iso).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—')
 const initials = (name: string) => name.trim().split(/\s+/).slice(0, 2).map(w => w[0]?.toUpperCase() ?? '').join('') || '?'
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+
+/** The download route's reasons, for the person at the desk. */
+const CERTIFICATE_REASON: Record<string, string> = {
+  not_enabled: 'No certificate has been issued to this participant yet.',
+  not_issued: 'No certificate has been issued to this participant yet.',
+  checkin_required: 'This certificate is available after check-in.',
+  not_confirmed: 'This registration is not confirmed.',
+  refunded: 'This registration was refunded, so its certificate is not available.',
+  revoked: 'This certificate was revoked.',
+  downloads_disabled: 'Certificate downloads are turned off for this event.',
+  verification_required: 'This certificate opens only from the link in the certificate email.',
+  not_found: 'This participant’s certificate was not found.',
+}
 
 export function Participant360Drawer({ reg, eventId, token, identity, onClose, onChanged }: {
   reg: SerializedRegistration
@@ -133,7 +146,8 @@ export function Participant360Drawer({ reg, eventId, token, identity, onClose, o
     URL.revokeObjectURL(a.href)
   }
   const downloadTicket = () => run('ticket', () => blobDownload(`/api/tickets/${reg.id}/pdf`, `ticket-${reg.ticketCode || reg.id}.pdf`))
-  const downloadCert   = () => run('cert', () => blobDownload(`/api/certificates/download/${reg.id}`, `certificate-${reg.ticketCode || reg.id}.pdf`))
+  const downloadCert   = () => run('cert', () => blobDownload(`/api/certificates/download/${reg.id}`, `certificate-${reg.ticketCode || reg.id}.pdf`)
+    .catch(e => { throw new Error(CERTIFICATE_REASON[e instanceof Error ? e.message : ''] ?? (e instanceof Error && e.message.includes(' ') ? e.message : 'The certificate could not be downloaded. Try again in a moment.')) }))
 
   // Badge: reuse PA-4 generation (create job → item ready → on-demand download).
   // RD-PRINT-BILL-P6 — the create is the badge-generation flow; once the job exists, the same
@@ -301,8 +315,8 @@ export function Participant360Drawer({ reg, eventId, token, identity, onClose, o
 
           {/* Certificate quick download (list + generate live in the workspace below) */}
           <Section title="Certificate" icon={Award}>
-            <button onClick={downloadCert} disabled={busy === 'cert'} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-full')}>{busy === 'cert' ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />} Download / generate</button>
-            <p className="mt-1 text-[11px] text-muted-foreground">Issued certificates are listed below. Certificates require check-in to be enabled.</p>
+            <button onClick={downloadCert} disabled={busy === 'cert'} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-full')}>{busy === 'cert' ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />} Download certificate</button>
+            <p className="mt-1 text-[11px] text-muted-foreground">Downloads the certificate already issued to this participant. All of them are listed below.</p>
           </Section>
 
           {/* Reused canonical workspace: Timeline / Certificates / Communications / Sessions / Identifier / CRM */}

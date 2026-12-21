@@ -13,19 +13,27 @@ import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { getCertificate }            from '@/lib/certificates/firestore'
 import type { EmailClaimIntent }     from '@/lib/certificates/firestore'
 import { emailCertificate }          from '@/lib/certificates/email'
+import { loadDeliveries }            from '@/lib/certificates/deliveryRecipients'
+import { RATE_POLICY, rateLimitedResponse } from '@/lib/rateLimit/policies'
+
+/** A resend repeated within this time is the same request again. */
+const REPEAT_MS = 60_000
 
 type Params = { params: Promise<{ eventId: string }> }
 
-async function authUid(req: NextRequest): Promise<{ uid: string } | { error: NextResponse }> {
+async function authUid(req: NextRequest): Promise<{ uid: string; callerUid: string } | { error: NextResponse }> {
   const authz = await authorizeWorkspace(req, 'certificates')
   if (!authz.ok) return { error: NextResponse.json({ error: authz.error }, { status: authz.status }) }
-  return { uid: authz.workspaceUid }
+  return { uid: authz.workspaceUid, callerUid: authz.callerUid || authz.workspaceUid }
 }
 
 export async function POST(req: NextRequest, { params }: Params): Promise<NextResponse> {
   const { eventId } = await params
   const auth = await authUid(req)
   if ('error' in auth) return auth.error
+
+  const limited = rateLimitedResponse(`${auth.uid}:${auth.callerUid}`, RATE_POLICY.certificateSingleSend)
+  if (limited) return limited
 
   let body: unknown
   try {
@@ -58,12 +66,16 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     return NextResponse.json({ error: 'Certificate not found' }, { status: 404 })
   }
 
+  // CERT-P4 — cancelled, refunded, or no longer registered: nothing is sent, however the send is asked for.
+  const excluded = (await loadDeliveries([certificate])).get(certificateId)?.contact.excluded
+  if (excluded) return NextResponse.json({ success: false, error: `${excluded} The certificate was not sent.` }, { status: 409 })
+
   // emailCertificate is contracted never to throw, but a bare 500 tells the operator
   // nothing and leaves no history row — so the contract is enforced HERE as well. An
   // unexpected throw becomes a safe, actionable message rather than 'Request failed (500)'.
   let result
   try {
-    result = await emailCertificate(certificate, { force: resend, ...(intent ? { intent } : {}) })
+    result = await emailCertificate(certificate, { force: resend, ...(intent ? { intent } : {}), actorUid: auth.callerUid, minGapMs: REPEAT_MS })
   } catch (err) {
     console.error('[certificate-email] unexpected_failure', {
       certificateId, eventId, name: err instanceof Error ? err.name : 'unknown',
@@ -81,6 +93,8 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   if (result.reason === 'suppressed') {
     return NextResponse.json({ success: false, suppressed: true, error: result.error }, { status: 409 })
   }
+  if (result.reason === 'unknown') return NextResponse.json({ success: false, unknown: true, error: result.error }, { status: 502 })
+  if (result.reason === 'not_valid' || result.reason === 'channel_off' || result.reason === 'too_soon' || result.reason === 'too_many') return NextResponse.json({ success: false, error: result.error }, { status: 409 })
   if (!result.success && !result.skipped) {
     return NextResponse.json({ success: false, error: result.error ?? 'Email failed' }, { status: 502 })
   }

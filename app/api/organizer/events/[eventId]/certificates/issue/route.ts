@@ -4,8 +4,8 @@
 // ACTIVE template, writing to the new `certificates` collection. Idempotent:
 // re-issuing the same (event, registration, type) returns the existing record.
 //
-// Body: { registrationId: string, certificateType?: CertificateType, sendWhatsApp?: boolean }
-// `sendWhatsApp` applies to this request only and is never stored; anything but `true` sends no message.
+// Body: { registrationId: string, certificateType?: CertificateType }
+// Generating never sends anything. Delivery is its own confirmed step (…/certificates/delivery).
 //
 // Security: auth required; organizer must own the event; the registration must
 // belong to this event.
@@ -15,13 +15,22 @@ import { adminDb }                   from '@/lib/firebase/admin'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { getFeatureFlags }           from '@/lib/config/resolveFeatureFlags'
 import { checkRateLimit }            from '@/lib/rateLimit'
-import { getActiveTemplate, getTemplateById, getSettings, CertificateIneligibleError } from '@/lib/certificates/firestore'
+import { getActiveTemplate, getSettings, CertificateIneligibleError } from '@/lib/certificates/firestore'
 import {
   generateCertificate, CertificateInProgressError, CertificateTemplateNotDesignedError, CertificateAllowanceExhaustedError,
 } from '@/lib/certificates/generate'
-import { buildAssignmentContext, resolveAssignment } from '@/lib/certificates/assignment'
+import { ServiceRestrictedError } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_CODE } from '@/lib/events/serviceRestrictions'
+import { programFor, usableProgramTemplates } from '@/lib/certificates/programs'
+import { certificateExclusion, DESIGN_NOT_APPROVED_CODE, DESIGN_NOT_APPROVED_MESSAGE, CERTIFICATE_EXCLUSION_REASONS, EVENT_CANCELLED_CODE, type CertificateExclusion } from '@/lib/certificates/eligibility'
+import { EventCancelledError } from '@/lib/certificates/eventGate'
 import { isCertificateType }         from '@/lib/certificates/validation'
-import { serializeCertificate }      from '@/lib/certificates/types'
+import { ensureTemplateVersion }     from '@/lib/certificates/templateVersions'
+import { templateDesignIssues, TEMPLATE_INVALID_CODE } from '@/lib/certificates/templateValidation'
+import { findTypeConflict, typeConflictBody } from '@/lib/certificates/typeConflict'
+import { CertificateImageError }     from '@/lib/certificates/render'
+import { CertificateTextError }      from '@/lib/certificates/certificateText'
+import { serializeCertificate, certificatesSwitchedOff, CERTIFICATES_SWITCHED_OFF_MESSAGE } from '@/lib/certificates/types'
 import type { RegistrationDocument } from '@/lib/registrations/types'
 import type { CertificateType }      from '@/lib/certificates/types'
 // RD-RACEOPS-01 (D3): supplies the race values for {{distance}}/{{finishTime}}/{{position}}.
@@ -91,6 +100,11 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const registrationId = str((body as Record<string, unknown>)?.registrationId)
   if (!registrationId) return NextResponse.json({ error: 'registrationId is required' }, { status: 400 })
 
+  const settings = await getSettings(eventId)
+  if (certificatesSwitchedOff(settings)) {
+    return NextResponse.json({ error: CERTIFICATES_SWITCHED_OFF_MESSAGE, code: 'CERTIFICATES_SWITCHED_OFF' }, { status: 409 })
+  }
+
   // ── Active template ──────────────────────────────────────────────────────────
   const template = await getActiveTemplate(eventId, uid)
   if (!template) {
@@ -98,7 +112,6 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   }
 
   // ── Certificate type (body → settings default → participation) ────────────────
-  const settings = await getSettings(eventId)
   const bodyType = (body as Record<string, unknown>)?.certificateType
   const certificateType: CertificateType = isCertificateType(bodyType)
     ? bodyType
@@ -112,25 +125,37 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   if (reg.organizerUid !== uid || reg.eventSlug !== slug) {
     return NextResponse.json({ error: 'Registration does not belong to this event' }, { status: 403 })
   }
-  if (reg.status !== 'confirmed') {
-    return NextResponse.json({ error: 'Registration is not confirmed' }, { status: 422 })
+  const excluded = certificateExclusion(reg)
+  if (excluded) {
+    return NextResponse.json({ error: `No certificate can be issued. ${CERTIFICATE_EXCLUSION_REASONS[excluded]}`, code: 'NOT_ELIGIBLE' }, { status: 422 })
   }
 
-  // ── Program assignment (GA-6 S3) — resolve which program (template + type) this
-  //    participant gets. No rules → the active template + type (unchanged behaviour).
-  let assignedTemplate = template
-  let assignedType     = certificateType
-  const res = resolveAssignment(
-    settings?.assignmentRules,
-    buildAssignmentContext(reg),
-    { templateId: template.templateId, certificateType },
-  )
-  if (res.matchedRuleId && res.templateId !== template.templateId) {
-    const t = await getTemplateById(res.templateId)
-    if (t && t.eventId === eventId && t.organizerUid === uid) {
-      assignedTemplate = t
-      assignedType     = res.certificateType
-    }
+  // ── Program assignment (GA-6 S3) — which program (template + type) this participant gets: the same
+  //    rule a bulk job applies (lib/certificates/programs). No rules, or the organizer explicitly chose one
+  //    type for everyone → the active template + type.
+  const rules  = (body as Record<string, unknown>)?.applyPrograms === false ? null : settings?.assignmentRules
+  const usable = await usableProgramTemplates(rules, eventId, uid)
+  const res = programFor(rules, reg, { templateId: template.templateId, certificateType }, id => usable.has(id))
+  const assignedType = res.certificateType
+
+  // ── One design, checked, for everything this request issues ───────────────────
+  const versioned = await ensureTemplateVersion(res.templateId)
+  if (!versioned) return NextResponse.json({ error: 'No active certificate template for this event' }, { status: 422 })
+  const issues = templateDesignIssues(versioned)
+  if (issues.length) return NextResponse.json({ error: issues.join(' '), code: TEMPLATE_INVALID_CODE, issues }, { status: 422 })
+
+  // The organizer approved exact design versions in the preview: never issue one they have not seen.
+  const approvedIds = (body as Record<string, unknown>)?.approvedVersionIds
+  if (Array.isArray(approvedIds) && !approvedIds.includes(versioned.versionId)) {
+    return NextResponse.json({ error: DESIGN_NOT_APPROVED_MESSAGE, code: DESIGN_NOT_APPROVED_CODE }, { status: 409 })
+  }
+
+  // ── A second certificate of another type needs the organizer's confirmation ───
+  if ((body as Record<string, unknown>)?.confirmDifferentType !== true) {
+    const conflict = await findTypeConflict({
+      organizerUid: uid, eventId, eventSlug: slug, certificateType: assignedType, scope: 'single', registrationIds: [registrationId], programFilter: null,
+    })
+    if (conflict?.participants) return NextResponse.json(typeConflictBody(conflict, assignedType), { status: 409 })
   }
 
   // ── Race result (RD-RACEOPS-01 · approved decision D3) ─────────────────────
@@ -176,9 +201,8 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       input,
       certificateType: assignedType,
       source:   'manual',
-      template: assignedTemplate,
+      template: versioned,
       issuedBy: callerUid,
-      sendWhatsApp: (body as Record<string, unknown>)?.sendWhatsApp === true,
     })
 
     // ── Team Registration 2.0 · Phase 7 — a member-model booking: per MEMBER ───
@@ -220,12 +244,23 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     if (err instanceof CertificateTemplateNotDesignedError) {
       return NextResponse.json({ error: err.message }, { status: 422 })
     }
+    // The participant's name or a placed image cannot be printed. The reserved credit was already given back.
+    if (err instanceof CertificateTextError || err instanceof CertificateImageError) {
+      return NextResponse.json({ error: err.message }, { status: 422 })
+    }
+    if (err instanceof ServiceRestrictedError) {
+      // RD-E360-P5 — an administrative restriction, never reported as missing capacity (402).
+      return NextResponse.json({ error: err.message, code: SERVICE_RESTRICTED_CODE }, { status: 403 })
+    }
+    if (err instanceof EventCancelledError) {
+      return NextResponse.json({ error: err.message, code: EVENT_CANCELLED_CODE }, { status: 409 })
+    }
     if (err instanceof CertificateAllowanceExhaustedError) {
       // RD-CERT-CAPACITY-UX-01 — `code` lets the workspace offer the purchase path (additive).
       return NextResponse.json({ error: err.message, code: 'CERTIFICATE_CAPACITY_REQUIRED' }, { status: 402 })
     }
     if (err instanceof CertificateIneligibleError) {
-      return NextResponse.json({ error: `Registration is not eligible for a certificate (${err.reason}).` }, { status: 422 })
+      return NextResponse.json({ error: `No certificate can be issued. ${CERTIFICATE_EXCLUSION_REASONS[err.reason as CertificateExclusion] ?? 'The registration no longer exists.'}`, code: 'NOT_ELIGIBLE' }, { status: 422 })
     }
     console.error('[certificates/issue]', err)
     return NextResponse.json({ error: 'Certificate generation failed' }, { status: 500 })

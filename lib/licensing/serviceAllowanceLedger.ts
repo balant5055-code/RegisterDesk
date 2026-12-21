@@ -69,6 +69,8 @@ export interface ServiceLedgerDoc {
   print_badges?:        ServiceLedgerLine
   appliedOrders?:       Record<string, boolean>
   pendingAddonOrderId?: string | null
+  /** CERT-P1 — one request at a time opens an add-on checkout: taken before Razorpay is called, released with the order. */
+  addonCheckoutClaim?:  { id: string; expiresAtMs: number; services?: ServiceKind[] } | null
   /** RD-PRINT-BILL-P4 — the ONE payable badge purchase order of this event (its own slot; add-ons keep theirs). */
   pendingBadgeOrderId?: string | null
   /**

@@ -48,8 +48,9 @@ import { getGlobalCommercialTerms, resolveEventCommercialTerms } from './resolve
 import { defaultLicenseTierForVersion, CURRENT_LICENSE_VERSION } from './eventLicense'
 import type { CommercialTerms } from './capacityCommercial'
 import { resolveLiveEventRef, liveEventLookupMessage } from '@/lib/events/liveEventRef'
-import { SERVICE_KINDS, sumServiceItems, isConsistentServiceItem, type ServiceChargeItem } from './serviceAllowances'
-import { ledgerRef, txnApplyServiceItems, type ServiceLedgerDoc } from './serviceAllowanceLedger'
+import { SERVICE_KINDS, sumServiceItems, isConsistentServiceItem, type ServiceChargeItem, type ServiceSelection } from './serviceAllowances'
+import { ledgerRef, txnApplyServiceItems, viewOf, type ServiceLedgerDoc } from './serviceAllowanceLedger'
+import { CAPACITY_ORDER_STARTING_WINDOW_MS, addonClaimSells, servicesBought, txnOpenAddonSelling } from './openServiceOrders'
 import { checkPhotoPurchase, mediaUnitsIn, paidPhotoCapacity } from './photoCapacity'
 import { recordManualRefundHold } from './manualRefundHold'
 import { licenceRegistrationBlock } from './licenceRegistrationBlock'
@@ -163,6 +164,8 @@ export type CapacityChangeFailure =
   | 'ALREADY_APPLIED'
   | 'BELOW_SOLD'                  // RD-EVENT-COMMERCE-03 — would drop below registrations already taken
   | 'LIFECYCLE_INELIGIBLE'        // RD-EVENT-COMMERCE-03 — cancelled / archived / completed / rejected
+  | 'SERVICE_ORDER_OPEN'          // CERT-P1 — an add-on payment for the same service is open (or being opened)
+  | 'SERVICE_UNITS_CHANGED'       // CERT-P1 — an earlier payment changed the purchased units since this was priced
   | 'LICENCE_INACTIVE'            // RD-SA-COMMERCE-P1 — licence suspended / cancelled / refunded / refund in progress
 
 /**
@@ -237,7 +240,7 @@ export interface CreateCapacityChangeOrderResult {
  * retry, never given a competing order. Older ⇒ the Razorpay step failed (no checkout was ever handed
  * out), so the order may be marked abandoned — inside the transaction that replaces it.
  */
-export const CAPACITY_ORDER_STARTING_WINDOW_MS = 10 * 60 * 1000
+export { CAPACITY_ORDER_STARTING_WINDOW_MS }
 
 /** RD-L6 D1 — why `reuse` mode refused to create: the event already has a pending capacity order. */
 export interface PendingCapacityOrder {
@@ -298,6 +301,8 @@ export async function createCapacityChangeOrder(input: {
   coupon?:       GatedCombinedCoupon | null
   /** RD-COUPON-COMBINED — with a coupon, the total the page showed; a different payable is refused (QUOTE_CHANGED). */
   expectedTotalPaise?: unknown
+  /** CERT-P1 — the units already purchased when this request was priced; if they changed, an earlier payment was applied. */
+  purchasedUnits?: ServiceSelection
 }): Promise<
   | { ok: true;  result: CreateCapacityChangeOrderResult }
   | { ok: false; code: CapacityChangeFailure | 'QUOTE_REJECTED'; message: string; extra?: Record<string, unknown> }
@@ -321,6 +326,12 @@ export async function createCapacityChangeOrder(input: {
       return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0 })()
     const latestRef  = curSeq > 0 ? adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(capacityOrderDocId(eventId, curSeq)) : null
     const latestSnap = input.reuse && latestRef ? await txn.get(latestRef) : null
+    // CERT-P1 — the OTHER kind of order that can sell these services (an add-on, or one being opened right now), read in
+    // THIS transaction: the add-on's own claim transaction reads this licence, so whichever commits second sees the first.
+    const buying = servicesBought(input.serviceItems)
+    const ledSnap = buying.length > 0 && input.draftId ? await txn.get(ledgerRef(input.draftId)) : null
+    const led = ledSnap?.exists ? ledSnap.data() as ServiceLedgerDoc : undefined
+    const otherOrderOpen = addonClaimSells(led, buying, Date.now()) || !!(await txnOpenAddonSelling(txn, led, organizerUid, buying))
     if (!evSnap.exists) return { kind: 'fail', code: 'EVENT_NOT_FOUND', message: 'Event not found.' }
 
     const ev = evSnap.data() as Record<string, unknown>
@@ -370,6 +381,14 @@ export async function createCapacityChangeOrder(input: {
     const payablePaise = v2Fields ? v2Fields.amountPaise : quote.totalPaise + servicesTotal
     if (input.coupon && !freeChange && input.expectedTotalPaise !== undefined && input.expectedTotalPaise !== null && input.expectedTotalPaise !== payablePaise) {
       return { kind: 'fail', code: 'QUOTE_REJECTED', message: 'The price changed since it was shown. Review the updated total and try again — nothing was charged.', extra: { quoteChanged: true, currentTotalPaise: payablePaise } }
+    }
+
+    // CERT-P1 — never a second payable order for a service whose add-on payment is open, and never a sale priced on
+    // units that an earlier payment has changed since.
+    if (otherOrderOpen) return { kind: 'fail', code: 'SERVICE_ORDER_OPEN', message: 'An earlier payment for the same service is still open.' }
+    const bought = input.purchasedUnits && buying.length > 0 ? viewOf(led?.organizerUid === organizerUid ? led : undefined).purchased : null
+    if (bought && buying.some(k => (bought[k] ?? 0) !== (input.purchasedUnits![k] ?? 0))) {
+      return { kind: 'fail', code: 'SERVICE_UNITS_CHANGED', message: 'An earlier payment was applied while this purchase was being prepared.' }
     }
 
     // ── RD-L6 D1 · at most ONE payable capacity order per event ─────────────────
@@ -567,6 +586,8 @@ export async function applyCapacityChange(input: {
     const v2Check = pricedV2 ? verifyPricedOrder(order) : null
     const total = v2Check?.ok ? v2Check.payablePaise : (snap?.totalPaise ?? order.amountPaise) + (snap ? sumServiceItems(serviceItems) : 0)
     const ledgerSnap = serviceItems.length > 0 && order.allowanceDraftId ? await txn.get(ledgerRef(order.allowanceDraftId)) : null
+    // CERT-P1 — an add-on still open for a service this payment buys (read before any write; closed with the grant below).
+    const twinAddon = await txnOpenAddonSelling(txn, ledgerSnap?.exists ? ledgerSnap.data() as ServiceLedgerDoc : undefined, order.organizerUid, servicesBought(serviceItems))
     const razorpayAmountPaise = Math.max(0, order.razorpayAmountPaise ?? 0)
 
     if (order.status === 'paid') {
@@ -724,7 +745,14 @@ export async function applyCapacityChange(input: {
     // RD-EVENT-COMMERCE-03 — service lines bought with this change, applied exactly once, in
     // the same transaction as the payment is recorded.
     if (ledgerSnap && order.allowanceDraftId) {
-      txnApplyServiceItems(txn, ledgerSnap, { draftId: order.allowanceDraftId, organizerUid, orderId, items: serviceItems })
+      txnApplyServiceItems(txn, ledgerSnap, { draftId: order.allowanceDraftId, organizerUid, orderId, items: serviceItems, clearPendingAddon: twinAddon !== null })
+    }
+    // CERT-P1 — that add-on can no longer grant the same service again: a payment that still arrives on it is HELD for
+    // review (exactly as for any superseded order), never credited and never refunded automatically.
+    if (twinAddon) {
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(twinAddon.orderId), {
+        status: 'failed', failReason: 'superseded', failDetail: `same_service_paid:${orderId}`, updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
     }
     // RD-COUPON-COMBINED — redeem the coupon atomically with the capacity move, through the ONE redemption writer.
     if (redemptionRead && redemptionOk && order.couponCode) {

@@ -163,7 +163,8 @@ async function sendOne(ctx: SendContext, r: Recipient): Promise<'sent' | 'failed
 
   let ok = false, unknown = false
   try {
-    const result = await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: r.email, subject: ctx.subject, html: ctx.html(r, unsubscribeUrl), ...(headers ? { headers } : {}) }, ctx.provider)
+    const result = await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: r.email, subject: ctx.subject, html: ctx.html(r, unsubscribeUrl), ...(headers ? { headers } : {}) }, ctx.provider,
+      data.audience === 'attendees' && data.eventId ? { eventSlug: data.eventId } : undefined)   // RD-E360-P5
     ok = result.success
     unknown = !ok && result.deliveryUnknown === true
     void writeEmailLog({

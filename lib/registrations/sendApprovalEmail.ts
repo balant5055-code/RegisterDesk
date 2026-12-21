@@ -134,7 +134,7 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
       icsContent,
       meetingAccess:      meetingAccess ?? undefined,
       teamTickets,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: reg.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) {
       emailFailureReason = result.error

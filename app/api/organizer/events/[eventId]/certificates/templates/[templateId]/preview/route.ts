@@ -3,7 +3,10 @@
 // Renders a SAMPLE certificate PDF for the builder using the Phase 10A renderer,
 // so the preview is byte-for-byte what issuance produces. Body may contain an
 // optional `layout` to preview UNSAVED changes; otherwise the template's saved
-// layout (or the default layout) is used. Returns application/pdf.
+// layout (or the default layout) is used. `name` prints another participant name (a long or non-Latin one) and
+// `event: true` prints this event's own details instead of the sample ones. `versionId` asks for that design version only:
+// 409 when the template is no longer in it, so what is shown is what is approved. Returns application/pdf; nothing is stored,
+// no certificate is made and no credit is used.
 //
 // Security: auth + the template must belong to the caller and this event.
 
@@ -13,8 +16,12 @@ import { getTemplateById }           from '@/lib/certificates/firestore'
 import {
   loadRenderAssets, templateHasDesign, CertificateTemplateNotDesignedError,
 } from '@/lib/certificates/generate'
-import { renderCertificatePdf }      from '@/lib/certificates/render'
+import { renderCertificatePdf, CertificateImageError } from '@/lib/certificates/render'
+import { CertificateTextError }      from '@/lib/certificates/certificateText'
+import { DESIGN_NOT_APPROVED_CODE, REPLACEMENT_DESIGN_CHANGED_MESSAGE } from '@/lib/certificates/eligibility'
+import { templateVersionId }         from '@/lib/certificates/templateVersions'
 import { validateLayout }            from '@/lib/certificates/validation'
+import { loadEventContext }          from '@/lib/certificates/jobs'
 import { PLACEHOLDERS }              from '@/lib/certificates/placeholders'
 import { APP_URL }                   from '@/lib/env'
 import type { PlaceholderContext }   from '@/lib/certificates/placeholders'
@@ -53,6 +60,20 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     layout = parsed.value
   }
 
+  const opts = (raw ?? {}) as { name?: unknown; event?: unknown; versionId?: unknown }
+  if (typeof opts.versionId === 'string' && opts.versionId !== templateVersionId(templateId, template)) {
+    return NextResponse.json({ error: REPLACEMENT_DESIGN_CHANGED_MESSAGE, code: DESIGN_NOT_APPROVED_CODE }, { status: 409 })
+  }
+  const context = sampleContext()
+  if (opts.event === true) {
+    const loaded = await loadEventContext(auth.uid, eventId)
+    if (loaded.ok) {
+      const { eventName, eventDate, eventLocation, organizerName } = loaded.ctx
+      Object.assign(context, Object.fromEntries(Object.entries({ eventName, eventDate, eventLocation, organizerName }).filter(([, v]) => v)))
+    }
+  }
+  if (typeof opts.name === 'string' && opts.name.trim()) context.participantName = opts.name.trim().slice(0, 120)
+
   // RD-CERT-2E — the same rule issuance enforces. A preview of an undesigned template used to
   // render the built-in default design, which is precisely how the phantom participant name
   // looked legitimate: the organizer saw it in preview and assumed the template produced it.
@@ -70,7 +91,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       templateBytes,
       templateType: template.templateType,
       dimensions:   template.dimensions,
-      context:      sampleContext(),
+      context,
       verifyUrl:    `${APP_URL}/verify/certificate/RDC-2026-SAMPLE`,
       layout,
       assets,
@@ -85,6 +106,10 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       },
     })
   } catch (err) {
+    // The same refusals generation makes, so the preview never looks better than the result.
+    if (err instanceof CertificateImageError || err instanceof CertificateTextError) {
+      return NextResponse.json({ error: err.message }, { status: 422 })
+    }
     console.error('[certificates/preview]', err)
     return NextResponse.json({ error: 'Preview generation failed' }, { status: 500 })
   }

@@ -177,6 +177,8 @@ export interface EmailResult {
   // deliberate non-send from a delivery FAILURE, so callers and the Communication Log
   // can tell "we chose not to send" from "SES rejected it".
   suppressed?: boolean
+  // RD-E360-P5 — true when a Super Admin restricted email for the message's event: the provider was never called.
+  restricted?: boolean
   // RD-COMMS-P2-D — true when the provider gave NO definite answer (timeout, dropped connection,
   // a 5xx): it may already have ACCEPTED the message. Never resend such a result automatically —
   // a "failed" retry of it is how one recipient gets the same email twice. Absent ⇒ the outcome

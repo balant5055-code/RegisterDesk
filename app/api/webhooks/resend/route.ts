@@ -12,6 +12,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { updateEmailLog }            from '@/lib/email-logs/write'
 import { addToSuppressionList, suppressEmailPlatformWide } from '@/lib/firebase/firestore/emailSuppressionList'
+import { applyCertificateEmailEvent } from '@/lib/certificates/emailEvents'
 import { verifySvix }                from '@/lib/email/svix'
 import { RESEND_WEBHOOK_SECRET }     from '@/lib/env'
 
@@ -72,7 +73,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const snap = await col.where('providerMessageId', '==', messageId).limit(LOG_QUERY_LIMIT).get()
     snap.docs.forEach(d => matched.set(d.id, d.data() as { organizerUid?: string; recipientEmail?: string; status?: string }))
   }
-  if (matched.size === 0) {
+  // CERT-P4 — a certificate email has no log row: its message id is on the certificate (see the SES webhook).
+  const bounceType = (event.data as { bounce?: { type?: unknown } } | undefined)?.bounce?.type
+  const permanent = typeof bounceType !== 'string' || bounceType.toLowerCase() === 'permanent'
+  const certificateEvent = type === 'email.delivered' || type === 'email.complained' ? 'delivered' as const : type === 'email.bounced' && permanent ? 'bounced' as const : null
+  const certificate = matched.size === 0 && certificateEvent
+    ? await applyCertificateEmailEvent(messageId, certificateEvent).catch(err => { console.error('[resend-webhook] certificate update failed:', err instanceof Error ? err.message : err); return null })
+    : null
+
+  if (matched.size === 0 && !certificate) {
     // RD-EMAIL-PROVIDER — the address fallback is inexact, so it MUST be constrained to
     // logs this provider actually sent. Both providers are live simultaneously and an
     // address can appear under either; without this filter a Resend bounce would mark an

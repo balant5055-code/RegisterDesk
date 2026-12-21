@@ -575,7 +575,7 @@ export async function listAttendeeCertificates(
     filtered:   true,
     map: doc => {
       const c = doc.data() as Certificate
-      if (c.status === 'revoked') return null
+      if (c.status === 'revoked' || c.status === 'replaced') return null
       return {
         certificateId:   c.certificateId,
         eventName:       c.eventName ?? '',
@@ -612,7 +612,7 @@ export async function getAttendeeSummary(normalizedEmail: string): Promise<Atten
   // Batch F (F4 · L-10) — EXACTLY the donation list's rule: paid donations only. One two-equality count per
   // paid status (the same index-free shape as the voided-ticket count above), summed.
   const donorDonations = adminDb.collection('donations').where('donorEmail', '==', normalizedEmail)
-  const [regs, ticketsConfirmed, ticketsVoided, donationsSuccessful, donationsRefunded, certsAll, certsRevoked] = await Promise.all([
+  const [regs, ticketsConfirmed, ticketsVoided, donationsSuccessful, donationsRefunded, certsAll, certsRevoked, certsReplaced] = await Promise.all([
     count(registrations),
     // Tickets — EXACTLY the list's rule (isAttendeeTicket): every confirmed registration,
     // with or without a usable code, minus the fully refunded (voided) ones.
@@ -622,11 +622,12 @@ export async function getAttendeeSummary(normalizedEmail: string): Promise<Atten
     count(donorDonations.where('status', '==', PAID_DONATION_STATUSES[1])),
     count(certificates),
     count(certificates.where('status', '==', 'revoked')),
+    count(certificates.where('status', '==', 'replaced')),
   ])
   return {
     registrations: regs,
     tickets:       Math.max(0, ticketsConfirmed - ticketsVoided),
     donations:     donationsSuccessful + donationsRefunded,
-    certificates:  Math.max(0, certsAll - certsRevoked),
+    certificates:  Math.max(0, certsAll - certsRevoked - certsReplaced),
   }
 }

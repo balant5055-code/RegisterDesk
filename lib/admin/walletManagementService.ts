@@ -357,6 +357,12 @@ export async function listEventServices(opts: { cursor?: string | null; limit?: 
 }
 
 // ═══ RD-CLOSE · one event, end to end (per-event reconciliation) ═════════════════════════════════
+/** RD-E360-P2 — a wallet service request belongs to an event only when it is the event owner's. */
+export const ownedBy = (d: { data(): unknown }, owner: string): boolean => (d.data() as Rec)?.organizerUid === owner
+
+/** RD-E360-P2 — the shape Event 360 renders (one event end to end). */
+export type EventWalletDetail = NonNullable<Awaited<ReturnType<typeof getEventWalletDetail>>>
+
 export async function getEventWalletDetail(input: { draftId?: string | null; slug?: string | null }) {
   // Resolve the live event (authoritative owner + lifecycle) by slug, else by draft id.
   let liveSnap: FirebaseFirestore.DocumentSnapshot | null = null
@@ -423,7 +429,12 @@ export async function getEventWalletDetail(input: { draftId?: string | null; slu
     })(),
     serviceLedger: ledger ? 'present' : 'not_applicable',
     orders,
-    requests: [...reqSnap.docs.map(reqView), ...inSnap.docs.map(reqView)].filter(r => r && true),
+    // RD-E360-P2 — a draft id is unique per organizer only, so a request is this event's only when it is
+    // ALSO the event owner's: another organizer's request naming the same draft id never appears here.
+    requests: [...reqSnap.docs.filter(d => ownedBy(d, owner)).map(reqView), ...inSnap.docs.filter(d => ownedBy(d, owner)).map(reqView)],
+    // RD-E360-P2 — each list is capped; say so rather than present the first page as the whole history.
+    ordersTruncated: ordersSnap.size >= 100,
+    requestsTruncated: reqSnap.size >= 100 || inSnap.size >= 100,
     charges: chargesSnap ? chargesSnap.docs.map(txnRow).sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '')) : [],
     chargesTruncated: !!chargesSnap && chargesSnap.size >= 100,
     communication: {

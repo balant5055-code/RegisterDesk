@@ -17,7 +17,7 @@ import { draftIdForEventSlug } from '@/lib/licensing/serviceAllowanceLedger'
 import type { WhatsAppStatusEvent } from './webhookStatus'
 import { recipientPhoneKeyFields } from './recipientKey'
 import {
-  parseCallbackData, recordBroadcastAcceptance, messageLogId, messageUsageId, WHATSAPP_BROADCAST_JOBS_COLLECTION,
+  type AcceptanceRef, parseCallbackData, recordBroadcastAcceptance, messageLogId, messageUsageId, WHATSAPP_BROADCAST_JOBS_COLLECTION,
 } from './acceptance'
 
 type Rec = Record<string, unknown>
@@ -46,6 +46,18 @@ export type RecoveryOutcome = 'no_ref' | 'already' | 'recovered' | 'missing' | s
 export async function reconcileWhatsAppAcceptance(event: WhatsAppStatusEvent): Promise<RecoveryOutcome> {
   const ref = parseCallbackData(event.callbackData)
   if (!ref) return 'no_ref'
+  if (ref.kind !== 'certificate') return reconcile(ref, event)
+
+  // CERT-P4 — the certificate shows what Meta reports, whether or not the acceptance itself was already recorded. Only
+  // this certificate's own attempt keys are honoured.
+  const { isUnitKeyOf, applyCertificateWhatsAppStatus } = await import('@/lib/certificates/whatsappClaim')
+  const unitKey = ref.unitKey && isUnitKeyOf(ref.certificateId, ref.unitKey) ? ref.unitKey : undefined
+  const outcome = await reconcile({ ...ref, unitKey }, event)
+  await applyCertificateWhatsAppStatus({ certificateId: ref.certificateId, unitKey: unitKey ?? null, event })
+  return outcome
+}
+
+async function reconcile(ref: AcceptanceRef, event: WhatsAppStatusEvent): Promise<RecoveryOutcome> {
 
   // Phase 5A.1 — a FREE organizer message: settle its own log row and stop. Handled BEFORE the
   // usage / registration / certificate paths below, so nothing billable is ever read or written.
@@ -131,7 +143,7 @@ export async function reconcileWhatsAppAcceptance(event: WhatsAppStatusEvent): P
   const { acceptCertificateMessage } = await import('@/lib/certificates/whatsapp')
   const r = await acceptCertificateMessage({
     certificateId: ref.certificateId, registrationId, organizerUid, eventSlug, eventName, attendeeName, email, phone,
-    wamid: event.wamid, source: 'webhook', draftId,
+    wamid: event.wamid, source: 'webhook', draftId, unitKey: ref.unitKey,
   })
   return r.already ? 'already' : 'recovered'
 }

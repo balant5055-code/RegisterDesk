@@ -156,6 +156,10 @@ export const AUDIT_ACTIONS = [
   // RD-REG-DOCS-01 — a Super Admin allowed / stopped participant document uploads for ONE event.
   'event.participant_uploads_enabled',
   'event.participant_uploads_disabled',
+  // RD-E360-P5 — a Super Admin restricted ONE service (registrations / WhatsApp / email / certificates / photos) of ONE
+  // event, or allowed it again. The service, the old and new state and the reason are on the record.
+  'event.service_restricted',
+  'event.service_restriction_removed',
   // RD-EVENT-COMMERCE-04 — per-event capacity commercial terms (events/{slug}.commercial).
   // Also recorded in licenseHistory; mirrored here so it appears in the admin audit log.
   'commercial_terms.set',
@@ -241,6 +245,9 @@ export const AUDIT_ACTIONS = [
   // F-07 — paid-cancellation liabilities (lib/settlements/cancellationLiabilityReview)
   'registration.cancellation_liability_resolved',    // Super Admin no-refund decision (reason required)
   'registration.cancellation_liability_reconciled',  // refund evidence applied (partial / full)
+  'registration.pii_revealed',             // RD-E360-P3 — a Super Admin revealed an attendee's contact data (reason required)
+  'event.report_export',                   // RD-E360-P6 — a Super Admin event report export (dataset, filters, row count; never the content)
+  'registration.attendee_export',          // RD-E360-P3 — a Super Admin attendee export (filters + row count, never the content)
   'license.refund_audit_recovered',
   // RD-SA-COMMERCE-P1 — licence refund review state + refund-hold release.
   'license.refund_review_required',

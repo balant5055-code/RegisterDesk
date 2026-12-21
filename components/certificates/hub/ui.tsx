@@ -51,4 +51,4 @@ export function FieldLabel({ children }: { children: React.ReactNode }) {
 export const inputCls = 'h-9 w-full rounded-lg border border-border bg-card px-3 text-[14px] text-foreground placeholder:text-muted-foreground focus:border-primary/40 focus:outline-none focus:ring-2 focus:ring-primary/25'
 export const selectCls = 'h-9 w-full rounded-lg border border-border bg-card px-3 text-[14px] text-foreground focus:border-primary/40 focus:outline-none'
 export const btnPrimary = 'flex items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2 text-[14px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60'
-export const btnGhost = 'flex items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-[13px] font-medium text-foreground transition-colors hover:bg-muted/60'
+export const btnGhost = 'flex items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-[13px] font-medium text-foreground transition-colors hover:bg-muted/60 disabled:opacity-50'

@@ -22,7 +22,7 @@ import { resolveDobField, ageRangeLabel } from '@/lib/registrations/ageEligibili
 // or "we simply do not know yet". Everything about double-charge safety hangs off this.
 import {
   classifyVerifyOutcome, VERIFY_RETRY_DELAYS_MS,
-  classifyCreateOrderOutcome, CREATE_ORDER_TIMEOUT_MS,
+  classifyCreateOrderOutcome, CREATE_ORDER_TIMEOUT_MS, refusalMayHoldPayment,
   type VerifyOutcome, type VerifyResponseLike,
 } from '@/lib/registrations/paymentVerification'
 import { registrationSuccessHref } from '@/lib/registrations/successHref'
@@ -43,6 +43,7 @@ import {
   RadioOption, CheckOption, TogglePill, ErrorSummary,
 } from './formControls'
 import { PassPrice } from './PassPrice'
+import { HeldPaymentCard, RefundedPaymentNotice, type HoldPhase } from './HeldPaymentCard'
 import { InviteGate } from './InviteGate'
 import { TeamEntryPanel, TEAM_SECTION_ID } from './TeamEntryPanel'
 import {
@@ -654,6 +655,8 @@ interface ParkedPayment {
   payment?: RazorpayPaymentSuccess
   /** The attempt's idempotency key, when it is the only handle we hold. */
   attemptKey?: string
+  /** RD-E360-P5 — the SERVER said this payment is on hold for review: it stays parked and is never payable. */
+  hold?: { phase: HoldPhase; reason?: string }
 }
 
 // ─── Main Component ───────────────────────────────────────────────────────────
@@ -760,6 +763,7 @@ export function RegisterClient({
   // resumes settlement instead of presenting a fresh, payable form.
   const [unresolvedPayment, setUnresolvedPayment] = useState<ParkedPayment | null>(null)
   const [verifying, setVerifying] = useState(false)
+  const [paymentRefunded, setPaymentRefunded] = useState(false)   // RD-E360-P5 — a held payment was refunded
 
   // RD-RT6.0 — the explicit confirmation step.
   //
@@ -1332,6 +1336,23 @@ export function RegisterClient({
   }
 
   /**
+   * RD-E360-P5 — a payment ON HOLD (payment-status reads the hold record) keeps the form parked with no way to pay;
+   * once it is refunded the form is released. False: neither, so the caller carries on as before.
+   */
+  const applyHeldStatus = useCallback((p: ParkedPayment, s: { state?: string; hold?: HoldPhase; reason?: string } | null): boolean => {
+    if (s?.state === 'on_hold') {
+      rememberPayment({ ...p, hold: { phase: s.hold ?? 'awaiting_review', ...(s.reason ? { reason: s.reason } : {}) } })
+      return true
+    }
+    if (s?.state === 'refunded') {
+      rememberPayment(null)
+      setPaymentRefunded(true)
+      return true
+    }
+    return false
+  }, [rememberPayment])
+
+  /**
    * Settle a payment whose money has already been taken.
    *
    *   confirmed → ticket.
@@ -1352,6 +1373,15 @@ export function RegisterClient({
         return
       }
       if (outcome.kind === 'final') {
+        if (refusalMayHoldPayment(outcome.reason)) {
+          const status = await fetch('/api/registrations/payment-status', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: p.order.orderId }),
+          }).then(r => r.json() as Promise<{ state?: string; hold?: HoldPhase; reason?: string }>).catch(() => null)
+          if (applyHeldStatus(p, status)) return
+          // Refused, and we could not learn whether the money is on hold: stay parked rather than offer payment again.
+          if (!status?.state || status.state === 'unknown') { rememberPayment(p); return }
+        }
         rememberPayment(null)
         setSubmitError(outcome.error)
         return
@@ -1363,7 +1393,7 @@ export function RegisterClient({
     }
     // verifyOnce / verifyWithRetry are stable closures over module-level constants only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rememberPayment, clearSavedForm, router, eventSlug])
+  }, [rememberPayment, applyHeldStatus, clearSavedForm, router, eventSlug])
 
   /**
    * RD-PAYMENT-CASHFREE-CHECKOUT-06 — waits for the SERVER to decide a payment the browser
@@ -1384,7 +1414,7 @@ export function RegisterClient({
       // with the webhook as the real backstop for anything slower.
       for (let attempt = 0; attempt < 25; attempt++) {
         await new Promise(r => setTimeout(r, attempt === 0 ? 1500 : 3000))
-        type StatusBody = { state?: string; registrationId?: string; bookingToken?: string }
+        type StatusBody = { state?: string; registrationId?: string; bookingToken?: string; hold?: HoldPhase; reason?: string }
         let json: StatusBody | null = null
         try {
           const res = await fetch('/api/registrations/payment-status', {
@@ -1400,6 +1430,7 @@ export function RegisterClient({
           router.push(registrationSuccessHref(eventSlug, json.registrationId, json.bookingToken))
           return
         }
+        if (applyHeldStatus(p, json)) return
         if (json?.state === 'failed') {
           rememberPayment(null)
           setSubmitError('That payment could not be used to register. If you were charged, our team will resolve it.')
@@ -1427,11 +1458,11 @@ export function RegisterClient({
    * both QUERIES and SETTLES, idempotently); otherwise asks the read-only status endpoint,
    * which reports what Razorpay actually holds without creating anything.
    */
-  async function checkPaymentStatus(): Promise<void> {
-    const p = unresolvedPayment
+  async function checkPaymentStatus(p: ParkedPayment | null = unresolvedPayment): Promise<void> {
     if (!p || verifying) return
 
-    if (p.payment) { await settlePayment(p, buildHeaders()); return }
+    // A payment already known to be on hold is only asked about, never submitted for settlement again.
+    if (p.payment && !p.hold) { await settlePayment(p, buildHeaders()); return }
 
     setVerifying(true)
     try {
@@ -1444,8 +1475,9 @@ export function RegisterClient({
           : { idempotencyKey: p.attemptKey, slug: eventSlug }),
       })
       const json = await res.json() as {
-        state?: string; registrationId?: string; bookingToken?: string; canRetry?: boolean; reason?: string
+        state?: string; registrationId?: string; bookingToken?: string; canRetry?: boolean; reason?: string; hold?: HoldPhase
       }
+      if (applyHeldStatus(p, json)) return
 
       // RD-PAY-P0-5 — the attempt never claimed an order, so the browser never received one
       // and no payment can exist against it. Releasing the form here is provably safe, and
@@ -1513,13 +1545,14 @@ export function RegisterClient({
       const raw = sessionStorage.getItem(pendingPayKey)
       parsed = raw ? JSON.parse(raw) as typeof parsed : null
     } catch { return }
-    const p = parsed as Parameters<typeof settlePayment>[0] | null
+    const p = parsed as ParkedPayment | null
     if (!p?.order) return
     // Deferred out of the effect body — this repo forbids synchronous setState there
     // (react-hooks/set-state-in-effect), the same pattern RecoveryUI/AutosaveStatus use.
     const raf = requestAnimationFrame(() => {
       setUnresolvedPayment(p)
-      if (p.payment) void settlePayment(p, buildHeaders())
+      if (p.hold) void checkPaymentStatus(p)
+      else if (p.payment) void settlePayment(p, buildHeaders())
     })
     return () => cancelAnimationFrame(raf)
     // buildHeaders reads authToken, which `authChecked` already gates.
@@ -1652,6 +1685,7 @@ export function RegisterClient({
     e.preventDefault()
     setSubmitError(null)
     setPaymentRecovery(null)
+    setPaymentRefunded(false)
     duplicateAcknowledged.current = false   // RD-B3 Task 5 — every new submit re-checks (the email may have changed)
     if (!validate()) {
       // H9 + RD-RT3.3: focus moves to the grouped summary, which names EVERY problem and
@@ -1910,10 +1944,12 @@ export function RegisterClient({
         // RD-PAY-P0-2 — the server refused to mint a replacement because Razorpay still
         // holds a payment against this attempt's previous order. Park it; do not offer Pay.
         if (orderRes?.status === 409 && orderJson?.reason === 'PAYMENT_IN_PROGRESS' && orderJson.orderId) {
-          rememberPayment({
+          const parked: ParkedPayment = {
             order: { orderId: orderJson.orderId, amount: effectivePricePaise, currency: 'INR' },
             attendee,
-          })
+          }
+          rememberPayment(parked)
+          await checkPaymentStatus(parked)   // RD-E360-P5 — it may be on hold, which "confirming your payment" would misstate
           return
         }
 
@@ -2523,7 +2559,15 @@ export function RegisterClient({
                 happened to it, so this card REPLACES the payment affordance rather than
                 sitting beside it: there is deliberately no control here that can create a
                 second order. The only actions are "check again" and "go to my ticket". */}
-            {unresolvedPayment ? (
+            {paymentRefunded && !unresolvedPayment && !paymentRecovery && <RefundedPaymentNotice />}
+            {unresolvedPayment?.hold ? (
+              <HeldPaymentCard
+                phase={unresolvedPayment.hold.phase}
+                reason={unresolvedPayment.hold.reason}
+                checking={verifying}
+                onCheck={() => void checkPaymentStatus()}
+              />
+            ) : unresolvedPayment ? (
               <div role="status" aria-live="polite" className={cn(PANEL, 'mt-4 border-primary/35 p-4 sm:p-5')}>
                 <div className="flex items-start gap-3">
                   <span aria-hidden className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">

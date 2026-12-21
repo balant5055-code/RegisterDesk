@@ -17,6 +17,8 @@ import {
   paidPhotoCapacity, photoCapacityFigures, PHOTO_CAPACITY_REQUIRED_MESSAGE,
   type PhotoCapacityFigures,
 } from '@/lib/licensing/photoCapacity'
+import { eventControlsRef, isRestrictedIn } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_CODE, SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { MEDIA_ASSETS } from '@/features/media-studio/types'
 import {
   photoCapacityUsageQuery, reservationData, type ReserveAssetInput,
@@ -76,7 +78,7 @@ export function txnTouchPhotoLock(
 
 export type PhotoReservation =
   | { ok: true; figures: PhotoCapacityFigures }
-  | { ok: false; status: 402 | 409; code: 'PHOTO_CAPACITY_REQUIRED' | 'PHOTO_CAPACITY_FULL'; error: string; figures: PhotoCapacityFigures }
+  | { ok: false; status: 402 | 403 | 409; code: 'PHOTO_CAPACITY_REQUIRED' | 'PHOTO_CAPACITY_FULL' | typeof SERVICE_RESTRICTED_CODE; error: string; figures: PhotoCapacityFigures }
 
 /**
  * Takes one unit of the event's paid photo capacity and writes the `pending` reservation for it,
@@ -100,10 +102,18 @@ export async function reservePhotoUpload(input: ReserveAssetInput): Promise<Phot
 async function reserveOnce(input: ReserveAssetInput): Promise<PhotoReservation> {
   const assetRef = adminDb.collection(MEDIA_ASSETS).doc(input.assetId)
   return adminDb.runTransaction<PhotoReservation>(async txn => {
-    const { capacity, used, lockSnap, anyAssetEver } = await txnReadPhotoCapacity(txn, input.organizerUid, input.eventId)
+    const [controlsSnap, { capacity, used, lockSnap, anyAssetEver }] = await Promise.all([
+      txn.get(eventControlsRef(input.eventSlug)),
+      txnReadPhotoCapacity(txn, input.organizerUid, input.eventId),
+    ])
     // Financial remediation Phase 8 — the event's first reservation starts its delivered-photo history.
     const deliveryInit = await txnDeliveryInit(txn, input.organizerUid, input.eventId, lockSnap, anyAssetEver)
     const figures = photoCapacityFigures(capacity, used)
+    // RD-E360-P5 — photos restricted for this event by a Super Admin: no unit is taken, no upload URL is returned.
+    // Checked before the capacity so a restriction is never reported as missing or used-up capacity.
+    if (isRestrictedIn(controlsSnap.data(), 'media')) {
+      return { ok: false, status: 403, code: SERVICE_RESTRICTED_CODE, error: SERVICE_RESTRICTED_MESSAGE.media, figures }
+    }
     if (capacity <= 0) {
       return { ok: false, status: 402, code: 'PHOTO_CAPACITY_REQUIRED', error: `Photo capacity required. ${PHOTO_CAPACITY_REQUIRED_MESSAGE}`, figures }
     }

@@ -134,6 +134,7 @@ const REMINDER_REASON_LABELS: Record<string, string> = {
   reminders_disabled:      'Reminders are switched off on the platform.',
   kind_disabled:           'This type of reminder is switched off on the platform.',
   email_disabled:          'Email sending is switched off on the platform.',
+  email_restricted:        'Email has been restricted for this event by RegisterDesk.',
   channel_not_live:        'This channel is not available for reminders.',
   invalid_reminder:        'The reminder was incomplete and could not be sent.',
   retired:                 'This reminder type has been retired.',

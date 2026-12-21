@@ -20,6 +20,8 @@ const LABELS: Record<string, string> = {
   whatsapp_disabled:    'Failed — WhatsApp switched off for this event',
   whatsapp_type_disabled: 'Failed — This type of WhatsApp broadcast is turned off for this event',
   email_disabled:       'Failed — Email switched off',
+  whatsapp_restricted:  'Failed — WhatsApp has been restricted for this event by RegisterDesk; nothing more was sent',
+  email_restricted:     'Failed — Email has been restricted for this event by RegisterDesk; nothing more was sent',
   template_not_allowed: 'Failed — Template not allowed',
   // RD-BCAST-AUDIT — written by the send path (lib/broadcasts/send.ts) but had no label, so the
   // organizer saw only "could not be sent". Nothing was sent in either case.

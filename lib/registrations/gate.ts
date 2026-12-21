@@ -7,6 +7,8 @@ import { isContentTakenDown }      from '@/lib/admin/moderation'
 import { adminDb }                 from '@/lib/firebase/admin'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock } from '@/lib/licensing/licenceRegistrationBlock'
+import { eventControlsRef, isRestrictedIn } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { computePassAvailability, resolveTotalCapacity } from './capacity'
 import { resolveWaitlistSettings, type WaitlistSettingSource } from '@/lib/waitlist/waitlistSettings'
 import { todayISOInTz, nowLocalInTz, windowKey } from './salesWindow'
@@ -123,9 +125,17 @@ export async function checkRegistrationGate(
   // ── 1c. RD-SA-COMMERCE-P1 — the event's licence. Suspended / cancelled / refunded ⇒ no new
   //        registrations or sales. A fast pre-check so no payment is taken; the transaction that
   //        adds the seat re-reads the licence and is the authority.
-  const licenceSnap = await adminDb.collection(EVENT_LICENSES_COLLECTION).doc(slug).get()
+  const [licenceSnap, controlsSnap] = await Promise.all([
+    adminDb.collection(EVENT_LICENSES_COLLECTION).doc(slug).get(),
+    eventControlsRef(slug).get(),
+  ])
   if (licenceRegistrationBlock(licenceSnap.data())) {
     return { allowed: false, reason: 'LICENCE_INACTIVE' }
+  }
+  // ── 1d. RD-E360-P5 — a Super Admin paused new registrations for THIS event. Same shape as the licence:
+  //        refused here before any payment, and again by the transaction that adds the seat.
+  if (isRestrictedIn(controlsSnap.data(), 'registrations')) {
+    return { allowed: false, reason: 'REGISTRATIONS_RESTRICTED' }
   }
 
   // ── 2a. Lifecycle status (authoritative — set by organizer actions) ─────────
@@ -266,6 +276,7 @@ export const GATE_REASON_LABELS: Record<RegistrationBlockReason, string> = {
   WAITLIST_AVAILABLE:    'This event is full. You can join the waitlist for a chance to attend.',
   EVENT_UNAVAILABLE:     'This event is no longer available.',
   LICENCE_INACTIVE:      'This event is not accepting registrations right now.',
+  REGISTRATIONS_RESTRICTED: SERVICE_RESTRICTED_MESSAGE.registrations,
   PASS_INVITE_REQUIRED:  'This pass is by invitation only. Enter the invite code you were given.',
   PASS_INVITE_INVALID:   'That invite code is not valid for this pass.',
   PASS_INVITE_NOT_CONFIGURED: 'This pass is by invitation only and is not accepting registrations yet.',

@@ -49,6 +49,6 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     )
   }
 
-  const result = await deleteCertificates(eventId, ids, uid)
+  const result = await deleteCertificates(eventId, ids, uid, authz.callerUid ?? uid)
   return NextResponse.json(result)
 }

@@ -163,6 +163,8 @@ export interface RegistrationDocument {
                         // The organizer turned this confirmation off for the event (lib/whatsapp/notificationPreferences):
                         // nothing sent, reserved or charged. Recorded so turning it on later never sends it.
                         | 'skipped_by_organizer'
+                        // RD-E360-P5 — a Super Admin restricted WhatsApp for this event: nothing sent, reserved or charged.
+                        | 'skipped_by_admin'
   whatsappSentAt?:        unknown  // Firestore Timestamp — set when successfully sent
   whatsappMessageId?:     string   // Meta wamid when sent
   whatsappFailureReason?: string   // normalized reason when failed / skipped
@@ -339,6 +341,7 @@ export type RegistrationBlockReason =
   | 'WAITLIST_AVAILABLE'      // capacity full but waitlist is open for this event
   | 'EVENT_UNAVAILABLE'       // admin took the event down (moderation)
   | 'LICENCE_INACTIVE'        // RD-SA-COMMERCE-P1 — licence suspended / cancelled / refunded
+  | 'REGISTRATIONS_RESTRICTED' // RD-E360-P5 — a Super Admin paused new registrations for this event
   | 'PASS_INVITE_REQUIRED'    // RD-PASS-ACCESS S-2 — Invite Only pass; no pass invite code given
   | 'PASS_INVITE_INVALID'     // RD-PASS-ACCESS S-2 — pass invite code does not match
   | 'PASS_INVITE_NOT_CONFIGURED' // RD-PASS-ACCESS S-2 — Invite Only pass with no code set (fails closed)

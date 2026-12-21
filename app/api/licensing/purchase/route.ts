@@ -11,6 +11,7 @@
 // order is an external API call, not a database write.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { pendingPaymentRefusal } from '@/lib/licensing/pendingServicePayment'
 import { scheduleServicePurchaseNotification } from '@/lib/notifications/servicePurchase'
 import { FieldValue }          from 'firebase-admin/firestore'
 import { checkPublishAgreement, feePolicyApplies, agreementRefusal } from '@/lib/legal/organizerAgreement'
@@ -391,8 +392,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       if (addon.kind === 'covered') {
         return NextResponse.json({ ok: true, status: 'paid', alreadyPaid: true, receipt: prepared.receipt, pricePaise: 0, checkout: null }, { status: 200, headers: { 'Cache-Control': 'no-store' } })
       }
-      if (addon.kind === 'processing') {
-        return NextResponse.json({ ok: false, status: 'failed', failureReason: 'payment_processing', message: 'A payment for this event is already being processed. Refresh the status in a moment.' }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
+      if (addon.kind === 'processing' || addon.kind === 'earlier_payment') {
+        const r = pendingPaymentRefusal(addon.kind === 'earlier_payment' ? addon.outcome : addon.reason ?? 'in_progress')!
+        return NextResponse.json({ ok: false, status: 'failed', failureReason: 'payment_processing', code: r.code, message: r.message }, { status: 409, headers: { 'Cache-Control': 'no-store' } })
       }
       if (addon.kind === 'error') {
         return NextResponse.json({ ok: false, status: 'failed', failureReason: 'invalid_capacity', message: addon.message }, { status: 422, headers: { 'Cache-Control': 'no-store' } })

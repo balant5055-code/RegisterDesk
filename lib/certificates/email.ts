@@ -32,7 +32,8 @@ export interface EmailCertificateResult {
    * reclassify a certificate. Absent on a real send and on a real failure.
    */
   /** Phase 5E — `suppressed`: the organizer turned certificate emails off (recorded as 'skipped'; nothing sent). */
-  reason?: 'already_sent' | 'busy' | 'needs_review' | 'not_failed' | 'not_found' | 'suppressed'
+  /** `unknown` — the provider gave no definite answer: recorded for the organizer's review, never retried by itself. */
+  reason?: 'unknown' | 'channel_off' | 'too_soon' | 'too_many' | 'already_sent' | 'busy' | 'needs_review' | 'not_failed' | 'not_found' | 'not_valid' | 'suppressed'
     /** Team Registration 2.0 · Phase 7 — a member's certificate whose contact is not verified + consented. */
     | 'member_contact_unverified'
 }
@@ -62,6 +63,10 @@ async function memberCertificateWithheld(certificate: Certificate): Promise<Emai
     error: 'This team member has not verified their email or asked to receive it. Their certificate is available in their attendee portal.' }
 }
 
+export const CERTIFICATE_EMAIL_CHANNEL_OFF_MESSAGE = 'Email delivery is switched off for this event’s certificates. Nothing was sent.'
+/** Shown to the organizer: what they have to decide about. */
+export const EMAIL_OUTCOME_UNKNOWN_MESSAGE = 'The email service did not confirm whether this email was accepted. It may have arrived.'
+
 const DEFAULT_SUBJECT = 'Your Certificate - {{eventName}}'
 // RD-CERT-EMAIL-02 — the copy must match what the recipient is actually given. Nothing is
 // attached any more: the mail carries a link to the Certificate Center, where the attendee
@@ -89,7 +94,12 @@ const DEFAULT_MESSAGE =
  */
 export async function emailCertificate(
   certificate: Certificate,
-  opts: { force?: boolean; intent?: EmailClaimIntent } = {},
+  opts: {
+    force?: boolean; intent?: EmailClaimIntent
+    /** Who asked for it, and the confirmed delivery it belongs to. Recorded with the attempt. */
+    actorUid?: string; jobId?: string
+    minGapMs?: number
+  } = {},
 ): Promise<EmailCertificateResult> {
   const { force = false } = opts
   // `force` is the historical spelling of an operator-initiated resend; both map to the
@@ -112,7 +122,7 @@ export async function emailCertificate(
   // expired, and whether the provider accepted is unknowable from here. Re-sending would
   // risk the duplicate this whole mechanism exists to prevent.
   const claim = await claimCertificateEmail(certificate.certificateId, {
-    intent, leaseMs: EMAIL_LEASE_MS,
+    intent, leaseMs: EMAIL_LEASE_MS, jobId: opts.jobId, minGapMs: opts.minGapMs,
   })
   if (!claim.ok) {
     switch (claim.reason) {
@@ -126,6 +136,14 @@ export async function emailCertificate(
         return { success: true, skipped: true, reason: 'not_failed' }
       // Phase 5E — the organizer's preference is off: recorded by the claim, the provider never called. Not a
       // success (nothing reached the attendee) and not a retryable failure (retrying cannot change it).
+      case 'not_valid':
+        return { success: false, skipped: true, error: 'This certificate was revoked or replaced, so it was not sent.', reason: 'not_valid' }
+      case 'channel_off':
+        return { success: false, skipped: true, error: CERTIFICATE_EMAIL_CHANNEL_OFF_MESSAGE, reason: 'channel_off' }
+      case 'too_soon':
+        return { success: false, skipped: true, error: 'This certificate was emailed a moment ago, so it was not sent again.', reason: 'too_soon' }
+      case 'too_many':
+        return { success: false, skipped: true, error: 'This certificate has been emailed too many times. Nothing was sent.', reason: 'too_many' }
       case 'suppressed':
         return { success: false, skipped: true, error: CERTIFICATE_EMAILS_DISABLED_MESSAGE, reason: 'suppressed' }
       default:
@@ -153,6 +171,7 @@ export async function emailCertificate(
   // unaffected: it is decided by the CLAIM above, only when a previous attempt's outcome is
   // genuinely unknowable, and is never reached from here.
   let providerLabel = 'unknown'
+  const by = { ...(opts.actorUid ? { actorUid: opts.actorUid } : {}), ...(opts.jobId ? { jobId: opts.jobId } : {}) }
 
   /** Records a terminal failure, releasing the claim. `failed` is retryable by design. */
   const failClaimed = async (reason: string, tag: string): Promise<EmailCertificateResult> => {
@@ -163,9 +182,9 @@ export async function emailCertificate(
     await recordCertificateEmail(
       certificate.certificateId,
       { recipient: to, provider: providerLabel, status: 'failed',
-        timestamp: new Date().toISOString(), error: reason },
+        timestamp: new Date().toISOString(), error: reason, ...by },
       'failed',
-    ).catch(() => { /* tracking failure is non-fatal */ })
+    ).catch(() => { /* tracking failure is non-fatal: the claim lapses into "unknown" */ })
     return { success: false, skipped: false, error: reason }
   }
 
@@ -266,9 +285,11 @@ export async function emailCertificate(
       verifyUrl,
       subject,
       message,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: certificate.eventSlug })
 
-    const status = result.success ? 'sent' : 'failed'
+    // No definite answer ⇒ the provider may have accepted it. Calling that "failed" would invite a second copy.
+    const status = result.success ? 'sent' : result.deliveryUnknown ? 'unknown' : 'failed'
+    const error = status === 'unknown' ? EMAIL_OUTCOME_UNKNOWN_MESSAGE : result.error
     await recordCertificateEmail(
       certificate.certificateId,
       {
@@ -277,7 +298,8 @@ export async function emailCertificate(
         status,
         timestamp: new Date().toISOString(),
         ...(result.messageId ? { messageId: result.messageId } : {}),
-        ...(result.error ? { error: result.error } : {}),
+        ...(error ? { error } : {}),
+        ...by,
       },
       status,
     ).catch(() => { /* tracking failure is non-fatal */ })
@@ -285,8 +307,9 @@ export async function emailCertificate(
     return {
       success:   result.success,
       skipped:   false,
-      error:     result.error,
+      error,
       messageId: result.messageId,
+      ...(status === 'unknown' ? { reason: 'unknown' as const } : {}),
     }
   } catch (err) {
     // The backstop. Anything unexpected between the claim and the record lands here, so the
@@ -295,6 +318,8 @@ export async function emailCertificate(
       scope: 'certificate_email', area: 'certificate',
       certificateId: certificate.certificateId,
     })
+    // A throw is from before the provider was called: its adapters RETURN a result for everything after a request starts,
+    // `deliveryUnknown` included (lib/notifications/engine). So nothing was sent.
     return await failClaimed(
       'The certificate could not be emailed because of an unexpected error. It can be retried.',
       'unexpected_failure',

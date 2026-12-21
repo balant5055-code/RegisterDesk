@@ -156,7 +156,8 @@ export function validateSettingsInput(raw: unknown): ValidationResult<Certificat
   if (!isCertificateType(raw.defaultType)) return { ok: false, error: 'defaultType is invalid' }
   if (!isCertificateTrigger(raw.trigger)) return { ok: false, error: 'trigger is invalid' }
 
-  const activeTemplateId = validateActiveTemplateId(raw.activeTemplateId)
+  // Absent ⇒ null here; the route then keeps the event's current active template.
+  const activeTemplateId = validateActiveTemplateId(raw.activeTemplateId ?? null)
   if (!activeTemplateId.ok) return activeTemplateId
 
   const verification = validateVerification(raw.verification, false)
@@ -231,6 +232,10 @@ export function validateSettingsPatch(raw: unknown): ValidationResult<Certificat
     if (!r.ok) return r
     patch.download = r.value
   }
+  if ('delivery' in raw) {
+    if (!isObject(raw.delivery) || typeof raw.delivery.email !== 'boolean') return { ok: false, error: 'delivery.email must be a boolean' }
+    patch.delivery = { email: raw.delivery.email }
+  }
   if ('assignmentRules' in raw) {
     const r = validateAssignmentRules(raw.assignmentRules)   // GA-6 S3 — certificate programs
     if (!r.ok) return { ok: false, error: r.error }
@@ -257,7 +262,10 @@ export interface JobCreateInput {
   certificateType?: CertificateType        // omitted → resolved server-side
   registrationIds:  string[] | null        // required for single/selected
   autoEmail:        boolean
-  sendWhatsApp:     boolean                // this job only; only an explicit `true`
+  confirmDifferentType: boolean            // the organizer accepted a second certificate of another type
+  limitToCredits:   boolean                // the organizer accepted issuing only as many as the credits allow
+  applyPrograms:    boolean                // false only when the organizer explicitly chose one type for everyone
+  approvedVersionIds: string[] | null      // the design versions the organizer approved in the preview; null ⇒ not stated
 }
 
 // Cap explicit id lists to a sane size to bound payloads.
@@ -295,9 +303,17 @@ export function validateJobCreate(raw: unknown): ValidationResult<JobCreateInput
   }
 
   const autoEmail = raw.autoEmail === true
-  const sendWhatsApp = raw.sendWhatsApp === true   // missing or malformed ⇒ off
 
-  return { ok: true, value: { scope, certificateType, registrationIds, autoEmail, sendWhatsApp } }
+  return {
+    ok: true,
+    value: {
+      scope, certificateType, registrationIds, autoEmail,
+      confirmDifferentType: raw.confirmDifferentType === true, limitToCredits: raw.limitToCredits === true,
+      applyPrograms: raw.applyPrograms !== false,
+      approvedVersionIds: Array.isArray(raw.approvedVersionIds)
+        ? raw.approvedVersionIds.filter((v): v is string => typeof v === 'string').slice(0, 200) : null,
+    },
+  }
 }
 
 // ─── Revocation (Phase 9) ───────────────────────────────────────────────────────

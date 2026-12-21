@@ -826,9 +826,9 @@ function RetryRefundModal({ refund, onClose, onConfirm }: RetryRefundModalProps)
 
 // ─── Main page ─────────────────────────────────────────────────────────────────
 
-export default function AdminFinancePage() {
+export default function AdminFinancePage({ initialTab = null, initialEvent = null }: { initialTab?: TabId | null; initialEvent?: string | null } = {}) {
   const { confirm, prompt } = useConfirm()   // GA-7D S2: gate money-moving approve · RD-PHASE4-S1: reasons
-  const [activeTab,    setActiveTab]    = useState<TabId>('overview')
+  const [activeTab,    setActiveTab]    = useState<TabId>(initialTab ?? 'overview')
   const [settlements,  setSettlements]  = useState<AdminSettlement[]>([])
   const [stats,        setStats]        = useState<AdminSettlementsStats | null>(null)
   const [loading,      setLoading]      = useState(true)
@@ -888,7 +888,12 @@ export default function AdminFinancePage() {
   const [failedRefundsError,   setFailedRefundsError]   = useState<string | null>(null)
   const [failedRefundsTotal,   setFailedRefundsTotal]   = useState(0)
   const [failedRefundsPage,    setFailedRefundsPage]    = useState(1)
-  const [failedRefundsFilter,  setFailedRefundsFilter]  = useState<'open' | 'review' | 'retrying' | 'retried' | 'resolved' | 'ignored' | 'all'>('open')
+  const [failedRefundsFilter,  setFailedRefundsFilter]  = useState<'open' | 'review' | 'retrying' | 'retried' | 'resolved' | 'ignored' | 'all'>(initialTab === 'failed-refunds' && initialEvent ? 'all' : 'open')
+  // RD-E360-P7 — opened from Event 360 for one event: this tab's lists are limited to it (by the server) until cleared.
+  // The overview figures (failedRefundsStats) always stay platform-wide.
+  const [failedRefundsEvent,   setFailedRefundsEvent]   = useState<string | null>(initialTab === 'failed-refunds' ? initialEvent : null)
+  const [eventHoldCount,       setEventHoldCount]       = useState<number | null>(null)
+  const failedRefundsSeq = useRef(0)     // an answer to an earlier filter is discarded
   const [failedRefundsStats,   setFailedRefundsStats]   = useState<FailedRefundsStats | null>(null)
   // PL-A7 · P2-17 — a failed stats load must not read as "nothing needs attention"
   const [failedRefundsStatsError, setFailedRefundsStatsError] = useState<string | null>(null)
@@ -1088,6 +1093,7 @@ export default function AdminFinancePage() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json() as FailedRefundsResponse
       setFailedRefundsStats(data.stats)
+      if (failedRefundsEvent) return      // the lists belong to the one event; only the platform figures are refreshed here
       setSettlementHolds(data.settlementHoldsAwaitingReview ?? [])
       setStrandedReviews(data.strandedCaptureReviews ?? [])
       setStrandedCursor(data.strandedCaptureReviewsNextCursor ?? null)
@@ -1096,26 +1102,29 @@ export default function AdminFinancePage() {
     } catch (e) {
       setFailedRefundsStatsError(e instanceof Error ? e.message : 'request failed')
     }
-  }, [])
+  }, [failedRefundsEvent])
 
   const fetchFailedRefunds = useCallback(async (
     page   = failedRefundsPage,
     status = failedRefundsFilter,
   ) => {
+    const seq = ++failedRefundsSeq.current
     setFailedRefundsLoading(true)
     setFailedRefundsError(null)
     try {
       const token  = await getToken()
-      const params = new URLSearchParams({ page: String(page), pageSize: '20', status })
+      const params = new URLSearchParams({ page: String(page), pageSize: '20', status, ...(failedRefundsEvent ? { event: failedRefundsEvent } : {}) })
       const res    = await fetch(`/api/admin/failed-refunds?${params}`, {
         headers: { authorization: `Bearer ${token}` },
         cache:   'no-store',
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) throw new Error(res.status === 404 && failedRefundsEvent ? 'this event was not found' : `HTTP ${res.status}`)
       const data = await res.json() as FailedRefundsResponse
+      if (seq !== failedRefundsSeq.current) return
       setFailedRefunds(data.refunds)
       setFailedRefundsTotal(data.total)
-      setFailedRefundsStats(data.stats)
+      if (failedRefundsEvent) setEventHoldCount(data.stats.settlementHolds?.awaitingReview.count ?? null)
+      else setFailedRefundsStats(data.stats)
       setSettlementHolds(data.settlementHoldsAwaitingReview ?? [])
       setStrandedReviews(data.strandedCaptureReviews ?? [])
       setStrandedCursor(data.strandedCaptureReviewsNextCursor ?? null)
@@ -1123,11 +1132,21 @@ export default function AdminFinancePage() {
       setRefusedCursor(data.refusedCreditReviewsNextCursor ?? null)
       setFailedRefundsLoaded(true)
     } catch (e) {
-      setFailedRefundsError(e instanceof Error ? e.message : 'request failed')
+      if (seq === failedRefundsSeq.current) setFailedRefundsError(e instanceof Error ? e.message : 'request failed')
     } finally {
-      setFailedRefundsLoading(false)
+      if (seq === failedRefundsSeq.current) setFailedRefundsLoading(false)
     }
-  }, [failedRefundsPage, failedRefundsFilter])
+  }, [failedRefundsPage, failedRefundsFilter, failedRefundsEvent])
+
+  /** Back to every event: the one event's lists are dropped at once, then the whole queue is read (tab effect). */
+  const clearFailedRefundsEvent = () => {
+    failedRefundsSeq.current++
+    setFailedRefundsEvent(null); setEventHoldCount(null); setFailedRefundsFilter('open'); setFailedRefundsPage(1)
+    setFailedRefunds([]); setFailedRefundsTotal(0); setSettlementHolds([]); setStrandedReviews([]); setStrandedCursor(null); setRefusedReviews([]); setRefusedCursor(null)
+    setFailedRefundsLoaded(false)
+  }
+
+  const shownHoldCount = (failedRefundsEvent ? eventHoldCount : failedRefundsStats?.settlementHolds?.awaitingReview.count) ?? settlementHolds.length
 
   // Load stats on page mount so the overview alert card is populated immediately.
   useEffect(() => { void fetchFailedRefundsStats() }, [fetchFailedRefundsStats])
@@ -1139,12 +1158,14 @@ export default function AdminFinancePage() {
     const cursor = kind === 'stranded' ? strandedCursor : refusedCursor
     if (!cursor || reviewInFlight.current[kind]) return
     reviewInFlight.current[kind] = true
+    const seq = failedRefundsSeq.current
     setReviewLoading(kind)
     try {
       const token = await getToken()
-      const res = await fetch(`/api/admin/failed-refunds?${reviewPageQuery(kind, cursor)}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      const res = await fetch(`/api/admin/failed-refunds?${reviewPageQuery(kind, cursor, failedRefundsEvent)}`, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json() as FailedRefundsResponse
+      if (seq !== failedRefundsSeq.current) return      // the list was filtered or reloaded meanwhile
       if (kind === 'stranded') {
         setStrandedReviews(prev => mergeReviewPage(prev, data.strandedCaptureReviews ?? [], r => r.orderId))
         setStrandedCursor(data.strandedCaptureReviewsNextCursor ?? null)
@@ -1206,6 +1227,7 @@ export default function AdminFinancePage() {
       }
       setFailedRefunds(prev => prev.map(r => r.id !== id ? r : { ...r, status: body.status ?? r.status }))
       setSettlementHolds(prev => prev.filter(r => r.id !== id))
+      setEventHoldCount(n => (n === null ? null : Math.max(0, n - 1)))
       void fetchFailedRefundsStats()
       showToast(action === 'approve_refund' ? 'Approved for refund — retry it to issue the refund.' : 'Hold closed.', 'success')
     } catch {
@@ -1519,7 +1541,7 @@ export default function AdminFinancePage() {
 
       {activeTab === 'refund-holds' && <RefundHoldsPanel />}
       {activeTab === 'external-refunds' && <ExternalRefundsPanel />}
-      {activeTab === 'refund-requests' && <RefundRequestsPanel />}
+      {activeTab === 'refund-requests' && <RefundRequestsPanel initialEvent={initialEvent} />}
       {activeTab === 'manual-refunds' && <ManualRefundsPanel />}
       {activeTab === 'cancellation-liabilities' && <CancellationLiabilitiesPanel />}
 
@@ -2520,13 +2542,19 @@ export default function AdminFinancePage() {
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {activeTab === 'failed-refunds' && (
         <div className="space-y-4">
+          {failedRefundsEvent && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-4 py-3 text-[13px]">
+              <p className="min-w-0 break-words text-foreground">Showing one event only: <span className="font-mono">{failedRefundsEvent}</span></p>
+              <button type="button" onClick={clearFailedRefundsEvent} className="rounded-md border border-border px-3 py-1.5 text-[12.5px] font-medium hover:bg-muted">Show all events</button>
+            </div>
+          )}
 
           {/* F-01 follow-up — every outstanding settlement hold, whatever the filter below. */}
           {settlementHolds.length > 0 && (
             <section aria-labelledby="settlement-holds-heading" className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/60 p-4 dark:border-amber-800 dark:bg-amber-900/10">
               <div>
                 <h3 id="settlement-holds-heading" className="text-[14px] font-semibold text-amber-900 dark:text-amber-200">
-                  Captured payments awaiting settlement review ({failedRefundsStats?.settlementHolds?.awaitingReview.count ?? settlementHolds.length})
+                  Captured payments awaiting settlement review ({shownHoldCount})
                 </h3>
                 <p className="mt-0.5 text-[12.5px] text-amber-800 dark:text-amber-300">
                   The payment was captured, but its registration was refused, so no registration exists. Nothing was refunded.
@@ -2583,7 +2611,7 @@ export default function AdminFinancePage() {
                   </tbody>
                 </table>
               </div>
-              {(failedRefundsStats?.settlementHolds?.awaitingReview.count ?? 0) > settlementHolds.length && (
+              {shownHoldCount > settlementHolds.length && (
                 <p className="text-[12px] text-amber-800 dark:text-amber-300">
                   Showing the oldest {settlementHolds.length}. The Review filter below lists every one.
                 </p>
@@ -2740,10 +2768,10 @@ export default function AdminFinancePage() {
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-14 text-center">
               <CheckCircle2 className="mb-3 size-8 text-emerald-500" aria-hidden />
               <p className="text-[14px] font-medium text-foreground">
-                {failedRefundsFilter === 'open' ? 'No open failed refunds' : `No ${failedRefundsFilter} records`}
+                {failedRefundsFilter === 'open' ? 'No open failed refunds' : failedRefundsFilter === 'all' ? 'No failed refunds or held payments' : `No ${failedRefundsFilter} records`}
               </p>
               <p className="mt-1 text-[13px] text-muted-foreground">
-                {failedRefundsFilter === 'open' ? 'All refund failures have been addressed.' : 'Nothing to show for this filter.'}
+                {failedRefundsFilter === 'open' ? 'All refund failures have been addressed.' : failedRefundsEvent ? 'Nothing to show for this event and filter.' : 'Nothing to show for this filter.'}
               </p>
             </div>
           ) : (

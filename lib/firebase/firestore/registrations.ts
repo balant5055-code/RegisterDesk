@@ -18,6 +18,8 @@ import { effectiveCapacityUnit, capacityUnitsFor, bookingHeadcount, teamExtraOf,
 import { teamExtraDeltaForUpdate, teamExtraDelta } from '@/lib/firebase/firestore/registrationCounters'
 import { EVENT_LICENSES_COLLECTION } from '@/lib/licensing/schema'
 import { licenceRegistrationBlock, LICENCE_INACTIVE } from '@/lib/licensing/licenceRegistrationBlock'
+import { eventControlsRef, isRestrictedIn } from '@/lib/events/serviceRestrictionGate'
+import { REGISTRATIONS_RESTRICTED } from '@/lib/events/serviceRestrictions'
 import { deletionGateRef, settlementRefusedByDeletionGate, EventDeletionInProgressError } from '@/lib/events/eventDeletionGate'
 import { buildQrValue }          from '@/lib/tickets/generate'
 import { enqueueWebhook }        from '@/lib/integrations/webhooks'
@@ -171,7 +173,7 @@ export interface CreateRegistrationResult {
 }
 
 export class CapacityExceededError extends Error {
-  constructor(public readonly reason: 'EVENT_CAPACITY_FULL' | 'PASS_CAPACITY_FULL' | 'PASS_NOT_AVAILABLE' | typeof LICENCE_INACTIVE) {
+  constructor(public readonly reason: 'EVENT_CAPACITY_FULL' | 'PASS_CAPACITY_FULL' | 'PASS_NOT_AVAILABLE' | typeof LICENCE_INACTIVE | typeof REGISTRATIONS_RESTRICTED) {
     super(reason)
     this.name = 'CapacityExceededError'
   }
@@ -436,8 +438,8 @@ export async function createRegistration(
           couponRef        ? txn.get(couponRef)        : Promise.resolve(null),
         ] as const
 
-        const [eventSnap, licenceSnap, emailClaimSnap, phoneClaimSnap, ticketClaimSnap, idempotencySnap, couponSnap, deletionGateSnap] =
-          await Promise.all([txn.get(eventRef), txn.get(licenceRef), ...claimReads, deletionGate ? txn.get(deletionGate) : Promise.resolve(null)])
+        const [eventSnap, licenceSnap, controlsSnap, emailClaimSnap, phoneClaimSnap, ticketClaimSnap, idempotencySnap, couponSnap, deletionGateSnap] =
+          await Promise.all([txn.get(eventRef), txn.get(licenceRef), txn.get(eventControlsRef(input.eventSlug)), ...claimReads, deletionGate ? txn.get(deletionGate) : Promise.resolve(null)])
         // PL-A8C — the confirmation's outbox message, read before any write; only when this call will stage one
         const confirmOutboxSnap = input.stageConfirmationEmail && input.approvalMode !== 'manual'
           ? await txn.get(attendeeOutboxRef(confirmationOutboxId(registrationId))) : null
@@ -463,6 +465,9 @@ export async function createRegistration(
         // RD-SA-COMMERCE-P1 — a suspended / cancelled / refunded licence takes no NEW seats. Read in
         // THIS transaction, so a concurrent licence action and this registration serialize.
         if (licenceRegistrationBlock(licenceSnap.data())) throw new CapacityExceededError(LICENCE_INACTIVE)
+        // RD-E360-P5 — new registrations paused for this event by a Super Admin: online, walk-in and imported alike.
+        // After the idempotent replay above, so an existing registration is still returned.
+        if (isRestrictedIn(controlsSnap?.data(), 'registrations')) throw new CapacityExceededError(REGISTRATIONS_RESTRICTED)
 
         // F1: ticket code collision — throws so outer loop retries with new code
         if (ticketClaimSnap.exists) throw new TicketCodeCollisionError()

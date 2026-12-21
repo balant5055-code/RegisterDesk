@@ -12,6 +12,12 @@ const uploads: string[] = []
 const recordWrites: string[] = []
 let lastRender: Record<string, unknown> | null = null
 
+// RD-E360-P5 — no service of these events is restricted (the restriction itself: serviceRestrictions.test.ts and the emulator suites).
+vi.mock('@/lib/events/serviceRestrictionGate', () => ({
+  isServiceRestricted: async () => false,
+  isEmailRestrictedForBulk: async () => false,
+  ServiceRestrictedError: class ServiceRestrictedError extends Error {},
+}))
 vi.mock('@/lib/firebase/storage/admin', () => ({
   uploadServerFile: async (path: string) => { uploads.push(path); return { url: `https://storage.test/${path}` } },
 }))

@@ -26,6 +26,8 @@
 //     outcome reported — the promotion still stands, because the status change is the
 //     durable part and re-sending is not something this route can do idempotently.
 
+import { eventControlsRef, isRestrictedIn } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue }                from 'firebase-admin/firestore'
 import { adminDb }                   from '@/lib/firebase/admin'
@@ -96,7 +98,7 @@ export async function POST(
   try {
     // ── The status check and the status change are ONE transaction ──────────
     entry = await adminDb.runTransaction(async txn => {
-      const [docSnap, eventSnap] = await Promise.all([txn.get(docRef), txn.get(eventRef)])
+      const [docSnap, eventSnap, controlsSnap] = await Promise.all([txn.get(docRef), txn.get(eventRef), txn.get(eventControlsRef(slug))])
 
       if (!docSnap.exists) throw new HttpError('Waitlist entry not found', 404)
       const data = docSnap.data() as WaitlistDocument
@@ -121,6 +123,9 @@ export async function POST(
           409,
         )
       }
+
+      // RD-E360-P5 — new registrations paused by a Super Admin: the same answer the registration gate would give.
+      if (isRestrictedIn(controlsSnap.data(), 'registrations')) throw new HttpError(SERVICE_RESTRICTED_MESSAGE.registrations, 409)
 
       txn.update(docRef, {
         status:    'invited',

@@ -17,6 +17,7 @@
 // (`pendingAddonOrderId` on the ledger); a changed selection supersedes an unpaid one, and a
 // pending one that already has a captured payment is never superseded.
 
+import { randomUUID } from 'node:crypto'
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb }  from '@/lib/firebase/admin'
 import { razorpay } from '@/lib/razorpay/client'
@@ -28,12 +29,14 @@ import {
   SERVICE_KINDS, sumServiceItems, isConsistentServiceItem, withMediaBaseCap,
   type ServiceSelection, type ServiceAllowancesConfig,
 } from './serviceAllowances'
-import { ledgerRef, txnApplyServiceItems, type ServiceLedgerDoc } from './serviceAllowanceLedger'
+import { servicesBought, txnOpenCapacityOrderSelling } from './openServiceOrders'
+import { ledgerRef, txnApplyServiceItems, viewOf, type ServiceLedgerDoc } from './serviceAllowanceLedger'
 import { checkPhotoPurchase, mediaUnitsIn, paidPhotoCapacity } from './photoCapacity'
-import { quoteAddon, type DraftCoverage } from './draftCoverage'
+import { quoteAddon, readDraftCoverage, type DraftCoverage } from './draftCoverage'
 import { licenceRegistrationBlock } from './licenceRegistrationBlock'
 import { isReviewClosed } from '@/lib/events/lifecycleStateMachine'
 import { isPurchaseEligibleLifecycle } from './capacityChange'
+import { isCertificatePurchaseLifecycle, isCertificatesOnlyOrder } from './certificatePurchaseRules'
 import { isLicenceCheckoutReusable } from './licenceOrderExpiry'
 import { readDraftCommerceStage, DRAFT_ALREADY_SUBMITTED_MESSAGE } from './draftSubmission'
 import { recordManualRefundHold, recordDuplicateLicensePayment, manualRefundHoldDoc } from './manualRefundHold'
@@ -54,17 +57,13 @@ const now = () => FieldValue.serverTimestamp() as unknown as FirebaseFirestore.T
 const sameSelection = (a: LicenseOrderDoc['selection'] | undefined, capacity: number, services: ServiceSelection) =>
   !!a && a.capacity === capacity && SERVICE_KINDS.every(k => (a.services?.[k] ?? 0) === (services[k] ?? 0))
 
-async function hasCapturedPayment(razorpayOrderId: string, amountPaise: number): Promise<boolean | 'unknown'> {
-  try {
-    const res = await razorpay.orders.fetchPayments(razorpayOrderId) as { items?: unknown } | null | undefined
-    // RD-M3 — a response without an `items` array cannot establish "nothing captured": unknown.
-    if (!res || !Array.isArray(res.items)) return 'unknown'
-    return (res.items as Array<{ status?: string; amount?: number; currency?: string } | null>)
-      .some(p => !!p && (p.status === 'captured' || p.status === 'authorized') && p.currency === 'INR' && p.amount === amountPaise)
-  } catch {
-    return 'unknown'
-  }
-}
+/** CERT-P1 — how long one request may hold the right to open an add-on checkout (a crashed one frees it). */
+const ADDON_CLAIM_MS = 60_000
+/** How long a request that lost that race waits for the winner's checkout before answering "processing". */
+const ADDON_WAIT_ATTEMPTS = 12
+const ADDON_WAIT_MS = 250
+
+const sameUnits = (a: ServiceSelection, b: ServiceSelection) => SERVICE_KINDS.every(k => (a[k] ?? 0) === (b[k] ?? 0))
 
 /** The workspace's live events for a draft (events/{slug}.draftId is written by publish only). */
 const liveEventsForDraft = (draftId: string) => adminDb.collection('events').where('draftId', '==', draftId)
@@ -83,7 +82,11 @@ export type AddonPurchaseResult =
   | { kind: 'checkout'; orderId: string; razorpayOrderId: string; amountPaise: number; reused: boolean; order: LicenseOrderDoc }
   /** RD-COUPON-COMBINED — a ₹0 combined-coupon add-on (allowFreeOrder): no Razorpay order; settled by confirm. */
   | { kind: 'free'; orderId: string; order: LicenseOrderDoc }
-  | { kind: 'processing' }
+  /** CERT-P1 — `reason: 'unknown'`: Razorpay gave no trustworthy answer about the earlier payment. Nothing was created. */
+  | { kind: 'processing'; reason?: 'in_progress' | 'unknown' }
+  /** CERT-P1 — an earlier payment was found captured: its units were added just now ('applied'), or it was held for
+   *  review ('held'). Nothing was created; the caller's figures are out of date. */
+  | { kind: 'earlier_payment'; outcome: 'applied' | 'held' }
   /** RD-COUPON-COMBINED — the page showed a different total than the server now computes. Nothing was created. */
   | { kind: 'stale'; totalPaise: number }
   /** F-04 — `submitted`: a `draftOnly` caller's draft was submitted (or deleted); no order was created or reused.
@@ -106,6 +109,8 @@ export async function purchaseAddon(args: {
    * (/api/licensing/published/purchase) applies its own lifecycle rule and does not pass this — unchanged.
    */
   draftOnly?: boolean
+  /** CERT-P1 — the live event's slug: its open capacity order may already be selling the same service. */
+  liveSlug?: string | null
   /** RD-COUPON-COMBINED — an optional licence coupon code (only a COMBINED coupon can apply to an add-on). */
   couponCode?: unknown
   /** The draft's event type (coupon event-type restriction). */
@@ -113,6 +118,16 @@ export async function purchaseAddon(args: {
   /** RD-COUPON-COMBINED — the total the page displayed; a different server total is refused (`stale`). Optional. */
   expectedTotalPaise?: unknown
 }): Promise<AddonPurchaseResult> {
+  const r = await purchaseAddonOnce(args)
+  // CERT-P1 — a DRAFT asks for totals, not for more: when the earlier payment already pays for everything asked, the
+  // answer is "covered" and publishing continues. Otherwise the organizer reviews the new total first — a click that
+  // applies an earlier payment never opens another one.
+  if (r.kind !== 'earlier_payment' || r.outcome !== 'applied' || !args.draftOnly) return r
+  const left = quoteAddon({ coverage: await readDraftCoverage(args.draftId, args.organizerUid), capacity: args.capacity, services: args.services, catalog: args.catalog })
+  return left.ok && left.totalPaise <= 0 ? { kind: 'covered' } : r
+}
+
+async function purchaseAddonOnce(args: Parameters<typeof purchaseAddon>[0]): Promise<AddonPurchaseResult> {
   const { draftId, organizerUid, capacity, services, coverage } = args
   const quote = quoteAddon({ coverage, capacity, services, catalog: args.catalog })
   if (!quote.ok) return { kind: 'error', message: quote.message }
@@ -154,17 +169,26 @@ export async function purchaseAddon(args: {
     if (fits !== true && !fits.ok) return { kind: 'error', message: fits.message }
   }
 
+  // OP-A3 · LIC-8 — an open checkout is reused only inside its 30-minute window; an older one is superseded below like a
+  // changed selection. RD-COUPON-COMBINED — and only for the same coupon and pricing version (never re-priced).
+  const reuseOf = (o: LicenseOrderDoc | null): Extract<AddonPurchaseResult, { kind: 'checkout' }> | null =>
+    o?.razorpayOrderId && sameSelection(o.selection, capacity, services) && o.amountPaise === payablePaise
+      && (o.couponCode ?? null) === (v2Fields ? v2Fields.couponCode : null) && isPricedOrder(o) === (v2Fields !== null)
+      && isLicenceCheckoutReusable(o.createdAt, Date.now())
+      ? { kind: 'checkout', orderId: o.orderId, razorpayOrderId: o.razorpayOrderId, amountPaise: o.amountPaise, reused: true, order: o }
+      : null
+
   const pending = coverage.pendingAddon
   if (pending?.razorpayOrderId) {
-    // OP-A3 · LIC-8 — reused only inside its 30-minute window; an older one is superseded below like a changed selection.
-    // RD-COUPON-COMBINED — and only for the same coupon and the same pricing version (never re-priced).
-    const sameCoupon = (pending.couponCode ?? null) === (v2Fields ? v2Fields.couponCode : null) && isPricedOrder(pending) === (v2Fields !== null)
-    if (sameSelection(pending.selection, capacity, services) && pending.amountPaise === payablePaise && sameCoupon && isLicenceCheckoutReusable(pending.createdAt, Date.now())) {
-      return { kind: 'checkout', orderId: pending.orderId, razorpayOrderId: pending.razorpayOrderId, amountPaise: pending.amountPaise, reused: true, order: pending }
-    }
-    // A different selection: supersede the unpaid order — unless money may already be on it.
-    const captured = await hasCapturedPayment(pending.razorpayOrderId, pending.amountPaise)
-    if (captured !== false) return { kind: 'processing' }
+    // CERT-P1 — the earlier payment is checked FIRST, whatever is being asked for now. A captured one is settled here (its
+    // browser never told us); one still in progress, or one Razorpay cannot answer for, stops a new payment. (Loaded here,
+    // not at module load: that module settles through this one.)
+    const earlier = await (await import('./pendingServicePayment')).resolvePendingServicePayment(pending.orderId)
+    if (earlier.state === 'in_progress' || earlier.state === 'unknown') return { kind: 'processing', reason: earlier.state }
+    if (earlier.state === 'applied' || earlier.state === 'held') return { kind: 'earlier_payment', outcome: earlier.state }
+    const reuse = earlier.reusable ? reuseOf(pending) : null
+    if (reuse) return reuse
+    // Nothing was paid on it: supersede the unpaid order.
     // RD-M4 D3 — supersede ONLY if the add-on is still exactly what was checked (re-read in a
     // transaction: `created`, unheld, same Razorpay order). One settled meanwhile (now `paid`, its units
     // already in the ledger) is never flipped to "superseded".
@@ -179,6 +203,54 @@ export async function purchaseAddon(args: {
     if (!superseded) return { kind: 'processing' }
   }
 
+  // CERT-P1 — ONE request at a time may open a checkout. The claim is taken before Razorpay is called, so concurrent clicks
+  // never create two payable orders; the loser waits briefly and is given the winner's checkout when it is the same purchase.
+  // The purchased units are compared in the same transaction: a payment that settled since the coverage was read (webhook,
+  // sweep, another tab) means this request was priced on old figures, and nothing is sold on them.
+  const claimId = randomUUID()
+  const buying = servicesBought(quote.serviceItems)
+  /** The other kind of order (a capacity change carrying the same service), read in the caller's transaction. */
+  const capacityOrderSelling = async (txn: FirebaseFirestore.Transaction) => {
+    if (!args.liveSlug || !buying.length) return false
+    const lic = await txn.get(adminDb.collection(EVENT_LICENSES_COLLECTION).doc(args.liveSlug))
+    return (await txnOpenCapacityOrderSelling(txn, lic.data(), args.liveSlug, organizerUid, buying)) !== null
+  }
+  const claimed = await adminDb.runTransaction<'ok' | 'busy' | 'changed' | 'submitted' | 'other_order'>(async txn => {
+    const l = await txn.get(ledgerRef(draftId))
+    const ld = l.exists ? l.data() as ServiceLedgerDoc : undefined
+    if (args.draftOnly && (await readDraftCommerceStage(draftId, organizerUid, txn)).stage !== 'never_submitted') return 'submitted'
+    if (ld?.organizerUid === organizerUid && !sameUnits(viewOf(ld).purchased, coverage.purchased)) return 'changed'
+    if (ld?.addonCheckoutClaim && ld.addonCheckoutClaim.expiresAtMs > Date.now()) return 'busy'
+    const current = ld?.pendingAddonOrderId ?? null
+    if (current && current !== (pending?.orderId ?? null)) {
+      // Another order took the slot. One that is no longer payable (superseded before its replacement was written) frees it.
+      const cur = await txn.get(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(current))
+      if (cur.exists && cur.get('status') === 'created') return 'busy'
+    }
+    if (await capacityOrderSelling(txn)) return 'other_order'
+    txn.set(ledgerRef(draftId), {
+      draftId, organizerUid, addonCheckoutClaim: { id: claimId, expiresAtMs: Date.now() + ADDON_CLAIM_MS, services: buying }, updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+    return 'ok'
+  })
+  if (claimed === 'submitted') return ADDON_DRAFT_SUBMITTED
+  if (claimed === 'changed') return { kind: 'earlier_payment', outcome: 'applied' }
+  if (claimed === 'other_order') return { kind: 'processing', reason: 'in_progress' }
+  if (claimed === 'busy') {
+    for (let i = 0; i < ADDON_WAIT_ATTEMPTS; i++) {
+      await new Promise(r => setTimeout(r, ADDON_WAIT_MS))
+      const now = await readDraftCoverage(draftId, organizerUid)
+      if (!sameUnits(now.purchased, coverage.purchased)) return { kind: 'earlier_payment', outcome: 'applied' }
+      const reuse = reuseOf(now.pendingAddon)
+      if (reuse) return reuse
+    }
+    return { kind: 'processing', reason: 'in_progress' }
+  }
+  const releaseClaim = () => adminDb.runTransaction(async txn => {
+    const l = await txn.get(ledgerRef(draftId))
+    if ((l.data() as ServiceLedgerDoc | undefined)?.addonCheckoutClaim?.id === claimId) txn.update(ledgerRef(draftId), { addonCheckoutClaim: null })
+  }).catch(() => undefined)   // it expires by itself
+
   const orderId = `add_${draftId}_${Date.now().toString(36)}`
   // RD-COUPON-COMBINED — a ₹0 combined-coupon add-on has no Razorpay order (a ₹0 order is not payable).
   let razorpayOrderId: string | null = null
@@ -190,6 +262,7 @@ export async function purchaseAddon(args: {
       })
       razorpayOrderId = rz.id
     } catch {
+      await releaseClaim()
       return { kind: 'error', message: 'Failed to create payment order' }
     }
   }
@@ -206,12 +279,16 @@ export async function purchaseAddon(args: {
   }
   // The pointer and the order are written together; a racing request that already set a
   // different pointer wins, and this order is left unreferenced (unpayable through the UI).
-  const lost = await adminDb.runTransaction<boolean | 'submitted'>(async txn => {
+  // CERT-P1 — and only while this request still holds the claim and the purchased units are the ones it was priced on.
+  const lost = await adminDb.runTransaction<boolean | 'submitted' | 'changed'>(async txn => {
     const l = await txn.get(ledgerRef(draftId))
     // F-04 — the authoritative check, in the transaction that reserves the slot and writes the order.
     if (args.draftOnly && (await readDraftCommerceStage(draftId, organizerUid, txn)).stage !== 'never_submitted') return 'submitted'
-    const current = l.exists ? (l.data() as ServiceLedgerDoc).pendingAddonOrderId ?? null : null
-    if (current && current !== (pending?.orderId ?? null)) return true
+    const ld = l.exists ? l.data() as ServiceLedgerDoc : undefined
+    if (ld?.addonCheckoutClaim?.id !== claimId) return true
+    if (!sameUnits(viewOf(ld).purchased, coverage.purchased)) return 'changed'
+    if (await capacityOrderSelling(txn)) return true
+    const current = ld.pendingAddonOrderId ?? null
     const fits = photoFits(l.exists ? l.data() as ServiceLedgerDoc : undefined)
     if (fits !== true && !fits.ok) return true
     // RD-COUPON-COMBINED — a pending FREE add-on (no Razorpay order, so nothing can ever be captured on it) that
@@ -222,10 +299,12 @@ export async function purchaseAddon(args: {
       if (pSnap.exists && pSnap.get('status') === 'created') txn.set(pRef, { status: 'failed', failReason: 'superseded', updatedAt: now() }, { merge: true })
     }
     txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).withConverter(licenseOrderConverter).doc(orderId), order)
-    txn.set(ledgerRef(draftId), { draftId, organizerUid, pendingAddonOrderId: orderId, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    txn.set(ledgerRef(draftId), { draftId, organizerUid, pendingAddonOrderId: orderId, addonCheckoutClaim: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
     return false
   })
+  if (lost) await releaseClaim()   // the Razorpay order just made was never handed out, so nobody can pay it
   if (lost === 'submitted') return ADDON_DRAFT_SUBMITTED
+  if (lost === 'changed') return { kind: 'earlier_payment', outcome: 'applied' }
   if (lost) return { kind: 'processing' }
   if (!razorpayOrderId) return { kind: 'free', orderId, order }
   return { kind: 'checkout', orderId, razorpayOrderId, amountPaise: payablePaise, reused: false, order }
@@ -409,6 +488,8 @@ export async function activateAddonOrder(input: {
     // is server-written by publish). A draft that was never published has no live event and no licence.
     const live = (await txn.get(liveEventsForDraft(o.eventId))).docs.filter(d => d.get('uid') === o.organizerUid)
     const lics = await Promise.all(live.map(d => txn.get(adminDb.collection(EVENT_LICENSES_COLLECTION).doc(d.id))))
+    // CERT-P1 — a capacity order still open for a service this payment buys (read before any write; closed with the grant).
+    const twins = (await Promise.all(live.map((d, i) => txnOpenCapacityOrderSelling(txn, lics[i].data(), d.id, o.organizerUid, servicesBought(items))))).filter(t => t !== null)
     // F-04 — being deleted or deleted: an owned eventDeletionGates record for this draft, in progress or completed
     // (draftSubmission.ts), read in this transaction.
     const deletion = (await readDraftCommerceStage(o.eventId, o.organizerUid, txn)).deletion
@@ -427,7 +508,10 @@ export async function activateAddonOrder(input: {
     // used to be granted here (only licence state, review closure and deletion were checked). Units already granted
     // and consumed are never touched.
     // A deletion (archived first, then deleted) keeps its own, more specific refusal below (F-04 event_deleted).
-    const notLive = !eventDeleted && live.some(d => !isPurchaseEligibleLifecycle(d.data()))
+    // CERT-P1 — an order for certificates ONLY (read from the stored order) is also granted after registrations close and
+    // after completion, exactly as it is sold then; cancelled / archived / … still refuse it, and any other line refuses all.
+    const certificatesOnly = isCertificatesOnlyOrder(items, cap)
+    const notLive = !eventDeleted && live.some(d => !(isPurchaseEligibleLifecycle(d.data()) || (certificatesOnly && isCertificatePurchaseLifecycle(d.data().lifecycleStatus))))
     if (reviewClosed || notLive || lics.some(l => licenceRegistrationBlock(l.exists ? l.data() : undefined))) {
       txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(o.orderId), {
         status: 'failed', failReason: ADDON_LICENCE_INACTIVE, updatedAt: now(),
@@ -522,6 +606,13 @@ export async function activateAddonOrder(input: {
     txn.set(orderRef, { ...o, status: 'paid', razorpayOrderId: input.razorpayOrderId ?? o.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, paidAt: now(), updatedAt: now() })
     // Applies the service lines (if any) and clears the pending pointer, exactly once.
     txnApplyServiceItems(txn, ledgerSnap, { draftId: o.eventId, organizerUid: o.organizerUid, orderId: o.orderId, items, clearPendingAddon: true })
+    // CERT-P1 — that capacity order can no longer grant the same service again: a payment that still arrives on it is HELD
+    // for review (exactly as for any superseded order), never credited and never refunded automatically.
+    for (const t of twins) {
+      txn.set(adminDb.collection(LICENSE_ORDERS_COLLECTION).doc(t.orderId), {
+        status: 'failed', failReason: 'superseded', failDetail: `same_service_paid:${o.orderId}`, updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
+    }
     // RD-COUPON-COMBINED — redeem the coupon atomically with the grant, through the ONE redemption writer.
     if (redemptionRead && redemptionOk && o.couponCode) {
       txnWriteCouponRedemption(txn, redemptionRead, redemptionOk, {

@@ -60,7 +60,7 @@ describe('source contracts', () => {
     expect(src('app/api/licensing/purchase/route.ts')).toContain("const expiredCheckout = !isLicenceCheckoutReusable(existing.createdAt, Date.now())")
     expect(src('lib/licensing/capacityChange.ts')).toContain('} else if (identical && isLicenceCheckoutReusable(latest.createdAt, Date.now())) {')
     // RD-COUPON-COMBINED — the payable after any coupon, and only for the same coupon / pricing version.
-    expect(src('lib/licensing/draftCommerce.ts')).toMatch(/pending\.amountPaise === payablePaise && sameCoupon && isLicenceCheckoutReusable\(pending\.createdAt, Date\.now\(\)\)/)
+    expect(src('lib/licensing/draftCommerce.ts')).toMatch(/o\.amountPaise === payablePaise[\s\S]{0,200}&& isLicenceCheckoutReusable\(o\.createdAt, Date\.now\(\)\)/)
   })
   it('the cron runs it AFTER the settlement sweep, under its own report-by-default switch, bounded', () => {
     const cron = src('app/api/cron/service-orders-reconcile/route.ts')

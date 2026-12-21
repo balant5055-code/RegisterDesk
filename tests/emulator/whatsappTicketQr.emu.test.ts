@@ -65,7 +65,7 @@ describeEmu('WhatsApp QR ticket — real code, stubbed Meta', () => {
     await adminDb.doc(`registrations/${id}`).set({
       id, eventSlug: slug, passId: 'p1', passName: 'Entry', eventName: 'Sample Event', organizerUid: UID, status: o.status ?? 'confirmed',
       paymentStatus: 'not_required', amount: 0, ticketCode, ticket: { qrValue: `RD:${slug}:${id}:${ticketCode}` },
-      attendee: { name: 'Test Attendee', email: `a${n}@rd.test`, ...(o.phone === null ? {} : { phone: o.phone ?? `+9198${String(n).padStart(8, '0')}` }) },
+      attendee: { name: 'Test Attendee', email: `a${n}@rd.test`, ...(o.phone === null ? {} : { phone: o.phone ?? `+9198${String(process.pid % 1000).padStart(3, '0')}${String(n).padStart(5, '0')}` }) },   // per run: opt-in and STOP are per number
     })
     return id
   }
@@ -187,7 +187,7 @@ describeEmu('WhatsApp QR ticket — real code, stubbed Meta', () => {
 
   it('a STOP that lands during the upload still suppresses the message and returns the unit', async () => {
     const { d, slug } = await event(2)
-    const phone = `+9197${String(++n).padStart(8, '0')}`
+    const phone = `+9196${String(process.pid % 1000).padStart(3, '0')}${String(++n).padStart(5, '0')}`   // this run's own number
     const id = await registration(slug, { phone })
     const { WHATSAPP_OPT_OUTS, whatsappPhoneKey } = await import('@/lib/whatsapp/broadcastConsent')
     const stop = `${WHATSAPP_OPT_OUTS}/${whatsappPhoneKey(phone)}`
@@ -257,7 +257,8 @@ describeEmu('WhatsApp QR ticket — real code, stubbed Meta', () => {
   const phone = () => `97${String(process.pid % 1000).padStart(3, '0')}${String(++phones).padStart(5, '0')}`
 
   it('every team member gets their OWN QR on their own number: N people, N messages, N units; repeats add nothing', async () => {
-    const { decodeTicketQr } = await import('./helpers/decodeTicketQr')
+    // The QR values contain the process id: read the symbol itself, not through zxing's detector (see the helper).
+    const { readTicketQrSymbol: decodeTicketQr } = await import('./helpers/decodeTicketQr')
     const { d, slug } = await event(9)
     const [p2, p3] = [phone(), phone()]
     const { id, members } = await teamBooking(slug, [{ phone: p2 }, { phone: p3 }], { status: 'pending' })

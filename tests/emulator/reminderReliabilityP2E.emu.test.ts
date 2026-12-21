@@ -334,4 +334,16 @@ describeEmu('RD-COMMS-P2-E · reminder reliability (real Firestore)', () => {
     expect(h.sends.get(`owner-${P}@example.test`)).toBe(1)
     expect(await job(own)).toMatchObject({ status: 'sent' })
   }, T)
+
+  it('RD-E360-P5 · email restricted by a Super Admin stops attendee reminders of THAT event only; the organizer’s own reminder still goes', async () => {
+    const ev = await event(), other = await event()
+    trees.add(`eventAdminControls/${ev.slug}`)
+    await adminDb.doc(`eventAdminControls/${ev.slug}`).set({ serviceRestrictions: { email: { restricted: true } } })
+    const ids = [await custom(ev.slug), await custom(other.slug), await custom(ev.slug, { audience: 'organizer' })].map(r => (r as { id?: string }).id ?? r as unknown as string)
+    await run()
+    expect(await job(ids[0])).toMatchObject({ status: 'skipped', error: 'email_restricted' })
+    expect(sentTo(ev.emails)).toEqual([0, 0, 0])
+    expect(sentTo(other.emails)).toEqual([1, 1, 1])
+    expect(h.sends.get(`owner-${P}@example.test`)).toBe(1)
+  }, T)
 })

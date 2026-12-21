@@ -1,4 +1,7 @@
-// RD-CERT-EMAIL-BULK · the asynchronous certificate EMAIL DELIVERY worker. Server-only.
+// RD-CERT-EMAIL-BULK · the asynchronous certificate DELIVERY worker. Server-only.
+//
+// CERT-P4 — it carries out a delivery the organizer confirmed (./deliveryJob): email and WhatsApp, for exactly the
+// certificates on the confirmed list. Jobs enqueued before that carry a scope instead and still send email only.
 //
 // ═══ WHY DELIVERY IS A JOB AND NOT A LOOP IN THE BROWSER ══════════════════════
 // Delivery used to happen either as a side effect of generation or one certificate at a
@@ -32,15 +35,24 @@ import {
 // emailCertificate alone — see processItem below for what happened when this module held
 // one too.
 import { emailCertificate } from './email'
+import { sendCertificateWhatsApp } from './whatsapp'
+import { loadDeliveries } from './deliveryRecipients'
+import { readTargets, type DeliveryTarget } from './deliveryJob'
+import { isModerated } from '@/lib/admin/organizerStatus'
+import type { RecipientDelivery } from './delivery'
 import type { EmailCertificateResult } from './email'
 import {
   COLLECTIONS, BULK_PAGE_SIZE, BULK_TIME_BUDGET_MS, BULK_LEASE_MS,
 } from './constants'
 import type { Certificate, CertificateEmailJob } from './types'
 
-// No per-chunk context: the scope is re-resolved per PAGE, so a job spanning many cron
-// invocations never holds a 10,000-row selection in memory.
-type EmailJobContext = Record<string, never>
+/** `noMessages` — the WhatsApp allowance ran out during this chunk: the rest is left "Not sent", not tried one by one. */
+interface EmailJobContext { noMessages: boolean }
+
+/** One certificate of the page, with what the organizer confirmed for it. `target` is absent on jobs from before. */
+interface DeliveryItem { certificate: Certificate; target?: DeliveryTarget; delivery?: RecipientDelivery }
+
+export const ORGANIZER_RESTRICTED_JOB_ERROR = 'This organizer account is restricted, so the delivery was stopped. Nothing more was sent.'
 
 /**
  * The intent this job's scope implies.
@@ -61,12 +73,17 @@ async function countNeedsReview(jobId: string): Promise<void> {
     .catch(err => captureError(err, { scope: 'certificate_email_job_review', area: 'certificate', jobId }))
 }
 
-function emailJobStrategy(): JobStrategy<CertificateEmailJob, EmailJobContext, Certificate> {
+function emailJobStrategy(): JobStrategy<CertificateEmailJob, EmailJobContext, DeliveryItem> {
   return {
     // Nothing to resolve up front: the scope is re-resolved per PAGE below, so a job that
     // spans many cron invocations never holds a 10,000-row selection in memory.
-    async loadContext() {
-      return { ok: true, ctx: {} }
+    async loadContext(job) {
+      // The routes refuse a suspended or banned organizer; a job already running must stop for the same reason.
+      if (await isModerated(job.organizerUid)) return { ok: false, error: ORGANIZER_RESTRICTED_JOB_ERROR }
+      return { ok: true, ctx: { noMessages: false } }
+    },
+    async stopReason(job) {
+      return await isModerated(job.organizerUid) ? ORGANIZER_RESTRICTED_JOB_ERROR : null
     },
 
     /**
@@ -77,6 +94,23 @@ function emailJobStrategy(): JobStrategy<CertificateEmailJob, EmailJobContext, C
      * no dependence on the selection staying the same size.
      */
     async fetchPage(job, _ctx, cursor, limit) {
+      if (job.targetSet) {
+        const start = cursor ? Number(cursor) : 0
+        const targets = await readTargets(job.targetSet, start, limit)
+        if (!targets.length) return { items: [], nextCursor: cursor, hasMore: false }
+        const certs = await getCertificatesByIds(job.eventId, job.organizerUid, targets.map(t => t.id))
+        const deliveries = await loadDeliveries(certs)
+        const byId = new Map(certs.map(c => [c.certificateId, c]))
+        const next = start + targets.length
+        return {
+          // A certificate deleted since it was confirmed has nothing to deliver.
+          items: targets.flatMap(target => {
+            const certificate = byId.get(target.id)
+            return certificate ? [{ certificate, target, delivery: deliveries.get(target.id) }] : []
+          }),
+          nextCursor: String(next), hasMore: next < (job.counts?.total ?? 0),
+        }
+      }
       if (job.scopeType === 'selected') {
         // Explicit ids are REVALIDATED here, on every chunk, against this job's own event
         // and organizer — never trusted from the request that created the job.
@@ -86,14 +120,14 @@ function emailJobStrategy(): JobStrategy<CertificateEmailJob, EmailJobContext, C
         if (slice.length === 0) return { items: [], nextCursor: cursor, hasMore: false }
         const certs = await getCertificatesByIds(job.eventId, job.organizerUid, slice)
         const next  = start + slice.length
-        return { items: certs, nextCursor: String(next), hasMore: next < ids.length }
+        return { items: certs.map(certificate => ({ certificate })), nextCursor: String(next), hasMore: next < ids.length }
       }
 
       const page = await listCertificatesForDelivery(
         job.eventId, job.organizerUid, job.scopeType,
         { pageSize: limit, cursor },
       )
-      return { items: page.certificates, nextCursor: page.nextCursor, hasMore: page.hasMore }
+      return { items: page.certificates.map(certificate => ({ certificate })), nextCursor: page.nextCursor, hasMore: page.hasMore }
     },
 
     /**
@@ -123,7 +157,8 @@ function emailJobStrategy(): JobStrategy<CertificateEmailJob, EmailJobContext, C
      *               review. Not work done, so it must never inflate "Sent".
      *   failed    — a real delivery failure, and therefore actionable by Retry Failed.
      */
-    async processItem(certificate, job) {
+    async processItem({ certificate, target, delivery }, job, ctx) {
+      if (target) return deliverConfirmed(certificate, target, delivery, job, ctx)
       const result = await emailCertificate(certificate, { intent: intentFor(job) })
         .catch(err => {
           captureError(err, {
@@ -155,6 +190,44 @@ function emailJobStrategy(): JobStrategy<CertificateEmailJob, EmailJobContext, C
   }
 }
 
+type Outcome = 'sent' | 'failed' | 'unknown' | 'skipped'
+
+/**
+ * One certificate of a confirmed delivery. The channels are independent: one failing never stops the other. Every send
+ * is claimed under this job's id, so whatever is replayed, one run sends one certificate at most once per channel.
+ */
+async function deliverConfirmed(
+  certificate: Certificate, target: DeliveryTarget, delivery: RecipientDelivery | undefined, job: CertificateEmailJob, ctx: EmailJobContext,
+): Promise<{ ok: boolean; error?: string; skipped?: boolean; tally: Record<string, number> }> {
+  const by = { actorUid: job.createdBy, jobId: job.jobId }
+  const done: Partial<Record<'email' | 'whatsapp', { outcome: Outcome; error?: string }>> = {}
+  // Cancelled or refunded since the confirmation: not sent on any channel.
+  const excluded = !delivery || delivery.contact.excluded !== null
+
+  if (target.intents.email) {
+    if (excluded) done.email = { outcome: 'skipped' }
+    else {
+      const r = await emailCertificate(certificate, { intent: target.intents.email, ...by })
+      done.email = { outcome: r.reason === 'unknown' || r.reason === 'needs_review' ? 'unknown' : r.skipped ? 'skipped' : r.success ? 'sent' : 'failed', error: r.error }
+    }
+  }
+  if (target.intents.whatsapp) {
+    if (excluded || ctx.noMessages) done.whatsapp = { outcome: 'skipped' }
+    else {
+      const r = await sendCertificateWhatsApp(certificate, { intent: target.intents.whatsapp, ...by })
+      if (r.reason === 'no_capacity') ctx.noMessages = true
+      done.whatsapp = { outcome: r.reason === 'needs_review' ? 'unknown' : r.outcome, error: r.error }
+    }
+  }
+
+  const results = Object.values(done)
+  const tally = Object.fromEntries(Object.entries(done).map(([channel, r]) => [`${channel}_${r.outcome}`, 1]))
+  const failed = results.find(r => r.outcome === 'failed')
+  if (results.some(r => r.outcome === 'unknown')) await countNeedsReview(job.jobId)
+  if (failed) return { ok: false, error: failed.error ?? 'Delivery failed', tally }
+  return results.some(r => r.outcome === 'sent') ? { ok: true, tally } : { ok: true, skipped: true, tally }
+}
+
 /**
  * Advances one chunk of a delivery job. Leasing, fencing, cursor/resume, per-item failure
  * isolation and the time budget all come from the shared runner — this module adds no
@@ -171,5 +244,6 @@ export function processEmailJobChunk(jobId: string) {
     budgetMs:    BULK_TIME_BUDGET_MS,
     leaseMs:     BULK_LEASE_MS,
     concurrency: 1,
+    failedIsTerminal: true,   // a delivery that was stopped never resumes by itself
   })
 }

@@ -16,6 +16,7 @@ import { safeFetchBytes, validateGeneratedCertificateUrl } from './urlGuard'
 import { renderCertificateOnDemand } from './generate'
 import { storage } from '@/features/platform-storage'
 import { ZIP_INFLIGHT_MAX_BYTES, ZIP_SHARD_MAX_FILES, ZIP_SHARD_MAX_BYTES } from './constants'
+import { certificateStands } from './types'
 import type { Certificate } from './types'
 
 // Synchronous-ZIP ceiling. The route rejects selections above this with a clear
@@ -50,7 +51,7 @@ function safeName(raw: string): string {
  * upfront and reject an oversized selection before any work is done.
  */
 export function selectZipCertificates(certs: Certificate[]): { usable: Certificate[]; skipped: number } {
-  const eligible = certs.filter(c => c.status !== 'revoked')
+  const eligible = certs.filter(certificateStands)
   // A stored file is NO LONGER required. Generated PDFs are not persisted any more, so
   // every newly issued certificate has fileUrl=null and would previously have been
   // filtered out here — emptying the archive and 409-ing the route. Eligibility is now
@@ -79,18 +80,16 @@ async function buildEntry(c: Certificate): Promise<ZipEntry | null> {
   if (typeof c.fileKey === 'string' && c.fileKey) {
     const got = await storage.download(c.fileKey).catch(() => null)
     if (got) return { name, data: Buffer.from(got.body) }
-    // Object missing despite a key — fall through and re-render rather than drop a
-    // certificate the caller explicitly asked for.
-  }
-
-  if (typeof c.fileUrl === 'string' && c.fileUrl) {
+    // Object missing despite a key — re-render (in the design it was issued with) rather than drop a certificate the
+    // caller explicitly asked for. NEVER `fileUrl`: beside a key it is the file a regeneration replaced.
+  } else if (typeof c.fileUrl === 'string' && c.fileUrl) {
     const check = validateGeneratedCertificateUrl(c.fileUrl)
     if (!check.ok) return null
     const bytes = await safeFetchBytes(c.fileUrl, check, { maxBytes: MAX_FILE_BYTES }).catch(() => null)
     return bytes ? { name, data: Buffer.from(bytes) } : null
   }
 
-  // Last resort — a legacy record with no artifact at all. The SAME renderer the individual
+  // Last resort — the stored file is missing, or a legacy record has none. The SAME renderer the individual
   // download uses, so a ZIP entry and a single download are byte-identical.
   const rendered = await renderCertificateOnDemand(c.certificateId).catch(() => null)
   if (!rendered || !rendered.ok) return null

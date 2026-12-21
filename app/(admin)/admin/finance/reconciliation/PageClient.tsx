@@ -49,11 +49,11 @@ async function getCaseRefs(refs: string[]): Promise<Record<string, { caseId: str
 
 type Tab = 'summary' | 'exceptions' | 'queues' | 'cases' | 'exports'
 
-export default function ReconciliationPage() {
-  const [tab, setTab] = useState<Tab>('summary')
+export default function ReconciliationPage({ initialEvent = null }: { initialEvent?: string | null } = {}) {
+  const [tab, setTab] = useState<Tab>(initialEvent ? 'exceptions' : 'summary')
   const [range, setRange] = useState('30d')
   const [nonce, setNonce] = useState(0)
-  const [jump, setJump] = useState<{ group?: string; category?: string } | null>(null)
+  const [jump, setJump] = useState<{ group?: string; category?: string; event?: string } | null>(initialEvent ? { event: initialEvent } : null)
   // P2.3 · WS2 — the case shown in the drawer, and a tick that refreshes case badges / lists after a change
   const [openCase, setOpenCase] = useState<string | null>(null)
   const [caseTick, setCaseTick] = useState(0)
@@ -151,7 +151,7 @@ function CategoryCard({ c, onOpen }: { c: CategoryResult; onOpen: () => void }) 
   )
 }
 
-function ExceptionsView({ range, preset, onOpenCase, caseTick }: { range: string; preset: { group?: string; category?: string } | null; onOpenCase: (caseId: string) => void; caseTick: number }) {
+function ExceptionsView({ range, preset, onOpenCase, caseTick }: { range: string; preset: { group?: string; category?: string; event?: string } | null; onOpenCase: (caseId: string) => void; caseTick: number }) {
   // P2.3 · WS2 — the tracking case of each listed exception (by its deterministic reference)
   const [cases, setCases] = useState<Record<string, { caseId: string; status: CaseStatus }>>({})
   const loadCases = useCallback(async (refs: string[]) => {
@@ -159,7 +159,7 @@ function ExceptionsView({ range, preset, onOpenCase, caseTick }: { range: string
     const r = await getCaseRefs(refs)
     if (r) setCases(p => ({ ...p, ...r }))
   }, [])
-  const [f, setF] = useState({ group: preset?.group ?? '', category: preset?.category ?? '', severity: '', state: '', organizer: '', event: '', min: '', max: '' })
+  const [f, setF] = useState({ group: preset?.group ?? '', category: preset?.category ?? '', severity: '', state: '', organizer: '', event: preset?.event ?? '', min: '', max: '' })
   const [applied, setApplied] = useState(f)
   const [rows, setRows] = useState<ReconException[]>([])
   // refresh the case badges of the rows on screen after a case changes in the drawer

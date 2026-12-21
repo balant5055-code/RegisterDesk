@@ -300,7 +300,8 @@ export async function applyReportAction(
       titleOf:     report.targetType === 'event' ? EVENT_TITLE : CAMPAIGN_TITLE,
     })
     if (!res.ok) return { ok: false, httpStatus: 404, error: 'Reported content not found' }
-    await notifyOrganizerModeration(res.organizerUid, report.targetType, 'take_down', res.title, resolution)
+    // Already taken down: the organizer was told then, so this report's decision does not write to them again.
+    if (!res.unchanged) await notifyOrganizerModeration(res.organizerUid, report.targetType, 'take_down', res.title, resolution)
     linkedActionId = report.targetId
   } else { // suspend
     // Resolve the organizer: the target itself, or the owner of the reported

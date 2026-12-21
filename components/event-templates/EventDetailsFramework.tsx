@@ -109,6 +109,8 @@ function LifecycleBanner({
 export interface EventFrameworkSlots {
   beforeRegistration?: ReactNode
   afterAbout?: ReactNode
+  /** RD-DOWNLOADS-01 · rendered just before "Good to know" (EventInfoSection). Absent ⇒ nothing. */
+  beforeEventInfo?: ReactNode
 }
 
 export interface EventDetailsFrameworkProps {
@@ -245,6 +247,8 @@ function ComposedBody({
       {/* RD-ST15.0: venueType/online deliberately NOT passed — VenueShowcase above already
 
           renders the online block, so passing it here would print it twice. */}
+
+      {slots?.beforeEventInfo}
 
       <EventInfoSection
         language={props.language}

@@ -153,7 +153,7 @@ export type ActivationSweepWalk = 'activation_pending' | `activation_${(typeof A
 
 // ─── The gateway: every payment on a Razorpay order ─────────────────────────────
 
-export interface GatewayPayment { id: string; status: string; amount: number; currency: string }
+export interface GatewayPayment { id: string; status: string; amount: number; currency: string; /** when the customer started it, if reported */ createdAtMs?: number }
 export type OrderPaymentsLookup = { state: 'ok'; payments: GatewayPayment[] } | { state: 'unknown'; why: string }
 
 /**
@@ -172,7 +172,8 @@ export async function fetchOrderPayments(razorpayOrderId: string): Promise<Order
         return { state: 'unknown', why: 'malformed_payment' }
       }
       if (raw.order_id !== undefined && raw.order_id !== razorpayOrderId) return { state: 'unknown', why: 'payment_order_mismatch' }
-      payments.push({ id: raw.id, status: raw.status, amount: raw.amount, currency: raw.currency })
+      payments.push({ id: raw.id, status: raw.status, amount: raw.amount, currency: raw.currency,
+        ...(typeof raw.created_at === 'number' && Number.isFinite(raw.created_at) ? { createdAtMs: raw.created_at * 1000 } : {}) })
     }
     return { state: 'ok', payments }
   } catch {

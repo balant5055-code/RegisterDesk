@@ -8,7 +8,7 @@ import {
   resolvedOrganizerAlerts, resolvedWhatsAppPreferences, STORED_WHATSAPP_CATEGORIES, WHATSAPP_CATEGORIES,
 } from '@/lib/whatsapp/notificationPreferences'
 import { ORGANIZER_BROADCAST_TEMPLATES } from '@/lib/whatsapp/registry'
-import { certificateWhatsAppFact, certificateWhatsAppState, generationFacts } from '@/lib/certificates/generationConfirm'
+import { generationFacts, NOTHING_IS_SENT_FACT } from '@/lib/certificates/generationConfirm'
 import { preferenceNote } from '@/components/communications/WhatsAppPreferences'
 
 vi.mock('@/lib/firebase/auth', () => ({ auth: { currentUser: null } }))
@@ -72,13 +72,13 @@ describe('wiring', () => {
 })
 
 describe('what the organizer sees', () => {
-  it('the certificate confirmation follows the saved preference and never promises a message that is off', () => {
-    const p = (eventWhatsApp: boolean, whatsapp: boolean, certificateReady: boolean) => certificateWhatsAppState({ eventWhatsApp, platform: { whatsapp }, categories: { certificateReady } })
-    expect([p(true, true, true), p(false, true, true), p(true, false, true), p(true, true, false)]).toEqual(['on', 'off', 'off', 'off'])
-    expect([certificateWhatsAppState(null), certificateWhatsAppState({})]).toEqual(['unknown', 'unknown'])
-    expect(certificateWhatsAppFact('off', true)).toMatch(/^No WhatsApp message will be sent/)
-    expect(certificateWhatsAppFact('unknown', true)).toMatch(/may be sent.*only if.*not guaranteed/)
-    expect(generationFacts({ kind: 'all' }, 'off', true).join(' ')).not.toContain('may be sent')
+  it('CERT-P4 · generating promises no message; the certificate switch is used by a confirmed delivery only', () => {
+    const facts = generationFacts({ kind: 'all' }).join(' ')
+    expect(facts).toContain(NOTHING_IS_SENT_FACT)
+    expect(facts).not.toMatch(/WhatsApp message (will|may) be sent/)
+    const job = read('lib/certificates/deliveryJob.ts')
+    expect(job).toContain("on: !!live && !isWhatsAppCategoryOff(live, 'certificateReady')")
+    expect(read('lib/certificates/whatsapp.ts')).toContain("if (isWhatsAppCategoryOff(eventData, 'certificateReady')) {")   // checked again at the send
   })
   const response = (o: object = {}) => ({ categories: resolvedWhatsAppPreferences({}), eventWhatsApp: true, cancelled: false, platform: { whatsapp: true, qrTicket: true, teamMemberQr: true, eventCancellation: true }, ...o })
   it('a switch RegisterDesk has not turned on says so; a cancelled event explains its lock', () => {

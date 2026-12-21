@@ -44,14 +44,15 @@ function Pill({ status }: { status: string }) {
   return <span className={cn('rounded-md border px-2 py-0.5 text-[11.5px] font-semibold', refundRequestToneCls(status))}>{refundRequestStatusLabel(status)}</span>
 }
 
-export function RefundRequestsPanel() {
+export function RefundRequestsPanel({ initialEvent = null }: { initialEvent?: string | null } = {}) {
   const { confirm, prompt } = useConfirm()
-  const [status, setStatus] = useState<RefundRequestStatus | 'all'>('pending_review')
-  const [field, setField] = useState<Field>('registration')
-  const [q, setQ] = useState('')
+  // RD-E360-P4 — opened from Event 360 with an event: every status of that event's requests, the event search applied.
+  const [status, setStatus] = useState<RefundRequestStatus | 'all'>(initialEvent ? 'all' : 'pending_review')
+  const [field, setField] = useState<Field>(initialEvent ? 'event' : 'registration')
+  const [q, setQ] = useState(initialEvent ?? '')
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
-  const [applied, setApplied] = useState({ field: 'registration' as Field, q: '', from: '', to: '' })
+  const [applied, setApplied] = useState({ field: (initialEvent ? 'event' : 'registration') as Field, q: initialEvent ?? '', from: '', to: '' })
   const [items, setItems] = useState<RefundRequestView[] | null>(null)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [pendingReview, setPendingReview] = useState<number | null>(null)

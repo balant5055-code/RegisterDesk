@@ -36,6 +36,7 @@ import { SportsCover }           from './editorial/SportsCover'
 import { SportsSectionNav, type SportsSectionNavItem } from './editorial/SportsSectionNav'
 import { SportsSection } from './editorial/primitives'
 import { SportsChallenges }      from './editorial/SportsChallenges'
+import { SportsDownloads }       from './editorial/SportsDownloads'
 import { SportsJourney }         from './editorial/SportsJourney'
 import { SportsStory }           from './editorial/SportsStory'
 import { SportsCourse }          from './editorial/SportsCourse'
@@ -148,6 +149,7 @@ export function SportsTemplate(props: EventDetailProps) {
     hasRaceKit              && { id: 'kit',     label: 'Race Kit' },
     showOrg && organizer?.name && { id: 'organizer', label: 'Organizer' },
     showSponsors && (sponsors ?? []).length > 0 && { id: 'sponsors', label: 'Sponsors' },
+    { id: 'downloads',  label: 'Downloads' },
     { id: 'event-info', label: 'Good to Know' },
   ].filter(Boolean) as SportsSectionNavItem[]
 
@@ -340,6 +342,9 @@ export function SportsTemplate(props: EventDetailProps) {
       {showGallery && (
         <GalleryShowcase items={props.galleryMedia?.length ? props.galleryMedia : mediaToGallery(gallery)} bg="muted" />
       )}
+
+      {/* RD-DOWNLOADS-01 · Downloads — always rendered: links to the ticket and certificate lookup pages. */}
+      <SportsDownloads slug={slug} lifecycleStatus={props.lifecycleStatus} />
 
       {/* 13 · FAQ — still have questions? */}
       <FAQShowcase

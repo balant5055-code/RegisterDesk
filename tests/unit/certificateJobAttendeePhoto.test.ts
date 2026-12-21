@@ -98,7 +98,8 @@ async function strategy(): Promise<JobStrategy<never, never, never>> {
   return captured
 }
 
-const CTX = { event: EVENT_CTX, template: TEMPLATE, prefetched: { templateBytes: new Uint8Array([1]), assets: new Map() } } as never
+const DESIGN = { certificateType: 'participation', template: TEMPLATE, prefetched: { templateBytes: new Uint8Array([1]), assets: new Map() } }
+const CTX = { event: EVENT_CTX, template: TEMPLATE, designFor: async () => DESIGN } as never
 
 beforeEach(() => { generated.length = 0; storageCalls.length = 0; extraReads.length = 0 })
 
@@ -171,25 +172,27 @@ describe('4 · no additional read is introduced', () => {
   })
 })
 
+// CERT-P2 — not a failure of the run: nothing is generated and it is counted as not eligible.
+const NOT_ELIGIBLE = { ok: true, skipped: true, tally: { notEligible: 1 } }
 describe('3 · existing bulk gates still hold', () => {
   it('rejects a registration belonging to another organizer', async () => {
     const s = await strategy()
     const r = await s.processItem(reg({ organizerUid: 'someone-else', attendeePhotoKey: PHOTO_KEY }), JOB, CTX)
-    expect(r.ok).toBe(false)
+    expect(r).toEqual(NOT_ELIGIBLE)
     expect(generated).toHaveLength(0)
   })
 
   it('rejects a registration from another event', async () => {
     const s = await strategy()
     const r = await s.processItem(reg({ eventSlug: 'other-event' }), JOB, CTX)
-    expect(r.ok).toBe(false)
+    expect(r).toEqual(NOT_ELIGIBLE)
     expect(generated).toHaveLength(0)
   })
 
   it('rejects an unconfirmed registration', async () => {
     const s = await strategy()
     const r = await s.processItem(reg({ status: 'pending', attendeePhotoKey: PHOTO_KEY }), JOB, CTX)
-    expect(r.ok).toBe(false)
+    expect(r).toEqual(NOT_ELIGIBLE)
     expect(generated).toHaveLength(0)
   })
 })

@@ -184,7 +184,7 @@ describe('#1 (final) · the Finance page pages both review lists 100 at a time, 
   it('the page uses exactly these helpers, guards a request in flight, and shows "Load more" only while a cursor remains', () => {
     const page = code('app/(admin)/admin/finance/PageClient.tsx')
     const fn = page.slice(page.indexOf('async function loadMoreReviews('), page.indexOf('async function runRetry('))
-    expect(fn).toContain('fetch(`/api/admin/failed-refunds?${reviewPageQuery(kind, cursor)}`')
+    expect(fn).toContain('fetch(`/api/admin/failed-refunds?${reviewPageQuery(kind, cursor, failedRefundsEvent)}`')
     expect(fn).toContain('if (!cursor || reviewInFlight.current[kind]) return')
     expect(fn).toContain('setStrandedReviews(prev => mergeReviewPage(prev, data.strandedCaptureReviews ?? [], r => r.orderId))')
     expect(fn).toContain('setRefusedReviews(prev => mergeReviewPage(prev, data.refusedCreditReviews ?? [], r => r.registrationId))')

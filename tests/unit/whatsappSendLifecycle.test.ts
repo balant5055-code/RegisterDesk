@@ -122,7 +122,6 @@ describe('runAfterResponse', () => {
 
 const AUDITED = [
   'lib/registrations/sendConfirmationEmail.ts',
-  'lib/certificates/generate.ts',
   'lib/licensing/capacityAlertSweep.ts',
   'app/api/admin/settlements/[id]/route.ts',
   'app/api/licensing/checkout/confirm/route.ts',

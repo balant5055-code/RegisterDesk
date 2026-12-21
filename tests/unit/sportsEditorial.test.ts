@@ -47,7 +47,8 @@ const VENUE    = DIR + 'SportsVenue.tsx'
 const ORG      = DIR + 'SportsOrganizer.tsx'
 const SPONSORS = DIR + 'SportsSponsors.tsx'
 const ESSENTIALS = DIR + 'SportsGoodToKnow.tsx'
-const SECTIONS = [COVER, NAV, CHAL, JOURNEY, STORY, COURSE, KIT, VENUE, ORG, SPONSORS, ESSENTIALS]
+const DOWNLOADS = DIR + 'SportsDownloads.tsx'   // RD-DOWNLOADS-01
+const SECTIONS = [COVER, NAV, CHAL, JOURNEY, STORY, COURSE, KIT, VENUE, ORG, SPONSORS, ESSENTIALS, DOWNLOADS]
 
 /** Copy that must never appear on the page. */
 const INVENTED = ['A Cleaner Noyyal', 'Stronger Communities', 'Brighter Tomorrows', 'Healthy Rivers']
@@ -114,6 +115,7 @@ describe('one sports-only component per band, orchestrated by the template', () 
       [COVER, 'SportsCover'], [NAV, 'SportsSectionNav'], [CHAL, 'SportsChallenges'], [JOURNEY, 'SportsJourney'],
       [STORY, 'SportsStory'], [COURSE, 'SportsCourse'], [KIT, 'SportsRaceKit'], [VENUE, 'SportsVenue'],
       [ORG, 'SportsOrganizer'], [SPONSORS, 'SportsSponsors'], [ESSENTIALS, 'SportsGoodToKnow'],
+      [DOWNLOADS, 'SportsDownloads'],
     ] as [string, string][]) {
       expect(existsSync(resolvePath(ROOT, file)), file).toBe(true)
       expect(tpl, tag).toContain(`<${tag}`)
@@ -500,7 +502,7 @@ describe('every band stays on the public system', () => {
 
   it('the editorial folder holds exactly the files this page needs', () => {
     expect(readdirSync(resolvePath(ROOT, DIR)).sort()).toEqual([
-      'SportsChallenges.tsx', 'SportsCourse.tsx', 'SportsCover.tsx', 'SportsGoodToKnow.tsx', 'SportsJourney.tsx',
+      'SportsChallenges.tsx', 'SportsCourse.tsx', 'SportsCover.tsx', 'SportsDownloads.tsx', 'SportsGoodToKnow.tsx', 'SportsJourney.tsx',
       'SportsOrganizer.tsx', 'SportsRaceKit.tsx', 'SportsSectionNav.tsx', 'SportsSponsors.tsx', 'SportsStory.tsx',
       'SportsVenue.tsx', 'primitives.tsx', 'storyModel.ts',
     ])

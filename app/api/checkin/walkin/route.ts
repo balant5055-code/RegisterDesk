@@ -11,6 +11,7 @@
 // are enforced atomically exactly like online registration. NO Razorpay, no
 // payment intents, no refunds, no settlements — gate registration only.
 
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { getEventBySlug }            from '@/lib/firebase/firestore/events'
@@ -374,7 +375,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'This event is being permanently deleted, so it can no longer take registrations.', reason: err.reason }, { status: 409 })
     }
     if (err instanceof CapacityExceededError) {
-      const msg = err.reason === 'LICENCE_INACTIVE'      ? "This event's licence is not active (suspended, cancelled or refunded), so new registrations are paused. Contact RegisterDesk support."
+      const msg = err.reason === 'REGISTRATIONS_RESTRICTED' ? `${SERVICE_RESTRICTED_MESSAGE.registrations} Contact RegisterDesk support.`
+        : err.reason === 'LICENCE_INACTIVE'      ? "This event's licence is not active (suspended, cancelled or refunded), so new registrations are paused. Contact RegisterDesk support."
         : err.reason === 'EVENT_CAPACITY_FULL'           ? 'This event is sold out.'
         : err.reason === 'PASS_CAPACITY_FULL'           ? 'This pass is sold out.'
         : 'This pass is no longer available.'

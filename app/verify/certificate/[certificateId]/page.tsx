@@ -77,6 +77,14 @@ export default async function VerifyCertificatePage({ params }: PageProps) {
               subtitle="This certificate has been revoked by the issuer and is no longer valid."
             />
           )}
+          {result.state === 'replaced' && (
+            <Banner
+              tone="amber"
+              icon="warn"
+              title="Certificate Replaced"
+              subtitle="This certificate was replaced by the issuer and is no longer valid. Ask the participant or the issuer for the current one."
+            />
+          )}
           {result.state === 'not_found' && (
             <Banner
               tone="red"
@@ -95,13 +103,15 @@ export default async function VerifyCertificatePage({ params }: PageProps) {
           )}
 
           {/* ── Details (valid / revoked) ───────────────────────────────────── */}
-          {c && (result.state === 'valid' || result.state === 'revoked') && (
+          {c && (result.state === 'valid' || result.state === 'revoked' || result.state === 'replaced') && (
             <div className="divide-y divide-border px-6 py-2">
               <DetailRow label="Certificate ID" value={c.certificateId} mono />
               {c.participantName      && <DetailRow label="Participant"      value={c.participantName} />}
               {c.eventName            && <DetailRow label="Event"            value={c.eventName} />}
               {c.certificateTypeLabel && <DetailRow label="Type"             value={c.certificateTypeLabel} />}
               {c.issueDateIso         && <DetailRow label="Issued On"        value={fmtDate(c.issueDateIso)} />}
+              {result.state === 'replaced' && c.replacedAtIso &&
+                <DetailRow label="Replaced On" value={fmtDate(c.replacedAtIso)} />}
               {result.state === 'revoked' && c.revokedAtIso &&
                 <DetailRow label="Revoked On" value={fmtDate(c.revokedAtIso)} />}
               {result.state === 'revoked' && c.revokeReason &&
@@ -110,7 +120,7 @@ export default async function VerifyCertificatePage({ params }: PageProps) {
           )}
 
           {/* ── Issuer footer (valid / revoked) ─────────────────────────────── */}
-          {c && (result.state === 'valid' || result.state === 'revoked') && (
+          {c && (result.state === 'valid' || result.state === 'revoked' || result.state === 'replaced') && (
             <div className="border-t border-border bg-muted/20 px-6 py-4 text-center">
               <p className="text-[11px] text-muted-foreground">
                 Issued by <span className="font-semibold text-foreground">{c.issuer ?? 'RegisterDesk'}</span>

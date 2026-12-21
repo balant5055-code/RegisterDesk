@@ -3,9 +3,12 @@
 // The backbone read for the Event 360 Console. Admin-gated. Resolves the event →
 // its owning organizer → REUSES existing services (getLicenseDetail, getEventStats)
 // and O(1) counters. NO organizer API is called, NO business logic is duplicated,
-// and NO new registration scan is performed — the health strip's four core signals
-// come from the counters + the license row. Certificates/Communications/Analytics
-// start `neutral` and are upgraded client-side from the (lazy) analytics endpoint.
+// and NO registration document is read.
+//
+// RD-E360-P1 — the Overview also carries the event's service allowances, the effective state of eight
+// features and eight health indicators, all decided in lib/admin/event360Overview.ts from the facts read
+// below (point reads + count() aggregates; no collection scan, no polling). Certificates and
+// Communications are further informed client-side by the (lazy) analytics endpoint when it is opened.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { financialViewFor } from '@/lib/admin/financialGuard'
@@ -13,9 +16,20 @@ import { adminDb }                   from '@/lib/firebase/admin'
 import { resolveAdminUid }           from '@/lib/admin/auth'
 import { parseEmailProviderName }    from '@/lib/email/providerName'
 import { getLicenseDetail }          from '@/lib/admin/licenseAdminService'
+import type { LicenseDetail }        from '@/lib/admin/licenseAdminTypes'
 import { getEventStats }             from '@/lib/firebase/firestore/registrationCounters'
+import { EVENT_SERVICE_ALLOWANCES, type ServiceLedgerDoc } from '@/lib/licensing/serviceAllowanceLedger'
+import { readEventPhotoCapacity }    from '@/features/media-studio/services/photoCapacityGate'
+import { EVENT_ADMIN_CONTROLS }      from '@/lib/coupons/eventCouponSwitch'
+import { serviceRestrictionsFrom }   from '@/lib/events/serviceRestrictions'
+import { getFeatureFlags }           from '@/lib/config/resolveFeatureFlags'
+import { getCommunicationConfig }    from '@/lib/communications/resolveCommunicationConfig'
+import { isMetaConfigured }          from '@/lib/whatsapp/config'
+import { isWhatsAppTicketQrEnabled } from '@/lib/registrations/whatsappTicketQr'
+import { readGlobalParticipantUploads } from '@/lib/registrations/participantUploadsServer'
+import { buildServices, buildFeatures, buildHealth, usagePercent, type LedgerRead, type OverviewFacts } from '@/lib/admin/event360Overview'
 import type {
-  Event360Overview, Event360Response, HealthIndicator, HealthLevel,
+  Event360Overview, Event360Response, HealthIndicator,
 } from '@/lib/admin/event360Types'
 
 interface RouteContext { params: Promise<{ slug: string }> }
@@ -39,25 +53,62 @@ function tsMs(ts: unknown): number | null {
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null)
 const num = (v: unknown): number => (typeof v === 'number' ? v : 0)
 
+/** Event slugs and draft ids keep their case (e.g. `kochi-marathon-YYw3OU`, `d_2bf9…`): document ids only. */
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/
+
+/**
+ * RD-E360-P1 — the event's prepaid allowance ledger, ONE point read. The ledger is keyed by a GLOBAL draft
+ * id, so it counts only when it belongs to the event's owner (the isolation rule of photoCapacityGate's
+ * ownedMediaLine and serviceAllowanceLedger's LEDGER_OWNER_MISMATCH): another organizer's ledger is never shown.
+ */
+async function readOwnedLedger(draftId: string | null, ownerUid: string): Promise<LedgerRead> {
+  if (!draftId) return { status: 'no_draft' }
+  try {
+    const snap = await adminDb.doc(`${EVENT_SERVICE_ALLOWANCES}/${draftId}`).get()
+    if (!snap.exists) return { status: 'missing' }
+    const ledger = snap.data() as ServiceLedgerDoc
+    return ownerUid && ledger.organizerUid === ownerUid ? { status: 'ok', ledger } : { status: 'not_owned' }
+  } catch {
+    return { status: 'unreadable' }
+  }
+}
+
 export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
   const adminUid = await resolveAdminUid(req.headers.get('authorization'))
   if (!adminUid) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   const { slug } = await ctx.params
+  // RD-E360-P1 — the event's identity is a document id: anything else is refused before any read.
+  if (!ID_RE.test(slug)) return NextResponse.json({ error: 'Invalid event.' }, { status: 400 })
 
   const eventSnap = await adminDb.collection('events').doc(slug).get()
   if (!eventSnap.exists) return NextResponse.json({ error: 'Event not found' }, { status: 404 })
   const ev  = eventSnap.data() as Record<string, unknown>
   const uid = str(ev.uid) ?? ''
+  const draftId = typeof ev.draftId === 'string' && ID_RE.test(ev.draftId) ? ev.draftId : null
 
-  // Resolve owning organizer + license + O(1) counters in parallel (no scans).
-  const [licSnap, userSnap, licenseDetail, stats] = await Promise.all([
-    adminDb.doc(`eventLicenses/${slug}`).get(),
+  // Resolve owning organizer + license + O(1) counters in parallel (no scans). RD-E360-P1 adds point reads
+  // (the allowance ledger, the event's admin controls, the platform upload switch), three count()
+  // aggregates (coupons; the two photo counts inside readEventPhotoCapacity) and the cached
+  // Business Configuration sections. Each is independently non-fatal: a failure shows as unavailable.
+  const [licSnap, userSnap, licenseRead, stats, ledger, photos, controls, couponCount, flags, comm, qrEnabled, uploadsSwitch] = await Promise.all([
+    adminDb.doc(`eventLicenses/${slug}`).get().catch(() => null),
     uid ? adminDb.doc(`users/${uid}`).get() : Promise.resolve(null),
-    getLicenseDetail(slug).catch(() => null),
+    getLicenseDetail(slug).catch(() => 'unreadable' as const),
     getEventStats(slug),
+    readOwnedLedger(draftId, uid),
+    uid && draftId ? readEventPhotoCapacity(uid, draftId).catch(() => null) : Promise.resolve(null),
+    adminDb.doc(`${EVENT_ADMIN_CONTROLS}/${slug}`).get().then(s => (s.exists ? s.data() as Record<string, unknown> : undefined), () => null),
+    adminDb.collection('events').doc(slug).collection('coupons').count().get().then(a => a.data().count, () => null),
+    getFeatureFlags().catch(() => null),
+    getCommunicationConfig().catch(() => null),
+    isWhatsAppTicketQrEnabled(),
+    readGlobalParticipantUploads(),
   ])
-  const licDoc = licSnap.exists ? (licSnap.data() as Record<string, unknown>) : null
+  // RD-E360-P7 — "no licence" only when both reads succeeded and found none; a failed read is reported as unavailable.
+  const licenseUnavailable = licSnap === null || licenseRead === 'unreadable' || (licenseRead === null && licSnap.exists)
+  const licenseDetail = licenseUnavailable ? null : licenseRead as LicenseDetail | null   // 'unreadable' is excluded above
+  const licDoc = licSnap?.exists ? (licSnap.data() as Record<string, unknown>) : null
   const user   = userSnap && userSnap.exists ? (userSnap.data() as Record<string, unknown>) : null
 
   // Coupon (denormalized on the license order) — best-effort, never fatal.
@@ -110,78 +161,37 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
     revenuePaise:       num(counter?.revenuePaise),
     pending:            num(counter?.pendingCount),
     cancelled:          num(counter?.cancelledCount),
+    rejected:           num(counter?.rejectedCount),
+    reserved:           num(counter?.reservedCount),
+    attendancePercent:  usagePercent(num(counter?.checkedInCount), num(counter?.totalCount)),
     statsComplete:      stats.complete,
   }
 
-  // ── Health Panel (permanent). Core four from O(1) sources; the rest neutral. ──
-  const health: HealthIndicator[] = []
-
-  // License
-  {
-    let level: HealthLevel = 'neutral'; let detail = 'No license'
-    const rs = license?.refundState ?? null
-    if (license) {
-      // RD-SA-COMMERCE-P1 (P1-5) — the refund state outranks every lifecycle label: a licence on refund
-      // hold (or refunded and not restored) refuses ALL new sales, whatever its lifecycle says.
-      if (rs?.hold) {
-        level = 'red'; detail = rs.hold.phase === 'unknown' ? 'Refund outcome unconfirmed — sales blocked' : 'Refund in progress — sales blocked'
-      } else if (rs?.refundedAt && !rs.entitlementRestoredAt) {
-        level = 'red'; detail = 'Refunded — sales blocked'
-      } else if (rs?.legacyRefundingOrder) {
-        level = 'yellow'; detail = 'Order stuck in refunding — reconcile'
-      } else if (license.displayStatus === 'suspended' || license.displayStatus === 'cancelled') {
-        level = 'red'; detail = `License ${license.displayStatus}`
-      } else if (expired) {
-        level = 'red'; detail = 'License expired'
-      } else if (license.displayStatus === 'pending') {
-        level = 'yellow'; detail = 'License pending'
-      } else if (license.hasOverrides) {
-        level = 'yellow'; detail = 'Active · has overrides'
-      } else {
-        level = 'green'; detail = `Active · ${license.tier ?? ''}`.trim()
-      }
-    }
-    health.push({ key: 'license', label: 'License', level, detail })
+  // ── RD-E360-P1 · services, effective features and the eight health indicators ──
+  const facts: OverviewFacts = {
+    event: ev, ownerUid: uid, draftId,
+    accountLogo: str(rec(user?.branding).logoUrl),
+    licenseUnavailable,
+    license: license ? { registrationLimit: license.registrationLimit, used: license.used } : null,
+    counters: {
+      confirmed: counters.totalRegistrations, pending: counters.pending, cancelled: counters.cancelled,
+      rejected: counters.rejected, reserved: counters.reserved, checkedIn: counters.checkedIn, complete: counters.statsComplete,
+    },
+    ledger, photos, controls, couponCount,
+    platform: {
+      whatsappProviderConfigured: isMetaConfigured(),
+      whatsappEnabled: comm ? comm.whatsapp.enabled === true : null,
+      whatsappQrEnabled: qrEnabled,
+      flags: flags ? { brandedTickets: flags.brandedTickets === true, coupons: !!flags.coupons, certificates: !!flags.certificates } : null,
+      participantUploads: uploadsSwitch,
+    },
   }
-
-  // Payments
-  {
-    let level: HealthLevel = 'neutral'; let detail = 'No payment'
-    const ps = license?.paymentStatus
-    if (ps === 'paid' || ps === 'free' || ps === 'complimentary') { level = 'green'; detail = ps }
-    else if (ps === 'pending') { level = 'yellow'; detail = 'Payment pending' }
-    else if (ps === 'failed') { level = 'red'; detail = 'Payment failed' }
-    else if (ps === 'refunded') { level = 'yellow'; detail = 'Refunded' }
-    else if (ps === 'refunding') { level = 'yellow'; detail = 'Refund in progress' }
-    health.push({ key: 'payments', label: 'Payments', level, detail })
-  }
-
-  // Registrations (vs limit)
-  {
-    const total = counters.totalRegistrations
-    const limit = license?.registrationLimit ?? null
-    let level: HealthLevel = 'neutral'; let detail = 'No registrations'
-    if (limit != null && total >= limit) { level = 'red'; detail = `At capacity (${total}/${limit})` }
-    else if (limit != null && total >= Math.floor(limit * 0.9)) { level = 'yellow'; detail = `Near capacity (${total}/${limit})` }
-    else if (total > 0) { level = 'green'; detail = limit != null ? `${total} / ${limit}` : `${total} registered` }
-    health.push({ key: 'registrations', label: 'Registrations', level, detail })
-  }
-
-  // Attendance
-  {
-    const ci = counters.checkedIn
-    health.push({
-      key: 'attendance', label: 'Attendance',
-      level: ci > 0 ? 'green' : 'neutral',
-      detail: ci > 0 ? `${ci} checked in` : 'No check-ins yet',
-    })
-  }
-
-  // Deferred signals — upgraded client-side once the analytics endpoint is fetched.
-  health.push({ key: 'certificates',   label: 'Certificates',   level: 'neutral', detail: 'Open Operations' })
-  health.push({ key: 'print',          label: 'Print',          level: 'neutral', detail: 'Open Operations' })
-  health.push({ key: 'communications', label: 'Communications', level: 'neutral', detail: 'Open Business' })
-  health.push({ key: 'analytics',      label: 'Analytics',      level: 'neutral', detail: 'Open Business' })
+  const services = buildServices(facts)
+  const features = buildFeatures(facts, services)
+  const health: HealthIndicator[] = buildHealth(slug, license ? {
+    displayStatus: license.displayStatus, paymentStatus: license.paymentStatus, tier: license.tier,
+    hasOverrides: license.hasOverrides, expired, refundState: license.refundState,
+  } : null, facts.counters, services, features, facts.platform.flags?.brandedTickets === true, controls)
 
   const overview: Event360Overview = {
     slug,
@@ -213,6 +223,7 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
       state: str(physical.state),
     },
     license,
+    licenseUnavailable,
     coupon,
     counters,
     lifecycle: {
@@ -221,6 +232,9 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
       approvedAt:  tsToISO(ev.approvedAt),
     },
     health,
+    services,
+    features,
+    restricted: controls === null ? null : serviceRestrictionsFrom(controls).filter(r => r.restricted).map(r => r.service),
   }
 
   // RD-CLOSE — mixed moderation + money view: money fields are withheld unless Super Admin (ADMIN_UIDS).

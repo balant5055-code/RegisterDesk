@@ -40,6 +40,7 @@ export interface OrganizerCertificateRow {
   attendeeEmail:  string
   status:         string
   emailStatus:    string | null
+  whatsappStatus: string | null
   downloadCount:  number
   generatedAt:    string | null
 }
@@ -58,7 +59,7 @@ export interface OrganizerCertificatesResponse {
   counts: {
     /** Every certificate document this organizer owns, in any state. */
     total:      number | null
-    /** Produced and still standing: total − revoked − failed. */
+    /** Produced and still standing: total − revoked − replaced − failed. */
     generated:  number | null
     revoked:    number | null
     failed:     number | null
@@ -89,10 +90,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const count = (q: FirebaseFirestore.Query) =>
     q.count().get().then(s => s.data().count as number).catch(() => null)
 
-  const [snap, total, revoked, failed, sent, delivered, legacyEmailed, downloads] = await Promise.all([
+  const [snap, total, revoked, replaced, failed, sent, delivered, legacyEmailed, downloads] = await Promise.all([
     base.orderBy('generatedAt', 'desc').limit(ROW_LIMIT + 1).get(),
     count(base),
     count(base.where('status', '==', 'revoked')),
+    count(base.where('status', '==', 'replaced')),
     count(base.where('status', '==', 'failed')),
     count(base.where('emailStatus', '==', 'sent')),
     count(base.where('emailStatus', '==', 'delivered')),
@@ -116,6 +118,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       attendeeEmail: c.attendeeEmail,
       status:        c.status,
       emailStatus:   c.emailStatus ?? null,
+      whatsappStatus: c.whatsappStatus ?? null,
       downloadCount: typeof c.downloadCount === 'number' ? c.downloadCount : 0,
       generatedAt:   toISO(c.generatedAt),
     }
@@ -126,8 +129,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const known = (...n: (number | null)[]) => n.every(x => typeof x === 'number')
   const emailed   = known(sent, delivered, legacyEmailed)
     ? (sent as number) + (delivered as number) + (legacyEmailed as number) : null
-  const generated = known(total, revoked, failed)
-    ? Math.max(0, (total as number) - (revoked as number) - (failed as number)) : null
+  const generated = known(total, revoked, replaced, failed)
+    ? Math.max(0, (total as number) - (revoked as number) - (replaced as number) - (failed as number)) : null
 
   return NextResponse.json({
     certificates, hasMore,

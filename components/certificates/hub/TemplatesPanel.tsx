@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils/cn'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
 import { Spinner, ErrorBox, Badge, btnGhost } from './ui'
 import GlobalTemplatesModal from './GlobalTemplatesModal'
+import { ActivateTemplateDialog } from './LifecycleDialogs'
 import { useToast } from '@/components/ui/Toast'
 import type { CertApi } from './api'
 import type { SerializedCertificateTemplateDoc, TemplateType } from '@/lib/certificates/types'
@@ -35,6 +36,7 @@ export default function TemplatesPanel({ api, eventId }: { api: CertApi; eventId
   const [busyId, setBusyId] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const [showLibrary, setShowLibrary] = useState(false)
+  const [activating, setActivating] = useState<SerializedCertificateTemplateDoc | null>(null)
   const { confirm, prompt } = useConfirm()
   const { showToast } = useToast()
 
@@ -145,7 +147,7 @@ export default function TemplatesPanel({ api, eventId }: { api: CertApi; eventId
               <div className="mt-3 flex flex-wrap gap-1.5">
                 <Link href={`/dashboard/events/${eventId}/certificates/builder/${t.templateId}`} className={btnGhost}><PenSquare className="size-3.5" /> Builder</Link>
                 {!t.isActive && (
-                  <button type="button" className={btnGhost} disabled={busyId === t.templateId} onClick={() => act(t.templateId, () => api.patchTemplate(t.templateId, { isActive: true }))}>
+                  <button type="button" className={btnGhost} disabled={busyId === t.templateId} onClick={() => setActivating(t)}>
                     <CheckCircle2 className="size-3.5" /> Activate
                   </button>
                 )}
@@ -160,12 +162,19 @@ export default function TemplatesPanel({ api, eventId }: { api: CertApi; eventId
                   if (name) act(t.templateId, () => api.patchTemplate(t.templateId, { name }))
                 }}><Pencil className="size-3.5" /> Rename</button>
                 <button type="button" className={cn(btnGhost, 'text-red-600 hover:bg-red-50')} disabled={busyId === t.templateId} onClick={async () => {
-                  if (await confirm({ message: `Delete "${t.name}"? This cannot be undone.`, tone: 'danger' })) act(t.templateId, () => api.deleteTemplate(t.templateId))
+                  if (await confirm({ message: `Delete "${t.name}"? This cannot be undone. A template that certificates were issued with cannot be deleted.`, tone: 'danger' })) act(t.templateId, () => api.deleteTemplate(t.templateId))
                 }}><Trash2 className="size-3.5" /> Delete</button>
               </div>
             </div>
           ))}
         </div>
+      )}
+
+      {activating && (
+        <ActivateTemplateDialog
+          name={activating.name} onClose={() => setActivating(null)}
+          onConfirm={() => api.patchTemplate(activating.templateId, { isActive: true }).then(() => { setActivating(null); return load() })}
+        />
       )}
     </div>
   )

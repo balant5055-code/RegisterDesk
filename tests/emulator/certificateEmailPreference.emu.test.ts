@@ -54,6 +54,8 @@ describeEmu('Phase 5E · certificate-email preference (real Firestore)', () => {
       status: 'generated', data: { participantName: `Asha ${n}`, eventName: 'Preference Run', certificateId: id },
       generatedAt: FS.Timestamp.fromMillis(Date.now() - n * 1000), downloadCount: 0, ...over,
     })
+    // CERT-P4 — a certificate is emailed only while its booking still stands, so each has a confirmed registration.
+    await db.doc(`registrations/reg-${id}`).set({ status: 'confirmed', paymentStatus: 'paid', organizerUid: UID, eventId: EVENT })
     return id
   }
   const doc = async (id: string) => (await db.doc(`certificates/${id}`).get()).data() as Record<string, unknown>
@@ -86,11 +88,11 @@ describeEmu('Phase 5E · certificate-email preference (real Firestore)', () => {
   }, T)
   beforeEach(async () => {
     h.sends.length = 0
-    for (const id of ids.splice(0)) await db.doc(`certificates/${id}`).delete()
+    for (const id of ids.splice(0)) { await db.doc(`certificates/${id}`).delete(); await db.doc(`registrations/reg-${id}`).delete() }
     for (const j of (await db.collection('certificateEmailJobs').where('organizerUid', '==', UID).get()).docs) await j.ref.delete()
   }, T)
   afterAll(async () => {
-    for (const id of ids) await db.doc(`certificates/${id}`).delete().catch(() => null)
+    for (const id of ids) { await db.doc(`certificates/${id}`).delete().catch(() => null); await db.doc(`registrations/reg-${id}`).delete().catch(() => null) }
     for (const j of (await db.collection('certificateEmailJobs').where('organizerUid', '==', UID).get()).docs) await j.ref.delete()
     await db.doc(`users/${UID}`).delete().catch(() => null)
   }, T)
@@ -226,14 +228,9 @@ describeEmu('Phase 5E · certificate-email preference (real Firestore)', () => {
     expect(row(sent).emailStatus).toBe('sent')
     expect(row(failed).emailStatus).toBe('failed')
     expect(certificateEmailSkipReason(row(sent) as never)).toBeNull()
-    // the panel's own logic on the API rows
-    const { deliveryLabel, matchesFilter } = await import('@/components/certificates/hub/RecipientsPanel')
-    expect(deliveryLabel(row(skipped) as never).text).toBe('Skipped')
-    expect(deliveryLabel(row(sent) as never).text).toBe('Sent')
-    expect(deliveryLabel(row(failed) as never).text).toBe('Failed')
-    expect(matchesFilter(row(skipped) as never, 'unsent')).toBe(false)
-    expect(matchesFilter(row(skipped) as never, 'failed')).toBe(false)
-    expect(matchesFilter(row(skipped) as never, 'skipped')).toBe(true)
+    // the panel's own states on the API rows (CERT-P4: lib/certificates/delivery is shared by list, filter and review)
+    const { emailState, DELIVERY_STATE_LABEL } = await import('@/lib/certificates/delivery')
+    expect([row(skipped), row(sent), row(failed)].map(r => DELIVERY_STATE_LABEL[emailState(r as never)])).toEqual(['Skipped', 'Sent', 'Failed'])
   }, T)
 
   it('5E.1 · a skipped certificate is not picked up by Retry failed / Send unsent; a manual Resend after re-enabling sends it and the list shows Sent', async () => {

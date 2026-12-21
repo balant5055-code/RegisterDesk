@@ -25,7 +25,7 @@ const GHOST_BTN =
 interface Summary {
   success: boolean; published?: boolean; cancelled?: boolean
   setting?: { eventCancellationWhatsApp: boolean; eventWhatsApp: boolean; platformAvailable: boolean }
-  email?: NoticeCounts; whatsapp?: WhatsAppNoticeCounts
+  email?: NoticeCounts & { restricted?: number }; whatsapp?: WhatsAppNoticeCounts
 }
 export type { Summary as CancellationNoticesSummary }
 export type CancellationNoticesLoad = { kind: 'loading' } | { kind: 'unavailable' } | { kind: 'hidden' } | { kind: 'ready'; s: Summary }
@@ -113,6 +113,7 @@ export function CancellationNoticesView({ state, draftId, onRetry, onResendFaile
     : !st.platformAvailable ? 'On, but not currently available on RegisterDesk — attendees are told by email.'
     : 'On — attendees with a WhatsApp number are also told on WhatsApp (one prepaid message each).'
   const wa = s.whatsapp, em = s.email
+  const stopped = em?.restricted ?? 0   // RD-E360-P5 — not sent while RegisterDesk restricted email for this event
   const zero = !!s.cancelled && (em?.total ?? 0) === 0 && (wa?.total ?? 0) === 0
   return (
     <section className={cn(CARD, 'p-4')} aria-labelledby="cancel-notices-h">
@@ -138,14 +139,16 @@ export function CancellationNoticesView({ state, draftId, onRetry, onResendFaile
               <Figure label="Failed" value={em.failed} attention />
               <Figure label="Unconfirmed" value={em.unconfirmed} attention />
             </div>
-            {em.failed > 0 && onResendFailed && (
+            {em.failed + stopped > 0 && onResendFailed && (
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <p className="text-fs-sm text-muted-foreground">
-                  {em.failed.toLocaleString('en-IN')} cancellation email{em.failed === 1 ? '' : 's'} could not be delivered after repeated attempts. Resending tries them again; emails already delivered are never sent twice.
+                  {em.failed > 0 && `${em.failed.toLocaleString('en-IN')} cancellation email${em.failed === 1 ? '' : 's'} could not be delivered after repeated attempts. `}
+                  {stopped > 0 && `${stopped.toLocaleString('en-IN')} cancellation email${stopped === 1 ? ' was' : 's were'} not sent because RegisterDesk restricted email for this event. They are not sent automatically: resend them once email is allowed again. `}
+                  Resending tries them again; emails already delivered are never sent twice.
                 </p>
                 <button type="button" disabled={resending} className={GHOST_BTN}
                   onClick={async () => { setResending(true); setResendNote(await onResendFailed()); setResending(false) }}>
-                  <RefreshCw className={cn('size-4', resending && 'animate-spin motion-reduce:animate-none')} aria-hidden />Resend failed emails
+                  <RefreshCw className={cn('size-4', resending && 'animate-spin motion-reduce:animate-none')} aria-hidden />{stopped > 0 ? 'Resend unsent emails' : 'Resend failed emails'}
                 </button>
               </div>
             )}

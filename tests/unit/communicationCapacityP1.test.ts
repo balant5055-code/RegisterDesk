@@ -24,6 +24,12 @@ const h = vi.hoisted(() => ({
   draftId: 'draft-1' as string | null,
   released: 0, charged: 0, created: 0,
 }))
+// RD-E360-P5 — no service of these events is restricted (the restriction itself: serviceRestrictions.test.ts and the emulator suites).
+vi.mock('@/lib/events/serviceRestrictionGate', () => ({
+  isServiceRestricted: async () => false,
+  isEmailRestrictedForBulk: async () => false,
+  ServiceRestrictedError: class ServiceRestrictedError extends Error {},
+}))
 vi.mock('@/lib/licensing/serviceAllowanceLedger', () => ({
   draftIdForEventSlug: async () => h.draftId,
   reserveServiceUnits: async () => h.reserve,
@@ -39,6 +45,7 @@ vi.mock('@/features/platform-storage', async (importOriginal) => ({
     generateSignedUrl: async () => 'https://r2.test/signed',
   },
 }))
+vi.mock('@/lib/certificates/eventGate', async (orig) => ({ ...(await orig<object>()), isEventCancelled: async () => false }))   // CERT-P3
 vi.mock('@/lib/certificates/render', () => ({ renderCertificatePdf: async () => new Uint8Array([0x25, 0x50, 0x44, 0x46]) }))
 vi.mock('@/lib/certificates/urlGuard', () => ({
   safeFetchBytes: async () => new Uint8Array([1, 2, 3]), validateEventTemplateUrl: () => ({ ok: true }),
@@ -147,7 +154,7 @@ describe('certificate issuance requires certificate capacity (no wallet, no free
     // RD-CERT-CAPACITY-UX-01 — the same 402 and message, plus an additive machine-readable code.
     expect(route).toMatch(/err instanceof CertificateAllowanceExhaustedError\) \{[\s\S]{0,200}?return NextResponse\.json\(\{ error: err\.message, code: 'CERTIFICATE_CAPACITY_REQUIRED' \}, \{ status: 402 \}\)/)
     const jobs = code('lib/certificates/jobs.ts')
-    expect(jobs).toMatch(/err instanceof CertificateAllowanceExhaustedError\) \{\s*return \{ ok: false, error: err\.message \}/)
+    expect(jobs).toMatch(/err instanceof CertificateAllowanceExhaustedError\) \{\s*add\('noCredits'\); error = err\.message\s*return/)   // before captureError
   })
 })
 

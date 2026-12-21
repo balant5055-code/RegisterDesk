@@ -150,6 +150,18 @@ export async function isSuppressed(
   return snaps.some(s => s.exists)
 }
 
+/** Which of these addresses nobody may email (hard bounce / complaint). Lowercase. Batched reads. */
+export async function platformSuppressedEmails(emails: string[]): Promise<Set<string>> {
+  const unique = [...new Set(emails.map(normaliseEmail).filter(Boolean))]
+  const out = new Set<string>()
+  for (let i = 0; i < unique.length; i += 300) {
+    const part = unique.slice(i, i + 300)
+    const snaps = await adminDb.getAll(...part.map(e => col().doc(docId(PLATFORM_SCOPE, e))))
+    snaps.forEach((s, n) => { if (s.exists) out.add(part[n]) })
+  }
+  return out
+}
+
 /**
  * Returns the full set of suppressed emails (lowercase) for one organizer.
  * Used by the broadcast route to pre-filter all recipients in one Firestore read

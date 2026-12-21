@@ -98,7 +98,8 @@ describe('the renderer embeds a jpg template via the passthrough branch', () => 
   })
 
   it('still draws TEXT as text — nothing was rasterised', () => {
-    expect(src).toMatch(/page\.drawText\(/)
+    expect(src).toContain('prepared.draw(page, line')   // CERT-P2 — the text engine
+    expect(readFileSync(resolve(process.cwd(), 'lib/certificates/certificateText.ts'), 'utf8')).toMatch(/page\.drawText\(/)
   })
 
   it('still supports the attendee photo', () => {

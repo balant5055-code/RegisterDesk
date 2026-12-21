@@ -13,7 +13,8 @@
 //   published  (published or pending_review) `capacity` is the new TARGET for the live event and
 //              `services` are ADDITIONAL units. The capacity line is the change quote (increase,
 //              or decrease with its approved fee) measured from the ENFORCED capacity, and never
-//              below the registrations already taken.
+//              below the registrations already taken. CERT-P1: once registrations close or the event
+//              completes (`certificatesOnly`) only a certificates-only selection is payable.
 //
 // `payable` is null when any requested item cannot be quoted — payment is then refused, never
 // silently priced as free. Nothing here is authoritative: the purchase routes re-validate and
@@ -34,6 +35,11 @@ import { communicationCapacityFigures, type CapacityActivity } from '@/lib/commu
 import { readWhatsAppCapacityActivity } from '@/lib/communications/capacityActivity'
 import { isSubmittedDraftStatus } from '@/lib/events/builder/stepRegistry'
 import { resolveCapacityEventSlug, loadCapacityChangeContext, readSoldCount, isPurchaseEligibleLifecycle } from '@/lib/licensing/capacityChange'
+import {
+  isCertificatePurchaseLifecycle, isCertificatesOnlySelection, CERTIFICATES_ONLY_MESSAGE, CERTIFICATE_REQUEST_OPEN_MESSAGE, NOTHING_TO_SELL_MESSAGE,
+} from '@/lib/licensing/certificatePurchaseRules'
+import { selectionIsEmpty } from '@/lib/licensing/serviceAllowances'
+import { hasOpenServiceRequest } from '@/lib/wallet/serviceRequests'
 import { photoCapacityUsageQuery } from '@/features/media-studio/repositories/assetRepo'
 import { MAX_EVENT_PHOTO_CAPACITY, maxAdditionalPhotos } from '@/lib/licensing/photoCapacity'
 import { readEventPhotoLedger, checkPhotoSelection, type EventPhotoLedger } from '@/lib/licensing/photoCapacityServer'
@@ -85,7 +91,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   // ── Published context (enforced capacity, sold, lifecycle) ────────────────────────
-  let published: { slug: string; currentCapacity: number; sold: number; eligible: boolean; terms: typeof globalTerms } | null = null
+  let published: { slug: string; currentCapacity: number; sold: number; eligible: boolean; certificatesOnly: boolean; certificateRequestOpen: boolean; terms: typeof globalTerms } | null = null
   let publishedError: string | null = null
   if (submitted && uid) {
     const r = await resolveCapacityEventSlug(eventId, uid)
@@ -93,7 +99,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     else {
       const [loaded, sold, evSnap] = await Promise.all([loadCapacityChangeContext(r.slug, uid), readSoldCount(r.slug), adminDb.collection('events').doc(r.slug).get()])
       if (!loaded.ok) publishedError = loaded.message
-      else published = { slug: r.slug, currentCapacity: loaded.ctx.currentCapacity, sold, eligible: isPurchaseEligibleLifecycle(evSnap.data()), terms: loaded.ctx.terms }
+      else {
+        const eligible = isPurchaseEligibleLifecycle(evSnap.data())
+        published = {
+          slug: r.slug, currentCapacity: loaded.ctx.currentCapacity, sold, eligible, terms: loaded.ctx.terms,
+          certificatesOnly: !eligible && isCertificatePurchaseLifecycle(evSnap.data()?.lifecycleStatus),
+          certificateRequestOpen: await hasOpenServiceRequest(eventId, 'certificates'),
+        }
+      }
     }
   }
 
@@ -196,11 +209,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     carriedOut: c.carriedOut[k], refunded: c.refunded[k], remaining: c.remaining[k],
   })
 
+  // CERT-P1 — why this selection cannot be bought for this event now (the purchase route applies the same rules).
+  const capacityUnchanged = capacity.ok && capacity.quote.kind === 'unchanged'
+  const saleBlocked: string | null = !published ? null
+    : !published.eligible && !published.certificatesOnly ? NOTHING_TO_SELL_MESSAGE
+    : published.certificatesOnly && !(capacityUnchanged && (selectionIsEmpty(selection) || isCertificatesOnlySelection(selection))) ? CERTIFICATES_ONLY_MESSAGE
+    : published.certificateRequestOpen && selection.certificates > 0 ? CERTIFICATE_REQUEST_OPEN_MESSAGE
+    : null
+
   type Payable = { kind: 'activation' | 'addon' | 'covered' | 'capacity_change'; capacityCharge: unknown; serviceItems: ServiceChargeItem[]; totalPaise: number }
   let payable: Payable | null = null
   if (allValid && capacity.ok) {
     if (published) {
-      if (!published.eligible) payable = null
+      if (saleBlocked) payable = null
       else payable = {
         kind: capLine ? 'capacity_change' : items.length > 0 ? 'addon' : 'covered',
         capacityCharge: capLine, serviceItems: items, totalPaise: totals.totalPaise,
@@ -251,7 +272,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         certificates: communicationCapacityFigures(commLine(coverage, 'certificates'), { inProgress: 0, returned: null }),
       },
     } : null,
-    published: published ? { currentCapacity: published.currentCapacity, sold: published.sold, eligible: published.eligible } : null,
+    published: published ? { currentCapacity: published.currentCapacity, sold: published.sold, eligible: published.eligible,
+      certificatesOnly: published.certificatesOnly, blockedReason: saleBlocked } : null,
     media,
     legacyEntitlement,
   }, { status: 200, headers: noStore })

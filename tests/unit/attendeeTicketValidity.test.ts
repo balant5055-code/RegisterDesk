@@ -237,6 +237,7 @@ describe('the ticket page decides through ticketValidity (source wiring)', () =>
   it('the finalized footer wording, and actions told the ticket is not usable', () => {
     expect(src).toContain("{notUsable ? 'This ticket is not valid for entry' : 'Present this QR code or ticket code at the entry gate'}")
     expect(src).toContain('cancelled={notUsable}')
-    expect(src).toContain("const certEnabled  = !!(certTemplate?.enabled && reg.status === 'confirmed' && !validity.voided)")
+    // CERT-P4 — a certificate is offered only for a confirmed, usable, unrefunded booking (issued ones need no legacy template)
+    expect(src).toContain("const certUsable = reg.status === 'confirmed' && !validity.voided && reg.paymentStatus !== 'refunded'")
   })
 })

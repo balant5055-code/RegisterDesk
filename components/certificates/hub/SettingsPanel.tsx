@@ -2,10 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { Loader2, Save, CheckCircle2 } from 'lucide-react'
-import {
-  CERTIFICATE_TYPE_LABELS, CERTIFICATE_TRIGGER_LABELS,
-  CERTIFICATE_TYPES, CERTIFICATE_TRIGGERS,
-} from '@/lib/certificates/constants'
+import { CERTIFICATE_TYPE_LABELS, CERTIFICATE_TYPES } from '@/lib/certificates/constants'
 import { Spinner, ErrorBox, Toggle, FieldLabel, selectCls, inputCls, btnPrimary } from './ui'
 import type { CertApi } from './api'
 import type { CertificateSettingsInput, SerializedCertificateTemplateDoc } from '@/lib/certificates/types'
@@ -20,6 +17,9 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
   const [err, setErr] = useState<string | null>(null)
   const [form, setForm] = useState<CertificateSettingsInput | null>(null)
   const [templates, setTemplates] = useState<SerializedCertificateTemplateDoc[]>([])
+  // The template that was active when the form was filled. An unchanged choice is not sent, so saving another setting
+  // never undoes an activation made meanwhile in Templates.
+  const [loadedTemplateId, setLoadedTemplateId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
 
@@ -28,7 +28,9 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
     Promise.all([api.getSettings(), api.getTemplates()])
       .then(([s, t]) => {
         if (!on) return
-        setForm(s.settings ? stripMeta(s.settings) : s.defaults)
+        const current = s.settings ? stripMeta(s.settings) : s.defaults
+        setForm(current)
+        setLoadedTemplateId(current.activeTemplateId)
         setTemplates(t.templates)
       })
       .catch(e => on && setErr(e.message))
@@ -43,7 +45,11 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
   async function save() {
     if (!form) return
     setSaving(true); setErr(null)
-    try { await api.putSettings(form); setSaved(true) }
+    const { activeTemplateId, ...rest } = form
+    try {
+      await api.putSettings(activeTemplateId === loadedTemplateId ? rest : form)
+      setLoadedTemplateId(activeTemplateId); setSaved(true)
+    }
     catch (e) { setErr(e instanceof Error ? e.message : 'Failed to save') }
     finally { setSaving(false) }
   }
@@ -57,13 +63,13 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
       {/* Enable */}
       <Card>
         <Between>
-          <div><p className="text-[14px] font-medium text-foreground">Enable Certificates</p><p className="text-[13px] text-muted-foreground">Allow certificate generation for this event</p></div>
-          <Toggle checked={form.enabled} onChange={v => set('enabled', v)} />
+          <div><p className="text-[14px] font-medium text-foreground">Enable Certificates</p><p className="text-[13px] text-muted-foreground">When off, no new certificates can be generated for this event. Certificates already issued stay available.</p></div>
+          <Toggle label="Enable Certificates" checked={form.enabled} onChange={v => set('enabled', v)} />
         </Between>
       </Card>
 
       {form.enabled && <>
-        {/* Type + trigger + active template */}
+        {/* Default type + active template. Generation has no trigger: it starts only from Issue & Bulk or Check-in. */}
         <Card>
           <h3 className="mb-3 text-[14px] font-semibold text-foreground">Generation</h3>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -74,12 +80,6 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
               </select>
             </div>
             <div>
-              <FieldLabel>Trigger</FieldLabel>
-              <select className={selectCls} value={form.trigger} onChange={e => set('trigger', e.target.value as CertificateSettingsInput['trigger'])}>
-                {CERTIFICATE_TRIGGERS.map(t => <option key={t} value={t}>{CERTIFICATE_TRIGGER_LABELS[t]}</option>)}
-              </select>
-            </div>
-            <div className="sm:col-span-2">
               <FieldLabel>Active Template</FieldLabel>
               <select className={selectCls} value={form.activeTemplateId ?? ''} onChange={e => set('activeTemplateId', e.target.value || null)}>
                 <option value="">None selected</option>
@@ -87,6 +87,7 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
               </select>
             </div>
           </div>
+          <p className="mt-3 text-[12px] text-muted-foreground">Certificates are generated only when you start it, from Issue &amp; Bulk or Check-in.</p>
         </Card>
 
         {/* Verification */}
@@ -96,25 +97,21 @@ export default function SettingsPanel({ api }: { api: CertApi }) {
             {(Object.keys(verLabels) as (keyof CertificateSettingsInput['verification'])[]).map(k => (
               <Between key={k}>
                 <span className="text-[14px] text-foreground">{verLabels[k]}</span>
-                <Toggle checked={form.verification[k]} onChange={v => set('verification', { ...form.verification, [k]: v })} />
+                <Toggle label={verLabels[k]} checked={form.verification[k]} onChange={v => set('verification', { ...form.verification, [k]: v })} />
               </Between>
             ))}
           </div>
         </Card>
 
-        {/* Auto email */}
+        {/* The email sent from Recipients (lib/certificates/email.ts). Generation never emails. */}
         <Card>
-          <Between>
-            <h3 className="text-[14px] font-semibold text-foreground">Auto-email on generation</h3>
-            <Toggle checked={form.autoEmail.enabled} onChange={v => set('autoEmail', { ...form.autoEmail, enabled: v })} />
-          </Between>
-          {form.autoEmail.enabled && (
-            <div className="mt-4 space-y-3">
-              <div><FieldLabel>Subject</FieldLabel><input className={inputCls} value={form.autoEmail.subject} onChange={e => set('autoEmail', { ...form.autoEmail, subject: e.target.value })} /></div>
-              <div><FieldLabel>Message</FieldLabel><textarea rows={4} className={inputCls + ' h-auto py-2'} value={form.autoEmail.message} onChange={e => set('autoEmail', { ...form.autoEmail, message: e.target.value })} /></div>
-              <p className="text-[12px] text-muted-foreground">Supports placeholders like {'{{participantName}}'}, {'{{eventName}}'}, {'{{certificateId}}'}.</p>
-            </div>
-          )}
+          <h3 className="text-[14px] font-semibold text-foreground">Certificate email</h3>
+          <p className="mt-1 text-[13px] text-muted-foreground">The text of the email. Certificates are emailed only when you confirm a delivery in Recipients.</p>
+          <div className="mt-4 space-y-3">
+            <div><FieldLabel>Subject</FieldLabel><input className={inputCls} value={form.autoEmail.subject} onChange={e => set('autoEmail', { ...form.autoEmail, subject: e.target.value })} /></div>
+            <div><FieldLabel>Message</FieldLabel><textarea rows={4} className={inputCls + ' h-auto py-2'} value={form.autoEmail.message} onChange={e => set('autoEmail', { ...form.autoEmail, message: e.target.value })} /></div>
+            <p className="text-[12px] text-muted-foreground">Supports placeholders like {'{{participantName}}'}, {'{{eventName}}'}, {'{{certificateId}}'}.</p>
+          </div>
         </Card>
       </>}
 

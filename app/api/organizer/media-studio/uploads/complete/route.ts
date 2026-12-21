@@ -14,6 +14,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { storage } from '@/features/platform-storage'
 import { authorizeMedia } from '@/features/media-studio/services/authorize'
 import { uploadsRefusal } from '@/lib/uploads/uploadControlServer'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_CODE, SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { readObjectHead } from '@/lib/uploads/readObjectHead'
 import { contentMatchesDeclared, IMAGE_SNIFF_BYTES } from '@/lib/uploads/contentCheck'
 import { getOwnedAlbum, getOwnedGallery } from '@/features/media-studio/repositories/galleryRepo'
@@ -89,6 +91,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const gallery = await getOwnedGallery(galleryId, authz.workspaceUid)
   if (!gallery) return NextResponse.json({ error: 'Gallery not found' }, { status: 404 })
+  // RD-E360-P5 — restricted after the upload URL was issued: the photo is never registered. Its reservation stays
+  // pending, so the existing reclamation sweep removes the objects and frees the capacity unit.
+  if (await isServiceRestricted(gallery.eventSlug, 'media')) {
+    return NextResponse.json({ error: SERVICE_RESTRICTED_MESSAGE.media, code: SERVICE_RESTRICTED_CODE }, { status: 403 })
+  }
 
   if (albumId) {
     const album = await getOwnedAlbum(albumId, authz.workspaceUid)

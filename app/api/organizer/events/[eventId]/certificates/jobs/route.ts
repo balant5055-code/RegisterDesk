@@ -11,8 +11,16 @@ import { organizerStatusGuard }      from '@/lib/admin/organizerStatus'
 import { createJob, getActiveTemplate, getTemplateById, getSettings, listJobs } from '@/lib/certificates/firestore'
 import { loadEventContext, countScopeTotal } from '@/lib/certificates/jobs'
 import { validateJobCreate }         from '@/lib/certificates/validation'
+import { ensureTemplateVersion }     from '@/lib/certificates/templateVersions'
+import { checkTemplateForGeneration, TEMPLATE_INVALID_CODE } from '@/lib/certificates/templateValidation'
+import { findTypeConflict, typeConflictBody } from '@/lib/certificates/typeConflict'
 import { readCertificateCapacity, newCertificatesAtLeast, certificateJobCapacityDecision } from '@/lib/certificates/capacity'
-import { serializeCertificateJob }   from '@/lib/certificates/types'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { isEventCancelled }  from '@/lib/certificates/eventGate'
+import { DESIGN_NOT_APPROVED_CODE, DESIGN_NOT_APPROVED_MESSAGE, EVENT_CANCELLED_CODE, EVENT_CANCELLED_MESSAGE } from '@/lib/certificates/eligibility'
+import { pinPrograms, programFor } from '@/lib/certificates/programs'
+import { SERVICE_RESTRICTED_CODE, SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
+import { serializeCertificateJob, certificatesSwitchedOff, CERTIFICATES_SWITCHED_OFF_MESSAGE } from '@/lib/certificates/types'
 import type { SerializedCertificateJob, CertificateType, CertificateTemplateDoc } from '@/lib/certificates/types'
 import type { AssignmentRule }       from '@/lib/certificates/assignment'
 
@@ -55,6 +63,15 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       : NextResponse.json({ error: 'Event not published' }, { status: 422 })
   }
 
+  // RD-E360-P5 — refused up front while certificates are restricted for this event (generateCertificate refuses too).
+  if (await isServiceRestricted(ctx.ctx.eventSlug, 'certificates')) {
+    return NextResponse.json({ error: SERVICE_RESTRICTED_MESSAGE.certificates, code: SERVICE_RESTRICTED_CODE }, { status: 403 })
+  }
+
+  if (await isEventCancelled(ctx.ctx.eventSlug)) {
+    return NextResponse.json({ error: EVENT_CANCELLED_MESSAGE, code: EVENT_CANCELLED_CODE }, { status: 409 })
+  }
+
   let body: unknown
   try {
     body = await req.json()
@@ -64,14 +81,18 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
 
   const parsed = validateJobCreate(body)
   if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 })
-  const { scope, registrationIds, autoEmail, sendWhatsApp } = parsed.value
+  const { scope, registrationIds, autoEmail, confirmDifferentType, limitToCredits } = parsed.value
 
   const settings = await getSettings(eventId)
+  if (certificatesSwitchedOff(settings)) {
+    return NextResponse.json({ error: CERTIFICATES_SWITCHED_OFF_MESSAGE, code: 'CERTIFICATES_SWITCHED_OFF' }, { status: 409 })
+  }
   let certificateType: CertificateType = parsed.value.certificateType ?? settings?.defaultType ?? 'participation'
 
   // "Generate by program" (GA-6 S3): when the body names a program rule, the job uses
-  // THAT program's template + type and only issues to matching participants. Otherwise
-  // it uses the active template for the whole scope — identical to before.
+  // THAT program's template + type and only issues to matching participants. Otherwise each
+  // participant gets the program that matches them — the rule a single issue applies — and the
+  // active template when none does, or when the organizer explicitly chose one type for everyone.
   let template: CertificateTemplateDoc | null = await getActiveTemplate(eventId, auth.uid)
   let assignmentFilter: AssignmentRule | null = null
   const programRuleId = typeof (body as Record<string, unknown>)?.programRuleId === 'string'
@@ -98,6 +119,38 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     return NextResponse.json({ error: 'No active certificate template for this event' }, { status: 422 })
   }
 
+  const pinned = parsed.value.applyPrograms || programRuleId ? await pinPrograms(settings?.assignmentRules, eventId, auth.uid) : null
+
+  // The job keeps ONE design: the template as it is now, captured as a version and checked before anything starts.
+  const versioned = await ensureTemplateVersion(template.templateId)
+  if (!versioned) return NextResponse.json({ error: 'No active certificate template for this event' }, { status: 422 })
+  const designs = [versioned, ...(programRuleId ? [] : pinned?.templates ?? []).filter(t => t.versionId !== versioned.versionId)]
+  for (const t of designs) {
+    const check = await checkTemplateForGeneration(t, {
+      eventName: ctx.ctx.eventName, eventDate: ctx.ctx.eventDate, eventLocation: ctx.ctx.eventLocation, organizerName: ctx.ctx.organizerName,
+    })
+    if (!check.ok) {
+      return NextResponse.json({ error: designs.length > 1 ? `${t.name}: ${check.error}` : check.error, code: TEMPLATE_INVALID_CODE, issues: check.issues }, { status: 422 })
+    }
+  }
+
+  // The organizer approved a preview of exact design versions: never generate with one they have not seen.
+  const approved = parsed.value.approvedVersionIds
+  if (approved && designs.some(t => !approved.includes(t.versionId))) {
+    return NextResponse.json({ error: DESIGN_NOT_APPROVED_MESSAGE, code: DESIGN_NOT_APPROVED_CODE }, { status: 409 })
+  }
+
+  // Another certificate TYPE for people who already have one is a second set: the organizer confirms it.
+  if (!confirmDifferentType) {
+    const conflict = await findTypeConflict({
+      organizerUid: auth.uid, eventId, eventSlug: ctx.ctx.eventSlug, certificateType, scope, registrationIds, programFilter: assignmentFilter,
+      ...(pinned && !programRuleId ? {
+        typeFor: reg => programFor(pinned.programs.rules, reg, { templateId: '', certificateType }, id => !!pinned.programs.versions[id]).certificateType,
+      } : {}),
+    })
+    if (conflict) return NextResponse.json(typeConflictBody(conflict, certificateType, !!pinned && !programRuleId), { status: 409 })
+  }
+
   // RD-CERT-JOB-CAPACITY-01 — refuse UP FRONT a job that certainly needs more new certificates than
   // the event can fund (402, same code as the issue route), instead of accepting it and failing
   // every new certificate one by one. Only a CERTAIN shortfall is refused: the bound is a lower
@@ -107,10 +160,10 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   const capacity = await readCertificateCapacity(eventId).catch(() => null)
   if (capacity) {
     const needAtLeast = await newCertificatesAtLeast({
-      organizerUid: auth.uid, eventId, eventSlug: ctx.ctx.eventSlug, certificateType,
+      organizerUid: auth.uid, eventId, eventSlug: ctx.ctx.eventSlug, certificateType: pinned && !programRuleId ? null : certificateType,
       scope, registrationIds, programFilter: assignmentFilter !== null,
     }).catch(() => null)
-    const decision = certificateJobCapacityDecision(capacity, needAtLeast)
+    const decision = certificateJobCapacityDecision(capacity, needAtLeast, limitToCredits)
     if (!decision.ok) return NextResponse.json(decision.body, { status: 402 })
   }
 
@@ -124,13 +177,17 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
       eventId,
       organizerUid: auth.uid,
       createdBy:    auth.callerUid,
-      templateId:   template.templateId,
+      templateId:   versioned.templateId,
+      templateVersionId: versioned.versionId,
+      templateVersion:   versioned.version ?? null,
+      templateName:      versioned.name ?? null,
+      limitToCredits,
       certificateType,
       scope,
       registrationIds,
       autoEmail,
-      sendWhatsApp,
       assignmentFilter,
+      ...(pinned ? { programs: pinned.programs } : {}),
     },
     total,
   )

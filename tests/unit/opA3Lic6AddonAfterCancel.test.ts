@@ -26,7 +26,7 @@ describe('activateAddonOrder — the lifecycle refusal sits in the transaction, 
   const body = dc.slice(at, dc.indexOf('\nexport ', at + 10))
   it('reads the live events in the transaction, refuses a non-live one with the inactive-licence refusal + event_not_live', () => {
     const read = body.indexOf('(await txn.get(liveEventsForDraft(o.eventId)))')
-    const notLive = body.indexOf('const notLive = !eventDeleted && live.some(d => !isPurchaseEligibleLifecycle(d.data()))')
+    const notLive = body.indexOf('const notLive = !eventDeleted && live.some(d => !(isPurchaseEligibleLifecycle(d.data()) || (certificatesOnly && isCertificatePurchaseLifecycle(d.data().lifecycleStatus))))')
     const refuse = body.indexOf('if (reviewClosed || notLive || lics.some(')
     const grant = body.indexOf("txn.set(orderRef, { ...o, status: 'paid'")
     expect(read).toBeGreaterThan(-1)

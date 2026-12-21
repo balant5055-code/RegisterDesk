@@ -1,35 +1,90 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Loader2, Users, UserCheck, ListChecks, User, Play, RefreshCw, Ban, X, Mail, AlertTriangle, Info } from 'lucide-react'
-import {
-  CERTIFICATE_TYPES, CERTIFICATE_TYPE_LABELS, CERTIFICATE_JOB_STATUS_LABELS,
-} from '@/lib/certificates/constants'
+import { Loader2, Users, UserCheck, ListChecks, User, Play, RefreshCw, Ban, X } from 'lucide-react'
+import { CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
+import { certificateJobOutcome } from '@/lib/certificates/jobOutcome'
 import { cn } from '@/lib/utils/cn'
-import { IconButton } from '@/components/ui'
-import { ErrorBox, Badge, FieldLabel, selectCls, btnGhost } from './ui'
+import { Dialog, IconButton } from '@/components/ui'
+import { ErrorBox, Badge, btnGhost, btnPrimary, inputCls } from './ui'
+import { AllowanceStep, ApproveStep, DeliverStep, Note, ParticipantsStep, StepHeading, StepNav, Stepper, TemplateStep, templateIssues } from './GuidedSteps'
+import { generationBlocker, GUIDED_STEPS, type GuidedState, type GuidedStep } from '@/lib/certificates/guidedWorkflow'
+import { DESIGN_NOT_APPROVED_CODE } from '@/lib/certificates/eligibility'
 import GenerateConfirmDialog from './GenerateConfirmDialog'
-import { certificateWhatsAppState, claimSubmission, type CertificateWhatsAppState, type GenerationRequest, type ScopeTotals } from '@/lib/certificates/generationConfirm'
-import type { CertApi } from './api'
-import type { CertificateType, CertificateJobScope, SerializedCertificateJob } from '@/lib/certificates/types'
-import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId]/registrations/route'
-import type { CertificateCapacityStatus } from '@/app/api/organizer/events/[eventId]/certificates/stats/route'
+import {
+  claimSubmission, generationQuestion, type GenerationAcceptance, type GenerationQuestion, type GenerationRequest, type ScopeTotals,
+} from '@/lib/certificates/generationConfirm'
+import { CertApiError, type CertApi, type EligibilityQuery, type HubTab } from './api'
+import type { CertificateType, CertificateJobScope, SerializedCertificateJob, SerializedCertificateTemplateDoc } from '@/lib/certificates/types'
+import { CERTIFICATES_SWITCHED_OFF_MESSAGE } from '@/lib/certificates/types'
+import type { ReviewRow } from '@/lib/certificates/review'
+import type { EligibilitySummaryResponse } from '@/app/api/organizer/events/[eventId]/certificates/eligibility/route'
+import type { CertificateCapacityStatus, CurrentCertificateStats } from '@/app/api/organizer/events/[eventId]/certificates/stats/route'
 import { certificateIssueGate } from '@/lib/certificates/capacityGate'
 import { LICENSE_SERVICES_CTA, CERTIFICATE_CAPACITY_REQUIRED } from '@/lib/communications/capacity'
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
-const jobTone: Record<string, Parameters<typeof Badge>[0]['tone']> = {
-  pending: 'gray', processing: 'blue', completed: 'green', failed: 'red', cancelled: 'amber',
-}
+const LINE_TONE = { good: 'text-emerald-600', neutral: 'text-muted-foreground', bad: 'text-red-600' } as const
 
-export default function IssueBulkPanel({ api }: { api: CertApi }) {
-  const [certType, setCertType] = useState<CertificateType>('participation')
+/** A run the server would not start without an answer, and how to start it once the organizer gives it. */
+interface PendingQuestion { question: GenerationQuestion; go: () => Promise<void> }
+
+/** Steps that show or need the eligibility review. It is read only when one of them is opened. */
+const NEEDS_REVIEW: readonly GuidedStep[] = ['participants', 'approve', 'generate', 'deliver']
+
+// The guided flow: allowance → template → participants → preview & approve → generate → deliver & track. Moving between
+// the steps only reads; a certificate is made only by a button of the Generate step, after its confirmation.
+export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; eventId: string; onNav: (t: HubTab) => void }) {
+  const [step, setStep] = useState<GuidedStep>('allowance')
+  // The event's Default Certificate Type, until the organizer picks another here.
+  const [picked, setCertType] = useState<CertificateType | null>(null)
+  const [defaults, setDefaults] = useState<{ type: CertificateType; enabled: boolean }>({ type: 'participation', enabled: true })
+  // undefined = loading · null = could not be read.
+  const [templates, setTemplates] = useState<SerializedCertificateTemplateDoc[] | null | undefined>(undefined)
+  const active = templates?.find(t => t.isActive)
+  const templateName = active?.name
+  const certType = picked ?? defaults.type
+  useEffect(() => {
+    let on = true
+    api.getSettings().then(s => { const v = s.settings ?? s.defaults; if (on) setDefaults({ type: v.defaultType, enabled: v.enabled }) }).catch(() => {})
+    api.getTemplates().then(r => { if (on) setTemplates(r.templates) }).catch(() => { if (on) setTemplates(null) })
+    return () => { on = false }
+  }, [api])
+
+  // Who would get a certificate, for the current choices. Read again whenever they change or a run has finished.
+  const [scope, setScope] = useState<EligibilityQuery['scope']>('all')
+  const [programs, setPrograms] = useState(true)
+  const query: EligibilityQuery = { scope, type: certType, programs }
+  const reviewKey = `${scope}|${certType}|${programs}`
+  const [reviewed, setReviewed] = useState<{ key: string; value: EligibilitySummaryResponse | null } | null>(null)
+  const review = reviewed?.key === reviewKey ? reviewed.value : undefined
+  const reviewWanted = NEEDS_REVIEW.includes(step) && review === undefined
+  useEffect(() => {
+    if (!reviewWanted) return
+    let on = true
+    api.getEligibility({ scope, type: certType, programs })
+      .then(value => { if (on) setReviewed({ key: reviewKey, value }) })
+      .catch(() => { if (on) setReviewed({ key: reviewKey, value: null }) })
+    return () => { on = false }
+  }, [api, reviewWanted, reviewKey, scope, certType, programs])
+  /** The design versions the organizer approved in the preview. Sent with every run: the server refuses any other. */
+  const [approved, setApproved] = useState<string[]>([])
+
+  function changeQuery(patch: Partial<EligibilityQuery>) {
+    if (patch.scope) setScope(patch.scope)
+    if (patch.type) setCertType(patch.type)
+    if (patch.programs !== undefined) setPrograms(patch.programs)
+    setChosen(new Set()); setPicker(null)
+  }
+  const [asking, setAsking] = useState<PendingQuestion | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   const [picker, setPicker] = useState<null | 'selected' | 'single'>(null)
-  const [attendees, setAttendees] = useState<SerializedRegistration[] | null>(null)
+  /** People who would get a new certificate, a page at a time — never the whole roster. */
+  const [people, setPeople] = useState<{ rows: ReviewRow[]; cursor: string | null } | null>(null)
+  const [search, setSearch] = useState('')
   const [chosen, setChosen] = useState<Set<string>>(new Set())
 
   const [jobs, setJobs] = useState<SerializedCertificateJob[]>([])
@@ -41,12 +96,19 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
   // RD-CERT-CAPACITY-UX-01 — certificate capacity, from the same stats endpoint the Overview reads.
   // undefined = loading · null = could not be read (unknown, never "available").
   const [capacity, setCapacity] = useState<CertificateCapacityStatus | null | undefined>(undefined)
+  const [stats, setStats] = useState<CurrentCertificateStats | null | undefined>(undefined)
   const refreshCapacity = useCallback(
-    () => api.getStats().then(r => setCapacity(r.certificateCapacity ?? null)).catch(() => setCapacity(null)),
+    () => api.getStats().then(r => { setCapacity(r.certificateCapacity ?? null); setStats(r.current ?? null) }).catch(() => { setCapacity(null); setStats(null) }),
     [api],
   )
   useEffect(() => { void refreshCapacity() }, [refreshCapacity])
   const gate = certificateIssueGate(capacity)
+  const blocked = gate.blocked || !defaults.enabled
+  const guided: GuidedState = {
+    gate, review, approved, hasTemplate: !!active, templateIssues: active ? templateIssues(active) : [], generated: stats?.generated ?? null,
+  }
+  const blocker = templates === undefined ? { step: 'template' as const, message: 'Loading…' } : generationBlocker(guided)
+  const locked = blocked || !!blocker
 
   // Client-side driver: repeatedly call /process until the job is done.
   const drive = useCallback(async (jobId: string) => {
@@ -61,33 +123,44 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
         await sleep(300)
       }
     } catch { /* surfaced via job status on next refresh */ }
-    finally { running.current.delete(jobId); void refreshCapacity() }
-  }, [api, refreshCapacity])
+    finally { running.current.delete(jobId); setReviewed(null); void refreshCapacity(); void refreshJobs() }
+  }, [api, refreshCapacity, refreshJobs])
 
-  async function createJob(scope: CertificateJobScope, sendWhatsApp: boolean, registrationIds?: string[]) {
+  /** Shows a refusal: as a question when the organizer can answer it, otherwise as an error. */
+  function refused(e: unknown, bulk: boolean, fallback: string, again: (accept: GenerationAcceptance) => Promise<void>) {
+    const question = e instanceof CertApiError ? generationQuestion(e.body, bulk) : null
+    if (e instanceof CertApiError && (e.body as { code?: string } | null)?.code === DESIGN_NOT_APPROVED_CODE) {
+      setApproved([]); setReviewed(null); setStep('approve')
+    }
+    if (question) setAsking({ question, go: () => again(question.accept) })
+    else setErr(e instanceof Error ? e.message : fallback)
+    void refreshCapacity()   // RD-CERT-JOB-CAPACITY-01 — a 402 refusal re-reads the gate
+  }
+
+  async function createJob(scope: CertificateJobScope, registrationIds?: string[], accepted: GenerationAcceptance = {}) {
     setBusy(true); setErr(null); setNotice(null)
     try {
-      const { job } = await api.createJob({ scope, certificateType: certType, registrationIds: registrationIds ?? null, sendWhatsApp })
+      const { job } = await api.createJob({ scope, certificateType: certType, registrationIds: registrationIds ?? null, applyPrograms: programs, approvedVersionIds: approved, ...accepted })
       setJobs(prev => [job, ...prev])
       setPicker(null); setChosen(new Set())
       void drive(job.jobId)
       setNotice(`Job started for "${scope.replace('_', ' ')}" attendees.`)
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Failed to start job')
-      void refreshCapacity()   // RD-CERT-JOB-CAPACITY-01 — a 402 refusal re-reads the gate
+      refused(e, true, 'Failed to start job', accept => createJob(scope, registrationIds, { ...accepted, ...accept }))
     } finally { setBusy(false) }
   }
 
-  async function issueSingle(registrationId: string, sendWhatsApp: boolean) {
+  async function issueSingle(registrationId: string, accepted: GenerationAcceptance = {}) {
     setBusy(true); setErr(null); setNotice(null)
     try {
-      const r = await api.issue(registrationId, certType, sendWhatsApp)
-      setNotice(r.created ? 'Certificate generated.' : 'Certificate already existed.')
-      if (r.created) void refreshCapacity()
+      const r = await api.issue(registrationId, certType, { applyPrograms: programs, approvedVersionIds: approved, ...accepted })
+      setNotice(r.created ? 'Certificate generated. It has not been sent.'
+        : r.certificate.status === 'revoked' ? 'This attendee’s certificate is revoked. It was left as it is and no credit was used.'
+        : 'This attendee already has this certificate. No credit was used.')
+      if (r.created) { void refreshCapacity(); setReviewed(null); setPeople(null) }
       setPicker(null); setChosen(new Set())
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Failed to issue certificate')
-      void refreshCapacity()
+      refused(e, false, 'Failed to issue certificate', accept => issueSingle(registrationId, { ...accepted, ...accept }))
     } finally { setBusy(false) }
   }
 
@@ -95,17 +168,12 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
   // existing flow above exactly once (claimSubmission), and its result or error is shown as before.
   const [confirming, setConfirming] = useState<GenerationRequest | null>(null)
   const [totals, setTotals] = useState<ScopeTotals>(undefined)
-  const [whatsapp, setWhatsapp] = useState<CertificateWhatsAppState>('unknown')
-  // One-time choice for the open dialog: off every time one opens, sent with that one request, saved nowhere here.
-  const [sendWhatsApp, setSendWhatsApp] = useState(false)
   const submitted = useRef<GenerationRequest | null>(null)
 
   function askToGenerate(request: GenerationRequest) {
+    // Switched off: the note above the buttons explains it; nothing opens (the server refuses as well).
+    if (!defaults.enabled) return
     setConfirming(request)
-    setSendWhatsApp(false)
-    // Read each time a dialog opens, so it says what is saved now.
-    setWhatsapp('unknown')
-    api.getWhatsAppPreferences().then(p => setWhatsapp(certificateWhatsAppState(p))).catch(() => setWhatsapp('unknown'))
     if (request.kind === 'all' || request.kind === 'checked_in') {
       setTotals(undefined)
       api.getRegistrationTotals().then(r => setTotals(r.stats)).catch(() => setTotals(null))
@@ -114,28 +182,51 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
 
   async function confirmGeneration(request: GenerationRequest) {
     if (!claimSubmission(submitted, request)) return
-    const send = sendWhatsApp && whatsapp !== 'off'   // the server applies every other condition
-    if (request.kind === 'single')        await issueSingle(request.registrationId, send)
-    else if (request.kind === 'selected') await createJob('selected', send, request.registrationIds)
-    else                                  await createJob(request.kind, send)
+    if (request.kind === 'single')        await issueSingle(request.registrationId)
+    else if (request.kind === 'selected') await createJob('selected', request.registrationIds)
+    else                                  await createJob(request.kind)
     setConfirming(null)
+  }
+
+  /** Moves between steps. Reads at most; generates and sends nothing. */
+  function goTo(next: GuidedStep) {
+    setStep(next); setErr(null); setNotice(null)
+  }
+
+  /** What the review says a run over a whole scope would do. Unknown for a hand-made selection or another scope. */
+  function expectedFor(request: GenerationRequest) {
+    if (request.kind !== scope || !review) return undefined
+    const eligible = review.summary.groups.eligible ?? 0
+    const created  = capacity ? Math.min(eligible, capacity.available) : eligible
+    return { created, exact: review.summary.exact, creditsLeft: capacity ? capacity.available - created : null, short: eligible - created || undefined }
   }
 
   function askForChosen() {
     const ids = [...chosen]
     askToGenerate(picker === 'single'
-      ? { kind: 'single', registrationId: ids[0], attendeeName: attendees?.find(a => a.id === ids[0])?.attendee.name ?? 'Selected attendee' }
+      ? { kind: 'single', registrationId: ids[0], attendeeName: people?.rows.find(a => a.registrationId === ids[0])?.name ?? 'Selected attendee' }
       : { kind: 'selected', registrationIds: ids })
   }
 
   function openPicker(mode: 'selected' | 'single') {
-    setPicker(mode); setErr(null); setChosen(new Set())
-    if (!attendees) {
-      api.getConfirmedAttendees()
-        .then(r => setAttendees(r.registrations.filter(x => x.status === 'confirmed')))
-        .catch(e => setErr(e.message))
-    }
+    setPicker(mode); setErr(null); setSearch('')
+    if (mode === 'single') setChosen(new Set())   // a selection made in the Participants step is kept for "Selected"
+    setPeople(null)
+    void loadPeople(null)
   }
+
+  async function loadPeople(cursor: string | null) {
+    try {
+      const r = await api.listEligibility(query, 'eligible', cursor)
+      setPeople(prev => ({ rows: [...(cursor ? prev?.rows ?? [] : []), ...r.rows], cursor: r.nextCursor }))
+    } catch (e) { setErr(e instanceof Error ? e.message : 'The participants could not be loaded.') }
+  }
+
+  const toggle = (id: string) => setChosen(prev => { const n = new Set(prev); if (!n.delete(id)) n.add(id); return n })
+  /** One line per registration: a team's members are generated together. */
+  const pickable = [...new Map((people?.rows ?? []).map(r => [r.registrationId, r])).values()]
+    .filter(r => !search.trim() || `${r.name} ${r.ticketCode}`.toLowerCase().includes(search.trim().toLowerCase()))
+  const teamSize = (id: string) => people?.rows.filter(r => r.registrationId === id).length ?? 1
 
   async function cancelJob(jobId: string) {
     try { await api.cancelJob(jobId); await refreshJobs() } catch { /* ignore */ }
@@ -143,110 +234,119 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
 
   return (
     <div className="space-y-6">
-      {/* Generate controls */}
-      <div className="rounded-xl border border-border bg-card p-5">
-        <h3 className="text-[14px] font-semibold text-foreground">Generate Certificates</h3>
-        <p className="mt-1 text-[13px] text-muted-foreground">Requires an active template (set one in Templates).</p>
-
-        {gate.message && (
-          <p
-            role={gate.blocked ? 'alert' : 'status'}
-            data-testid="certificate-capacity-gate"
-            className={cn(
-              'mt-3 flex items-start gap-1.5 rounded-lg border px-3 py-2 text-[12.5px]',
-              gate.tone === 'warning' ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-border bg-muted/30 text-muted-foreground',
-            )}
-          >
-            {gate.tone === 'warning'
-              ? <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-              : <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />}
-            <span>
-              {gate.message}{' '}
-              {gate.href && (
-                <a href={gate.href} className="font-semibold text-primary underline underline-offset-2">{LICENSE_SERVICES_CTA}</a>
-              )}
-            </span>
-          </p>
-        )}
-
-        <div className="mt-4 grid gap-4 sm:grid-cols-2">
-          <div>
-            <FieldLabel>Certificate Type</FieldLabel>
-            <select className={selectCls} value={certType} onChange={e => setCertType(e.target.value as CertificateType)}>
-              {CERTIFICATE_TYPES.map(t => <option key={t} value={t}>{CERTIFICATE_TYPE_LABELS[t]}</option>)}
-            </select>
-          </div>
-          {/* Delivery is NOT a generation option. Sending lives in Recipients, where the
-              operator can see what exists, filter it, and retry only what failed. */}
-          <div className="flex items-end gap-2 rounded-lg border border-border bg-muted/30 px-4 py-2">
-            <Mail className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-            <span className="text-[13px] text-muted-foreground">
-              Not emailed here — send from the <strong className="font-medium text-foreground">Recipients</strong> tab.
-            </span>
-          </div>
-        </div>
-
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => askToGenerate({ kind: 'all' })}><Users className="size-3.5" /> All confirmed</button>
-          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => askToGenerate({ kind: 'checked_in' })}><UserCheck className="size-3.5" /> Checked-in</button>
-          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => openPicker('selected')}><ListChecks className="size-3.5" /> Selected…</button>
-          <button type="button" className={btnGhost} disabled={busy || gate.blocked} onClick={() => openPicker('single')}><User className="size-3.5" /> Single…</button>
-        </div>
-
-        {notice && <p className="mt-3 text-[13px] text-emerald-600">{notice}</p>}
-        {err && <div className="mt-3"><ErrorBox message={err} /></div>}
-      </div>
-
-      {/* Attendee picker */}
-      {picker && (
-        <div className="rounded-xl border border-border bg-card p-5">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-[14px] font-semibold text-foreground">{picker === 'single' ? 'Pick an attendee' : 'Select attendees'}</h3>
-            <IconButton type="button" onClick={() => setPicker(null)}><X className="size-4" /></IconButton>
-          </div>
-          {!attendees ? <Loader2 className="size-5 animate-spin text-muted-foreground" /> : attendees.length === 0 ? (
-            <p className="text-[13px] text-muted-foreground">No confirmed attendees.</p>
-          ) : (
-            <>
-              <div className="max-h-72 divide-y divide-border overflow-y-auto rounded-lg border border-border">
-                {attendees.map(a => (
-                  <label key={a.id} className="flex cursor-pointer items-center gap-3 px-3 py-2 hover:bg-muted/30">
-                    <input
-                      type={picker === 'single' ? 'radio' : 'checkbox'} name="attendee"
-                      checked={chosen.has(a.id)}
-                      onChange={() => setChosen(prev => {
-                        if (picker === 'single') return new Set([a.id])
-                        const n = new Set(prev); n.has(a.id) ? n.delete(a.id) : n.add(a.id); return n
-                      })}
-                    />
-                    <span className="flex-1 truncate text-[13px] text-foreground">{a.attendee.name}</span>
-                    <span className="truncate text-[12px] text-muted-foreground">{a.attendee.email}</span>
-                  </label>
-                ))}
-              </div>
-              <div className="mt-3 flex items-center gap-3">
-                <button type="button" className="flex items-center gap-2 rounded-xl bg-primary px-4 py-2 text-[14px] font-semibold text-white hover:opacity-90 disabled:opacity-60"
-                  disabled={busy || gate.blocked || chosen.size === 0}
-                  onClick={askForChosen}>
-                  {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-                  {picker === 'single' ? 'Generate certificate' : `Generate for ${chosen.size} selected`}
-                </button>
-              </div>
-            </>
+      <div className="rounded-2xl border border-border bg-card p-4 sm:p-6">
+        <Stepper step={step} state={guided} onStep={goTo} />
+        <div className="mt-6">
+          {step === 'allowance' && <AllowanceStep capacity={capacity} message={gate.message} href={gate.href} />}
+          {step === 'template' && (
+            <TemplateStep api={api} eventId={eventId} templates={templates}
+              onChanged={() => { setReviewed(null); api.getTemplates().then(r => setTemplates(r.templates)).catch(() => setTemplates(null)) }} />
           )}
+          {step === 'participants' && (
+            <ParticipantsStep api={api} query={query} review={review} onQuery={changeQuery} onRetry={() => setReviewed(null)} chosen={chosen} onToggle={toggle} />
+          )}
+          {step === 'approve' && <ApproveStep api={api} review={review} approved={approved} onApprove={setApproved} onRetry={() => setReviewed(null)} />}
+
+          {step === 'generate' && (
+            <section>
+              <StepHeading title="Generate certificates">
+                {CERTIFICATE_TYPE_LABELS[certType]} certificates{programs && review?.hasPrograms ? ', or the type a matching program sets' : ''}. You are asked to confirm before anything starts. Nothing is sent: delivery is the next step.
+              </StepHeading>
+              {!defaults.enabled && <div className="mb-4" data-testid="certificates-disabled-note"><Note tone="warning">{CERTIFICATES_SWITCHED_OFF_MESSAGE}</Note></div>}
+              {defaults.enabled && blocker && (
+                <div className="mb-4" data-testid="certificate-capacity-gate">
+                  <Note tone={blocked ? 'warning' : 'info'}>
+                    {blocker.message}{' '}
+                    {gate.blocked && gate.href
+                      ? <a href={gate.href} className="font-semibold text-primary underline underline-offset-2">{LICENSE_SERVICES_CTA}</a>
+                      : blocker.message !== 'Loading…' && <button type="button" className="font-semibold text-primary underline underline-offset-2" onClick={() => goTo(blocker.step)}>Go to {GUIDED_STEPS.find(s => s.id === blocker.step)!.label}</button>}
+                  </Note>
+                </div>
+              )}
+              {!blocker && review && (
+                <p className="mb-4 text-[13.5px] leading-relaxed text-foreground">
+                  <strong className="font-semibold">{review.summary.exact ? '' : 'About '}{(review.summary.groups.eligible ?? 0).toLocaleString('en-IN')}</strong> new,{' '}
+                  {(review.summary.groups.already_issued ?? 0).toLocaleString('en-IN')} already issued.
+                  {capacity && <> {capacity.available.toLocaleString('en-IN')} credit{capacity.available === 1 ? '' : 's'} available{capacity.available < (review.summary.groups.eligible ?? 0) ? ', so only that many can be generated now; the rest can follow when you buy more' : ''}.</>}
+                </p>
+              )}
+              <div className="grid gap-2 sm:flex sm:flex-wrap">
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => askToGenerate({ kind: 'all' })}><Users className="size-3.5" /> All confirmed</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => askToGenerate({ kind: 'checked_in' })}><UserCheck className="size-3.5" /> Checked-in</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => openPicker('selected')}><ListChecks className="size-3.5" /> Selected…</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => openPicker('single')}><User className="size-3.5" /> Single…</button>
+              </div>
+
+              {/* Attendee picker */}
+              {picker && (
+                <div className="mt-5 border-t border-border pt-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <h4 className="text-[14px] font-semibold text-foreground">{picker === 'single' ? 'Pick an attendee' : 'Select attendees'}</h4>
+                    <IconButton type="button" aria-label="Close" onClick={() => setPicker(null)}><X className="size-4" /></IconButton>
+                  </div>
+                  {!people ? <Loader2 className="size-5 animate-spin text-muted-foreground" /> : (
+                    <>
+                      <input className={cn(inputCls, 'mb-2 sm:max-w-xs')} aria-label="Search the loaded names" placeholder="Search name or ticket code" value={search} onChange={e => setSearch(e.target.value)} />
+                      {pickable.length === 0 && <p className="py-2 text-[13px] text-muted-foreground">{people.cursor ? 'No match in the names loaded so far.' : 'Nobody here needs a new certificate.'}</p>}
+                      <div className="max-h-72 divide-y divide-border overflow-y-auto rounded-lg border border-border">
+                        {pickable.map(a => (
+                          <label key={a.registrationId} className="flex min-h-11 cursor-pointer items-center gap-3 px-3 py-2 hover:bg-muted/30">
+                            <input
+                              type={picker === 'single' ? 'radio' : 'checkbox'} name="attendee"
+                              checked={chosen.has(a.registrationId)}
+                              onChange={() => (picker === 'single' ? setChosen(new Set([a.registrationId])) : toggle(a.registrationId))}
+                            />
+                            <span className="min-w-0 flex-1 break-words text-[13px] text-foreground">{a.name}{teamSize(a.registrationId) > 1 && <span className="text-muted-foreground"> and {teamSize(a.registrationId) - 1} more in the team</span>}</span>
+                            <span className="shrink-0 text-[12px] text-muted-foreground">{a.ticketCode}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-9')} disabled={busy || locked || chosen.size === 0} onClick={askForChosen}>
+                          {busy ? <Loader2 className="size-4 animate-spin" /> : null}
+                          {picker === 'single' ? 'Generate certificate' : `Generate for ${chosen.size} selected`}
+                        </button>
+                        {people.cursor && <button type="button" className={btnGhost} onClick={() => void loadPeople(people.cursor)}>Load more</button>}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {step === 'deliver' && <DeliverStep api={api} onRecipients={() => onNav('recipients')} />}
         </div>
-      )}
+
+        {notice && <p role="status" className="mt-4 text-[13px] text-emerald-700">{notice}</p>}
+        {err && <div role="alert" className="mt-4"><ErrorBox message={err} /></div>}
+        <StepNav step={step} onStep={goTo} />
+      </div>
 
       {confirming && (
         <GenerateConfirmDialog
-          request={confirming} certificateType={certType} totals={totals} whatsapp={whatsapp} processing={busy}
-          sendWhatsApp={sendWhatsApp} onSendWhatsApp={setSendWhatsApp}
+          request={confirming} certificateType={certType} totals={totals} templateName={templateName} programs={programs && !!review?.hasPrograms} expected={expectedFor(confirming)} processing={busy}
           onCancel={() => setConfirming(null)} onConfirm={() => void confirmGeneration(confirming)}
         />
       )}
 
-      {/* Jobs monitor */}
-      <div>
+      {/* A refusal the organizer can answer: nothing has started, and Cancel keeps it that way. */}
+      {asking && (
+        <Dialog
+          open onClose={() => setAsking(null)} title={asking.question.title}
+          footer={
+            <div className="flex w-full flex-col-reverse gap-2 sm:w-auto sm:flex-row">
+              <button type="button" className={`${btnGhost} min-h-11 sm:min-h-9 sm:px-4`} onClick={() => setAsking(null)}>Cancel</button>
+              <button type="button" className={`${btnPrimary} min-h-11 sm:min-h-9`} onClick={() => { const { go } = asking; setAsking(null); void go() }}>{asking.question.confirmLabel}</button>
+            </div>
+          }
+        >
+          <p className="text-[13.5px] leading-relaxed text-muted-foreground">{asking.question.message}</p>
+        </Dialog>
+      )}
+
+      {/* Jobs monitor — where runs are followed, retried and resumed. */}
+      {(step === 'generate' || jobs.some(j => j.status === 'pending' || j.status === 'processing')) && <div>
         <div className="mb-3 flex items-center justify-between">
           <h3 className="text-[14px] font-semibold text-foreground">Bulk Jobs</h3>
           <button type="button" className={btnGhost} onClick={refreshJobs}><RefreshCw className="size-3.5" /> Refresh</button>
@@ -258,12 +358,17 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
             {jobs.map(j => {
               const pct = j.counts.total ? Math.round((j.counts.processed / j.counts.total) * 100) : 0
               const active = j.status === 'pending' || j.status === 'processing'
+              const outcome = certificateJobOutcome(j)
+              const failures = j.failures ?? []
+              const unlisted = (j.results?.failed ?? 0) - failures.length
               return (
                 <div key={j.jobId} className="rounded-xl border border-border bg-card p-4">
                   <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <Badge tone={jobTone[j.status]}>{CERTIFICATE_JOB_STATUS_LABELS[j.status]}</Badge>
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                      <Badge tone={outcome.tone}>{outcome.label}</Badge>
+                      <span className="text-[13px] text-foreground">{CERTIFICATE_TYPE_LABELS[j.certificateType]}{j.programs && !j.assignmentFilter ? ' + programs' : ''}</span>
                       <span className="text-[13px] text-muted-foreground capitalize">{j.scope.replace('_', ' ')}</span>
+                      {j.templateName && <span className="text-[12px] text-muted-foreground">{j.templateName}{j.templateVersion ? ` · design version ${j.templateVersion}` : ''}</span>}
                     </div>
                     <div className="flex items-center gap-1.5">
                       {active && <button type="button" className={btnGhost} onClick={() => drive(j.jobId)}><Play className="size-3.5" /> Process</button>}
@@ -273,11 +378,22 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
                   <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-muted">
                     <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
                   </div>
-                  <div className="mt-2 flex gap-4 text-[12px] text-muted-foreground">
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-muted-foreground">
                     <span>Processed {j.counts.processed}/{j.counts.total}</span>
-                    <span className="text-emerald-600">✓ {j.counts.succeeded}</span>
-                    <span className="text-red-600">✗ {j.counts.failed}</span>
+                    {j.results
+                      ? outcome.lines.map(l => <span key={l.label} className={LINE_TONE[l.tone]}>{l.label} <strong className="font-semibold">{l.count.toLocaleString('en-IN')}</strong></span>)
+                      : <><span className="text-emerald-600">✓ {j.counts.succeeded}</span><span className="text-red-600">✗ {j.counts.failed}</span></>}
                   </div>
+                  {outcome.credits && <p className="mt-1 text-[12px] text-muted-foreground">{outcome.credits}</p>}
+                  {failures.length > 0 && (
+                    <details className="mt-2 text-[12px]">
+                      <summary className="cursor-pointer font-medium text-foreground">Why some failed</summary>
+                      <ul className="mt-1.5 max-h-48 space-y-1 overflow-y-auto text-muted-foreground">
+                        {failures.map((f, i) => <li key={`${f.registrationId}-${i}`}><span className="font-medium text-foreground">{f.name}</span> — {f.reason}</li>)}
+                        {unlisted > 0 && <li>and {unlisted.toLocaleString('en-IN')} more</li>}
+                      </ul>
+                    </details>
+                  )}
                   {j.error && (
                     <p className="mt-1 text-[12px] text-red-600">
                       {j.error}
@@ -293,7 +409,7 @@ export default function IssueBulkPanel({ api }: { api: CertApi }) {
             })}
           </div>
         )}
-      </div>
+      </div>}
     </div>
   )
 }

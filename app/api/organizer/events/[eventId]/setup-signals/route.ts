@@ -92,7 +92,8 @@ export async function GET(
 
   const [certGenerated, certEligible, identifierCfg, sessionCount, couponCount, waitlistCount] =
     await Promise.all([
-      settle(certBase.count().get().then(s => s.data().count)),
+      // Without the replaced ones: a reissue is not a second participant served.
+      settle(Promise.all([certBase.count().get(), certBase.where('status', '==', 'replaced').count().get()]).then(([all, gone]) => all.data().count - gone.data().count)),
       settle(
         adminDb.collection('registrations')
           .where('eventSlug', '==', slug)

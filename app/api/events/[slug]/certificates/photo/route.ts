@@ -87,7 +87,7 @@ async function context(req: NextRequest, slug: string, opts: { write: boolean })
   // The certificate is the ownership boundary — loaded server-side, every time.
   const cert = await getCertificate(certificateId)
   if (!cert || cert.eventSlug !== slug) return { error: fail('unauthorized') }
-  if (cert.status === 'revoked' || cert.revokedAt) return { error: fail('forbidden') }
+  if (cert.status === 'revoked' || cert.status === 'replaced' || cert.revokedAt) return { error: fail('forbidden') }
 
   if (grant.registrationId !== cert.registrationId) return { error: fail('forbidden') }
 

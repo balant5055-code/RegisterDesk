@@ -19,6 +19,7 @@ import { Timestamp } from 'firebase-admin/firestore'
 import { adminDb }              from '@/lib/firebase/admin'
 import { updateEmailLog }       from '@/lib/email-logs/write'
 import { addToSuppressionList, suppressEmailPlatformWide } from '@/lib/firebase/firestore/emailSuppressionList'
+import { applyCertificateEmailEvent } from '@/lib/certificates/emailEvents'
 import { snsUrl, isValidSigningCertUrl, allowedSesTopics, snsSignatureAlgorithm } from '@/lib/email/snsSecurity'
 
 export const dynamic     = 'force-dynamic'
@@ -143,6 +144,12 @@ async function matchLogs(messageId: string, recipients: string[]): Promise<Map<s
     }
   }
   return matched
+}
+
+/** `null` event ⇒ only look whether this is a certificate email. Never fails the webhook. */
+async function certificateEvent(messageId: string, event: 'delivered' | 'bounced' | null) {
+  if (event === null) return null
+  return applyCertificateEmailEvent(messageId, event).catch(err => { console.error('[ses-webhook] certificate update failed:', err instanceof Error ? err.message : err); return null })
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
@@ -275,7 +282,11 @@ async function handleNotification(sns: Record<string, unknown>): Promise<NextRes
 
     // Reconcile the Communication Log as before. Organizer-scoped suppression is kept
     // as well, so an organizer's own broadcast pre-filter stays correct.
-    const matched = await matchLogs(messageId, recipients)
+    // CERT-P4 — a certificate email has no log row: its message id is on the certificate. Found there, the address
+    // fallback is not used (it would mark some unrelated message to the same person as failed).
+    const certificate = await certificateEvent(messageId, kind === 'Complaint' ? 'delivered' : isPermanent ? 'bounced' : null)
+    if (certificate && isPermanent) await addToSuppressionList(certificate.email, certificate.organizerUid, reason).catch(() => { /* best-effort */ })
+    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients)
     for (const [logId, d] of matched) {
       // RD-INTEG — only a PERMANENT bounce is a failed delivery. A transient bounce (mailbox
       // full, throttled) is retried by SES, and a complaint means the mail WAS delivered: both
@@ -294,7 +305,8 @@ async function handleNotification(sns: Record<string, unknown>): Promise<NextRes
 
   if (kind === 'Delivery') {
     const recipients = event.delivery?.recipients ?? event.mail?.destination ?? []
-    const matched = await matchLogs(messageId, recipients)
+    const certificate = await certificateEvent(messageId, 'delivered')
+    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients)
     for (const [logId, d] of matched) {
       if (d.status !== 'failed') await updateEmailLog(logId, 'delivered')   // never override a bounce
     }

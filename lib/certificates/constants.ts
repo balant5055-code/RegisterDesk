@@ -23,6 +23,8 @@ export const COLLECTIONS = {
   SETTINGS: 'certificateSettings',
   /** certificateTemplates/{templateId|eventId} — design (Phase 4). */
   TEMPLATES: 'certificateTemplates',
+  /** certificateTemplateVersions/{templateId}_{hash} — immutable designs that were used (templateVersions.ts). */
+  TEMPLATE_VERSIONS: 'certificateTemplateVersions',
   /** certificates/{certificateId} — generated certificate records (Phase 5). */
   CERTIFICATES: 'certificates',
   /** certificateJobs/{jobId} — bulk generation jobs (Phase 7). */
@@ -41,6 +43,12 @@ export const COLLECTIONS = {
    * collection would make `counts` ambiguous on both surfaces.
    */
   EMAIL_JOBS: 'certificateEmailJobs',
+  /** certificateDeliveryTargets/{set}_{n} — exactly which certificates a confirmed delivery covers (deliveryJob.ts). */
+  DELIVERY_TARGETS: 'certificateDeliveryTargets',
+  /** certificateDeliveryLocks/{eventId} — the one delivery an event may have running. */
+  DELIVERY_LOCKS: 'certificateDeliveryLocks',
+  /** certificateHistory — append-only lifecycle audit; outlives the certificates it describes (history.ts). */
+  HISTORY: 'certificateHistory',
 } as const
 
 export type CertificateCollection = (typeof COLLECTIONS)[keyof typeof COLLECTIONS]
@@ -90,6 +98,7 @@ export const CERTIFICATE_STATUS_LABELS: Record<CertificateStatus, string> = {
   generated: 'Generated',
   emailed:   'Emailed',
   revoked:   'Revoked',
+  replaced:  'Replaced',
   failed:    'Failed',
 }
 

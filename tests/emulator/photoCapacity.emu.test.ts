@@ -318,4 +318,23 @@ describeEmu('RD-PHOTO-01 · event photo capacity (real Firestore)', () => {
     const f = await gate.readEventPhotoCapacity(U, draftId)
     expect(f).toMatchObject({ capacity: 4, used: 2, stored: 1, inFlight: 1, remaining: 2 })
   }, T)
+
+  it('RD-E360-P5 · photos restricted by a Super Admin: no upload URL, no registration of one already issued, nothing used', async () => {
+    const { draftId, slug, galleryId } = await event('restricted', { photos: 4 })
+    const other = await event('unrestricted', { photos: 4 })
+    const restrict = (service: string, restricted: boolean) => put(`eventAdminControls/${slug}`, { serviceRestrictions: { [service]: { restricted } } })
+    const p = await prep(galleryId)                                       // issued BEFORE the restriction
+    expect(p.status).toBe(200)
+    await restrict('media', true)
+    const r = (p.body.renditions as { rendition: string; path: string }[])[0]
+    const finish = () => complete(post({ assetId: p.body.assetId, galleryId, checksum: 'a'.repeat(64), renditions: [{ rendition: r.rendition, path: r.path, width: 10, height: 10 }] })).then(json)
+    expect(await finish()).toMatchObject({ status: 403, body: { code: 'SERVICE_RESTRICTED' } })
+    expect(await prep(galleryId)).toMatchObject({ status: 403, body: { code: 'SERVICE_RESTRICTED', error: expect.stringContaining('restricted') } })
+    expect([await count(draftId, 'ready'), await count(draftId, 'pending')]).toEqual([0, 1])
+    expect((await adminDb.doc(`eventServiceAllowances/${draftId}`).get()).data()!.media).toMatchObject({ purchased: 4, consumed: 0 })
+    expect((await upload(other.galleryId)).status).toBe(201)              // another event is untouched
+    await restrict('whatsapp', true)                                      // another SERVICE restricted ⇒ photos work
+    expect((await finish()).status).toBe(201)
+    expect((await upload(galleryId)).status).toBe(201)
+  }, T)
 })

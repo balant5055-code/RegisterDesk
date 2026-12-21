@@ -6,7 +6,7 @@
 // (fire-and-forget — the admin action never fails if email fails).
 
 import { NextRequest, NextResponse } from 'next/server'
-import { financialViewFor } from '@/lib/admin/financialGuard'
+import { financialViewFor, parseFinancialReason, reasonErrorResponse, requireSuperAdmin } from '@/lib/admin/financialGuard'
 import { adminDb }                   from '@/lib/firebase/admin'
 import { resolveAdminUid }           from '@/lib/admin/auth'
 import { readFeeCollection }         from '@/lib/fees/explicitFeeModel'
@@ -40,8 +40,10 @@ function eventTitle(d: Record<string, unknown>): string {
 }
 
 export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
-  const adminUid = await resolveAdminUid(req.headers.get('authorization'))
-  if (!adminUid) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  // RD-E360-P5 — a governance decision: Super Admin only.
+  const guard = await requireSuperAdmin(req)
+  if (guard.response) return guard.response
+  const adminUid = guard.uid
 
   const { slug } = await ctx.params
 
@@ -54,25 +56,37 @@ export async function PATCH(req: NextRequest, ctx: RouteContext): Promise<NextRe
     return NextResponse.json({ error: "action must be 'take_down', 'restore', or 'under_review'" }, { status: 400 })
   }
   const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+  // RD-E360-P7 — marking an event under review needs a reason. A takedown and a restore still accept an empty one.
+  if (action === 'under_review') {
+    const r = parseFinancialReason(reason)
+    if (!r.ok) return reasonErrorResponse(r)
+  }
 
-  const result = await applyModeration({
-    collection:  'events',
-    slug,
-    action,
-    adminUid,
-    reason,
-    auditAction: AUDIT_ACTION[action],
-    entityType:  'event',
-    titleOf:     eventTitle,
-  })
+  let result: Awaited<ReturnType<typeof applyModeration>>
+  try {
+    result = await applyModeration({
+      collection:  'events',
+      slug,
+      action,
+      adminUid,
+      reason,
+      auditAction: AUDIT_ACTION[action],
+      entityType:  'event',
+      titleOf:     eventTitle,
+    })
+  } catch (err) {
+    console.error('[admin/events] moderation failed', err instanceof Error ? err.name : typeof err)
+    return NextResponse.json({ error: 'Could not save the decision. Nothing was changed.' }, { status: 500 })
+  }
 
   if (!result.ok) return NextResponse.json({ error: 'Event not found' }, { status: 404 })
 
-  await notifyOrganizerModeration(result.organizerUid, 'event', action, result.title, reason)
+  if (!result.unchanged) await notifyOrganizerModeration(result.organizerUid, 'event', action, result.title, reason)
 
   return NextResponse.json({
     slug,
     moderationStatus: result.newStatus,
+    ...(result.unchanged ? { unchanged: true } : {}),
   } satisfies AdminModerationPatchResponse)
 }
 

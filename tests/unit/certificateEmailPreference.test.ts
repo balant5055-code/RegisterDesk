@@ -81,7 +81,7 @@ describe('one enforcement point that no path can bypass', () => {
     expect(code(read('app/api/organizer/events/[eventId]/certificates/email/route.ts'))).toContain("if (result.reason === 'suppressed') {")
     const admin = code(read('app/api/admin/certificates/[certificateId]/resend-email/route.ts'))
     expect(admin).toContain("if (r.reason === 'suppressed') return NextResponse.json({ error: r.error, suppressed: true }, { status: 409 })")
-    expect(admin).toContain('emailCertificate(cert, { force: true })')
+    expect(admin).toContain('emailCertificate(cert, { force: true, actorUid: adminUid, minGapMs: 60_000 })')
   })
 })
 
@@ -108,7 +108,7 @@ describe('what the preference never touches', () => {
   })
   it('the email template and its content are unchanged (same notification type, same payload fields)', () => {
     const email = code(read('lib/certificates/email.ts'))
-    expect(email).toMatch(/notificationEngine\.send\(NotificationType\.CERTIFICATE_READY, \{\s*to,\s*attendeeName:\s*certificate\.attendeeName,\s*eventName:\s*certificate\.eventName,\s*certificateId: certificate\.certificateId,\s*eventSlug:\s*certificate\.eventSlug,\s*certificateCenterUrl,\s*verifyUrl,\s*subject,\s*message,\s*\}, emailProviderName\)/)
+    expect(email).toMatch(/notificationEngine\.send\(NotificationType\.CERTIFICATE_READY, \{\s*to,\s*attendeeName:\s*certificate\.attendeeName,\s*eventName:\s*certificate\.eventName,\s*certificateId: certificate\.certificateId,\s*eventSlug:\s*certificate\.eventSlug,\s*certificateCenterUrl,\s*verifyUrl,\s*subject,\s*message,\s*\}, emailProviderName, \{ eventSlug: certificate\.eventSlug \}\)/)   // RD-E360-P5: names its event, so a Super Admin's email restriction applies
   })
 })
 

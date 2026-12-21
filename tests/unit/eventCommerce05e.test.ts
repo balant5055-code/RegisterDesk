@@ -157,11 +157,13 @@ describe('Fee Collection Method UI: License & Services only, saved on the server
 describe('a submitted event’s purchase quantities', () => {
   it('start LOCKED; the one unlock reveals capacity AND every service quantity together', () => {
     expect(LSS).toContain('const [editing, setEditing] = useState(false)')
-    expect(LSS).toContain('const locked = isSubmitted && !editing')
-    expect(LSS).toContain('{!locked && <section aria-labelledby="license-capacity-heading">')
-    expect(LSS).toContain('open={payg.whatsappEnabled && !locked}')
-    expect(LSS).toContain('open={payg.certEnabled && !locked}')
-    expect(LSS).toContain('open={mediaOpen && !locked}')
+    // CERT-P1 — and it stays locked while the server sells nothing for the event, whatever link opened it
+    expect(LSS).toContain('const unlocked = editing && !nothingOnSale')
+    expect(LSS).toContain('const locked = isSubmitted && !unlocked')
+    expect(LSS).toContain('{!locked && !certificatesOnly && <section aria-labelledby="license-capacity-heading">')
+    expect(LSS).toContain('open={payg.whatsappEnabled && !locked && !certificatesOnly}')
+    expect(LSS).toContain('open={(payg.certEnabled || certificatesOnly) && !locked}')
+    expect(LSS).toContain('open={mediaOpen && !locked && !certificatesOnly}')
     expect((LSS.match(/'Unlock to edit'/g) ?? []).length).toBe(1)            // no per-service unlocks
   })
   it('Cancel discards ONLY the pending selection and re-locks — no request, no write', () => {

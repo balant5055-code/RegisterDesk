@@ -46,7 +46,7 @@ describe('RD-CERT-CAPACITY-UX-01 · server contract and scope', () => {
     expect(helper).toContain("decideReserve(ledger, false, 'certificates', 1).mode")
     expect(helper).toContain("mode === 'allowance' ? 'available'")
     const s = read('app/api/organizer/events/[eventId]/certificates/stats/route.ts')
-    expect(s).toContain('await readCertificateCapacity(eventId).catch(() => null)')   // unreadable ⇒ null (unknown)
+    expect(s).toContain('readCertificateCapacity(eventId).catch(() => null)')   // unreadable ⇒ null (unknown)
     expect(read('lib/certificates/generate.ts')).toContain('throw new CertificateAllowanceExhaustedError()')
   })
   it('the issue route keeps 402 and adds a machine-readable code', () => {
@@ -56,7 +56,9 @@ describe('RD-CERT-CAPACITY-UX-01 · server contract and scope', () => {
   it('only the Issue & Bulk panel is gated — every generate control', () => {
     const p = read('components/certificates/hub/IssueBulkPanel.tsx')
     expect(p).toContain('const gate = certificateIssueGate(capacity)')
-    expect(p.match(/disabled=\{busy \|\| gate\.blocked/g)?.length).toBe(5)
+    expect(p).toContain('const blocked = gate.blocked || !defaults.enabled')   // CERT-P2: or switched off in Settings
+    expect(p).toContain('const locked = blocked || !!blocker')   // CERT-P3: and the design has to be approved
+    expect(p.match(/disabled=\{busy \|\| locked/g)?.length).toBe(5)
   })
   it.each([
     'components/certificates/hub/RecipientsPanel.tsx',

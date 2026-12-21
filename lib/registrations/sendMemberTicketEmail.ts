@@ -55,7 +55,7 @@ export async function sendMemberTicketEmail(registrationId: string, memberId: st
       registrationId,
       ticketPageUrl:  `${base}${links.pageUrl}`,
       pdfDownloadUrl: `${base}${links.pdfUrl}`,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: t.view.eventSlug })
     if (result.success) {
       await adminDb.collection('registrationMembers').doc(memberId).update({ ticketEmailSentAt: new Date() }).catch(() => undefined)
       return { kind: 'sent' }

@@ -101,120 +101,50 @@ describe('api.processEmailJob', () => {
 
 // ─── 2 · the panel actually drives it ────────────────────────────────────────
 
-describe('startJob drives the job it just created', () => {
-  it('creates, then processes', () => {
-    // Scoped to startJob's own body: `processEmailJob` also appears EARLIER in the file, in
-    // the poll loop, so searching the whole panel would compare the wrong two positions.
-    const body    = PANEL.slice(PANEL.indexOf('async function startJob'))
-    const create  = body.indexOf('api.createEmailJob(')
-    const process = body.indexOf('api.processEmailJob(')
-    expect(create).toBeGreaterThan(-1)
-    expect(process).toBeGreaterThan(-1)
-    expect(create).toBeLessThan(process)      // enqueue first, then start
+// CERT-P4 — a delivery is started only by confirming its review (DeliverDialog → POST …/delivery). The panel then
+// drives the job it was given, exactly as before, with the cron as the guarantee.
+describe('a confirmed delivery is driven from the page', () => {
+  const DIALOG = code(read('components/certificates/hub/DeliverDialog.tsx'))
+  it('the dialog starts exactly one delivery, with the numbers it showed and one key for as long as it is open', () => {
+    expect(DIALOG.match(/api\.startDelivery\(/g)).toHaveLength(1)
+    expect(DIALOG).toContain('confirm: { email: plan.email.toSend, whatsapp: plan.whatsapp.toSend }, requestKey')
+    expect(DIALOG).toContain('const [requestKey] = useState(() => crypto.randomUUID())')
+    expect(DIALOG).toContain('if (!plan || started.current) return')
   })
-
-  it('drives the job it just created — not a re-read or a second job', () => {
-    expect(PANEL).toContain('api.processEmailJob(created.jobId)')
-    // Exactly ONE create call: a retry must never enqueue a duplicate job.
-    expect(PANEL.match(/api\.createEmailJob\(/g)).toHaveLength(1)
+  it('the panel never creates a job and never reaches past the API client', () => {
+    expect(PANEL).not.toMatch(/createEmailJob|startDelivery|emailCertificate\(/)
+    for (const forbidden of ['firebase-admin', 'processEmailJobChunk', 'lib/certificates/email']) expect(PANEL, forbidden).not.toContain(forbidden)
   })
-
-  it('never reaches past the API client into the server internals', () => {
-    for (const forbidden of ['claimCertificateEmail', 'adminDb', 'firebase-admin', "from '@/lib/certificates/email'"]) {
-      expect(PANEL, forbidden).not.toContain(forbidden)
-    }
-    // `emailCertificate` DOES appear — as `api.emailCertificate`, the existing single-row
-    // Send/Resend action. Every occurrence must go through the client, never the server fn.
-    for (const m of PANEL.matchAll(/(\w*\.?)emailCertificate\(/g)) {
-      expect(m[1], `bare emailCertificate( at index ${m.index}`).toBe('api.')
-    }
-  })
-})
-
-// ─── 3 · the message must not outrun the work ────────────────────────────────
-
-describe('the success notice is earned, not assumed', () => {
-  const NOTICE = 'Delivery started. It continues on the server'
-
-  it('is set AFTER the process call, never in the create block', () => {
-    const process = PANEL.indexOf('api.processEmailJob(created.jobId)')
-    const notice  = PANEL.indexOf(NOTICE)
-    expect(notice).toBeGreaterThan(-1)
-    expect(notice).toBeGreaterThan(process)
-  })
-
-  it('a failed process call reports a retry state instead of claiming success', () => {
-    // The job is still valid and cron-recoverable, so this is an honest "not yet", not a
-    // failure to create.
-    const tail = PANEL.slice(PANEL.indexOf('api.processEmailJob(created.jobId)'))
-    const catchAt = tail.indexOf('} catch {')
-    expect(catchAt).toBeGreaterThan(-1)
-    const handler = tail.slice(catchAt, catchAt + 400)
-    expect(handler).toContain('setErr(')
-    expect(handler).not.toContain(NOTICE)
-  })
-
-  it('a failed CREATE returns early — there is nothing to drive', () => {
-    const createBlock = PANEL.slice(PANEL.indexOf('api.createEmailJob('))
-    expect(createBlock.slice(0, 600)).toContain('return')
-  })
-})
-
-// ─── 4 · the poll loop drives too, safely ────────────────────────────────────
-
-describe('the poll loop advances the job and reads authoritative state', () => {
   it('processes, then GETs — the UI trusts the job document', () => {
-    const tick    = PANEL.slice(PANEL.indexOf('const tick = async ()'))
-    const process = tick.indexOf('api.processEmailJob(jobId)')
-    const get     = tick.indexOf('api.getEmailJob(jobId)')
-    expect(process).toBeGreaterThan(-1)
-    expect(get).toBeGreaterThan(process)
+    const tick = PANEL.slice(PANEL.indexOf('const tick = async'), PANEL.indexOf('void tick()'))
+    expect(tick.indexOf('api.processEmailJob(jobId)')).toBeGreaterThan(-1)
+    expect(tick.indexOf('api.getEmailJob(jobId)')).toBeGreaterThan(tick.indexOf('api.processEmailJob(jobId)'))
   })
-
-  it('the process call is best-effort — a failure must not stop the loop or the cron', () => {
+  it('the process call is best-effort, and only ONE chunk is in flight at a time', () => {
     expect(PANEL).toContain('api.processEmailJob(jobId).catch(() => {})')
-  })
-
-  it('only ONE chunk is in flight at a time', () => {
-    expect(PANEL).toContain('drivingRef')
-    const tick = PANEL.slice(PANEL.indexOf('const tick = async ()'))
+    const tick = PANEL.slice(PANEL.indexOf('const tick = async'), PANEL.indexOf('void tick()'))
     expect(tick).toContain('if (!live || drivingRef.current) return')
     expect(tick).toContain('drivingRef.current = true')
-    expect(tick).toContain('drivingRef.current = false')   // released in `finally`
+    expect(tick).toContain('drivingRef.current = false')
   })
-
-  it('stops at a terminal status', () => {
-    expect(PANEL).toContain("job.status !== 'pending' && job.status !== 'processing'")
-    expect(PANEL).toContain('clearInterval(pollRef.current)')
+  it('it drives only a running delivery, and stops at a terminal status', () => {
+    expect(PANEL).toContain('const jobId = job && jobActive(job) ? job.jobId : null')
+    expect(PANEL).toContain('if (!jobId) return')
+    expect(PANEL).toContain('clearInterval(timer)')
   })
-})
-
-// ─── 5 · nothing else about delivery changed ─────────────────────────────────
-
-describe('existing behaviour is preserved', () => {
-  it('all three scopes still start a job', () => {
-    for (const scope of ['unsent', 'failed', 'selected']) {
-      expect(PANEL, scope).toContain(`startJob('${scope}')`)
-    }
-  })
-
-  it('Retry Failed is untouched', () => {
-    expect(PANEL).toContain("startJob('failed')")
-    expect(PANEL).toContain('Retry failed')
-  })
-
   it('the cron driver remains the server-side guarantee', () => {
-    // The client must not be the only thing that can finish a job.
     const cron = read('app/api/cron/certificate-email-jobs/route.ts')
     expect(cron).toContain('processEmailJobChunk')
     expect(cron).toContain('listActiveEmailJobs')
   })
-
   it('the process route was reused, not replaced', () => {
     expect(API).toContain('/process')
-    // The client points at the route that already existed and is already authorized.
     const route = read('app/api/organizer/events/[eventId]/certificates/email-jobs/[jobId]/process/route.ts')
     expect(route).toContain("authorizeWorkspace(req, 'certificates')")
     expect(route).toContain('processEmailJobChunk(jobId)')
+  })
+  it('the unconfirmed job creation is gone from the API', () => {
+    expect(read('app/api/organizer/events/[eventId]/certificates/email-jobs/route.ts')).not.toMatch(/export async function POST/)
+    expect(API).not.toContain('createEmailJob')
   })
 })

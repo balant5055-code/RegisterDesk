@@ -167,7 +167,10 @@ function ModerationTable({ kind }: { kind: ContentTab }) {
       reason = (await prompt({ title: `Take down ${noun}`, message: `Reason for taking down this ${noun}:`, required: true, tone: 'danger' }))?.trim() ?? ''
       if (!reason) return
     } else if (action === 'under_review') {
-      reason = (await prompt({ title: 'Flag for review', message: 'Reason for review (optional):' }))?.trim() ?? ''
+      // The server requires a reason to mark an EVENT under review; for a campaign it is optional.
+      const answer = await prompt({ title: 'Flag for review', message: `Reason for review${kind === 'events' ? '' : ' (optional)'}:`, required: kind === 'events' })
+      if (answer === null) return
+      reason = answer.trim()
     } else if (!(await confirm({ title: `Restore ${noun}`, message: `Restore this ${noun}?` }))) {
       return
     }

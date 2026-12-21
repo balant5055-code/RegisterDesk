@@ -133,7 +133,7 @@ describeEmu('WhatsApp notification preferences: real code, stubbed Meta', () => 
   beforeEach(() => { Object.assign(h, { sends: [], uploads: 0, emails: [], platform: true, flag: true, teams: true, caller: UID, upload: null, send: null, onUpload: null, onSend: null }) })
   afterAll(async () => {
     for (const p of [...trees, `users/${UID}`, `users/${OTHER}`, `users/${MEMBER}`, `teamMembers/${P}-tm`]) await db.recursiveDelete(db.doc(p)).catch(() => null)
-    for (const col of ['communicationUsage', 'emailLogs', 'whatsappHolds', 'walletTransactions', 'broadcastCampaigns', 'whatsappBroadcastJobs', 'teamAuditLogs']) {
+    for (const col of ['certificates', 'communicationUsage', 'emailLogs', 'whatsappHolds', 'walletTransactions', 'broadcastCampaigns', 'whatsappBroadcastJobs', 'teamAuditLogs']) {
       for (const d of (await db.collection(col).where('organizerUid', '==', UID).get()).docs) await db.recursiveDelete(d.ref)
     }
   }, T)
@@ -333,6 +333,8 @@ describeEmu('WhatsApp notification preferences: real code, stubbed Meta', () => 
       h.sends = []
       const { d, slug } = await event({ off })
       const id = await registration(slug), certificateId = `${P}-c${++n}`
+      // CERT-P4 — the sender messages only about a certificate that exists and stands.
+      await db.doc(`certificates/${certificateId}`).set({ certificateId, registrationId: id, organizerUid: UID, eventSlug: slug, status: 'generated', attendeeName: 'Test Attendee', eventName: 'Sample Event' })
       const go = () => certs.sendCertificateWhatsApp({ certificateId, registrationId: id, organizerUid: UID, eventSlug: slug, attendeeName: 'Test Attendee', eventName: 'Sample Event' })
       await go()
       await eventually(() => logs(id), l => l.length > 0)
@@ -502,4 +504,67 @@ describeEmu('WhatsApp notification preferences: real code, stubbed Meta', () => 
     const covered: WhatsAppCategory[] = ['freeConfirmation', 'paidConfirmation', 'approvalConfirmation', 'qrTicket', 'teamMemberQr', 'certificateReady', 'eventCancellation', ...TYPES.map(t => t[0]), 'broadcastCustom']
     expect([...covered].sort()).toEqual([...STORED_WHATSAPP_CATEGORIES, 'eventCancellation'].sort())
   })
+
+  // ─── RD-E360-P5 · a Super Admin's WhatsApp restriction ─────────────────────────────
+
+  const RESTRICTED = 'Not sent — WhatsApp has been restricted for this event by RegisterDesk'
+  const restrict = async (slug: string, services: Record<string, boolean>) => {
+    trees.add(`eventAdminControls/${slug}`)
+    await db.doc(`eventAdminControls/${slug}`).set({ serviceRestrictions: Object.fromEntries(Object.entries(services).map(([s, restricted]) => [s, { restricted }])) })
+  }
+
+  it('restricted ⇒ no confirmation, certificate, member ticket or broadcast; nothing charged; the email goes; other services do not matter', async () => {
+    const { d, slug } = await event()
+    await restrict(slug, { whatsapp: true })
+    const id = await registration(slug)
+    await email.sendConfirmationEmail({ registrationId: id, ticketCode: 'TK', attendeeName: 'Test Attendee', attendeeEmail: 'a@rd.test', eventName: 'Sample Event', passName: 'Entry', rawDetails: {}, organizerUid: UID, eventSlug: slug } as never)
+    expect(await eventually(() => reg(id), r => !!r.whatsappStatus)).toMatchObject({ whatsappStatus: 'skipped_by_admin', whatsappFailureReason: RESTRICTED })
+    expect(h.emails).toHaveLength(1)
+    const rows = (await eventually(() => logs(id), l => l.some(x => x.channel === 'whatsapp'))).filter(x => x.channel === 'whatsapp')
+    expect(rows).toEqual([expect.objectContaining({ status: 'skipped', error: RESTRICTED, costPaise: 0 })])
+    await certs.sendCertificateWhatsApp({ certificateId: `${P}-cr`, registrationId: id, organizerUid: UID, eventSlug: slug, attendeeName: 'Test Attendee', eventName: 'Sample Event' })
+    const members = await team(slug, 1)
+    await member.deliverTeamMemberTicketQrs(await member.stageTeamMemberTicketQrs(members), Date.now() + 30_000)
+    for (const b of await boxes(members)) expect(b).toMatchObject({ status: 'skipped', skipReason: 'whatsapp_restricted_by_admin' })
+    expect((await create(slug, 'EVENT_UPDATED')).status).toBeGreaterThanOrEqual(400)
+    expect([h.sends.length, h.uploads, await consumed(d)]).toEqual([0, 0, 0])
+
+    // only WhatsApp is decided by the WhatsApp switch
+    await restrict(slug, { whatsapp: false, email: true, certificates: true, media: true, registrations: true })
+    await confirm(await registration(slug), slug)
+    expect([kinds(), await consumed(d)]).toEqual([['qr'], 1])
+  }, T)
+
+  it('restricted while a message is being prepared ⇒ not sent, the credit returned; a manual retry is refused too', async () => {
+    const one = await event()
+    h.onUpload = async () => { await restrict(one.slug, { whatsapp: true }) }
+    const id = await registration(one.slug)
+    await confirm(id, one.slug)
+    expect([h.sends.length, await consumed(one.d), (await reg(id)).whatsappStatus]).toEqual([0, 0, 'skipped_by_admin'])
+
+    h.onUpload = null; h.flag = false
+    h.send = async () => ({ success: false, httpStatus: 400, code: 132001, error: 'refused' })
+    const two = await event()
+    const failed = await registration(two.slug)
+    await confirm(failed, two.slug)
+    const [row] = (await eventually(() => logs(failed), l => l.some(x => x.status === 'failed'))).filter(x => x.status === 'failed')
+    h.send = null; h.sends = []
+    const press = async () => answer(await retryRoute.POST(request('POST', {}), { params: Promise.resolve({ logId: row.id }) }))
+    await restrict(two.slug, { whatsapp: true })
+    expect(await press()).toMatchObject({ status: 409, body: { error: expect.stringContaining('restricted for this event by RegisterDesk') } })
+    expect([h.sends.length, await consumed(two.d)]).toEqual([0, 0])
+    await restrict(two.slug, { whatsapp: false })
+    expect((await press()).status).toBe(200)                             // the refusal did not use up the retry
+    expect([h.sends.length, await consumed(two.d)]).toEqual([1, 1])
+  }, T)
+
+  it('a broadcast restricted while it is sending stops; the unsent messages are returned', async () => {
+    const { d, slug } = await event()
+    for (let i = 0; i < 9; i++) await registration(slug)
+    h.onSend = async () => { await restrict(slug, { whatsapp: true }) }
+    expect((await create(slug, 'EVENT_UPDATED')).status).toBe(200)
+    expect(h.sends.length).toBeGreaterThan(0)
+    expect(h.sends.length).toBeLessThan(9)
+    expect(await eventually(() => consumed(d), v => v === h.sends.length)).toBe(h.sends.length)
+  }, T)
 })

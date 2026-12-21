@@ -884,7 +884,7 @@ function VerifyDialog({
                 : 'bg-red-50 text-red-700',
             )}
           >
-            {data.valid ? 'Verified' : data.state === 'revoked' ? 'Revoked' : 'Not verified'}
+            {data.valid ? 'Verified' : data.state === 'revoked' ? 'Revoked' : data.state === 'replaced' ? 'Replaced' : 'Not verified'}
           </p>
 
           <dl className="grid grid-cols-3 gap-x-4 gap-y-2 text-fs-sm">

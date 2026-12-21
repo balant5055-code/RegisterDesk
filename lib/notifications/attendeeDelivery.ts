@@ -23,6 +23,7 @@ import { confirmationSkipReason, stateNoticeSkipReason, confirmationPreferenceSk
 import { sendMemberTicketEmail } from '@/lib/registrations/sendMemberTicketEmail'
 import type { AttendeeFinancials } from '@/lib/fees/attendeeBreakdown'
 import type { AttendeeAudience } from './attendeeOutbox'
+import { SERVICE_RESTRICTED_MESSAGE, restrictedSkipReason } from '@/lib/events/serviceRestrictions'
 import { warmOrganizerLogo } from '@/lib/tickets/brandedTicket'
 
 type Reg = {
@@ -35,7 +36,18 @@ type Reg = {
 // retry and resend paths). Re-exported so existing importers keep their path.
 export { confirmationSkipReason, stateNoticeSkipReason }
 
+/**
+ * RD-E360-P5 — an email stopped by a Super Admin's restriction (the engine refuses it, lib/notifications/engine) is
+ * settled 'skipped' with that reason, not retried as a delivery failure. The organizer can resend it once email is
+ * allowed again; nothing is sent automatically later. WhatsApp has its own restriction and is not affected.
+ */
 export async function deliverAttendeeNotification(a: AttendeeAudience): Promise<AttendeeEmailOutcome> {
+  const outcome = await deliver(a)
+  return outcome.kind === 'failed' && outcome.error === SERVICE_RESTRICTED_MESSAGE.email
+    ? { kind: 'skip', reason: restrictedSkipReason('email') } : outcome
+}
+
+async function deliver(a: AttendeeAudience): Promise<AttendeeEmailOutcome> {
   // Phase 5F.2 — the optional event-cancellation WhatsApp (its own gates, STOP, prepaid hold, acceptance)
   if (a.notification === 'event_cancelled_whatsapp') {
     const { deliverEventCancelledWhatsApp } = await import('@/lib/whatsapp/eventCancellation')

@@ -120,7 +120,7 @@ export async function resendRegistrationTicketEmail(registrationId: string): Pro
       ticketPageUrl:  bookingTicketPageUrl(baseUrl, registrationId, reg as { memberModel?: unknown }),   // final-audit B2
       pdfDownloadUrl: pdfUrl,
       meetingAccess:  meetingAccess ?? undefined,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: reg.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) emailFailureReason = result.error
     ambiguous = !result.success && result.deliveryUnknown === true

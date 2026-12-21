@@ -306,6 +306,8 @@ const nextConfig: NextConfig = {
   // Production is untouched: with `NEXT_DIST_DIR` unset this is `.next`, byte-identical to
   // before. Only `.env.emulator` sets it.
   distDir: process.env.NEXT_DIST_DIR ?? '.next',
+  // Loads its .wasm file from its own folder (certificate text shaping), so it is not bundled.
+  serverExternalPackages: ['harfbuzzjs'],
   images: {
     // Trusted image providers only. Kept in sync with APPROVED_IMAGE_HOSTS in
     // lib/utils/imageUrl.ts. Google cached thumbnails (encrypted-tbn0.gstatic.com)

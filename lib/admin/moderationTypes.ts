@@ -23,4 +23,6 @@ export type AdminModerationAction = 'take_down' | 'restore' | 'under_review'
 export interface AdminModerationPatchResponse {
   slug:             string
   moderationStatus: ModerationStatus
+  /** RD-E360-P7 — the content already had this status: nothing was written, recorded or sent. */
+  unchanged?:       boolean
 }

@@ -95,6 +95,13 @@ export const RATE_POLICY = {
   adminNotificationMarkRead:    { route: 'admin-notification-read',  limit: 60,  windowMs: MIN },
   // Organizer read-all — one click can make up to 10 continuation calls.
   organizerNotificationReadAll: { route: 'org-notification-readall', limit: 30,  windowMs: MIN },
+
+  // ─── Certificate delivery (CERT-P4) ───────────────────────────────────────
+  // Keyed `${workspaceUid}:${callerUid}`. A review reads every chosen certificate; a start sends real messages.
+  certificateDeliveryReview:    { route: 'cert-delivery-review',     limit: 40,  windowMs: MIN },
+  certificateDeliveryStart:     { route: 'cert-delivery-start',      limit: 60,  windowMs: HOUR },
+  certificateSingleSend:        { route: 'cert-single-send',         limit: 60,  windowMs: HOUR },
+  certificateRecipientSearch:   { route: 'cert-recipient-search',    limit: 90,  windowMs: MIN },
 } as const satisfies Record<string, RatePolicy>
 
 export interface PolicyCheck {

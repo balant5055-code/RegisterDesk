@@ -31,6 +31,11 @@ export interface JobPage<Item> {
 export interface JobStrategy<J extends Job, Ctx, Item> {
   /** Per-chunk setup: resolve everything the page loop needs, or fail systemically. */
   loadContext(job: J): Promise<{ ok: true; ctx: Ctx } | { ok: false; error: string }>
+  /**
+   * OPT-IN — asked before every further page of a chunk (loadContext covers the first). A reason stops the job there: what
+   * is committed stays, the rest is not processed, and the job is marked failed with that reason.
+   */
+  stopReason?(job: J, ctx: Ctx): Promise<string | null>
   /** Fetch the next page of items after `cursor`. */
   fetchPage(job: J, ctx: Ctx, cursor: string | null, limit: number): Promise<JobPage<Item>>
   /** Process one item. A per-item failure is counted, never fails the whole job. */
@@ -41,8 +46,10 @@ export interface JobStrategy<J extends Job, Ctx, Item> {
    * OPT-IN: a strategy that never sets it behaves exactly as before, and the field cannot be
    * reached accidentally because `ok` alone still selects succeeded/failed. Use it when
    * counting the item as a success would misreport work that never happened.
+   *
+   * `tally` — OPT-IN feature counters, summed per page and committed with the cursor (ChunkCommit.tally).
    */
-  processItem(item: Item, job: J, ctx: Ctx): Promise<{ ok: boolean; error?: string; skipped?: boolean }>
+  processItem(item: Item, job: J, ctx: Ctx): Promise<{ ok: boolean; error?: string; skipped?: boolean; tally?: Record<string, number> }>
   /** Terminal hook, invoked once when the job reaches `completed`. Best-effort. */
   onComplete?(job: J, ctx: Ctx): Promise<void> | void
 }
@@ -70,7 +77,7 @@ export interface RunnerConfig {
    * unchanged, because their work is driven by the scheduled tick, not by a chained call.
    */
   releaseLeaseOnHandoff?: boolean
-  /** RD-COMMS-P2-B — a `failed` job is terminal: never leased again (see leaseJob). Broadcasts only. */
+  /** RD-COMMS-P2-B — a `failed` job is terminal: never leased again (see leaseJob). Broadcasts and certificate generation. */
   failedIsTerminal?: boolean
 }
 
@@ -125,6 +132,7 @@ export async function runJobChunk<J extends Job, Ctx, Item>(
     let failed    = 0
     let skipped   = 0
     let lastError: string | null = null
+    const tally: Record<string, number> = {}
     // Bounded worker pool over the page's items. concurrency=1 → identical to the
     // original sequential loop. JS is single-threaded, so the shared counters are
     // race-free across the interleaved workers.
@@ -132,6 +140,7 @@ export async function runJobChunk<J extends Job, Ctx, Item>(
     const worker = async () => {
       while (next < items.length) {
         const r = await strategy.processItem(items[next++], job, ctx)
+        for (const [k, n] of Object.entries(r.tally ?? {})) tally[k] = (tally[k] ?? 0) + n
         // Skip is checked FIRST and is independent of `ok`: an item can be legitimately
         // skipped (nothing to do) or withheld (needs a human), and neither is work done.
         // Only a strategy that opts in can reach this branch.
@@ -173,6 +182,7 @@ export async function runJobChunk<J extends Job, Ctx, Item>(
       deltaSucceeded: succeeded,
       deltaFailed:    failed,
       deltaSkipped:   skipped,
+      ...(Object.keys(tally).length ? { tally } : {}),
       cursor:         nextCursor,
       lastError,
       finished,
@@ -195,6 +205,12 @@ export async function runJobChunk<J extends Job, Ctx, Item>(
     // The SAME decision that drove `releaseLease` above — deliberately not a second clock
     // read. See the comment there: re-reading here is what allowed renew-then-break.
     if (yieldingNow) break                                 // yield; caller resumes
+
+    const stop = await strategy.stopReason?.(job, ctx)
+    if (stop) {
+      await failJob(config.collection, jobId, stop)
+      return { done: true, status: 'failed', processed }
+    }
   }
 
   // Terminal hook — read the just-committed job so the strategy sees final counts.

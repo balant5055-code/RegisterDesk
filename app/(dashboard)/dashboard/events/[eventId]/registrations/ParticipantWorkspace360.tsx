@@ -125,6 +125,7 @@ export default function ParticipantWorkspace360({
   const [history, setHistory] = useState<Loadable<HistoryEntry[]>>('idle')
   const [sessions, setSessions] = useState<Loadable<SessionLite[]>>('idle')
   const [certs, setCerts] = useState<Loadable<CertLite[]>>('idle')
+  const [certError, setCertError] = useState('')
   const [crm, setCrm] = useState<Loadable<CrmLite | null>>('idle')
   const [crmId, setCrmId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -155,13 +156,23 @@ export default function ParticipantWorkspace360({
     if (certs !== 'idle') return
     setCerts('loading')
     try {
-      const r = await fetch(`/api/organizer/events/${eventId}/certificates/records`, { headers, cache: 'no-store' })
+      const r = await fetch(`/api/organizer/events/${eventId}/certificates/records?registrationId=${encodeURIComponent(reg.id)}`, { headers, cache: 'no-store' })
       if (!r.ok) { setCerts('error'); return }
       const j = await r.json() as { certificates?: CertLite[] }
-      const email = reg.attendee.email.toLowerCase()
-      setCerts((j.certificates ?? []).filter(c => (c.attendeeEmail ?? '').toLowerCase() === email || c.registrationId === reg.id))
+      setCerts(j.certificates ?? [])
     } catch { setCerts('error') }
-  }, [eventId, headers, certs, reg.attendee.email, reg.id])
+  }, [eventId, headers, certs, reg.id])
+
+  // With the sign-in: a plain link would be treated as a member of the public, and refused where downloads are limited.
+  const downloadCert = useCallback(async (id: string) => {
+    setCertError('')
+    try {
+      const r = await fetch(`/api/certificates/${encodeURIComponent(id)}/file`, { headers })
+      if (!r.ok) { setCertError(((await r.json().catch(() => ({}))) as { error?: string }).error ?? 'The certificate could not be downloaded.'); return }
+      const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = `certificate-${id}.pdf`; a.click()
+      URL.revokeObjectURL(a.href)
+    } catch { setCertError('The certificate could not be downloaded. Try again in a moment.') }
+  }, [headers])
 
   const loadCrm = useCallback(async () => {
     if (crm !== 'idle') return
@@ -307,10 +318,11 @@ export default function ParticipantWorkspace360({
                   </span>
                   <span className="flex shrink-0 gap-2">
                     {c.verifyUrl && <Link href={c.verifyUrl} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">Verify</Link>}
-                    {c.downloadUrl && <Link href={c.downloadUrl} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">Download</Link>}
+                    {c.certificateId && c.status !== 'revoked' && c.status !== 'replaced' && <button type="button" onClick={() => void downloadCert(c.certificateId!)} className="text-primary hover:underline">Download</button>}
                   </span>
                 </li>
               ))}
+              {certError && <li role="alert" className="text-[12px] text-destructive">{certError}</li>}
             </ul>
           )}
       </Panel>

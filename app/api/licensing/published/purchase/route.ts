@@ -11,7 +11,13 @@
 //                              /api/licensing/checkout/confirm and the webhook backstop.
 //
 //   body  { eventId: <draftId>, capacity: <target capacity>, services: { <kind>: <ADDITIONAL units> },
-//           expectedTotalPaise?: <the total the page displayed> }
+//           expectedTotalPaise?: <the total the page displayed>,
+//           purchasedSeen?: { <kind>: <units the page showed as already purchased> } }
+//
+// CERT-P1 — after registrations close or the event completes, ONLY certificates are sold here (capacity unchanged, no
+// other service); the event itself is never changed. An earlier payment is always resolved with Razorpay before a new
+// checkout is opened, and a page whose purchased figures are out of date (its own earlier payment was applied in the
+// meantime) is refused instead of being sold the same units again.
 //
 // Quantities only. Every amount is computed here from the event's own commercial terms (capacity)
 // and the Business Configuration catalog (services). Guards: workspace permission, draft ownership,
@@ -25,8 +31,16 @@ import { adminDb } from '@/lib/firebase/admin'
 import { RAZORPAY_KEY_ID } from '@/lib/razorpay/client'
 import {
   resolveCapacityEventSlug, loadCapacityChangeContext, applyFreeCapacityChange,
-  isPurchaseEligibleLifecycle, readSoldCount,
+  isPurchaseEligibleLifecycle, readSoldCount, supersedeCapacityOrder,
 } from '@/lib/licensing/capacityChange'
+import {
+  isCertificatePurchaseLifecycle, isCertificatesOnlySelection, CERTIFICATES_ONLY_MESSAGE, CERTIFICATE_REQUEST_OPEN_MESSAGE, NOTHING_TO_SELL_MESSAGE,
+} from '@/lib/licensing/certificatePurchaseRules'
+import {
+  resolvePendingServicePayment, pendingCapacityOrderSelling, pendingPaymentRefusal, supersedePendingAddon,
+} from '@/lib/licensing/pendingServicePayment'
+import { servicesBought } from '@/lib/licensing/openServiceOrders'
+import { hasOpenServiceRequest } from '@/lib/wallet/serviceRequests'
 import { openCapacityCheckout } from '@/lib/licensing/capacityOrderCheckout'
 import { gateCombinedCouponCode, type GatedCombinedCoupon } from '@/lib/licensing/coupons/couponQuote'
 import { quoteCapacityChange } from '@/lib/licensing/capacityPricing'
@@ -51,7 +65,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
   const uid = authz.workspaceUid
 
-  let body: { eventId?: unknown; capacity?: unknown; services?: unknown; expectedTotalPaise?: unknown; couponCode?: unknown }
+  let body: { eventId?: unknown; capacity?: unknown; services?: unknown; expectedTotalPaise?: unknown; couponCode?: unknown; purchasedSeen?: unknown }
   try { body = await req.json() as typeof body } catch { return fail(400, 'BAD_JSON', 'Invalid JSON body') }
 
   const draftId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
@@ -74,12 +88,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // every order / event under the id) must be this workspace's.
   const ownership = await checkDraftCommerceOwnership(draftId, uid)
   if (!ownership.ok) return fail(403, 'FORBIDDEN', DRAFT_COMMERCE_FORBIDDEN_MESSAGE)
-  if (!isPurchaseEligibleLifecycle(ev)) return fail(409, 'LIFECYCLE_INELIGIBLE', 'This event is no longer live, so nothing can be bought for it.')
+  const certificatesOnly = !isPurchaseEligibleLifecycle(ev)
+  if (certificatesOnly && !isCertificatePurchaseLifecycle(ev.lifecycleStatus)) return fail(409, 'LIFECYCLE_INELIGIBLE', NOTHING_TO_SELL_MESSAGE)
 
   // ── Services: ADDITIONAL units, validated against the catalog ─────────────────────────
   const parsed = parseServiceSelection(body.services)
   if (!parsed.ok) return fail(400, 'INVALID_SERVICES', parsed.message)
   const additional: ServiceSelection = parsed.selection
+  if (certificatesOnly && !selectionIsEmpty(additional) && !isCertificatesOnlySelection(additional)) return fail(409, 'LIFECYCLE_INELIGIBLE', CERTIFICATES_ONLY_MESSAGE)
   const catalog = await getServiceAllowancesConfig()
   for (const k of SERVICE_KINDS) {
     const c = validateServiceQuantity(k, additional[k], catalog[k])
@@ -108,7 +124,39 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return fail(422, 'BELOW_SOLD', `${sold.toLocaleString('en-IN')} registrations are already taken, so capacity cannot go below ${sold.toLocaleString('en-IN')}.`, { sold })
   }
   const capacityChanges = q.quote.kind !== 'unchanged'
+  if (certificatesOnly && capacityChanges) return fail(409, 'LIFECYCLE_INELIGIBLE', CERTIFICATES_ONLY_MESSAGE)
   if (!capacityChanges && selectionIsEmpty(additional)) return fail(400, 'NOTHING_TO_BUY', 'Choose more capacity or additional services to buy.')
+
+  const coverage = await readDraftCoverage(draftId, uid)
+  if (additional.certificates > 0 && await hasOpenServiceRequest(draftId, 'certificates')) return fail(409, 'REQUEST_OPEN', CERTIFICATE_REQUEST_OPEN_MESSAGE)
+  const buying = SERVICE_KINDS.filter(k => additional[k] > 0)
+  if (buying.length > 0) {
+    // CERT-P1 — two kinds of order can sell a service for this event (an add-on; a capacity change carrying it). The OTHER
+    // kind's open order for the SAME service is resolved here, and the capacity kind's own one too (purchaseAddon resolves
+    // an add-on's), so a payment that may still arrive always stops a second one. The transactions that reserve the new
+    // order check again (openServiceOrders). An open order for a different service is left alone.
+    const capacityOrder = await pendingCapacityOrderSelling(slug, uid, buying)
+    if (capacityOrder) {
+      const refusal = pendingPaymentRefusal((await resolvePendingServicePayment(capacityOrder.orderId)).state)
+      if (refusal) return fail(409, refusal.code, refusal.message)
+      if (!capacityChanges && !(await supersedeCapacityOrder(capacityOrder.orderId, capacityOrder.razorpayOrderId ?? null))) {
+        return fail(409, 'PAYMENT_PROCESSING', pendingPaymentRefusal('in_progress')!.message)
+      }
+    }
+    const addonOrder = coverage.pendingAddon
+    if (capacityChanges && addonOrder && servicesBought(addonOrder.serviceItems).some(k => buying.includes(k))) {
+      const refusal = pendingPaymentRefusal((await resolvePendingServicePayment(addonOrder.orderId)).state)
+      if (refusal) return fail(409, refusal.code, refusal.message)
+      if (!(await supersedePendingAddon(addonOrder))) return fail(409, 'PAYMENT_PROCESSING', pendingPaymentRefusal('in_progress')!.message)
+    }
+  }
+  // CERT-P1 — the page says what it showed as already purchased. It can only STOP a sale: if the event has more (or fewer)
+  // units now, an earlier payment was applied after the page was loaded, and the same click must not buy them twice.
+  const seen = body.purchasedSeen && typeof body.purchasedSeen === 'object' ? body.purchasedSeen as Record<string, unknown> : null
+  if (seen && SERVICE_KINDS.some(k => typeof seen[k] === 'number' && seen[k] !== coverage.purchased[k])) {
+    const r = pendingPaymentRefusal('applied')!
+    return fail(409, r.code, 'This event’s purchased units changed since this page was loaded — an earlier payment was confirmed. No new payment was started; check the updated totals before buying more.')
+  }
 
   const payable = (capacityChanges ? q.quote.totalPaise : 0) + servicesTotal
   // RD-COUPON-COMBINED — with a coupon the page shows the DISCOUNTED total; each branch below re-prices with the
@@ -125,16 +173,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // ── Services only → add-on order (reuse / supersede handled there) ────────────────────
   if (!capacityChanges) {
-    const coverage = await readDraftCoverage(draftId, uid)
     const cumulative = { ...coverage.purchased }
     for (const k of SERVICE_KINDS) cumulative[k] += additional[k]
     const addon = await purchaseAddon({
-      draftId, organizerUid: uid, tier: defaultLicenseTierForVersion(CURRENT_LICENSE_VERSION),
+      draftId, organizerUid: uid, liveSlug: slug, tier: defaultLicenseTierForVersion(CURRENT_LICENSE_VERSION),
       capacity: coverage.paidCapacity ?? 0, services: cumulative, catalog, coverage, mediaBaseCap: mediaBase,
       couponCode, eventType, ...(couponCode ? { expectedTotalPaise: body.expectedTotalPaise } : {}),
     })
     if (addon.kind === 'covered') return fail(400, 'NOTHING_TO_BUY', 'Nothing to buy.')
-    if (addon.kind === 'processing') return fail(409, 'PAYMENT_PROCESSING', 'A payment for this event is already being processed. Refresh the status in a moment.')
+    if (addon.kind === 'processing' || addon.kind === 'earlier_payment') {
+      const r = pendingPaymentRefusal(addon.kind === 'earlier_payment' ? addon.outcome : addon.reason ?? 'in_progress')!
+      return fail(409, r.code, r.message)
+    }
     if (addon.kind === 'stale') return quoteChanged(addon.totalPaise)
     if (addon.kind === 'error' && addon.couponFailure) return couponFail(addon)
     if (addon.kind === 'error') return fail(422, 'INVALID', addon.message)
@@ -168,7 +218,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (g.kind === 'gated') gated = g.coupon
   }
   const opened = await openCapacityCheckout({
-    eventId: slug, organizerUid: uid, newCapacity: target, serviceItems, draftId,
+    eventId: slug, organizerUid: uid, newCapacity: target, serviceItems, draftId, purchasedUnits: coverage.purchased,
     notes: { services: String(serviceItems.length) }, logTag: 'published-purchase',
     coupon: gated, ...(gated ? { expectedTotalPaise: body.expectedTotalPaise } : {}),
   })

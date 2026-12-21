@@ -34,7 +34,7 @@ export async function sendRefundEmailForRefund(a: { registrationId: string; refu
     const result = await notificationEngine.send(NotificationType.REFUND_SUCCESS, {
       to: reg.attendee.email, attendeeName: reg.attendee.name, eventName: reg.eventName, ticketCode: reg.ticketCode,
       passName: reg.passName, refundAmount: a.amountPaise, refundId: a.refundId, branding,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: reg.eventSlug })
     outcome = result.success ? { kind: 'sent' }
       : result.suppressed ? { kind: 'suppressed' }
       : result.deliveryUnknown ? { kind: 'unknown' }
@@ -79,7 +79,7 @@ export async function sendRefundEmail(registrationId: string): Promise<void> {
       refundAmount: reg.refundAmount,
       refundId:     reg.refundId,
       branding,
-    }, emailProviderName)
+    }, emailProviderName, { eventSlug: reg.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
     if (!result.success) {
       console.error(`[refund-email] Failed for ${registrationId}:`, result.error)

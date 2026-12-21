@@ -5,15 +5,17 @@
 //
 // Layouts are resolution-independent: element positions/sizes are FRACTIONS
 // [0,1] of the reference canvas with a TOP-LEFT origin; this renderer maps them
-// onto the actual output and flips to pdf-lib's bottom-left origin. Text honors
-// embedded Unicode fonts (non-Latin names) via the font registry. Image assets
-// are passed in pre-fetched (one fetch per bulk chunk, not per certificate).
+// onto the actual output and flips to pdf-lib's bottom-left origin. Text uses
+// the design's font; names it cannot draw use the bundled ones (certificateText.ts).
+// Image assets are passed in pre-fetched (one fetch per bulk chunk, not per certificate).
 
 import { PDFDocument, rgb, degrees } from 'pdf-lib'
+import type { PDFPage } from 'pdf-lib'
 import { drawQrToPdf }      from '@/lib/qr/draw'
-import { replaceVariables } from './placeholders'
-import { buildFontSet, sanitizeWinAnsi } from './fonts'
-import type { FontSet } from './fonts'
+import { replaceVariables, extractPlaceholders } from './placeholders'
+import { buildFontSet } from './fonts'
+import { buildCertificateFonts, type CertificateFonts } from './certificateText'
+import { hasRightToLeft, isolated, isolateLines } from './scriptText'
 import type { PlaceholderContext } from './placeholders'
 import type {
   TemplateType,
@@ -25,7 +27,18 @@ import type {
   LineLayoutElement,
 } from './types'
 
-type AnyPage = ReturnType<PDFDocument['addPage']>
+type AnyPage = PDFPage
+
+/** An image the organizer placed (logo, signature, seal…) could not be drawn. The message names it. */
+export class CertificateImageError extends Error {
+  constructor(role: string | undefined, why: 'missing' | 'invalid') {
+    const what = role && role !== 'image' ? role : 'image'
+    super(why === 'missing'
+      ? `The ${what} on this template could not be loaded. Upload it again in the builder, or remove it.`
+      : `The ${what} on this template is not a readable PNG or JPG. Upload it again in the builder, or remove it.`)
+    this.name = 'CertificateImageError'
+  }
+}
 
 const MAX_OUTPUT_EDGE = 1600   // cap image-template page size (pt)
 const DEFAULT_W = 842          // A4 landscape fallback
@@ -95,17 +108,23 @@ function wrapText(
 // ─── Element renderers ────────────────────────────────────────────────────────
 
 async function drawTextEl(
-  page: AnyPage, fonts: FontSet, el: TextLayoutElement,
-  W: number, H: number, context: PlaceholderContext,
+  page: AnyPage, fonts: CertificateFonts, el: TextLayoutElement,
+  W: number, H: number, context: PlaceholderContext, lenient: boolean,
 ): Promise<void> {
-  const resolved = replaceVariables(el.content, context)
+  let resolved = replaceVariables(el.content, context)
   if (!resolved) return
+  // With Urdu in the text, each filled-in value keeps its own direction and does not reorder the words around it.
+  if (hasRightToLeft(resolved)) {
+    resolved = replaceVariables(el.content, Object.fromEntries(Object.entries(context).map(([k, v]) => [k, isolated(String(v ?? ''))])) as PlaceholderContext)
+  }
 
   const fontSize = Math.max(1, el.fontSizeFrac * H)
-  const { font, isUnicode } = await fonts.pick(
-    el.fontFamily, { bold: el.weight === 'bold', italic: el.italic }, resolved,
-  )
-  const text = isUnicode ? resolved : sanitizeWinAnsi(resolved)
+  const prepared = await fonts.prepare({
+    family: el.fontFamily, style: { bold: el.weight === 'bold', italic: el.italic }, text: resolved,
+    name: extractPlaceholders(el.content).includes('participantName') ? String(context.participantName ?? '') : null,
+    lenient,
+  })
+  const text = prepared.text
   if (!text) return
 
   const color   = hexToRgb(el.color)
@@ -114,9 +133,9 @@ async function drawTextEl(
   const topPx   = el.y * H
   const boxW    = el.width ? el.width * W : null
   const lineHeight = fontSize * 1.25
-  const measure = (s: string) => font.widthOfTextAtSize(s, fontSize)
+  const measure = (s: string) => prepared.measure(s, fontSize)
 
-  const lines = boxW ? wrapText(text, measure, boxW) : text.split('\n')
+  const lines = isolateLines(boxW ? wrapText(text, measure, boxW) : text.split('\n'))
   let baseline = H - topPx - fontSize   // top-anchored first line
 
   // Rotation pivot = the text block's box centre (GA-4 S2).
@@ -134,7 +153,7 @@ async function drawTextEl(
       else if (el.align === 'right') x = left - lineW
     }
     const a = rotAnchor(x, baseline, left, topPx, pivotW, totalH, H, deg)
-    page.drawText(line, { x: a.x, y: a.y, size: fontSize, font, color, opacity, rotate: a.rotate })
+    prepared.draw(page, line, { x: a.x, y: a.y, size: fontSize, color, opacity, rotateDeg: a.rotate.angle })
     baseline -= lineHeight
   }
 }
@@ -142,7 +161,7 @@ async function drawTextEl(
 async function drawImageEl(
   page: AnyPage, doc: PDFDocument, el: ImageLayoutElement,
   W: number, H: number, assets: Map<string, Uint8Array> | undefined,
-  attendeePhoto: Uint8Array | undefined,
+  attendeePhoto: Uint8Array | undefined, lenient: boolean,
 ): Promise<void> {
   // RD-CERT-PHOTO-01 — the attendee photo is passed in SEPARATELY, never through the
   // `assets` map. That map is the template-level, cross-certificate cache; putting a
@@ -153,13 +172,18 @@ async function drawImageEl(
   // construction, and reading the map here would let a stale URL paint someone else's
   // asset into the photo box.
   const bytes = el.source === 'attendeePhoto' ? attendeePhoto : assets?.get(el.assetUrl)
-  // No photo (or asset not pre-fetched / blocked) — skip the element rather than fail.
-  // This is the whole no-photo story: the box simply does not draw.
-  if (!bytes) return
+  // No attendee photo — skip the element rather than fail: the box simply does not draw. An image the ORGANIZER placed
+  // is different: a certificate without its logo or signature is not the design, so it is refused.
+  const placed = el.source !== 'attendeePhoto'
+  if (!bytes) {
+    if (placed && !lenient) throw new CertificateImageError(el.role, 'missing')
+    return
+  }
   let img
   try {
     img = isJpeg(bytes) ? await doc.embedJpg(bytes) : await doc.embedPng(bytes)
   } catch {
+    if (placed && !lenient) throw new CertificateImageError(el.role, 'invalid')
     return
   }
 
@@ -226,6 +250,11 @@ export interface RenderCertificateInput {
    * element is skipped.
    */
   attendeePhoto?: Uint8Array
+  /**
+   * Leave out what cannot be drawn instead of refusing. ONLY for re-rendering a certificate issued before design
+   * versions existed: it must look as it was issued, and the attendee must still get it. Never for a new certificate.
+   */
+  lenient?: boolean
 }
 
 function imageOutputSize(dim: CertificateDimensions | null): { W: number; H: number } {
@@ -236,7 +265,7 @@ function imageOutputSize(dim: CertificateDimensions | null): { W: number; H: num
 }
 
 export async function renderCertificatePdf(input: RenderCertificateInput): Promise<Uint8Array> {
-  const { templateBytes, templateType, dimensions, context, verifyUrl, layout, assets, attendeePhoto } = input
+  const { templateBytes, templateType, dimensions, context, verifyUrl, layout, assets, attendeePhoto, lenient = false } = input
 
   let doc:  PDFDocument
   let page: AnyPage
@@ -257,7 +286,7 @@ export async function renderCertificatePdf(input: RenderCertificateInput): Promi
     page.drawImage(img, { x: 0, y: 0, width: W, height: H })
   }
 
-  const fonts = await buildFontSet(doc)
+  const fonts = buildCertificateFonts(doc, await buildFontSet(doc))
 
   // RD-CERT-2E — THE LAYOUT IS THE WHOLE CONTRACT. Only elements the organizer placed are
   // drawn. There is deliberately no `else`: this used to fall back to a built-in design that
@@ -271,8 +300,8 @@ export async function renderCertificatePdf(input: RenderCertificateInput): Promi
   const ordered = [...(layout?.elements ?? [])].sort((a, b) => a.zIndex - b.zIndex)
   for (const el of ordered) {
     switch (el.type) {
-      case 'text':  await drawTextEl(page, fonts, el, W, H, context); break
-      case 'image': await drawImageEl(page, doc, el, W, H, assets, attendeePhoto); break
+      case 'text':  await drawTextEl(page, fonts, el, W, H, context, lenient); break
+      case 'image': await drawImageEl(page, doc, el, W, H, assets, attendeePhoto, lenient); break
       case 'qr':    drawQrEl(page, el, W, H, verifyUrl);              break
       case 'line':  drawLineEl(page, el, W, H);                       break
       // Unknown types are skipped (forward-compatible).

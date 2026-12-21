@@ -5,6 +5,7 @@ import { quoteWhatsAppBroadcastCapacity, type WhatsAppCapacityQuote } from '@/li
 import { applyAudienceRefundRule } from '@/lib/broadcasts/audienceRefunds'
 import { filterWhatsAppBroadcastRecipients } from '@/lib/whatsapp/broadcastConsent'
 import { createHash }                  from 'crypto'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { NextRequest, NextResponse }  from 'next/server'
 import { FieldValue, Timestamp }       from 'firebase-admin/firestore'
 import { adminDb }                     from '@/lib/firebase/admin'
@@ -591,7 +592,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<PostBroadcast
     // campaign is recorded failed with that reason; nothing was charged.
     if (!result.ok && result.reason === 'blocked') {
       return NextResponse.json(
-        { success: false, error: 'BROADCAST_BLOCKED', message: `This broadcast cannot be sent: ${result.block.replace(/_/g, ' ')}.` },
+        { success: false, error: 'BROADCAST_BLOCKED', message: result.block === 'whatsapp_restricted' || result.block === 'email_restricted'
+          ? `${SERVICE_RESTRICTED_MESSAGE[result.block === 'whatsapp_restricted' ? 'whatsapp' : 'email']}. Contact RegisterDesk support.`   // RD-E360-P5
+          : `This broadcast cannot be sent: ${result.block.replace(/_/g, ' ')}.` },
         { status: 422 },
       )
     }

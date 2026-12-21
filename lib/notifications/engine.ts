@@ -35,6 +35,8 @@ import { resolvePlatformReplyTo, warnInvalidReplyTo } from '@/lib/email/replyTo'
 const replyToGiven = new WeakMap<object, string | null>()
 import { getNotificationHooks, type NotificationContext, type NotificationHooks } from './hooks'
 import { getCommunicationConfig } from '@/lib/communications/resolveCommunicationConfig'
+import { isEmailRestrictedForBulk, isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 
 // RD-ORGANIZER-04 P1-3: bulk send types run their own resumable job/wave machinery and are
 // single-attempt by design — only TRANSACTIONAL emails get automatic bounded retry.
@@ -49,7 +51,16 @@ const MAX_SEND_ATTEMPTS = 3
  *   • a retry does not fit    → the previous DEFINITE rejection, flagged retriesDeferred — provably not delivered.
  * The retry rules are unchanged: only a definite rejection is retried, never an ambiguous result, at most 3 attempts.
  */
-export interface SendOptions { deadlineAt?: number }
+export interface SendOptions {
+  deadlineAt?: number
+  /**
+   * RD-E360-P5 — the event this attendee message belongs to. Every event-scoped sender passes it: when a Super Admin has
+   * restricted email for that event the provider is not called ({ restricted: true }), and when the restriction cannot
+   * be read nothing is sent either (a definite failure, so a durable message is retried). Organizer, admin and sign-in
+   * mail names no event and is never affected.
+   */
+  eventSlug?: string
+}
 /** Flags only a deadline can add to a result (never set when no deadline was given). */
 export interface DeadlineResultFlags { deferred?: true; retriesDeferred?: true }
 /** The worst case of ONE provider attempt: the provider's own request timeout (lib/email/ses.ts, lib/email/resend.ts). */
@@ -129,6 +140,17 @@ class NotificationEngine {
         const result: EmailResult = { success: false, error: 'email_disabled' }
         await runHook('afterSend', h => h.afterSend?.(ctx, result))
         return result
+      }
+      if (opts?.eventSlug) {
+        const restricted = await (NON_RETRY_TYPES.has(type) ? isEmailRestrictedForBulk(opts.eventSlug) : isServiceRestricted(opts.eventSlug, 'email'))
+          .catch(() => null)
+        if (restricted !== false) {
+          const result: EmailResult = restricted
+            ? { success: false, error: SERVICE_RESTRICTED_MESSAGE.email, restricted: true }
+            : { success: false, error: 'event controls could not be read' }
+          await runHook('afterSend', h => h.afterSend?.(ctx, result))
+          return result
+        }
       }
       const brand = await getBrandingConfig().catch(() => null)
       const r = resolvePlatformReplyTo(comm.email.replyTo, brand?.defaultReplyTo)

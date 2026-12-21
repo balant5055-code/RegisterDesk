@@ -21,7 +21,8 @@ export interface QualityIssue {
 }
 
 const KNOWN_KEYS = new Set<string>(PLACEHOLDERS.map(p => p.key))
-const TOKEN_RE = /\{\{\s*([a-zA-Z0-9]+)\s*\}\}/g
+/** Anything written as `{{…}}`, so a mistyped one (`{{participant name}}`) is found too. */
+const TOKEN_RE = /\{\{\s*([^{}]*?)\s*\}\}/g
 
 /** Every `{{token}}` referenced by a text element's content. */
 function tokensIn(content: string): string[] {
@@ -77,7 +78,8 @@ export function analyzeCertificateLayout(
         fix: 'Give the element a visible width and height, or delete it.' })
     }
 
-    if (el.type === 'image' && !el.assetUrl) push({ id: `broken-img-${el.id}`, severity: 'error', elementId: el.id,
+    // An attendee photo has no design-time image by construction: it is filled in per certificate.
+    if (el.type === 'image' && el.source !== 'attendeePhoto' && !el.assetUrl) push({ id: `broken-img-${el.id}`, severity: 'error', elementId: el.id,
       problem: `The ${el.role ?? 'image'} element has no image uploaded.`,
       reason: 'A certificate with a missing logo/signature/seal looks broken and unofficial.',
       fix: 'Upload an image for this element, or remove it.' })

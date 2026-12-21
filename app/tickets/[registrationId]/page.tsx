@@ -19,7 +19,10 @@ import { adminDb }           from '@/lib/firebase/admin'
 import { getEventBySlug }    from '@/lib/firebase/firestore/events'
 import { buildQrValue, signTicketToken } from '@/lib/tickets/generate'
 import { signReceiptToken }  from '@/lib/receipts/token'
-import { getTemplate }       from '@/lib/certificates/firestore'
+import { getCertificateByRegistrationId, getSettings, getTemplate } from '@/lib/certificates/firestore'
+import { registrationCertificates } from '@/lib/certificates/registrationDownload'
+import { CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
+import { defaultCertificateSettings } from '@/lib/certificates/types'
 import { EventUtilityLayout } from '@/components/marketing/layout/EventUtilityLayout'
 import { TicketActions, type TicketCalendar } from './TicketActions'
 import { TicketSuccessBanner } from './TicketSuccessBanner'
@@ -229,16 +232,26 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
     }
   }
 
-  const certTemplate = certEventId ? await getTemplate(certEventId) : null
-  const certEnabled  = !!(certTemplate?.enabled && reg.status === 'confirmed' && !validity.voided)
-  const certEligible = certEnabled && (
-    certTemplate!.type === 'participation' || reg.checkedIn
-  )
-  const certIneligibleReason: string | null = !certEnabled
-    ? 'Certificate not available for this event'
-    : certTemplate!.type === 'completion' && !reg.checkedIn
+  // CERT-P4 — certificates issued by the Certificate Center need no legacy template: they are found by the booking.
+  const certUsable = reg.status === 'confirmed' && !validity.voided && reg.paymentStatus !== 'refunded'
+  const issued = certUsable ? await registrationCertificates(registrationId, reg) : { standing: [], withdrawn: null }
+  const certDownload = issued.standing.length ? (await getSettings(issued.standing[0].eventId))?.download ?? defaultCertificateSettings().download : null
+  const modernCerts = certDownload?.enabled && certDownload.allowAttendee ? issued.standing : []
+
+  const certTemplate = certEventId && certUsable && !issued.standing.length && !issued.withdrawn ? await getTemplate(certEventId) : null
+  const legacyEnabled = !!certTemplate?.enabled
+  const certEnabled  = legacyEnabled || modernCerts.length > 0
+  const legacyReady  = legacyEnabled && (certTemplate!.type === 'participation' || reg.checkedIn)
+  const certIneligibleReason: string | null = modernCerts.length
+    ? certDownload!.requireVerification ? 'Your certificate is ready. Open it from the link in your certificate email.' : null
+    : legacyEnabled && !legacyReady
       ? 'Check-in required to download certificate'
-      : null
+      // The download never creates a certificate, so a button is offered only for one that exists.
+      : legacyEnabled && !(await getCertificateByRegistrationId(registrationId)) ? 'Your certificate has not been issued yet.' : null
+  const certAccess = (reg as { memberModel?: unknown }).memberModel === 'v2' ? `access=${encodeURIComponent(pdfToken)}` : ''
+  const certLinks = certIneligibleReason ? [] : modernCerts.length
+    ? modernCerts.map(c => ({ key: c.certificateId, label: modernCerts.length > 1 ? `Download ${CERTIFICATE_TYPE_LABELS[c.certificateType] ?? 'certificate'}` : 'Download Certificate', query: [certAccess, `certificate=${encodeURIComponent(c.certificateId)}`].filter(Boolean).join('&') }))
+    : [{ key: 'legacy', label: 'Download Certificate', query: certAccess }]
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
@@ -422,28 +435,29 @@ export default async function TicketPage({ params, searchParams }: PageProps) {
                       <div className="min-w-0">
                         <h2 id="ticket-cert-h" className="text-[14px] font-bold text-foreground">Your Certificate</h2>
                         <p className="text-[12px] text-muted-foreground">
-                          {certTemplate!.type === 'participation'
-                            ? 'Certificate of Participation'
-                            : 'Certificate of Completion'}
+                          {modernCerts.length > 1 ? `${modernCerts.length} certificates`
+                            : modernCerts.length ? CERTIFICATE_TYPE_LABELS[modernCerts[0].certificateType] ?? 'Certificate'
+                            : certTemplate!.type === 'participation' ? 'Certificate of Participation' : 'Certificate of Completion'}
                         </p>
                       </div>
                     </div>
 
                     <div className="px-5 py-4">
-                      {certEligible ? (
+                      {certLinks.length ? (
                         <div className="space-y-3">
                           <p className="text-[13px] text-muted-foreground">
-                            Your certificate is ready to download.
+                            {certLinks.length > 1 ? 'Your certificates are ready to download.' : 'Your certificate is ready to download.'}
                           </p>
-                          <a
-                            href={`/api/certificates/download/${registrationId}${(reg as { memberModel?: unknown }).memberModel === 'v2' ? `?access=${encodeURIComponent(pdfToken)}` : ''}`}
+                          {certLinks.map(link => <a
+                            key={link.key}
+                            href={`/api/certificates/download/${registrationId}${link.query ? `?${link.query}` : ''}`}
                             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-action px-5 py-2.5 text-[13px] font-semibold text-action-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                           >
                             <svg className="size-4" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden>
                               <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
                             </svg>
-                            Download Certificate
-                          </a>
+                            {link.label}
+                          </a>)}
                         </div>
                       ) : (
                         <div className="flex items-start gap-2 text-[13px] text-muted-foreground">

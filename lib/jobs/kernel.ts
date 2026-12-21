@@ -198,6 +198,8 @@ export async function commitChunk(collection: string, jobId: string, c: ChunkCom
       // (broadcasts, generation, ZIP, imports, prints) never gain the field at all and
       // their documents stay exactly as they are today.
       ...(c.deltaSkipped ? { 'counts.skipped': FieldValue.increment(c.deltaSkipped) } : {}),
+      // Feature counters, only when a strategy reported some (see ChunkCommit.tally).
+      ...Object.fromEntries(Object.entries(c.tally ?? {}).filter(([, n]) => n > 0).map(([k, n]) => [`results.${k}`, FieldValue.increment(n)])),
       cursor:      c.cursor,
       error:       c.lastError ?? job.error ?? null,
       status,

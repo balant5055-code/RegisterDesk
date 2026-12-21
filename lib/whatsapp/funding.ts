@@ -77,7 +77,8 @@ export function confirmationHoldLedgerId(registrationId: string, unitKey: string
   return unitKey.startsWith(base) ? `whatsapp_${registrationId}${unitKey.slice(base.length)}` : `whatsapp_${registrationId}__${unitKey}`
 }
 /** The ledger id of a certificate-ready message's hold. */
-export const certificateHoldLedgerId = (certificateId: string) => `cert_whatsapp_${certificateId}`
+export const certificateHoldLedgerId = (certificateId: string, unitKey?: string) =>
+  `cert_whatsapp_${certificateId}${unitKey?.startsWith(`wa_cert_${certificateId}`) ? unitKey.slice(`wa_cert_${certificateId}`.length) : ''}`
 
 /** Takes the funding hold for one message attempt — atomically, or not at all. */
 export async function reserveWhatsAppFunding(req: WhatsAppFundingRequest): Promise<WhatsAppFundingOutcome> {

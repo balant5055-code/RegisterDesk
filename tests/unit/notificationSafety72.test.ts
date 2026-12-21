@@ -117,12 +117,15 @@ describe('M-4 / L-16 · organizer WhatsApp', () => {
 describe('M-3 · cancellation email recovery', () => {
   const mod = code('lib/notifications/cancellationEmailRecovery.ts')
   const route = code('app/api/organizer/events/[eventId]/cancellation-notices/route.ts')
-  it('re-arms ONLY failed messages of THIS cancellation, in a transaction, with an audited actor — never creates one', () => {
+  it('re-arms ONLY failed messages (or ones an email restriction stopped before the provider) of THIS cancellation, in a transaction, with an audited actor — never creates one', () => {
     expect(mod).not.toMatch(/\.(create|set)\(/)
-    expect(mod).toContain("if (d.status !== 'failed') return { kind: 'refused' as const, reason: 'not_failed' as const }")
+    expect(mod).toContain("if (!restricted && d.status !== 'failed') return { kind: 'refused' as const, reason: 'not_failed' as const }")
+    // RD-E360-P5 — the ONE exception: skipped by a Super Admin's email restriction, so the provider was never called
+    expect(mod).toContain("const restricted = d.status === 'skipped' && d.skipReason === EMAIL_RESTRICTED_SKIP && d.skipped?.[ATTENDEE_RECIPIENT_KEY] === 'not_applicable'")
+    expect(mod).toContain("if (!restricted && d.skipped?.[ATTENDEE_RECIPIENT_KEY] !== undefined) return { kind: 'refused' as const, reason: 'not_resendable' as const }")
     expect(mod).toContain("if (d.delivered?.[ATTENDEE_RECIPIENT_KEY] === true) return { kind: 'refused' as const, reason: 'already_delivered' as const }")
     expect(mod).toContain("a.notification !== 'event_cancelled' || a.eventSlug !== eventSlug || a.cancelledAtMs !== cancelledAtMs")
-    expect(mod).toMatch(/manualRetries: FieldValue\.arrayUnion\(\{\s*at: Timestamp\.fromMillis\(now\), by, previousStatus: 'failed'/)
+    expect(mod).toMatch(/manualRetries: FieldValue\.arrayUnion\(\{\s*at: Timestamp\.fromMillis\(now\), by, previousStatus: restricted \? 'skipped' : 'failed'/)
     expect(mod).not.toMatch(/sendEventCancellation|organizerAllows/)                  // mandatory: no preference
   })
   it('POST: broadcasts permission, the workspace\'s OWN draft → its own live event, the CURRENT cancellation only', () => {

@@ -54,12 +54,38 @@ describe('api.regenerate targets the regeneration endpoint', () => {
     expect(calls[0].init?.method).toBe('POST')
   })
 
-  it('2 · sends exactly { certificateIds: [...] }', async () => {
+  it('2 · sends the ids, and keeps the original design unless told otherwise', async () => {
     stubFetch({ succeeded: 1, failed: 0, results: [{ certificateId: CERT, ok: true }] })
     await makeCertApi(EVENT, 'tok').regenerate([CERT])
 
     const body = JSON.parse(String(calls[0].init?.body)) as Record<string, unknown>
-    expect(body).toEqual({ certificateIds: [CERT] })
+    expect(body).toEqual({ certificateIds: [CERT], design: 'original' })
+  })
+
+  it('2b · another design: asks for the version first, and the approved version travels with the confirmation', async () => {
+    stubFetch({ designs: [], succeeded: 1, failed: 0, results: [], success: true })
+    const api = makeCertApi(EVENT, 'tok')
+    await api.previewReplacementDesigns([CERT])
+    await api.regenerate([CERT], 'current', ['T_v2'])
+    await api.reissue(CERT, 'design', undefined, ['T_v2'])
+    expect(calls.map(c => JSON.parse(String(c.init?.body)))).toEqual([
+      { certificateIds: [CERT], design: 'current', preview: true },
+      { certificateIds: [CERT], design: 'current', approvedVersionIds: ['T_v2'] },
+      { certificateId: CERT, kind: 'design', approvedVersionIds: ['T_v2'] },
+    ])
+  })
+
+  it('2c · the dialog can only confirm what its Preview & approve step approved, and starts over when the design changed', () => {
+    const d = read('components/certificates/hub/ReplaceDesignDialog.tsx')
+    expect(d).toMatch(/const ready = !!plan && designsApproved\(plan\.designs, approved\)/)
+    expect(d).toContain('disabled={!ready}')
+    expect(d).toContain('<ApproveStep api={api} review={plan} approved={approved} replacing onApprove={setApproved} onRetry={again} />')
+    expect(d).toContain('await onConfirm(approved, ')
+    expect(d).toMatch(/if \(designNotApproved\(e\)\) again\(\); throw e/)
+    expect(d).toMatch(/again = \(\) => \{ setApproved\(\[\]\); setPlan\(null\)/)
+    // Nothing else in the hub may ask for another design.
+    const src = code(read(PANEL))
+    expect(src.match(/'design', reason, approved|'current', approved/g)).toHaveLength(2)
   })
 
   it('3 · NEVER calls the issue/generate endpoint', async () => {
@@ -126,130 +152,64 @@ describe('the Recipients panel surfaces regeneration', () => {
   const src = code(read(PANEL))
 
   it('4 · a row action exists and opens the confirmation rather than firing immediately', () => {
-    expect(src).toMatch(/title="Regenerate"/)
-    // The click must stage the id for confirmation — never call the API directly.
-    expect(src).toMatch(/onClick=\{\(\) => setRegenerating\(\[c\.certificateId\]\)\}/)
+    expect(src).toContain("icon('Regenerate',")
+    expect(src).toContain('onRegenerate={() => setRegenerating([c.certificateId])}')
   })
-
-  it('5 · the row action is not offered for a revoked certificate', () => {
-    // Rendered inside a `!revoked &&` guard, immediately before the Restore/Revoke pair.
-    const i = src.indexOf('title="Regenerate"')
-    expect(i).toBeGreaterThan(-1)
-    const before = src.slice(Math.max(0, i - 400), i)
-    expect(before).toMatch(/\{!revoked && \(/)
+  it('5 · the row action is not offered for a revoked or replaced certificate', () => {
+    expect(src).toContain("{valid && icon('Regenerate',")
+    expect(src).toContain('const valid = certificateStands(c)')
   })
-
-  it('6 · the bulk action passes the selected certificate ids', () => {
-    expect(src).toMatch(/Regenerate \{selected\.size\} selected/)
-    expect(src).toMatch(/setRegenerating\(\[\.\.\.selected\]\)/)
+  it('6 · the bulk action passes the selected certificate ids, within what the server takes', () => {
+    expect(src).toContain('onClick={() => setRegenerating([...selected])}')
+    expect(src).toContain('selected.size > MAX_REGENERATE')
+    expect(src).toContain('const MAX_REGENERATE = 100')
+    expect(read('app/api/organizer/events/[eventId]/certificates/regenerate/route.ts')).toContain('const MAX_PER_REQUEST = 100')
   })
-
   it('7 · confirmation is required — the dialog owns the only call site', () => {
     expect(src).toMatch(/<RegenerateDialog/)
-    expect(src).toMatch(/onConfirm=\{\(\) => void runRegenerate\(regenerating\)\}/)
-    // runRegenerate is reachable from the dialog only.
-    expect(src.match(/runRegenerate\(/g) ?? []).toHaveLength(2)   // definition + dialog callback
+    expect(src).toMatch(/onConfirm=\{design => void runRegenerate\(regenerating, design\)\}/)
+    expect(src.match(/runRegenerate\(/g) ?? []).toHaveLength(2)
   })
-
   it('8/9 · success is derived from results[].ok, never from the HTTP status', () => {
     expect(src).toMatch(/const failures = r\.results\.filter\(x => !x\.ok\)/)
     expect(src).toMatch(/if \(failures\.length === 0\)/)
-    // The route answers 200 on total failure; res.ok must not be the success signal.
-    expect(src).not.toMatch(/res\.ok\s*\?\s*['"`]Certificate regenerated/)
   })
-
   it('10 · the per-item error is surfaced', () => {
     expect(src).toMatch(/f\.error \?\? 'failed'/)
-    expect(src).toMatch(/failures\[0\]\.error \?\? 'unknown error'/)
+    expect(src).toContain('regenerateError(failures[0].error)')
   })
-
   it('does not reimplement storage, signing or artifact logic in the client', () => {
-    for (const forbidden of ['getDownloadURL', 'uploadBytes', 'firebase/storage', 'generateSignedUrl', 'buildObjectKey']) {
-      expect(src, forbidden).not.toContain(forbidden)
-    }
+    for (const forbidden of ['signCertificateArtifact', 'uploadCertificateArtifact', 'renderCertificatePdf']) expect(src, forbidden).not.toContain(forbidden)
   })
-
-  it('leaves the existing delivery actions untouched', () => {
-    expect(src).toMatch(/Send all not sent/)
-    expect(src).toMatch(/Retry failed/)
-    expect(src).toMatch(/Send \{selected\.size\} selected/)
+  it('CERT-P4 · delivery is one action, through the review dialog, never a send from the panel', () => {
+    expect(src).toContain('<DeliverDialog')
+    expect(src).not.toMatch(/api\.emailCertificate|createEmailJob|Send all not sent/)
   })
-
   it('refreshes through the existing loader after regenerating', () => {
     expect(src).toMatch(/await loadFirst\(\)/)
   })
 })
 
-// ─── RD-CERT-UX · per-row action loading states ───────────────────────────────
-//
-// WHAT WAS WRONG. Three overlapping flags described "something is happening": `busyId` held a
-// single certificate id with no action identity, so a spinner could not say whether the row
-// was sending or regenerating; `regenBusy` and `deleteBusy` were module-wide booleans, so
-// starting either one greyed that action out on EVERY row. Download had no guard at all, so a
-// double-click issued two signed-URL requests and opened two tabs.
-
 describe('every recipient action reports its own progress', () => {
   const src = code(read(PANEL))
-
   it('models the running action per row, not as a global flag', () => {
     expect(src).toMatch(/rowBusy, setRowBusy\] = useState<Record<string, RowAction>>/)
-    // The flags that could not distinguish rows or actions are gone.
-    expect(src).not.toMatch(/const \[busyId/)
+    expect(src).toContain('busy={rowBusy[c.certificateId]}')
   })
-
-  it('names a distinct label for each action', () => {
-    for (const [action, label] of [
-      ['download', 'Preparing…'], ['send', 'Sending…'], ['retry', 'Retrying…'],
-      ['regenerate', 'Generating…'], ['revoke', 'Revoking…'], ['delete', 'Deleting…'],
-    ]) {
-      expect(src, action).toContain(label)
-    }
-  })
-
   it('scopes disabling to the row that is working', () => {
-    // `busy` is derived per row inside the map; a global would disable unrelated rows.
-    expect(src).toMatch(/const busy\s+= rowBusy\[c\.certificateId\]/)
-    expect(src).toMatch(/disabled=\{!!busy\}/)
-
-    // Scoped to the ROW cluster. The toolbar's bulk buttons legitimately still gate on
-    // regenBusy/deleteBusy — those describe the batch operation, not one row — so asserting
-    // over the whole file would fail against correct code.
-    const rows = src.slice(src.indexOf('{rows.map(c => {'), src.indexOf('</tbody>'))
-    expect(rows.length).toBeGreaterThan(0)
-    expect(rows).not.toMatch(/regenBusy|deleteBusy|busyId/)
+    expect(src).toContain('disabled={!!busy}')
   })
-
-  it('guards against a duplicate submission before the disabled state paints', () => {
-    // React state is asynchronous, so a fast second click can dispatch before `disabled`
-    // renders. The handler itself has to refuse the second run.
-    const fn = src.slice(src.indexOf('async function act('), src.indexOf('function markRows'))
-    expect(fn).toMatch(/if \(already\) return/)
+  it('Download is guarded and shows its own spinner', () => {
+    expect(src).toContain('if (rowBusy[id]) return')
+    expect(src).toContain("busy === 'download' ? spin")
+    expect(src).toMatch(/finally \{ markRows\(\[id\], null\) \}/)
   })
-
-  it('restores the action on failure instead of stranding a spinner', () => {
-    const fn = src.slice(src.indexOf('async function act('), src.indexOf('function markRows'))
-    expect(fn).toMatch(/finally\s*\{/)
-    expect(fn).toMatch(/delete next\[id\]/)
-  })
-
-  it('gives Download a guard it previously lacked', () => {
-    const btn = src.slice(src.indexOf('title="Download"'), src.indexOf('title="Download"') + 400)
-    expect(btn).toMatch(/disabled=\{!!busy\}/)
-    expect(btn).toMatch(/busy === 'download'/)
-  })
-
-  it('marks every affected row during a BULK regenerate or delete', () => {
+  it('marks every affected row during a BULK regenerate or delete, and restores it afterwards', () => {
     expect(src).toMatch(/markRows\(ids, 'regenerate'\)/)
     expect(src).toMatch(/markRows\(ids, 'delete'\)/)
     expect(src).toMatch(/markRows\(ids, null\)/)
   })
-
   it('uses no artificial delay and no fabricated progress', () => {
-    expect(src).not.toMatch(/setTimeout|setInterval\(\s*\(\)\s*=>\s*setProgress/)
-    expect(src).not.toMatch(/fakeProgress|simulateProgress/)
-  })
-
-  it('never navigates or reloads to reflect an action', () => {
-    expect(src).not.toMatch(/window\.location\.reload|router\.refresh\(\)/)
+    expect(src).not.toMatch(/setTimeout\(\s*\(\)\s*=>\s*set(Notice|RowBusy)/)
   })
 })

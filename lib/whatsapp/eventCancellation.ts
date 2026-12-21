@@ -30,6 +30,8 @@ import { callbackDataFor, recordMessageAcceptance, withPersistRetry, unknownLogI
 import { reserveWhatsAppFunding, releaseWhatsAppFunding } from './funding'
 import { isWhatsAppDeliveryUncertain, describeUncertainWhatsAppOutcome } from './failureReason'
 import { isWhatsAppNumberOptedOut, WHATSAPP_OPTED_OUT_REASON } from './broadcastConsent'
+import { isServiceRestricted } from '@/lib/events/serviceRestrictionGate'
+import { restrictedSkipReason } from '@/lib/events/serviceRestrictions'
 import { freshEventForPreferences } from './notificationPreferenceGate'
 import { createAttendeeNotification, ATTENDEE_RECIPIENT_KEY, type AttendeeAudience } from '@/lib/notifications/attendeeOutbox'
 import type { AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
@@ -251,7 +253,9 @@ export async function deliverEventCancelledWhatsApp(a: Extract<AttendeeAudience,
   if (skip || !reg) return { kind: 'skip', reason: skip ?? 'registration_missing' }
   // still THIS cancellation
   if (!evSnap.exists || evSnap.get('lifecycleStatus') !== 'cancelled' || ms(evSnap.get('cancelledAt')) !== a.cancelledAtMs) return { kind: 'skip', reason: 'event_not_cancelled' }
-  // every gate, NOW
+  // every gate, NOW (RD-E360-P5 — a Super Admin's restriction first)
+  try { if (await isServiceRestricted(a.eventSlug, 'whatsapp')) return { kind: 'skip', reason: restrictedSkipReason('whatsapp') } }
+  catch { return { kind: 'failed', error: 'event controls could not be read' } }
   const eventProblem = eventGateProblem(evSnap.get('pricing'))
   if (eventProblem) return { kind: 'skip', reason: eventProblem }
   const platform = await readCancellationWhatsAppPlatform()
@@ -312,6 +316,10 @@ export async function deliverEventCancelledWhatsApp(a: Extract<AttendeeAudience,
   let eventProblemNow: string | null
   try { eventProblemNow = eventGateProblem((await freshEventForPreferences(a.eventSlug))?.pricing) } catch { await giveBack(); return { kind: 'failed', error: 'event settings could not be read' } }
   if (eventProblemNow) { await giveBack(); return { kind: 'skip', reason: eventProblemNow } }
+
+  let restrictedNow: boolean
+  try { restrictedNow = await isServiceRestricted(a.eventSlug, 'whatsapp') } catch { await giveBack(); return { kind: 'failed', error: 'event controls could not be read' } }
+  if (restrictedNow) { await giveBack(); return { kind: 'skip', reason: restrictedSkipReason('whatsapp') } }
 
   // STOP — again, IMMEDIATELY before the provider call. Opted out or unreadable ⇒ the hold goes back, nothing is sent.
   let optedOutNow: boolean

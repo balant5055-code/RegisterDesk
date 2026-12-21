@@ -15,6 +15,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { PNG, layoutOf, textEl } from '../helpers/certificateDesign'
 
 const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST
 const describeEmu = EMULATOR ? describe : describe.skip
@@ -29,6 +30,12 @@ vi.mock('@/lib/team/workspace', async orig => ({
 vi.mock('@/lib/admin/organizerStatus', async orig => ({
   ...(await orig<typeof import('@/lib/admin/organizerStatus')>()),
   organizerStatusGuard: async () => null,
+}))
+
+// CERT-P2 — the route now checks the template before accepting a job, so these events have a real one.
+vi.mock('@/features/platform-storage', async orig => ({
+  ...(await orig<typeof import('@/features/platform-storage')>()),
+  storage: { download: async () => ({ body: PNG }) },
 }))
 
 type Body = Record<string, unknown>
@@ -49,7 +56,7 @@ describeEmu('RD-CERT-JOB-CAPACITY-01 · bulk job capacity pre-check (real Firest
     if (o.purchased !== null) await db.doc(`eventServiceAllowances/${d}`).set({ draftId: d, organizerUid: UID, certificates: { purchased: o.purchased, consumed: o.consumed ?? 0, onExhausted: 'block' } })
     const tpl = `cjc-tpl-${d}`
     paths.add(`certificateTemplates/${tpl}`)
-    await db.doc(`certificateTemplates/${tpl}`).set({ templateId: tpl, eventId: d, organizerUid: UID, isActive: true, name: 'T' })
+    await db.doc(`certificateTemplates/${tpl}`).set({ templateId: tpl, eventId: d, organizerUid: UID, isActive: true, name: 'T', templateType: 'png', fileKey: 'events/x/t.png', layout: layoutOf(textEl('n', '{{participantName}}')) })
     const ids: string[] = []
     const total = o.confirmed + (o.refunded ?? 0)
     for (let i = 0; i < total; i++) {

@@ -12,10 +12,10 @@
 import { getCertificate, getCertificateById, getSettings } from './firestore'
 import { isValidCertificateId }   from './id'
 import { CERTIFICATE_TYPE_LABELS } from './constants'
-import { defaultCertificateSettings } from './types'
+import { certificateStands, defaultCertificateSettings } from './types'
 import type { CertificateType } from './types'
 
-export type VerificationState = 'valid' | 'revoked' | 'not_found' | 'disabled'
+export type VerificationState = 'valid' | 'revoked' | 'replaced' | 'not_found' | 'disabled'
 
 export interface VerifiedCertificate {
   certificateId:         string
@@ -25,6 +25,7 @@ export interface VerifiedCertificate {
   certificateTypeLabel?: string
   issueDateIso?:         string | null
   issuer?:               string
+  replacedAtIso?:        string | null
   revokedAtIso?:         string | null
   revokeReason?:         string | null
 }
@@ -69,8 +70,23 @@ export async function verifyCertificate(certificateId: string): Promise<Verifica
     const issuer  =
       (typeof cert.data?.organizerName === 'string' && cert.data.organizerName) || 'RegisterDesk'
 
+    // Replaced: no longer valid. The participant's name on it may be the very thing that was wrong, and which certificate
+    // took its place is between the organizer and the participant — neither is shown.
+    if (cert.status === 'replaced') {
+      return {
+        state: 'replaced', certificateId: cert.certificateId,
+        certificate: {
+          certificateId:        cert.certificateId,
+          eventName:            v.showEventName       ? cert.eventName : undefined,
+          certificateTypeLabel: v.showCertificateType ? CERTIFICATE_TYPE_LABELS[cert.certificateType] : undefined,
+          issuer, replacedAtIso: toIso(cert.replacedAt),
+        },
+      }
+    }
+
     return {
-      state:         revoked ? 'revoked' : 'valid',
+      // Fail closed: only a certificate that stands is ever reported valid.
+      state:         certificateStands(cert) ? 'valid' : 'revoked',
       certificateId: cert.certificateId,
       certificate: {
         certificateId:        cert.certificateId,

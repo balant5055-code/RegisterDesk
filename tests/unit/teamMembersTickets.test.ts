@@ -140,9 +140,10 @@ describe('certificates per member', () => {
 })
 
 describe('source pins', () => {
-  it('a member certificate never triggers the automatic WhatsApp (no verified phone) — except the lead’s own (final-audit H3)', () => {
-    // Member 1 IS the booking holder: the booking's phone is theirs, so their certificate goes to it as before.
-    expect(src('lib/certificates/generate.ts')).toContain('if (params.sendWhatsApp === true && (!memberId || memberId === `${registrationId}_m1`)) await runAfterResponse(`certificate-whatsapp ${certificateId}`')
+  it('a member certificate is never sent by WhatsApp (no verified phone) — except the lead’s own (final-audit H3)', () => {
+    // Member 1 IS the booking holder: the booking's phone is theirs. CERT-P4: only a confirmed delivery sends it.
+    expect(src('lib/certificates/generate.ts')).not.toContain('sendCertificateWhatsApp')
+    expect(src('lib/certificates/whatsapp.ts')).toContain('if (!isHolderCertificate(args)) return skipped(')
   })
   it('a member certificate is emailed only to a verified + consented address', () => {
     const s = src('lib/certificates/email.ts')
@@ -155,6 +156,6 @@ describe('source pins', () => {
     expect(s).toMatch(/if \(idRaw\) \{\n    const claim = await memberClaimFor/)
   })
   it('the individual certificate lookup ignores member certificates', () => {
-    expect(src('lib/certificates/firestore.ts')).toContain('const own = snap.docs.find(d => !(d.data() as { memberId?: unknown }).memberId)')
+    expect(src('lib/certificates/firestore.ts')).toContain('const own = snap.docs.find(d => !(d.data() as { memberId?: unknown }).memberId && d.data().status !== \'replaced\')')
   })
 })

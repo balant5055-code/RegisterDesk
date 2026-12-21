@@ -18,6 +18,7 @@ import { NextRequest } from 'next/server'
 const state = {
   adminUid: null as string | null,
   exists:   true,
+  auditFails: false,
   data:     {} as Record<string, unknown>,
 }
 const updateSpy = vi.fn(async () => undefined)
@@ -27,6 +28,17 @@ const docSpy    = vi.fn()
 
 vi.mock('@/lib/firebase/admin', () => ({
   adminDb: {
+    // RD-E360-P5 — the change and its audit row are one transaction: an update staged before a throw is not committed.
+    runTransaction: async (fn: (t: unknown) => Promise<unknown>) => {
+      const staged: (() => void)[] = []
+      const out = await fn({
+        get:    (ref: { get: () => unknown }) => ref.get(),
+        update: (ref: { update: (d: unknown) => unknown }, d: unknown) => { staged.push(() => { ref.update(d) }) },
+        set:    (ref: { set: (d: unknown) => unknown }, d: unknown) => { staged.push(() => { ref.set(d) }) },
+      })
+      for (const w of staged) w()
+      return out
+    },
     collection: (name: string) => ({
       doc: (id: string) => {
         docSpy(name, id)
@@ -42,10 +54,12 @@ vi.mock('@/lib/firebase/admin', () => ({
 
 vi.mock('@/lib/admin/auth', () => ({
   resolveAdminUid: async () => state.adminUid,
+  resolveSuperAdminUid: async () => state.adminUid,
+  legacyAdminClaimOnly: async () => false,
 }))
 
 vi.mock('@/lib/admin/audit', () => ({
-  logAdminAction: (...args: unknown[]) => { auditSpy(...(args as [])); return Promise.resolve() },
+  stageAdminAudit: (_txn: unknown, params: unknown) => { if (state.auditFails) throw new Error('audit unavailable'); auditSpy(...([params] as unknown as [])) },
 }))
 
 import { PATCH } from '@/app/api/admin/events/[slug]/email-provider/route'
@@ -63,6 +77,7 @@ function req(body: unknown, raw?: string): NextRequest {
 beforeEach(() => {
   state.adminUid = 'admin-1'
   state.exists   = true
+  state.auditFails = false
   state.data     = {}
   updateSpy.mockClear(); setSpy.mockClear(); auditSpy.mockClear(); docSpy.mockClear()
 })
@@ -71,44 +86,59 @@ beforeEach(() => {
 
 describe('E/F · an admin can select either provider', () => {
   it('accepts "ses" and writes it', async () => {
-    const res = await PATCH(req({ emailProvider: 'ses' }), ctx())
+    const res = await PATCH(req({ emailProvider: 'ses', reason: 'SES is throttled' }), ctx())
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toEqual({ slug: 'marathon-2026', emailProvider: 'ses' })
     expect(updateSpy).toHaveBeenCalledWith({ emailProvider: 'ses' })
   })
 
   it('accepts "resend" and writes it', async () => {
-    const res = await PATCH(req({ emailProvider: 'resend' }), ctx())
+    const res = await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(res.status).toBe(200)
     expect(updateSpy).toHaveBeenCalledWith({ emailProvider: 'resend' })
   })
 
   it('writes ONLY that one field — nothing else in the event is touched', async () => {
-    await PATCH(req({ emailProvider: 'resend' }), ctx())
+    await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(updateSpy).toHaveBeenCalledTimes(1)
     expect(Object.keys(updateSpy.mock.calls[0][0] as object)).toEqual(['emailProvider'])
   })
 
   it('uses update(), never set() — a set() here would destroy the event document', async () => {
-    await PATCH(req({ emailProvider: 'resend' }), ctx())
+    await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(setSpy).not.toHaveBeenCalled()
   })
 
   it('writes to the events collection, scoped to the requested slug only', async () => {
-    await PATCH(req({ emailProvider: 'resend' }), ctx('some-other-event'))
+    await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx('some-other-event'))
     expect(docSpy).toHaveBeenCalledWith('events', 'some-other-event')
     expect(docSpy).toHaveBeenCalledTimes(1)
   })
 
   it('audits the transition, reporting a legacy event honestly as coming from ses', async () => {
     state.data = {}                                    // no stored value
-    await PATCH(req({ emailProvider: 'resend' }), ctx())
+    await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(auditSpy).toHaveBeenCalledWith(expect.objectContaining({
       action:     'event.email_provider_changed',
       entityType: 'event',
       entityId:   'marathon-2026',
       metadata:   { from: 'ses', to: 'resend' },
     }))
+  })
+
+  it('RD-E360-P5 · records the reason; a missing or too-short one is refused; a failed audit write changes nothing', async () => {
+    await PATCH(req({ emailProvider: 'resend', reason: '  SES is throttled ' }), ctx())
+    expect(auditSpy).toHaveBeenCalledWith(expect.objectContaining({ reason: 'SES is throttled', actorRole: 'super_admin', adminUid: 'admin-1' }))
+    updateSpy.mockClear()
+    for (const reason of [undefined, '', '  ', 'x']) {
+      const res = await PATCH(req({ emailProvider: 'resend', reason }), ctx())
+      expect(res.status).toBe(400)
+      expect((await res.json() as { error: string }).error).toMatch(/reason/i)
+    }
+    expect(updateSpy).not.toHaveBeenCalled()
+    state.auditFails = true
+    expect((await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())).status).toBe(500)
+    expect(updateSpy).not.toHaveBeenCalled()
   })
 })
 
@@ -135,7 +165,7 @@ describe('G · the body is an enum or a 400', () => {
   it('rejects a credential-shaped payload without ever reading it', async () => {
     // Provider secrets are server-side only; the API surface must give a caller no way
     // to supply one, not even to have it ignored.
-    const res = await PATCH(req({ emailProvider: 'resend', apiKey: 're_live_secret' }), ctx())
+    const res = await PATCH(req({ emailProvider: 'resend', apiKey: 're_live_secret', reason: 'SES is throttled' }), ctx())
     expect(res.status).toBe(200)                              // the enum is still valid…
     expect(updateSpy).toHaveBeenCalledWith({ emailProvider: 'resend' })   // …and apiKey is dropped
   })
@@ -152,20 +182,20 @@ describe('G · the body is an enum or a 400', () => {
 describe('H · only an admin may write', () => {
   it('a non-admin gets 403 and writes nothing', async () => {
     state.adminUid = null
-    const res = await PATCH(req({ emailProvider: 'resend' }), ctx())
+    const res = await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(res.status).toBe(403)
     expect(updateSpy).not.toHaveBeenCalled()
   })
 
   it('authorization is checked BEFORE the event is read', async () => {
     state.adminUid = null
-    await PATCH(req({ emailProvider: 'resend' }), ctx())
+    await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(docSpy).not.toHaveBeenCalled()
   })
 
   it('a non-admin with a perfectly valid body is still refused', async () => {
     state.adminUid = null
-    const res = await PATCH(req({ emailProvider: 'ses' }), ctx())
+    const res = await PATCH(req({ emailProvider: 'ses', reason: 'SES is throttled' }), ctx())
     expect(res.status).toBe(403)
     expect(auditSpy).not.toHaveBeenCalled()
   })
@@ -176,7 +206,7 @@ describe('H · only an admin may write', () => {
 describe('a missing event is a 404, never an implicit create', () => {
   it('returns 404 and does not write', async () => {
     state.exists = false
-    const res = await PATCH(req({ emailProvider: 'resend' }), ctx())
+    const res = await PATCH(req({ emailProvider: 'resend', reason: 'SES is throttled' }), ctx())
     expect(res.status).toBe(404)
     expect(updateSpy).not.toHaveBeenCalled()
     expect(setSpy).not.toHaveBeenCalled()

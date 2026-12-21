@@ -35,7 +35,10 @@ vi.mock('@/lib/firebase/admin', () => ({
         update: async (d: Record<string, unknown>) => { events.set(id, { ...(events.get(id) ?? {}), ...d }) },
       }),
     }),
-    runTransaction: async () => { throw new Error('no Firestore in this suite') },
+    // RD-E360-P5 — only applyModeration (take-down + its audit row) runs a transaction here.
+    runTransaction: async (fn: (t: unknown) => Promise<unknown>) => fn({
+      get: (ref: { get: () => unknown }) => ref.get(), update: (ref: { update: (d: unknown) => unknown }, d: unknown) => ref.update(d),
+    }),
   },
 }))
 
@@ -105,7 +108,7 @@ vi.mock('@/features/public-gallery/services/publicGalleryService', () => ({
 }))
 vi.mock('@/features/media-studio/repositories/settingsRepo', () => ({ getEventOverride: async () => ({}), saveEventOverride: async () => undefined }))
 vi.mock('@/lib/config/resolveMediaConfig', () => ({ resolveMediaConfig: async () => ({ publicGalleryEnabled: state.galleryEnabled }) }))
-vi.mock('@/lib/admin/audit', () => ({ logAdminAction: async () => undefined }))
+vi.mock('@/lib/admin/audit', () => ({ logAdminAction: async () => undefined, stageAdminAudit: () => undefined }))
 vi.mock('@/lib/jobs/kernel', async importOriginal => ({
   ...(await importOriginal<typeof import('@/lib/jobs/kernel')>()),
   getJob: async (_c: string, id: string) => jobs.get(id) ?? null,

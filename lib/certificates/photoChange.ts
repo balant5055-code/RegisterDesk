@@ -26,7 +26,7 @@ export async function changeCertificatePhoto(a: {
   await adminDb.runTransaction(async txn => {
     const snap = await txn.get(ref)
     const cert = snap.exists ? snap.data() as { status?: unknown; attendeePhotoKey?: unknown } : null
-    if (!cert || cert.status === 'revoked') throw new Error('certificate_unavailable')
+    if (!cert || cert.status === 'revoked' || cert.status === 'replaced') throw new Error('certificate_unavailable')
     const previous = typeof cert.attendeePhotoKey === 'string' ? cert.attendeePhotoKey : ''
     if (previous && previous !== a.photoKey) {
       txn.set(adminDb.collection('certificatePhotoGrants').doc(`previous_${randomUUID()}`), {
