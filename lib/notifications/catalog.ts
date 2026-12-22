@@ -262,7 +262,8 @@ export interface CertificateReadyV4NoOrgParams {
   attendeeName:   string
   eventName:      string
   certificateUrl: string
-  registrationId: string
+  /** {{4}}, shown as "Registration ID": the registration's ticketCode ("RD-XXXXXXXX") — never its Firestore document id. */
+  ticketId:       string
 }
 
 /** Meta `certificate_ready_v4` — {{1}}…{{5}} in this order; {{5}} is users/{workspace}.organizationName, never a person. */

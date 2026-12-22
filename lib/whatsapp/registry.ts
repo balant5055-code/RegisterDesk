@@ -222,7 +222,8 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
   // Organizer broadcasts keep CERTIFICATE_READY (v2). They replace `certificate_ready_v3` (retired, never sent: it
   // was signed with the event's free-text organiser name and said "Thank you for choosing us.").
   // Order IS the contract: {{1}} attendee name · {{2}} event name · {{3}} certificate URL (the event's Certificate
-  // Center — never the permanent download key) · {{4}} registration ID · {{5}} the WORKSPACE's organisation name
+  // Center — never the permanent download key) · {{4}} the attendee's TICKET ID, shown as "Registration ID" — the
+  // registration's ticketCode ("RD-XXXXXXXX"), NEVER its Firestore document id · {{5}} the WORKSPACE's organisation name
   // (users/{uid}.organizationName). A workspace without one gets the no-org template: {{1}}…{{4}}, no sign-off.
   // Meta: both Utility, `en`, Active (owner-confirmed 2026-12-22). The flag is still the only switch that sends them.
   CERTIFICATE_READY_V4: {
@@ -230,7 +231,7 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
     language:          'en',
     languages:         ['en'],
     channels:          ['whatsapp'],
-    requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId', 'organizationName'],
+    requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'ticketId', 'organizationName'],
     metaStatus:        'active',
     category:          'utility',
     version:           4,
@@ -240,7 +241,7 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
     language:          'en',
     languages:         ['en'],
     channels:          ['whatsapp'],
-    requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId'],
+    requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'ticketId'],
     metaStatus:        'active',
     category:          'utility',
     version:           4,

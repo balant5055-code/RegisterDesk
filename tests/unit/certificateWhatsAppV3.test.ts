@@ -27,7 +27,7 @@ describe('registry · certificate_ready_v4 and certificate_ready_v4_no_org', () 
   it('v4: exact Meta name, en, Utility, five variables in Meta order — {{5}} is the organisation name', () => {
     expect(WHATSAPP_TEMPLATE_REGISTRY.CERTIFICATE_READY_V4).toEqual({
       templateName: 'certificate_ready_v4', language: 'en', languages: ['en'], channels: ['whatsapp'],
-      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId', 'organizationName'],
+      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'ticketId', 'organizationName'],
       metaStatus: 'active', category: 'utility', version: 4,
     })
   })
@@ -35,7 +35,7 @@ describe('registry · certificate_ready_v4 and certificate_ready_v4_no_org', () 
   it('no-org: exact Meta name, en, Utility, four variables — the same first four, in the same order', () => {
     expect(WHATSAPP_TEMPLATE_REGISTRY.CERTIFICATE_READY_V4_NO_ORG).toEqual({
       templateName: 'certificate_ready_v4_no_org', language: 'en', languages: ['en'], channels: ['whatsapp'],
-      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId'],
+      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'ticketId'],
       metaStatus: 'active', category: 'utility', version: 4,
     })
   })
@@ -47,26 +47,26 @@ describe('registry · certificate_ready_v4 and certificate_ready_v4_no_org', () 
 
   it('the payloads are exactly five / four text parameters, {{1}}… in order', () => {
     expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4', '919876543210', {
-      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123', organizationName: 'Chennai Runners Foundation',
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, ticketId: 'RD-H42MV9LT', organizationName: 'Chennai Runners Foundation',
     })).toEqual({ ok: true, message: {
       to: '919876543210', templateName: 'certificate_ready_v4', languageCode: 'en',
-      bodyParameters: ['Asha', 'Bay Marathon', URL_, 'reg-123', 'Chennai Runners Foundation'].map(text => ({ type: 'text', text })),
+      bodyParameters: ['Asha', 'Bay Marathon', URL_, 'RD-H42MV9LT', 'Chennai Runners Foundation'].map(text => ({ type: 'text', text })),
     } })
     expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4_NO_ORG', '919876543210', {
-      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123',
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, ticketId: 'RD-H42MV9LT',
     })).toEqual({ ok: true, message: {
       to: '919876543210', templateName: 'certificate_ready_v4_no_org', languageCode: 'en',
-      bodyParameters: ['Asha', 'Bay Marathon', URL_, 'reg-123'].map(text => ({ type: 'text', text })),
+      bodyParameters: ['Asha', 'Bay Marathon', URL_, 'RD-H42MV9LT'].map(text => ({ type: 'text', text })),
     } })
   })
 
   it('a missing required value is refused before Meta is ever called — a blank organisation never reaches v4', () => {
     expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4', '919876543210', {
-      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123', organizationName: ' ',
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, ticketId: 'RD-H42MV9LT', organizationName: ' ',
     })).toMatchObject({ ok: false, missing: ['organizationName'] })
     expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4_NO_ORG', '919876543210', {
-      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: ' ',
-    })).toMatchObject({ ok: false, missing: ['registrationId'] })
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, ticketId: ' ',
+    })).toMatchObject({ ok: false, missing: ['ticketId'] })
   })
 
   it('the v2 fallback is unchanged: certificate_ready_v2, en, three variables, active', () => {
@@ -91,7 +91,7 @@ describe('registry · certificate_ready_v4 and certificate_ready_v4_no_org', () 
 })
 
 describe('values · signed with the organisation, or no sign-off at all', () => {
-  const base = { attendeeName: 'Asha Raman', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123' }
+  const base = { attendeeName: 'Asha Raman', eventName: 'Bay Marathon', certificateUrl: URL_, ticketId: 'RD-H42MV9LT' }
 
   it('with an organisation name → v4, each value in its own position, untouched when already clean', () => {
     expect(tpl.certificateWhatsAppV4({ ...base, organizationName: 'Chennai Runners Foundation' })).toEqual({
@@ -133,6 +133,37 @@ describe('values · signed with the organisation, or no sign-off at all', () => 
   })
 })
 
+describe('{{4}} "Registration ID" is the RD ticket ID — never the Firestore document id', () => {
+  const UUID = 'ff906443-1887-4374-b682-ab2c25cc4271'
+  const base = { attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, organizationName: 'Org' }
+
+  it('an RD-XXXXXXXX ticket code is sent as {{4}} (both templates), upper-cased and tidied', () => {
+    expect(tpl.certificateWhatsAppV4({ ...base, ticketId: 'RD-H42MV9LT' }).variables.ticketId).toBe('RD-H42MV9LT')
+    expect(tpl.certificateWhatsAppV4({ ...base, organizationName: null, ticketId: ' rd-h42mv9lt ' }).variables.ticketId).toBe('RD-H42MV9LT')
+    expect(tpl.registerDeskTicketId('RD-ORTS-00071')).toBe('RD-ORTS-00071')              // imported codes keep their parts
+  })
+
+  it('a uuid, a blank or any other non-RD value is NEVER sent — {{4}} is blank, so the resolver refuses the send', () => {
+    for (const bad of [UUID, UUID.toUpperCase(), '', '   ', null, undefined, 42, 'RD-', 'RD', 'H42MV9LT', 'RD H42MV9LT', 'RD-H42MV9LT\nx', 'xRD-H42MV9LT', 'RD-' + 'A'.repeat(80)]) {
+      for (const organizationName of ['Org', null]) {
+        const r = tpl.certificateWhatsAppV4({ ...base, organizationName, ticketId: bad as string })
+        expect(r.variables.ticketId, String(bad)).toBe('')
+        const resolved = r.type === 'CERTIFICATE_READY_V4'
+          ? resolveWhatsAppTemplate(r.type, '919876543210', r.variables)
+          : resolveWhatsAppTemplate(r.type, '919876543210', r.variables)
+        expect(resolved).toMatchObject({ ok: false, missing: ['ticketId'] })
+        expect(JSON.stringify(resolved)).not.toContain(UUID)
+      }
+    }
+  })
+
+  it('the Certificate Centre lookup treats an RD-shaped "Registration ID" as the ticket code (the ID the message shows)', () => {
+    const route = read('app/api/events/[slug]/certificates/lookup/route.ts')
+    expect(route).toContain("if (registrationId && !ticketCode && isRegisterDeskTicketId(registrationId.toUpperCase())) { ticketCode = registrationId; registrationId = '' }")
+    expect(route.indexOf('isRegisterDeskTicketId(registrationId')).toBeLessThan(route.indexOf('const supplied ='))   // before validation and the throttle key
+  })
+})
+
 describe('the switch · v2 stays the fallback until v4 is verified', () => {
   it('defaults OFF in code, and is the same Business Configuration flag (key kept), relabelled v4', () => {
     expect(BUSINESS_CONFIG_DEFAULTS.featureFlags.whatsappCertificateV3).toBe(false)
@@ -153,7 +184,12 @@ describe('the switch · v2 stays the fallback until v4 is verified', () => {
     const wa = read('lib/certificates/whatsapp.ts')
     expect(wa).toContain('{ attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl }')
     expect(wa).toMatch(/const v4 = await isCertificateWhatsAppV4Enabled\(\)\s*\?\s*certificateWhatsAppV4\(/)
-    expect(wa).toContain('registrationId: args.registrationId')
+    expect(wa).toContain('ticketId: reg.ticketCode')              // the registration's RD ticket ID…
+    // …never the document id: the v4 variables are built from the registration document, not args.registrationId (which
+    // the sender still uses internally — ledger keys and logs — and never sends)
+    const v4Block = wa.slice(wa.indexOf('const v4 = await isCertificateWhatsAppV4Enabled()'), wa.indexOf('const resolved = v4'))
+    expect(v4Block).toContain('ticketId: reg.ticketCode')
+    expect(v4Block).not.toContain('args.registrationId')
   })
 })
 

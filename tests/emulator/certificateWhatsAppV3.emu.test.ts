@@ -3,9 +3,11 @@
 // message allowance and the template registry. Meta is STUBBED (every payload is captured, nothing leaves the machine);
 // the flag is set per test. {{5}} is the WORKSPACE's organisation name (users/{uid}.organizationName): the event's
 // "Organizer Name" box is set to a PERSON here on purpose and must never appear. No organisation name → the no-org
-// template (four variables, no sign-off).
+// template (four variables, no sign-off). {{4}} "Registration ID" is the registration's TICKET ID (ticketCode,
+// "RD-XXXXXXXX"): registration documents here have uuid ids, as in production, and the uuid must never be sent.
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
 import { NextRequest } from 'next/server'
 import { withWaOptIn } from '../helpers/whatsappConsentFixture'
 import { PNG, layoutOf, textEl } from '../helpers/certificateDesign'
@@ -14,6 +16,9 @@ const describeEmu = process.env.FIRESTORE_EMULATOR_HOST ? describe : describe.sk
 const T = 180_000
 const P = `cwv3${process.pid}`
 const UID = `${P}-org`
+/** A unique, real-shaped RegisterDesk ticket code per (event, person) for this run: "RD-" + 8 of the generator's characters. */
+const CH = 'ACDEFGHJKLMNPQRTUVWXYZ2346789'
+const ticketCodeFor = (k: number, i: number) => 'RD-' + [process.pid, k, i, k * 7 + i, process.pid >> 5, k + 3, i + 5, process.pid >> 10].map(n => CH[Math.abs(n) % CH.length]).join('')
 
 type Sent = { to: string; templateName: string; languageCode: string; bodyParameters: { type: string; text: string }[]; callbackData?: string }
 const h = vi.hoisted(() => ({
@@ -93,7 +98,7 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
   const workspace = async (organizationName: string | null) =>
     db.doc(`users/${UID}`).set({ uid: UID, name: 'Ravi Kumar', role: 'organizer', ...(organizationName === null ? {} : { organizationName }) })
   /** An event with one issued certificate per person. `organizer` is the event's public "Organizer Name" box. */
-  async function event(people: { name?: string; phone?: string }[], o: { organizer?: string | null } = {}) {
+  async function event(people: { name?: string; phone?: string; code?: string | null }[], o: { organizer?: string | null } = {}) {
     const k = ++n, d = `${P}-d${k}`, slug = `${P}-ev${k}`
     const organizer = o.organizer === null ? {} : { organizer: { name: o.organizer ?? PERSON } }
     const shared = { eventDetails: { info: { name: 'Bay Marathon 2026' }, seo: { urlSlug: slug }, ...organizer }, pricing: { whatsappEnabled: true }, lifecycleStatus: 'published', status: 'published' }
@@ -101,25 +106,28 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
     await db.doc(`events/${slug}`).set({ uid: UID, draftId: d, slug, ...shared })
     await db.doc(`users/${UID}/eventDrafts/${d}`).set({ id: d, uid: UID, publishedAt: new Date(), publishedSlug: slug, ...shared })
     await db.doc(`eventServiceAllowances/${d}`).set({ draftId: d, organizerUid: UID, whatsapp: { purchased: 50, consumed: 0, onExhausted: 'block' }, certificates: { purchased: 50, consumed: people.length, onExhausted: 'block' } })
-    const certs: string[] = [], regs: string[] = [], phones: string[] = []
+    const certs: string[] = [], regs: string[] = [], phones: string[] = [], codes: string[] = []
     for (const [i, p] of people.entries()) {
-      const r = `${P}-r${k}-${i}`, c = `CERT-${P}-${k}-${i}`, phone = p.phone ?? `+9196${String(k * 100 + i).padStart(8, '0')}`
-      regs.push(r); certs.push(c); phones.push(phone)
+      const r = randomUUID(), c = `CERT-${P}-${k}-${i}`, phone = p.phone ?? `+9196${String(k * 100 + i).padStart(8, '0')}`
+      const code = p.code === undefined ? ticketCodeFor(k, i) : p.code          // a real-shaped RD-XXXXXXXX code
+      regs.push(r); certs.push(c); phones.push(phone); codes.push(code ?? '')
       trees.add(`registrations/${r}`); trees.add(`certificates/${c}`)
       const name = p.name ?? `Person ${i}`
       await db.doc(`registrations/${r}`).set(withWaOptIn({
-        id: r, organizerUid: UID, eventSlug: slug, eventName: 'Bay Marathon 2026', status: 'confirmed', paymentStatus: 'paid', checkedIn: true, ticketCode: `T${k}${i}`,
+        id: r, organizerUid: UID, eventSlug: slug, eventName: 'Bay Marathon 2026', status: 'confirmed', paymentStatus: 'paid', checkedIn: true, ...(code === null ? {} : { ticketCode: code }),
         attendee: { name, email: `p${k}-${i}@rd.test`, phone },
       }))
       await db.doc(`certificates/${c}`).set({
         certificateId: c, eventId: d, eventSlug: slug, eventName: 'Bay Marathon 2026', organizerUid: UID, registrationId: r, memberId: null,
         attendeeName: name, attendeeEmail: `p${k}-${i}@rd.test`, certificateType: 'participation', status: 'generated',
         verificationToken: 'b'.repeat(64), fileKey: `events/${slug}/certificates/${c}.pdf`, generatedAt: Timestamp.fromMillis(Date.now() - (100 - i) * 1000),
-        emailStatus: null, whatsappStatus: null, data: { ticketCode: `T${k}${i}` }, downloadCount: 0, schemaVersion: 1,
+        emailStatus: null, whatsappStatus: null, data: { ticketCode: code ?? '' }, downloadCount: 0, schemaVersion: 1,
       })
     }
-    return { d, slug, certs, regs, phones }
+    return { d, slug, certs, regs, phones, codes }
   }
+  /** Every value sent, joined: must never contain a registration's document id. */
+  const noDocIds = (e: { regs: string[] }) => { for (const m of h.wa) for (const r of e.regs) expect(texts(m).join(' | ')).not.toContain(r) }
   const scopeAll = { scope: { kind: 'all' }, channels: { email: false, whatsapp: true } }
   let keyN = 0
   const deliver = async (d: string, body: Body = scopeAll) => {
@@ -164,16 +172,18 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
     const { job } = await deliver(e.d)
     expect(job.results).toMatchObject({ whatsapp_sent: 3 })
     expect(h.wa).toHaveLength(3)
-    for (const [i, regId] of e.regs.entries()) {
+    for (const [i, code] of e.codes.entries()) {
       const m = h.wa.find(x => x.to === e.phones[i].replace(/^\+/, '') || x.to === e.phones[i] || x.to.endsWith(e.phones[i].slice(-10)))!
       expect(m, `message for person ${i}`).toBeDefined()
       expect([m.templateName, m.languageCode]).toEqual(['certificate_ready_v4', 'en'])
       expect(m.bodyParameters.every(p => p.type === 'text')).toBe(true)
-      expect(texts(m)).toEqual([['Asha Raman', 'Vikram Iyer', 'Meena K'][i], 'Bay Marathon 2026', centerUrl(e.slug), regId, ORG])
+      expect(texts(m)).toEqual([['Asha Raman', 'Vikram Iyer', 'Meena K'][i], 'Bay Marathon 2026', centerUrl(e.slug), code, ORG])
+      expect(code).toMatch(/^RD-[A-Z0-9]{8}$/)
       expect(texts(m).join(' ')).not.toContain('b'.repeat(64))                 // never the permanent download key
       expect(texts(m).join(' ')).not.toMatch(/Ravi/)                           // neither the event's organiser box nor the account holder
       expect((await cert(e.certs[i])).whatsappStatus).toBe('sent')
     }
+    noDocIds(e)
     expect(h.mail).toBe(0)
   }, T)
 
@@ -181,7 +191,9 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
     const e = await event([{ name: 'One' }, { name: 'Two' }])
     await deliver(e.d, { scope: { kind: 'ids', ids: [e.certs[1]] }, channels: { email: false, whatsapp: true } })
     expect(h.wa).toHaveLength(1)
-    expect(texts(h.wa[0])).toEqual(['Two', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], ORG])
+    expect(texts(h.wa[0])).toEqual(['Two', 'Bay Marathon 2026', centerUrl(e.slug), e.codes[1], ORG])   // THAT certificate's own registration
+    expect(texts(h.wa[0])).not.toContain(e.codes[0])
+    noDocIds(e)
     expect([(await cert(e.certs[0])).whatsappStatus ?? null, (await cert(e.certs[1])).whatsappStatus]).toEqual([null, 'sent'])
   }, T)
 
@@ -208,7 +220,8 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
     const retry = await deliver(e.d)
     expect(retry.plan.whatsapp.toSend).toBe(1)
     expect(h.wa).toHaveLength(1)
-    expect([h.wa[0].templateName, ...texts(h.wa[0])]).toEqual(['certificate_ready_v4', 'Refused', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], ORG])
+    expect([h.wa[0].templateName, ...texts(h.wa[0])]).toEqual(['certificate_ready_v4', 'Refused', 'Bay Marathon 2026', centerUrl(e.slug), e.codes[1], ORG])
+    noDocIds(e)
     expect((await cert(e.certs[1])).whatsappStatus).toBe('sent')
     expect((await db.doc(`eventServiceAllowances/${e.d}`).get()).get('whatsapp.consumed')).toBe(2)
   }, T)
@@ -231,7 +244,8 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
       await deliver(e.d)
       expect(h.wa).toHaveLength(1)
       expect([h.wa[0].templateName, h.wa[0].languageCode]).toEqual(['certificate_ready_v4_no_org', 'en'])
-      expect(texts(h.wa[0])).toEqual(['Asha Raman', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[0]])
+      expect(texts(h.wa[0])).toEqual(['Asha Raman', 'Bay Marathon 2026', centerUrl(e.slug), e.codes[0]])
+      noDocIds(e)
       expect(texts(h.wa[0]).join(' ')).not.toMatch(/Ravi|organiser|organizer/i)
       expect((await cert(e.certs[0])).whatsappStatus).toBe('sent')
     }
@@ -243,9 +257,21 @@ describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firesto
     await deliver(e.d)
     expect(h.wa).toHaveLength(2)
     const byName = new Map(h.wa.map(m => [texts(m)[0], texts(m)]))
-    expect(byName.get('Participant')).toEqual(['Participant', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[0], ORG])
-    expect(byName.get('Ravi Kumar S')).toEqual(['Ravi Kumar S', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], ORG])
+    expect(byName.get('Participant')).toEqual(['Participant', 'Bay Marathon 2026', centerUrl(e.slug), e.codes[0], ORG])
+    expect(byName.get('Ravi Kumar S')).toEqual(['Ravi Kumar S', 'Bay Marathon 2026', centerUrl(e.slug), e.codes[1], ORG])
+    noDocIds(e)
     for (const m of h.wa) for (const t of texts(m)) expect(t).not.toMatch(/[\n\t]| {2,}/)
+  }, T)
+
+  it('{{4}} · a registration with no RD ticket code (missing, or a uuid stored as the code): nothing sent, unit back, retryable', async () => {
+    const e = await event([{ name: 'Has code' }, { name: 'No code', code: null }, { name: 'Uuid code', code: randomUUID() }])
+    const { job } = await deliver(e.d)
+    expect(h.wa).toHaveLength(1)                                              // only the registration with a real ticket ID
+    expect(texts(h.wa[0])).toEqual(['Has code', 'Bay Marathon 2026', centerUrl(e.slug), e.codes[0], ORG])
+    noDocIds(e)
+    expect(job.results).toMatchObject({ whatsapp_sent: 1, whatsapp_failed: 2 })
+    expect([(await cert(e.certs[1])).whatsappStatus, (await cert(e.certs[2])).whatsappStatus]).toEqual(['failed', 'failed'])
+    expect((await db.doc(`eventServiceAllowances/${e.d}`).get()).get('whatsapp.consumed')).toBe(1)   // the refused ones were not charged
   }, T)
 
   it('fallback · flag off, or the configuration unreadable: certificate_ready_v2 with its three variables, exactly as before', async () => {

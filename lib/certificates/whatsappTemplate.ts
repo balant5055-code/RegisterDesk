@@ -16,7 +16,10 @@
 //   2 eventName        — the certificate's event name
 //   3 certificateUrl   — the event's Certificate Center, the SAME link as v2 and the certificate email. Never the
 //                        permanent download key: the Center hands out a short-lived capability after a lookup.
-//   4 registrationId   — the registration the certificate was issued for, which is also where the phone number came from
+//   4 ticketId         — shown as "Registration ID": the RegisterDesk TICKET ID ("RD-XXXXXXXX") = registrations/{id}.ticketCode
+//                        of the registration the certificate was issued for (where the phone number came from). NEVER the
+//                        registration's Firestore document id (a uuid). Not RD-shaped ⇒ blank ⇒ the send is refused
+//                        before Meta is called (unit released, retryable) — an internal id is never shown instead.
 //   5 organizationName — the WORKSPACE's organisation name: users/{organizerUid}.organizationName (asked at organizer
 //                        sign-up, edited in Settings › Organization name). Never the event's "Organizer Name" box, the
 //                        account holder's own name, or the email-branding sender name.
@@ -26,6 +29,7 @@
 
 import { getFeatureFlags } from '@/lib/config/resolveFeatureFlags'
 import { NotificationType } from '@/lib/notifications'
+import { isRegisterDeskTicketId } from '@/lib/registrations/ticketCode'
 
 export const ATTENDEE_NAME_FALLBACK = 'Participant'
 /** Long enough for any real name or link; keeps one value from swallowing the message. */
@@ -56,16 +60,23 @@ export interface CertificateWhatsAppInput {
   attendeeName:     string | null | undefined
   eventName:        string
   certificateUrl:   string
-  registrationId:   string
+  /** registrations/{id}.ticketCode — the attendee's "RD-XXXXXXXX" ID. Anything else is dropped, never shown. */
+  ticketId:         string | null | undefined
   /** users/{organizerUid}.organizationName — blank means "no organisation name": the unsigned template. */
   organizationName: string | null | undefined
 }
 
 export type CertificateWhatsAppV4 =
   | { type: typeof NotificationType.CERTIFICATE_READY_V4
-      variables: { attendeeName: string; eventName: string; certificateUrl: string; registrationId: string; organizationName: string } }
+      variables: { attendeeName: string; eventName: string; certificateUrl: string; ticketId: string; organizationName: string } }
   | { type: typeof NotificationType.CERTIFICATE_READY_V4_NO_ORG
-      variables: { attendeeName: string; eventName: string; certificateUrl: string; registrationId: string } }
+      variables: { attendeeName: string; eventName: string; certificateUrl: string; ticketId: string } }
+
+/** The attendee's ticket ID if it is one ("RD-…", upper-cased), else '' — never a uuid or any other internal id. */
+export function registerDeskTicketId(raw: unknown): string {
+  const v = whatsAppParam(raw).toUpperCase()
+  return isRegisterDeskTicketId(v) ? v : ''
+}
 
 /** The template and its variables, in Meta's order: signed when there is an organisation name, unsigned otherwise. */
 export function certificateWhatsAppV4(input: CertificateWhatsAppInput): CertificateWhatsAppV4 {
@@ -73,7 +84,7 @@ export function certificateWhatsAppV4(input: CertificateWhatsAppInput): Certific
     attendeeName:   whatsAppParam(input.attendeeName) || ATTENDEE_NAME_FALLBACK,
     eventName:      whatsAppParam(input.eventName),
     certificateUrl: whatsAppParam(input.certificateUrl),
-    registrationId: whatsAppParam(input.registrationId),
+    ticketId:       registerDeskTicketId(input.ticketId),
   }
   const organizationName = whatsAppParam(input.organizationName)
   return organizationName

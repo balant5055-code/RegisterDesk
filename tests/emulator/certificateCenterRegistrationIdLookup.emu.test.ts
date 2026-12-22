@@ -123,6 +123,18 @@ describe('Certificate Center · registration ID lookup, ticket code only for the
     }
   }, T)
 
+  // RD-CERT-WA-V4 — the certificate WhatsApp shows the attendee's TICKET ID under the label "Registration ID", so the
+  // attendee may paste it into the Registration ID box: it must find their certificate (and only within this event).
+  it('the RD ticket ID typed in the REGISTRATION ID box finds that certificate (any case) — only within its own event', async () => {
+    for (const registrationId of [people.asha.code, people.asha.code.toLowerCase(), `  ${people.asha.code} `]) {
+      const r = await lookup(ev.a, { registrationId })
+      expect(results(r).map(x => x.certificateId), registrationId).toEqual([people.asha.cert])
+      expect(JSON.stringify(r.body)).not.toContain(people.asha.reg)               // the document id is never handed back
+    }
+    expect(await lookup(ev.b, { registrationId: people.asha.code })).toMatchObject({ status: 200, body: { results: [] } })
+    expect(results(await lookup(ev.b, { registrationId: people.other.code })).map(x => x.certificateId)).toEqual([people.other.cert])
+  }, T)
+
   it('both fields empty is refused, and so is sending both', async () => {
     for (const body of [{}, { registrationId: '', ticketCode: '' }, { registrationId: '   ', ticketCode: '  ' }]) {
       const r = await lookup(ev.a, body)
@@ -133,7 +145,7 @@ describe('Certificate Center · registration ID lookup, ticket code only for the
   }, T)
 
   it('an invalid registration ID finds nothing, with the same empty answer as any miss', async () => {
-    for (const registrationId of ['does-not-exist', people.asha.code, people.asha.reg.toUpperCase(), 'x'.repeat(200)]) {
+    for (const registrationId of ['does-not-exist', people.asha.reg.toUpperCase(), 'RD-NOSUCH99', 'x'.repeat(200)]) {
       const r = await lookup(ev.a, { registrationId })
       expect([r.status, r.body]).toEqual([200, { results: [] }])
     }

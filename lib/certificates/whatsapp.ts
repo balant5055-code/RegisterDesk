@@ -239,11 +239,12 @@ export async function sendCertificateWhatsApp(args: Certificate, opts: Certifica
 
     // RD-CERT-WA-V4 — while its flag is on: certificate_ready_v4, signed with the WORKSPACE's organisation name
     // (users/{organizerUid}.organizationName), or certificate_ready_v4_no_org when it has none — never a person's name.
-    // Otherwise v2, exactly as before (./whatsappTemplate). The registration ID is this certificate's own — the
-    // registration the phone number was just read from.
+    // Otherwise v2, exactly as before (./whatsappTemplate). {{4}} "Registration ID" is the attendee's TICKET ID — the
+    // ticketCode ("RD-XXXXXXXX") of this certificate's own registration, the one the phone number was just read from —
+    // never args.registrationId (the Firestore document id, a uuid).
     const v4 = await isCertificateWhatsAppV4Enabled()
       ? certificateWhatsAppV4({
-          attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl, registrationId: args.registrationId,
+          attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl, ticketId: reg.ticketCode,
           organizationName: workspaceOrganizationName((await adminDb.doc(`users/${args.organizerUid}`).get()).data()),
         })
       : null

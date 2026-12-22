@@ -37,6 +37,7 @@ import { RATE_POLICY, checkPolicy, type RatePolicy } from '@/lib/rateLimit/polic
 const LOOKUP_PER_IP: RatePolicy = { route: 'certificate-lookup-ip', limit: 120, windowMs: 10 * 60 * 1000 }
 import { normalizePhoneNumber }     from '@/lib/communication/phone'
 import type { Certificate }          from '@/lib/certificates/types'
+import { isRegisterDeskTicketId }   from '@/lib/registrations/ticketCode'
 
 export const dynamic = 'force-dynamic'
 
@@ -135,10 +136,14 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   catch { return NextResponse.json({ error: 'Invalid request.' }, { status: 400 }) }
 
   const email          = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
-  const registrationId = typeof body.registrationId === 'string' ? body.registrationId.trim() : ''
+  let   registrationId = typeof body.registrationId === 'string' ? body.registrationId.trim() : ''
   const mobile         = typeof body.mobile === 'string' ? body.mobile.trim() : ''
   const bibNumber      = typeof body.bibNumber === 'string' ? body.bibNumber.trim() : ''
-  const ticketCode     = typeof body.ticketCode === 'string' ? body.ticketCode.trim() : ''
+  let   ticketCode     = typeof body.ticketCode === 'string' ? body.ticketCode.trim() : ''
+  // RD-CERT-WA-V4 — the certificate WhatsApp shows the attendee's TICKET ID ("RD-XXXXXXXX") under the Meta-approved label
+  // "Registration ID", so an attendee may paste it into the Registration ID box. A value of that shape is the ticket code
+  // (a registration's document id is a uuid and never looks like one): it is looked up — and throttled — as one.
+  if (registrationId && !ticketCode && isRegisterDeskTicketId(registrationId.toUpperCase())) { ticketCode = registrationId; registrationId = '' }
 
   // Exactly one mode. Accepting several would mean an implicit OR whose result set is harder
   // to reason about than the sum of its parts — and easy to get subtly wrong.

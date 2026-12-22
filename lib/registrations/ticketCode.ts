@@ -28,3 +28,16 @@ export function generateTicketCode(): string {
     .join('')
   return `RD-${code}`
 }
+
+/**
+ * RD-CERT-WA-V4 — the RegisterDesk TICKET ID as attendees see it: "RD-" + an upper-case body, generated
+ * ("RD-K7QMAT3P") or imported with more hyphenated parts ("RD-ORTS-00071"). This is `registrations/{id}.ticketCode`,
+ * printed on the ticket, in the QR and in the confirmation. It is NOT the registration's Firestore document id (a uuid
+ * such as "ff906443-1887-…"), which must never be shown to an attendee as their ID.
+ */
+const TICKET_ID_RE = /^RD-[A-Z0-9]+(?:-[A-Z0-9]+)*$/
+
+/** True for a well-formed RegisterDesk ticket ID (see above); false for a uuid, a blank or anything else. */
+export function isRegisterDeskTicketId(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= 64 && TICKET_ID_RE.test(v)
+}
