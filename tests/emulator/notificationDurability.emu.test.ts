@@ -447,7 +447,7 @@ describeEmu('WP2 CP3 · bounded cron execution (emulator)', () => {
     expect((await db.doc(ALERT_STATE).get()).get('claim')).toBeUndefined()
     const ok = await deliverCriticalAlerts(Date.now(), Date.now() + 55_000)
     expect(ok.reason).toBe('sent')
-    expect(h.sends.map(s => s.to)).toEqual(['ops@example.test'])
+    expect(h.sends.map(s => s.to)).toEqual(['admin@registerdesk.com'])   // RD-NOTIFY-ADMIN-01 — the one admin inbox
     expect(h.sends[0].deadlineAt).toBeGreaterThan(Date.now())
   }, 30_000)
 

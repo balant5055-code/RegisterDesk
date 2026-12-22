@@ -408,21 +408,30 @@ function Composer({ ticketId, reopen, onSent }: { ticketId: string; reopen: bool
   const [files, setFiles] = useState<File[]>([])
   const [err, setErr] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
+  // RD-NOTIFY-ADMIN-01 — one Idempotency-Key per reply ATTEMPT: a retry of the same reply (double tap, network
+  // error) reuses it, so the server posts one reply and emails the admin once. `busy` is the synchronous guard:
+  // `sending` state only disables the button on the next render, so a fast double tap would otherwise get through.
+  const attempt = useRef<{ key: string; sig: string } | null>(null)
+  const busy = useRef(false)
 
   async function send(e: React.FormEvent) {
     e.preventDefault()
+    if (busy.current) return
     const v = validateReply({ body, reopen })
     if (!v.ok) { setErr(Object.values(v.errors)[0]); return }
     const fp = fileProblem(files)
     if (fp) { setErr(fp); return }
+    busy.current = true
     setErr(null); setSending(true)
+    const sig = JSON.stringify([ticketId, body, reopen, files.map(f => [f.name, f.size, f.lastModified])])
+    if (!attempt.current || attempt.current.sig !== sig) attempt.current = { key: crypto.randomUUID(), sig }
     try {
-      const res = await authedFetch(`/api/organizer/support/tickets/${encodeURIComponent(ticketId)}/replies`, { method: 'POST', body: messageBody({ body, reopen }, files) })
+      const res = await authedFetch(`/api/organizer/support/tickets/${encodeURIComponent(ticketId)}/replies`, { method: 'POST', body: messageBody({ body, reopen }, files), headers: { 'Idempotency-Key': attempt.current.key } })
       const json = await res.json().catch(() => ({})) as { error?: string }
       if (!res.ok) { setErr(json.error ?? 'Could not send.'); return }
-      setBody(''); setFiles([])
+      setBody(''); setFiles([]); attempt.current = null
       await onSent()
-    } catch { setErr('Network error — please try again.') } finally { setSending(false) }
+    } catch { setErr('Network error — please try again.') } finally { busy.current = false; setSending(false) }
   }
 
   return (

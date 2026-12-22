@@ -7,7 +7,7 @@
 // The form validates with the SAME function the server enforces (validateSubmission), so a
 // message shown here is the message the server would give.
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Lightbulb, Loader2, ChevronDown, CheckCircle2, MessageSquareText, Rocket, Link2 } from 'lucide-react'
 import { auth } from '@/lib/firebase/auth'
@@ -228,21 +228,30 @@ function RequestForm({ open, onClose, events, onSubmitted }: {
   const [v, setV] = useState({ title: '', problem: '', proposal: '', eventId: '', eventType: '', organizerPriority: '' })
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [sending, setSending] = useState(false)
+  // RD-NOTIFY-ADMIN-01 — one Idempotency-Key per submission ATTEMPT: a retry of the same request (double click,
+  // network error) reuses it, so the server records one request and emails the admin once. `busy` is the
+  // synchronous guard (`sending` only disables the button on the next render).
+  const attempt = useRef<{ key: string; sig: string } | null>(null)
+  const busy = useRef(false)
   const set = (k: keyof typeof v) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setV(s => ({ ...s, [k]: e.target.value }))
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
+    if (busy.current) return
     const body = { ...v, eventId: v.eventId || null }
     const check = validateSubmission(body)                // the server's own rule
     if (!check.ok) { setErrors(check.errors); return }
+    busy.current = true
     setErrors({}); setSending(true)
+    const sig = JSON.stringify(body)
+    if (!attempt.current || attempt.current.sig !== sig) attempt.current = { key: crypto.randomUUID(), sig }
     try {
-      const res = await authedFetch('/api/organizer/feature-requests', { method: 'POST', body: JSON.stringify(body) })
+      const res = await authedFetch('/api/organizer/feature-requests', { method: 'POST', body: JSON.stringify(body), headers: { 'Idempotency-Key': attempt.current.key } })
       const json = await res.json() as { id?: string; error?: string; fields?: Record<string, string> }
       if (!res.ok || !json.id) { setErrors({ ...(json.fields ?? {}), _: json.error ?? 'Could not submit the request.' }); return }
-      setV({ title: '', problem: '', proposal: '', eventId: '', eventType: '', organizerPriority: '' })
+      setV({ title: '', problem: '', proposal: '', eventId: '', eventType: '', organizerPriority: '' }); attempt.current = null
       onSubmitted(json.id)
-    } catch { setErrors({ _: 'Network error — please try again.' }) } finally { setSending(false) }
+    } catch { setErrors({ _: 'Network error — please try again.' }) } finally { busy.current = false; setSending(false) }
   }
 
   const err = (k: string) => errors[k] ? <p id={`fr-${k}-err`} className="mt-1 text-fs-xs font-medium text-destructive">{errors[k]}</p> : null

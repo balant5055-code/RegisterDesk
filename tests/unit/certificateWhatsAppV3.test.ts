@@ -1,5 +1,7 @@
-// certificate_ready_v3 — the registry contract, the positional payload, safe values, the fail-closed switch, and proof
-// that ticket templates and organizer broadcasts are untouched. End to end (delivery route, retries, STOP, generation):
+// RD-CERT-WA-V4 (file name kept from v3: the flag is still `whatsappCertificateV3`) — the corrected certificate WhatsApp:
+// the registry contracts of certificate_ready_v4 / certificate_ready_v4_no_org, the positional payloads, the
+// organisation-name source (never a person), safe values, the fail-closed switch, v3 retired, and proof that ticket
+// templates and organizer broadcasts are untouched. End to end (delivery route, retries, STOP, generation):
 // tests/emulator/certificateWhatsAppV3.emu.test.ts.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -15,43 +17,65 @@ const { WHATSAPP_TEMPLATE_REGISTRY, ORGANIZER_BROADCAST_TEMPLATES, resolveWhatsA
 const { BUSINESS_CONFIG_DEFAULTS, FEATURE_FLAG_KEYS } = await import('@/lib/config/businessConfig')
 const tpl = await import('@/lib/certificates/whatsappTemplate')
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8')
+const REG = WHATSAPP_TEMPLATE_REGISTRY as Record<string, unknown>
 
 beforeEach(() => { flags.value = { whatsappCertificateV3: false } })
 
-describe('registry · certificate_ready_v3', () => {
-  it('2 · exact Meta name, language en, Utility, Active, five variables in Meta order', () => {
-    expect(WHATSAPP_TEMPLATE_REGISTRY.CERTIFICATE_READY_V3).toEqual({
-      templateName: 'certificate_ready_v3', language: 'en', languages: ['en'], channels: ['whatsapp'],
-      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId', 'organizerName'],
-      metaStatus: 'active', category: 'utility', version: 3,
+const URL_ = 'https://registerdesk.in/events/bay/certificates'
+
+describe('registry · certificate_ready_v4 and certificate_ready_v4_no_org', () => {
+  it('v4: exact Meta name, en, Utility, five variables in Meta order — {{5}} is the organisation name', () => {
+    expect(WHATSAPP_TEMPLATE_REGISTRY.CERTIFICATE_READY_V4).toEqual({
+      templateName: 'certificate_ready_v4', language: 'en', languages: ['en'], channels: ['whatsapp'],
+      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId', 'organizationName'],
+      metaStatus: 'active', category: 'utility', version: 4,
     })
   })
 
-  it('1 · the payload is exactly five text parameters, {{1}}…{{5}} in order', () => {
-    const r = resolveWhatsAppTemplate('CERTIFICATE_READY_V3', '919876543210', {
-      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: 'https://registerdesk.in/events/bay/certificates',
-      registrationId: 'reg-123', organizerName: 'Chennai Runners',
+  it('no-org: exact Meta name, en, Utility, four variables — the same first four, in the same order', () => {
+    expect(WHATSAPP_TEMPLATE_REGISTRY.CERTIFICATE_READY_V4_NO_ORG).toEqual({
+      templateName: 'certificate_ready_v4_no_org', language: 'en', languages: ['en'], channels: ['whatsapp'],
+      requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId'],
+      metaStatus: 'active', category: 'utility', version: 4,
     })
-    expect(r).toEqual({ ok: true, message: {
-      to: '919876543210', templateName: 'certificate_ready_v3', languageCode: 'en',
-      bodyParameters: ['Asha', 'Bay Marathon', 'https://registerdesk.in/events/bay/certificates', 'reg-123', 'Chennai Runners'].map(text => ({ type: 'text', text })),
+  })
+
+  it('certificate_ready_v3 is retired: no registry entry sends it', () => {
+    expect(REG.CERTIFICATE_READY_V3).toBeUndefined()
+    expect(Object.values(WHATSAPP_TEMPLATE_REGISTRY).map(e => e.templateName)).not.toContain('certificate_ready_v3')
+  })
+
+  it('the payloads are exactly five / four text parameters, {{1}}… in order', () => {
+    expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4', '919876543210', {
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123', organizationName: 'Chennai Runners Foundation',
+    })).toEqual({ ok: true, message: {
+      to: '919876543210', templateName: 'certificate_ready_v4', languageCode: 'en',
+      bodyParameters: ['Asha', 'Bay Marathon', URL_, 'reg-123', 'Chennai Runners Foundation'].map(text => ({ type: 'text', text })),
+    } })
+    expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4_NO_ORG', '919876543210', {
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123',
+    })).toEqual({ ok: true, message: {
+      to: '919876543210', templateName: 'certificate_ready_v4_no_org', languageCode: 'en',
+      bodyParameters: ['Asha', 'Bay Marathon', URL_, 'reg-123'].map(text => ({ type: 'text', text })),
     } })
   })
 
-  it('a missing required value is refused before Meta is ever called', () => {
-    const r = resolveWhatsAppTemplate('CERTIFICATE_READY_V3', '919876543210', {
-      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: 'https://x/events/bay/certificates', registrationId: ' ', organizerName: 'C',
-    })
-    expect(r).toMatchObject({ ok: false, missing: ['registrationId'] })
+  it('a missing required value is refused before Meta is ever called — a blank organisation never reaches v4', () => {
+    expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4', '919876543210', {
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123', organizationName: ' ',
+    })).toMatchObject({ ok: false, missing: ['organizationName'] })
+    expect(resolveWhatsAppTemplate('CERTIFICATE_READY_V4_NO_ORG', '919876543210', {
+      attendeeName: 'Asha', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: ' ',
+    })).toMatchObject({ ok: false, missing: ['registrationId'] })
   })
 
-  it('the v2 fallback is unchanged: certificate_ready_v2, en, three variables', () => {
+  it('the v2 fallback is unchanged: certificate_ready_v2, en, three variables, active', () => {
     expect(WHATSAPP_TEMPLATE_REGISTRY.CERTIFICATE_READY).toMatchObject({
       templateName: 'certificate_ready_v2', language: 'en', requiredVariables: ['attendeeName', 'eventName', 'certificateUrl'], metaStatus: 'active',
     })
   })
 
-  it('10 · ticket notification templates are unchanged', () => {
+  it('ticket notification templates are unchanged', () => {
     expect(WHATSAPP_TEMPLATE_REGISTRY.REGISTRATION_CONFIRMATION).toMatchObject({
       templateName: 'registration_confirmation', language: 'en', requiredVariables: ['attendeeName', 'eventName', 'ticketCode'], metaStatus: 'active',
     })
@@ -60,62 +84,80 @@ describe('registry · certificate_ready_v3', () => {
     })
   })
 
-  it('organizer broadcasts keep CERTIFICATE_READY (v2); v3 is not an organizer broadcast template', () => {
+  it('organizer broadcasts keep CERTIFICATE_READY (v2); neither v4 template is an organizer broadcast template', () => {
     expect(ORGANIZER_BROADCAST_TEMPLATES).toContain('CERTIFICATE_READY')
-    expect(ORGANIZER_BROADCAST_TEMPLATES as readonly string[]).not.toContain('CERTIFICATE_READY_V3')
+    for (const t of ['CERTIFICATE_READY_V4', 'CERTIFICATE_READY_V4_NO_ORG']) expect(ORGANIZER_BROADCAST_TEMPLATES as readonly string[]).not.toContain(t)
   })
 })
 
-describe('3 · values', () => {
-  const base = { attendeeName: 'Asha Raman', eventName: 'Bay Marathon', certificateUrl: 'https://registerdesk.in/events/bay/certificates', registrationId: 'reg-123', organizerName: 'Chennai Runners' }
+describe('values · signed with the organisation, or no sign-off at all', () => {
+  const base = { attendeeName: 'Asha Raman', eventName: 'Bay Marathon', certificateUrl: URL_, registrationId: 'reg-123' }
 
-  it('maps each value to its own position, untouched when already clean', () => {
-    expect(tpl.certificateWhatsAppV3Variables(base)).toEqual(base)
+  it('with an organisation name → v4, each value in its own position, untouched when already clean', () => {
+    expect(tpl.certificateWhatsAppV4({ ...base, organizationName: 'Chennai Runners Foundation' })).toEqual({
+      type: 'CERTIFICATE_READY_V4', variables: { ...base, organizationName: 'Chennai Runners Foundation' },
+    })
   })
 
-  it('missing attendee or organizer names fall back to neutral words', () => {
+  it('no organisation name → the no-org template, with NO organisation variable and no placeholder or fallback name', () => {
     for (const blank of [null, undefined, '', '   ', '\n\t']) {
-      expect(tpl.certificateWhatsAppV3Variables({ ...base, attendeeName: blank, organizerName: blank })).toMatchObject({
-        attendeeName: tpl.ATTENDEE_NAME_FALLBACK, organizerName: tpl.ORGANIZER_NAME_FALLBACK,
-      })
+      const r = tpl.certificateWhatsAppV4({ ...base, organizationName: blank })
+      expect(r).toEqual({ type: 'CERTIFICATE_READY_V4_NO_ORG', variables: base })
+      expect(Object.keys(r.variables)).not.toContain('organizationName')
     }
-    expect([tpl.ATTENDEE_NAME_FALLBACK, tpl.ORGANIZER_NAME_FALLBACK]).toEqual(['Participant', 'Event organiser'])
+    expect(Object.keys(tpl)).not.toContain('ORGANIZER_NAME_FALLBACK')                  // no "Event organiser" stand-in any more
+  })
+
+  it('a missing attendee name falls back to a neutral word', () => {
+    for (const blank of [null, undefined, '', '   ']) {
+      expect(tpl.certificateWhatsAppV4({ ...base, attendeeName: blank, organizationName: 'Org' }).variables.attendeeName).toBe(tpl.ATTENDEE_NAME_FALLBACK)
+    }
+    expect(tpl.ATTENDEE_NAME_FALLBACK).toBe('Participant')
   })
 
   it('line breaks, tabs and runs of spaces (refused by Meta) are tidied; very long values are capped', () => {
-    const v = tpl.certificateWhatsAppV3Variables({ ...base, attendeeName: ' Ravi\r\n\tKumar     S ', eventName: 'Bay\u2028Marathon', organizerName: 'x'.repeat(500) })
-    expect([v.attendeeName, v.eventName, v.organizerName.length]).toEqual(['Ravi Kumar S', 'Bay Marathon', 200])
+    const r = tpl.certificateWhatsAppV4({ ...base, attendeeName: ' Ravi\r\n\tKumar     S ', eventName: 'Bay\u2028Marathon', organizationName: 'x'.repeat(500) })
+    if (r.type !== 'CERTIFICATE_READY_V4') throw new Error('expected v4')
+    expect([r.variables.attendeeName, r.variables.eventName, r.variables.organizationName.length]).toEqual(['Ravi Kumar S', 'Bay Marathon', 200])
   })
 
-  it('the organizer name is the one the event shows (eventDetails.organizer.name), or blank', () => {
-    expect(tpl.eventOrganizerName({ eventDetails: { organizer: { name: '  Chennai  Runners ' } } })).toBe('Chennai Runners')
-    expect([tpl.eventOrganizerName({}), tpl.eventOrganizerName(undefined), tpl.eventOrganizerName({ eventDetails: { organizer: { name: 7 } } })]).toEqual(['', '', ''])
+  it('the organisation name is users/{workspace}.organizationName — never the account holder or the event organiser box', () => {
+    expect(tpl.workspaceOrganizationName({ organizationName: '  Chennai  Runners Foundation ', name: 'Ravi Kumar' })).toBe('Chennai Runners Foundation')
+    // a workspace with only a personal name has NO organisation name: the unsigned template, not the person
+    expect(tpl.workspaceOrganizationName({ name: 'Ravi Kumar', displayName: 'Ravi', email: 'ravi@x.test' })).toBe('')
+    expect(tpl.workspaceOrganizationName({ organizationName: '', name: 'Ravi Kumar' })).toBe('')
+    expect([tpl.workspaceOrganizationName(undefined), tpl.workspaceOrganizationName(null), tpl.workspaceOrganizationName({ organizationName: 7 })]).toEqual(['', '', ''])
+    const wa = read('lib/certificates/whatsapp.ts')
+    expect(wa).toContain('workspaceOrganizationName((await adminDb.doc(`users/${args.organizerUid}`).get()).data())')
+    expect(wa).not.toMatch(/eventOrganizerName|eventDetails\.organizer|organizer\.name/)
   })
 })
 
-describe('the switch · fallback until v3 is verified', () => {
-  it('defaults OFF in code, and is a real Business Configuration flag', () => {
+describe('the switch · v2 stays the fallback until v4 is verified', () => {
+  it('defaults OFF in code, and is the same Business Configuration flag (key kept), relabelled v4', () => {
     expect(BUSINESS_CONFIG_DEFAULTS.featureFlags.whatsappCertificateV3).toBe(false)
     expect(FEATURE_FLAG_KEYS).toContain('whatsappCertificateV3')
-    expect(read('app/(admin)/admin/business-configuration/fields.ts')).toContain("key: 'whatsappCertificateV3'")
+    const fields = read('app/(admin)/admin/business-configuration/fields.ts')
+    expect(fields).toContain("key: 'whatsappCertificateV3', label: 'Certificate WhatsApp v4'")
+    expect(fields).toContain('Turn on only after BOTH v4 templates are approved')
   })
 
   it('fail-closed: on only when the flag is exactly true; an unreadable configuration means v2', async () => {
-    flags.value = { whatsappCertificateV3: true };  expect(await tpl.isCertificateWhatsAppV3Enabled()).toBe(true)
-    flags.value = { whatsappCertificateV3: 'yes' }; expect(await tpl.isCertificateWhatsAppV3Enabled()).toBe(false)
-    flags.value = {};                               expect(await tpl.isCertificateWhatsAppV3Enabled()).toBe(false)
-    flags.value = 'throw';                          expect(await tpl.isCertificateWhatsAppV3Enabled()).toBe(false)
+    flags.value = { whatsappCertificateV3: true };  expect(await tpl.isCertificateWhatsAppV4Enabled()).toBe(true)
+    flags.value = { whatsappCertificateV3: 'yes' }; expect(await tpl.isCertificateWhatsAppV4Enabled()).toBe(false)
+    flags.value = {};                               expect(await tpl.isCertificateWhatsAppV4Enabled()).toBe(false)
+    flags.value = 'throw';                          expect(await tpl.isCertificateWhatsAppV4Enabled()).toBe(false)
   })
 
-  it('the sender keeps the v2 call verbatim and chooses v3 only through the switch', () => {
+  it('the sender keeps the v2 call verbatim and chooses v4 only through the switch', () => {
     const wa = read('lib/certificates/whatsapp.ts')
     expect(wa).toContain('{ attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl }')
-    expect(wa).toMatch(/await isCertificateWhatsAppV3Enabled\(\)\s*\?\s*resolveWhatsAppTemplate\(NotificationType\.CERTIFICATE_READY_V3/)
+    expect(wa).toMatch(/const v4 = await isCertificateWhatsAppV4Enabled\(\)\s*\?\s*certificateWhatsAppV4\(/)
     expect(wa).toContain('registrationId: args.registrationId')
   })
 })
 
-describe('9 · no WhatsApp from certificate generation', () => {
+describe('no WhatsApp from certificate generation', () => {
   it('only the confirmed-delivery job imports the certificate WhatsApp sender', () => {
     const dir = resolve(process.cwd(), 'lib/certificates')
     const importers = readdirSync(dir).filter(f => f.endsWith('.ts'))

@@ -1,60 +1,34 @@
 // lib/notifications/superAdminRecipients.ts
 // The Super Admin email recipients, in a dependency-light module (moved out of servicePurchase so the
 // notification outbox can use it without importing the licensing stack). Server-only.
+//
+// RD-NOTIFY-ADMIN-01 (2026-12-22) — every admin alert now goes to ONE address, ADMIN_ALERT_EMAIL. It used to go to
+// the support inbox AND every ADMIN_UIDS account email; the support inbox forwards to an admin's own address, so each
+// alert arrived twice in one inbox. The two functions keep their names and shapes so the outbox and every caller are
+// unchanged; only the list they return changed. ADMIN_UIDS still decides who IS a Super Admin — it no longer decides
+// who is emailed.
 
-import { adminAuth } from '@/lib/firebase/admin'
-import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
-import { uniqueMailboxes, canonicalMailbox } from './mailbox'
+import { ADMIN_ALERT_EMAIL, ADMIN_ALERT_RECIPIENT_KEY } from './adminAlertRecipient'
 
 // Re-exported for callers that already import them from here.
 export { canonicalMailbox, uniqueMailboxes } from './mailbox'
 
 /** RD-SRCH-NTF WP2 · CP4 — one Super Admin recipient with the SOURCE it came from (never derived from the address). */
 export interface SuperAdminRecipientSource {
-  /** `support` (the branding support inbox) or `uid_<adminUid>` (an ADMIN_UIDS account): an internal id, no address. */
+  /** An internal id, no address: `admin` (ADMIN_ALERT_RECIPIENT_KEY). Older messages may hold `support` / `uid_<uid>`. */
   key: string
   email: string
 }
 
-/** Every configured address in list order, with its source: the support inbox first, then each ADMIN_UIDS account. */
-async function collectSuperAdminAddresses(): Promise<SuperAdminRecipientSource[]> {
-  const found: SuperAdminRecipientSource[] = []
-  const support = (await getBrandingConfig().catch(() => null))?.supportEmail
-  if (typeof support === 'string') found.push({ key: 'support', email: support })
-  const uids = [...new Set((process.env.ADMIN_UIDS ?? '').split(',').map(u => u.trim()).filter(Boolean))].slice(0, 100)
-  if (uids.length) {
-    const res = await adminAuth.getUsers(uids.map(uid => ({ uid }))).catch(() => null)
-    for (const u of res?.users ?? []) if (!u.disabled && u.email) found.push({ key: `uid_${u.uid.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 140)}`, email: u.email })
-  }
-  return found
-}
-
-/**
- * The Super Admin email recipients: the platform support inbox (branding.supportEmail) plus the
- * account email of every uid in ADMIN_UIDS (the Super Admin list — never the legacy admin:true claim).
- * De-duplicated by MAILBOX (canonicalMailbox); an address that cannot be resolved is skipped, never
- * guessed. A support inbox that FORWARDS to an admin's address is a mail-server setting this code
- * cannot see: that still delivers two copies, by configuration, not by a repeated send.
- */
+/** The admin alert recipients: exactly one, ADMIN_ALERT_EMAIL. */
 export async function superAdminRecipients(): Promise<string[]> {
-  return uniqueMailboxes((await collectSuperAdminAddresses()).map(r => r.email))
+  return [ADMIN_ALERT_EMAIL]
 }
 
 /**
- * RD-SRCH-NTF WP2 · CP4 — the same recipients as superAdminRecipients(), in the same order and de-duplicated the same
- * way (by mailbox, first one wins), each with its SOURCE key. Used by messages in the outbox's private recipient mode
- * (the service-purchase admin email), whose delivery records carry these keys instead of address-derived ones.
+ * RD-SRCH-NTF WP2 · CP4 — the same single recipient with its SOURCE key, for messages in the outbox's private
+ * recipient mode (the service-purchase admin email), whose delivery records carry this key instead of the address.
  */
 export async function superAdminRecipientSources(): Promise<SuperAdminRecipientSource[]> {
-  const seen = new Set<string>()
-  const out: SuperAdminRecipientSource[] = []
-  for (const r of await collectSuperAdminAddresses()) {
-    const email = typeof r.email === 'string' ? r.email.trim() : ''
-    if (!/^[^\s@]+@[^\s@]+$/.test(email)) continue                // the same validity rule as uniqueMailboxes
-    const mailbox = canonicalMailbox(email)
-    if (seen.has(mailbox)) continue
-    seen.add(mailbox)
-    out.push({ key: r.key, email })
-  }
-  return out
+  return [{ key: ADMIN_ALERT_RECIPIENT_KEY, email: ADMIN_ALERT_EMAIL }]
 }

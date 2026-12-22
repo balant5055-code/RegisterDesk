@@ -151,10 +151,10 @@ describe('source contracts', () => {
     // a recipient already settled when the run read the message is skipped BEFORE the deadline check
     expect(ob).toMatch(/const already = settledOf\(d, email\)\s+if \(already\.delivered \|\| already\.skipped !== undefined\) continue\s+[\s\S]{0,300}if \(deadlineAt !== undefined && Date\.now\(\) \+ OUTBOX_SEND_RESERVE_MS > deadlineAt\)/)
   })
-  it('recipient sources: support + ADMIN_UIDS, de-duplicated by mailbox exactly like superAdminRecipients', () => {
+  it('recipient sources: the ONE admin alert inbox under the source key "admin" — the same recipient as superAdminRecipients', () => {
     const r = src('lib/notifications/superAdminRecipients.ts')
-    expect(r).toContain("found.push({ key: 'support', email: support })")
-    expect(r).toContain('return uniqueMailboxes((await collectSuperAdminAddresses()).map(r => r.email))')
-    expect(r).toMatch(/const mailbox = canonicalMailbox\(email\)\s+if \(seen\.has\(mailbox\)\) continue/)
+    expect(r).toContain('return [{ key: ADMIN_ALERT_RECIPIENT_KEY, email: ADMIN_ALERT_EMAIL }]')
+    expect(r).toContain('return [ADMIN_ALERT_EMAIL]')
+    expect(src('lib/notifications/adminAlertRecipient.ts')).toContain("export const ADMIN_ALERT_RECIPIENT_KEY = 'admin'")
   })
 })

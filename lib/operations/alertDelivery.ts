@@ -14,6 +14,7 @@ import { getOperationsHealth, evaluateAlerts, type OperationalAlert } from './he
 import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
 import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { emailShell, escHtml } from '@/lib/email/templates/base'
+import { ADMIN_ALERT_EMAIL } from '@/lib/notifications/adminAlertRecipient'
 import { OPS_ALERT_WEBHOOK_URL } from '@/lib/env'
 import type { DeadlineResultFlags } from '@/lib/notifications/engine'
 
@@ -30,6 +31,13 @@ const REMIND_MS = 6 * 60 * 60 * 1000   // re-email an unresolved critical set ev
  * of a run that was cut off finds the claim still live and does not send again.
  */
 export const ALERT_CLAIM_TTL_MS = 5 * 60 * 1000
+/**
+ * RD-NOTIFY-ADMIN-01 — how long the critical set must stay EMPTY before it counts as resolved. A cron that is late
+ * under GitHub's schedule throttling, or a health query that failed for one run, makes an alert vanish for a tick and
+ * come straight back; clearing on the first empty run re-sent the identical email each time. Within this window a
+ * returning alert is the same incident, not a new one.
+ */
+export const ALERT_CLEAR_GRACE_MS = 60 * 60 * 1000
 
 interface AlertClaim {
   id:        string
@@ -38,7 +46,8 @@ interface AlertClaim {
   /** 'claimed' = nothing sent yet · 'sending' = a channel may have been called. */
   phase:     'claimed' | 'sending'
 }
-interface AlertState { signature?: string; lastSentAt?: number; claim?: AlertClaim }
+/** `emptySince` — when the critical set was first seen empty since the last send (null/absent: not empty). */
+interface AlertState { signature?: string; lastSentAt?: number; claim?: AlertClaim; emptySince?: number | null }
 
 export interface AlertDeliveryResult {
   critical:  number
@@ -70,9 +79,24 @@ export function planAlertDelivery(prev: AlertState | undefined, signature: strin
       settle = { signature: c.signature, lastSentAt: effLastSentAt }
     } else settle = {}
   }
-  const changed = effSignature !== signature
+  // RD-NOTIFY-ADMIN-01 — only a NEW alert is news. A set that merely lost an alert (one resolved, or its query failed
+  // this run) used to count as "changed" and re-send the remaining, unchanged alerts. The 6-hour reminder still
+  // re-sends whatever is open.
+  const sent = new Set((effSignature ?? '').split('|').filter(Boolean))
+  const changed = signature.split('|').filter(Boolean).some(id => !sent.has(id))
   const stale   = typeof effLastSentAt !== 'number' || (now - effLastSentAt) >= REMIND_MS
   return changed || stale ? { action: 'claim', settle } : { action: 'deduped', settle }
+}
+
+/**
+ * RD-NOTIFY-ADMIN-01 — PURE. What a run with NO critical alert writes. The alerted set is forgotten (so a later
+ * recurrence alerts again) only after it has stayed empty for ALERT_CLEAR_GRACE_MS; the first empty run just records
+ * when the emptiness began. null ⇒ nothing to write.
+ */
+export function planAlertClear(prev: AlertState | undefined, now: number): Partial<AlertState> | null {
+  if (!prev?.signature) return null                                       // nothing alerted, nothing to forget
+  if (typeof prev.emptySince !== 'number') return { emptySince: now }
+  return now - prev.emptySince >= ALERT_CLEAR_GRACE_MS ? { signature: '', emptySince: null } : null
 }
 
 // GA-7E S1 — out-of-band notifier. POSTs the critical alerts to OPS_ALERT_WEBHOOK_URL
@@ -104,8 +128,13 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
   const stateRef = adminDb.doc(STATE_DOC)
 
   if (critical.length === 0) {
-    // Clear the signature so a future recurrence of the same condition re-alerts.
-    await stateRef.set({ signature: '', lastClearedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {})
+    // Forget the alerted set — so a future recurrence re-alerts — only once it has stayed empty for the grace window
+    // (RD-NOTIFY-ADMIN-01). Clearing on the first empty run re-sent the same email whenever an alert flickered.
+    await adminDb.runTransaction(async txn => {
+      const write = planAlertClear((await txn.get(stateRef)).data() as AlertState | undefined, now)
+      if (!write) return
+      txn.set(stateRef, write.signature === '' ? { ...write, lastClearedAt: FieldValue.serverTimestamp() } : write, { merge: true })
+    }).catch(() => {})
     return { critical: 0, delivered: false, email: false, webhook: false, reason: 'no_critical' }
   }
 
@@ -127,8 +156,10 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
       const prev = (await txn.get(stateRef)).data() as AlertState | undefined
       const p = planAlertDelivery(prev, signature, now)
       if (p.action === 'in_flight') return p
-      const settled = p.settle ? { ...p.settle, claim: FieldValue.delete() } : {}
-      if (p.action === 'deduped') { if (p.settle) txn.set(stateRef, settled, { merge: true }); return p }
+      // RD-NOTIFY-ADMIN-01 — an alert is open again: any emptiness that had begun is over.
+      const reopened = typeof prev?.emptySince === 'number' ? { emptySince: null } : {}
+      const settled = { ...(p.settle ? { ...p.settle, claim: FieldValue.delete() } : {}), ...reopened }
+      if (p.action === 'deduped') { if (p.settle || 'emptySince' in reopened) txn.set(stateRef, settled, { merge: true }); return p }
       txn.set(stateRef, { ...settled, claim: { id: claimId, signature, at: now, phase: 'claimed' } satisfies AlertClaim, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
       return p
     })
@@ -166,7 +197,8 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
 
   // Email channel (best-effort).
   let emailSent = false
-  const to = branding.supportEmail
+  // RD-NOTIFY-ADMIN-01 — the ONE admin alert inbox (was branding.supportEmail).
+  const to = ADMIN_ALERT_EMAIL
   if (notificationEngine.isAvailable(NotificationChannel.EMAIL) && to) {
     const subject = `[${branding.platformName}] Critical operations alert (${critical.length})`
     const body =

@@ -90,7 +90,7 @@ describeEmu('RD-NOTIFY-DEDUP-02 · duplicate-email fixes (real Firestore)', () =
     it('concurrent runs for one alert set send ONE email', async () => {
       h.alerts = crit('outbox_failed')
       const runs = await Promise.all(Array.from({ length: 5 }, () => ops.deliverCriticalAlerts(t0)))
-      expect(emails()).toEqual(['support@rd.test'])
+      expect(emails()).toEqual(['admin@registerdesk.com'])   // RD-NOTIFY-ADMIN-01 — the one admin inbox
       expect(runs.filter(r => r.reason === 'sent')).toHaveLength(1)
       expect(runs.filter(r => r.reason === 'in_flight' || r.reason === 'deduped')).toHaveLength(4)
       expect((await db.doc(STATE).get()).data()).toMatchObject({ signature: 'outbox_failed', lastSentAt: t0 })
@@ -129,7 +129,7 @@ describeEmu('RD-NOTIFY-DEDUP-02 · duplicate-email fixes (real Firestore)', () =
       h.alerts = crit('outbox_failed')
       await db.doc(STATE).set({ claim: { id: 'dead-run', signature: 'outbox_failed', at: t0 - 10 * 60_000, phase: 'claimed' } })
       expect((await ops.deliverCriticalAlerts(t0)).reason).toBe('sent')
-      expect(emails()).toEqual(['support@rd.test'])
+      expect(emails()).toEqual(['admin@registerdesk.com'])
     }, T)
 
     it('when every channel fails, the claim is released and the next run retries (legitimate retry kept)', async () => {

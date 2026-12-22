@@ -190,10 +190,12 @@ export const NotificationType = {
   // off until Meta approves the template and the `whatsappTicketQr` flag is turned on.
   EVENT_TICKET_QR:          'EVENT_TICKET_QR',
 
-  // The five-variable certificate WhatsApp (Meta `certificate_ready_v3`), sent by lib/certificates/whatsapp.ts in place
-  // of CERTIFICATE_READY only while the `whatsappCertificateV3` flag is on. WhatsApp-only; organizer broadcasts keep
-  // CERTIFICATE_READY.
-  CERTIFICATE_READY_V3:     'CERTIFICATE_READY_V3',
+  // RD-CERT-WA-V4 — the corrected certificate WhatsApp, sent by lib/certificates/whatsapp.ts in place of
+  // CERTIFICATE_READY only while the `whatsappCertificateV3` flag is on: Meta `certificate_ready_v4` (signed with the
+  // workspace's organisation name) or, when the workspace has none, `certificate_ready_v4_no_org` (no sign-off).
+  // WhatsApp-only; organizer broadcasts keep CERTIFICATE_READY. (`certificate_ready_v3` is retired — never sent.)
+  CERTIFICATE_READY_V4:        'CERTIFICATE_READY_V4',
+  CERTIFICATE_READY_V4_NO_ORG: 'CERTIFICATE_READY_V4_NO_ORG',
 
   // Organizer → attendee OPERATIONAL broadcasts (RD-WA-BROADCAST-02). WhatsApp-only:
   // they exist to give the broadcast composer an approved-template contract, and have
@@ -255,13 +257,17 @@ export interface EventTicketQrParams {
   eventName:    string
 }
 
-/** Meta `certificate_ready_v3` — {{1}}…{{5}} in this order (registry CERTIFICATE_READY_V3.requiredVariables). */
-export interface CertificateReadyV3Params {
+/** Meta `certificate_ready_v4_no_org` — {{1}}…{{4}} in this order (registry CERTIFICATE_READY_V4_NO_ORG.requiredVariables). */
+export interface CertificateReadyV4NoOrgParams {
   attendeeName:   string
   eventName:      string
   certificateUrl: string
   registrationId: string
-  organizerName:  string
+}
+
+/** Meta `certificate_ready_v4` — {{1}}…{{5}} in this order; {{5}} is users/{workspace}.organizationName, never a person. */
+export interface CertificateReadyV4Params extends CertificateReadyV4NoOrgParams {
+  organizationName: string
 }
 
 /** Where and when an attendee collects their kit / race t-shirt. */
@@ -310,7 +316,8 @@ export type NotificationPayloadMap = {
   CERTIFICATE_READY:         CertificateEmailParams
   REGISTRATION_CONFIRMATION_V2: RegistrationEmailParams
   EVENT_TICKET_QR:           EventTicketQrParams
-  CERTIFICATE_READY_V3:      CertificateReadyV3Params
+  CERTIFICATE_READY_V4:      CertificateReadyV4Params
+  CERTIFICATE_READY_V4_NO_ORG: CertificateReadyV4NoOrgParams
   KIT_COLLECTION:            KitCollectionParams
   EVENT_LOCATION:            EventLocationParams
 
@@ -374,7 +381,8 @@ export const NOTIFICATION_META: Record<NotificationType, NotificationMeta> = {
   CERTIFICATE_READY:         ATTENDEE(),
   REGISTRATION_CONFIRMATION_V2: ATTENDEE(),
   EVENT_TICKET_QR:           ATTENDEE(),
-  CERTIFICATE_READY_V3:      ATTENDEE(),
+  CERTIFICATE_READY_V4:      ATTENDEE(),
+  CERTIFICATE_READY_V4_NO_ORG: ATTENDEE(),
   KIT_COLLECTION:            ATTENDEE(),
   EVENT_LOCATION:            ATTENDEE(),
   DONATION_RECEIPT:          ATTENDEE(),

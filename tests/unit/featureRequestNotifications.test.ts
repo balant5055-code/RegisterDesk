@@ -41,32 +41,33 @@ describe('Super Admin recipients', () => {
     ]
   })
 
-  it('support inbox + every active ADMIN_UIDS account email, deduplicated; disabled / email-less / unlisted never', async () => {
+  // RD-NOTIFY-ADMIN-01 (owner decision 2026-12-22) — every admin alert goes to ONE address, admin@registerdesk.com:
+  // not the support inbox, not each ADMIN_UIDS account (the support inbox forwards to an admin, so both meant two copies).
+  it('exactly one recipient, admin@registerdesk.com — the support inbox and ADMIN_UIDS accounts are not emailed', async () => {
     vi.stubEnv('ADMIN_UIDS', ' a1, a2 ,a3,a4,a1,ghost')
     const list = await superAdminRecipients()
-    expect(h.asked).toEqual(['a1', 'a2', 'a3', 'a4', 'ghost'])
-    expect(list.map(e => e.toLowerCase())).toEqual(['support@rd.test', 'admin.one@rd.test'])
-    expect(list.join()).not.toMatch(/off@|claim@/)
+    expect(list).toEqual(['admin@registerdesk.com'])
+    expect(h.asked).toEqual([])                                   // no Auth lookup of admin accounts any more
+    expect(list.join()).not.toMatch(/support@|admin\.one@|off@|claim@/)
     vi.unstubAllEnvs()
   })
 
-  it('one recipient per MAILBOX: Gmail dots / +tags / googlemail.com / case are the same inbox', async () => {
+  it('the same single recipient whatever the support inbox or the admin list say', async () => {
+    h.supportEmail = 'Support.Desk@gmail.com'
+    h.users = [{ uid: 'a1', email: 'supportdesk+admin@googlemail.com' }, { uid: 'a2', email: 'two@rd.test' }]
+    vi.stubEnv('ADMIN_UIDS', 'a1,a2')
+    expect(await superAdminRecipients()).toEqual(['admin@registerdesk.com'])
+    vi.stubEnv('ADMIN_UIDS', '')
+    h.supportEmail = undefined
+    expect(await superAdminRecipients()).toEqual(['admin@registerdesk.com'])
+    vi.unstubAllEnvs()
+  })
+
+  it('mailbox de-duplication still works for the outbox (Gmail dots / +tags / googlemail.com / case = one inbox)', () => {
     expect(canonicalMailbox('Bala.NT5055+ops@GoogleMail.com')).toBe('balant5055@gmail.com')
     expect(canonicalMailbox('ops+alerts@registerdesk.in')).toBe('ops@registerdesk.in')
     expect(canonicalMailbox('first.last@registerdesk.in')).toBe('first.last@registerdesk.in')   // dots only ignored at Gmail
     expect(uniqueMailboxes(['B.Ala@gmail.com', 'bala@googlemail.com', 'bala+x@gmail.com', 'other@x.in', 'not-an-email'])).toEqual(['B.Ala@gmail.com', 'other@x.in'])
-    h.supportEmail = 'Support.Desk@gmail.com'
-    h.users = [{ uid: 'a1', email: 'supportdesk+admin@googlemail.com' }, { uid: 'a2', email: 'two@rd.test' }]
-    vi.stubEnv('ADMIN_UIDS', 'a1,a2')
-    expect(await superAdminRecipients()).toEqual(['Support.Desk@gmail.com', 'two@rd.test'])
-    vi.unstubAllEnvs()
-  })
-
-  it('no ADMIN_UIDS and no support inbox → no recipients (nothing guessed, nothing hardcoded)', async () => {
-    vi.stubEnv('ADMIN_UIDS', '')
-    h.supportEmail = undefined
-    expect(await superAdminRecipients()).toEqual([])
-    vi.unstubAllEnvs()
   })
 
   it('the outbox resolves recipients at delivery time from these resolvers only — no address literal', () => {

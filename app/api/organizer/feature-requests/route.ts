@@ -6,6 +6,8 @@
 // sees and submits for the workspace they work in; nobody ever sees another workspace's requests.
 // The body is validated by the SAME pure validator the form uses, and only its whitelisted fields
 // are stored — status, priority, responses and rollout are Super Admin fields and are ignored here.
+// RD-NOTIFY-ADMIN-01 — optional Idempotency-Key on POST: a repeated submission (double click, network retry) answers
+// 200 + replayed with the request the first one created — no second request, quota use or Super Admin email.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeWorkspace } from '@/lib/team/workspace'
@@ -14,6 +16,8 @@ import { validateSubmission } from '@/lib/featureRequests/types'
 import { createFeatureRequest, listWorkspaceRequests, FeatureRequestError } from '@/lib/featureRequests/service'
 
 const NO_STORE = { 'Cache-Control': 'no-store' }
+/** The Idempotency-Key the client sends (a UUID); the same rule as the support routes (lib/support/http). */
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,80}$/
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'events')
@@ -25,6 +29,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const authz = await authorizeWorkspace(req, 'events')
   if (!authz.ok) return NextResponse.json({ error: authz.error }, { status: authz.status })
+  const key = req.headers.get('idempotency-key')
+  if (key !== null && !IDEMPOTENCY_KEY_RE.test(key)) return NextResponse.json({ error: 'Invalid Idempotency-Key.', code: 'INVALID' }, { status: 400 })
 
   // Burst control per person (in-process); the durable daily cap is enforced in the transaction.
   const rl = checkRateLimit(authz.callerUid, 'feature-request-submit', 5, 10 * 60 * 1000)
@@ -39,8 +45,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!v.ok) return NextResponse.json({ error: 'Please fix the highlighted fields.', fields: v.errors, code: 'INVALID' }, { status: 400 })
 
   try {
-    const { id } = await createFeatureRequest({ workspaceUid: authz.workspaceUid, callerUid: authz.callerUid, input: v.value })
-    return NextResponse.json({ success: true, id }, { status: 201, headers: NO_STORE })
+    const { id, replayed } = await createFeatureRequest({ workspaceUid: authz.workspaceUid, callerUid: authz.callerUid, input: v.value, idempotencyKey: key })
+    return NextResponse.json({ success: true, id, replayed }, { status: replayed ? 200 : 201, headers: NO_STORE })
   } catch (err) {
     if (err instanceof FeatureRequestError) return NextResponse.json({ error: err.message, code: err.code }, { status: err.status })
     console.error('[feature-requests] create failed', err)

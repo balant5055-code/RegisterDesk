@@ -458,10 +458,12 @@ export interface FeatureFlagsConfig {
    */
   brandedTickets:    boolean
   /**
-   * Certificate WhatsApp deliveries the organizer starts use the five-variable Meta template `certificate_ready_v3`
-   * (attendee, event, certificate link, registration ID, organizer) instead of `certificate_ready_v2`. Default FALSE:
-   * v2 stays the live template — the fallback — until v3 has been verified with Meta. Organizer broadcasts are not
-   * affected, and generating certificates never sends anything either way.
+   * Certificate WhatsApp deliveries the organizer starts use the corrected Meta templates (RD-CERT-WA-V4):
+   * `certificate_ready_v4` (attendee, event, certificate link, registration ID, signed with the workspace organisation
+   * name) or `certificate_ready_v4_no_org` (no sign-off, when the workspace has no organisation name), instead of
+   * `certificate_ready_v2`. Default FALSE: v2 stays the live template — the fallback — until both v4 templates are
+   * approved and verified with Meta. The key keeps its original name so stored configuration stays valid. Organizer
+   * broadcasts are not affected, and generating certificates never sends anything either way.
    */
   whatsappCertificateV3: boolean
 }

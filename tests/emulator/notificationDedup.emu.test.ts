@@ -6,14 +6,20 @@
 //                mid-send stops, and the takeover neither repeats the in-flight recipient nor the
 //                ones already delivered · a crash after the provider accepted (in-flight left
 //                behind) is settled 'unconfirmed', never re-sent · ambiguous answers stay unconfirmed
-//   recipients · the support inbox and admin accounts are de-duplicated by MAILBOX (Gmail dots,
-//                +tags, googlemail.com, case)
+//   recipients · RD-NOTIFY-ADMIN-01 — admin alerts go to admin@registerdesk.com ONLY (not the support inbox,
+//                not the ADMIN_UIDS accounts); mailbox canonicalisation (Gmail dots, +tags, googlemail.com,
+//                case) is still what the outbox de-duplicates by. The outbox-mechanics cases pass an explicit
+//                two-recipient list (h.recipients) — the outbox still delivers multi-recipient messages.
 //   support    · one ticket → one Super Admin notice → one email per mailbox · a repeated submission
 //                with the same Idempotency-Key (sequential or concurrent) → the same ticket, no second
 //                notice · different keys → separate tickets
 //   payout     · create and update each queue one notice · a replay with the same key writes nothing
 //                (no second history row, no second notice) · two distinct saves notify independently
 //                · the route never sends email itself (outbox only, after the commit)
+//   replies    · RD-NOTIFY-ADMIN-01 — the same Idempotency-Key (sequential or concurrent) posts ONE reply and ONE admin
+//                email; a replayed reopen is answered, not refused; different keys and no key are separate replies
+//   features   · the same Idempotency-Key (sequential or concurrent) records ONE feature request, ONE quota use and ONE
+//                admin email; different keys and no key are separate requests
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -26,7 +32,18 @@ vi.mock('@/lib/config/resolveBrandingConfig', async orig => ({
   getBrandingConfig: async () => ({ supportEmail: 'QA.Support+Desk@googlemail.com' }),       // same mailbox as qasupport@gmail.com
 }))
 type Outcome = 'ok' | 'unknown'
-const h = vi.hoisted(() => ({ sent: [] as { to: string; subject: string }[], delayMs: 0, outcome: new Map<string, Outcome>() }))
+const h = vi.hoisted(() => ({
+  sent: [] as { to: string; subject: string }[], delayMs: 0, outcome: new Map<string, Outcome>(),
+  /** null ⇒ the REAL recipient resolver; a list ⇒ several recipients, for the outbox mechanics only. */
+  recipients: null as string[] | null,
+}))
+vi.mock('@/lib/notifications/superAdminRecipients', async orig => {
+  const real = await orig<typeof import('@/lib/notifications/superAdminRecipients')>()
+  return { ...real, superAdminRecipients: async () => h.recipients ?? real.superAdminRecipients() }
+})
+const ADMIN_INBOX = 'admin@registerdesk.com'
+/** Two recipients for the outbox mechanics (the spellings the old support + admin pair used). */
+const TWO = ['QA.Support+Desk@googlemail.com', 'QA.Admin@gmail.com']
 vi.mock('@/lib/notifications', async orig => {
   const real = await orig<typeof import('@/lib/notifications')>()
   return {
@@ -55,6 +72,8 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
   let ob: typeof import('@/lib/notifications/outbox')
   let createTicketRoute: (r: Request) => Promise<Response>
   let payoutPut: (r: Request) => Promise<Response>
+  let replyRoute: (r: Request, ctx: { params: Promise<{ id: string }> }) => Promise<Response>
+  let featureRoute: (r: Request) => Promise<Response>
   const ORG = `${P}-org`, A1 = `${P}-a1`, A2 = `${P}-a2`
   const tokens: Record<string, string> = {}
   const ids: string[] = []
@@ -88,6 +107,8 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
     ob = await import('@/lib/notifications/outbox')
     createTicketRoute = (await import('@/app/api/organizer/support/tickets/route') as unknown as { POST: typeof createTicketRoute }).POST
     payoutPut = (await import('@/app/api/organizer/payout-profile/route') as unknown as { PUT: typeof payoutPut }).PUT
+    replyRoute = (await import('@/app/api/organizer/support/tickets/[id]/replies/route') as unknown as { POST: typeof replyRoute }).POST
+    featureRoute = (await import('@/app/api/organizer/feature-requests/route') as unknown as { POST: typeof featureRoute }).POST
     const emails: Record<string, string> = { [ORG]: `${ORG}@rd.test`, [A1]: 'QA.Admin@gmail.com', [A2]: 'qasupport@gmail.com' }
     for (const uid of [ORG, A1, A2]) {
       await auth.deleteUser(uid).catch(() => null)
@@ -99,7 +120,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
     tokens[ORG] = await idToken(ORG)
   }, T)
 
-  beforeEach(() => { h.sent = []; h.delayMs = 0; h.outcome = new Map() })
+  beforeEach(() => { h.sent = []; h.delayMs = 0; h.outcome = new Map(); h.recipients = null })
 
   afterAll(async () => {
     if (prevAdmins === undefined) delete process.env.ADMIN_UIDS; else process.env.ADMIN_UIDS = prevAdmins
@@ -113,22 +134,29 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
     for (const d of (await db.collection('payoutProfileHistory').where('organizerUid', '==', ORG).get().catch(() => null))?.docs ?? []) await d.ref.delete()
     await db.doc(`organizerPayoutProfiles/${ORG}`).delete().catch(() => null)
     for (const q of (await db.collection('supportTicketQuota').get()).docs.filter(d => d.id.startsWith(ORG))) await q.ref.delete()
+    for (const d of (await db.collection('featureRequests').where('workspaceUid', '==', ORG).get()).docs) {
+      await db.doc(`notificationOutbox/feature-request_${d.id}`).delete().catch(() => null)
+      await db.doc(`adminNotifications/feature-request_${d.id}`).delete().catch(() => null)
+      await db.recursiveDelete(d.ref)
+    }
+    for (const q of (await db.collection('featureRequestQuota').get()).docs.filter(d => d.id.startsWith(ORG))) await q.ref.delete()
     await db.recursiveDelete(db.doc(`users/${ORG}`)).catch(() => null)
     for (const uid of [ORG, A1, A2]) await auth.deleteUser(uid).catch(() => null)
   }, T)
 
   // ── recipients ──
-  it('the support inbox and admin accounts are one recipient per MAILBOX', async () => {
+  it('admin alerts have ONE recipient, admin@registerdesk.com; mailbox canonicalisation is unchanged', async () => {
     const { superAdminRecipients, canonicalMailbox } = await import('@/lib/notifications/superAdminRecipients')
     expect(canonicalMailbox('Bala.NT5055+ops@GoogleMail.com')).toBe('balant5055@gmail.com')
     expect(canonicalMailbox('team+x@example.org')).toBe('team@example.org')
     expect(canonicalMailbox('first.last@example.org')).toBe('first.last@example.org')          // dots matter outside Gmail
-    // support 'QA.Support+Desk@googlemail.com' and admin 'qasupport@gmail.com' are the same inbox
-    expect((await superAdminRecipients()).map(e => e.toLowerCase())).toEqual(['qa.support+desk@googlemail.com', 'qa.admin@gmail.com'])
+    // the support inbox ('QA.Support+Desk@googlemail.com') and the ADMIN_UIDS accounts are configured — and not emailed
+    expect((await superAdminRecipients()).map(e => e.toLowerCase())).toEqual([ADMIN_INBOX])
   }, T)
 
   // ── outbox delivery safety ──
   it('two concurrent drivers: each recipient is sent exactly once', async () => {
+    h.recipients = TWO
     const id = `${P}-o1`; await make(id); h.delayMs = 40
     const outcomes = await Promise.all([ob.deliverOutboxMessage(id), ob.deliverOutboxMessage(id)])
     expect(outcomes.filter(o => o === 'sent')).toHaveLength(1)                // the other driver: busy / done
@@ -136,6 +164,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
   }, T)
 
   it('a driver that loses its lease mid-send stops; the takeover repeats nobody', async () => {
+    h.recipients = TWO
     const id = `${P}-o2`; await make(id); h.delayMs = 1200
     const t = Date.now()
     const first = ob.deliverOutboxMessage(id)                               // will be slow on its first recipient
@@ -151,6 +180,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
   }, T)
 
   it('a crash after the provider accepted (in-flight left behind) is settled unconfirmed, never re-sent', async () => {
+    h.recipients = TWO
     const id = `${P}-o3`; await make(id)
     const key = ob.recipientKey('QA.Admin@gmail.com')
     await db.doc(`notificationOutbox/${id}`).update({ status: 'sending', leaseId: 'dead-driver', leaseUntil: new Date(Date.now() - 1000), nextAttemptAt: new Date(Date.now() - 1000), [`inflight.${key}`]: 'dead-driver' })
@@ -164,6 +194,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
   }, T)
 
   it('an ambiguous provider answer stays unconfirmed and is not retried', async () => {
+    h.recipients = TWO
     const id = `${P}-o4`; await make(id)
     h.outcome.set('qa.admin@gmail.com', 'unknown')
     expect(await ob.deliverOutboxMessage(id)).toBe('unconfirmed')
@@ -173,7 +204,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
   }, T)
 
   // ── support tickets ──
-  it('one ticket → one Super Admin notice → one email per mailbox; the same Idempotency-Key never opens a second', async () => {
+  it('one ticket → one Super Admin notice → ONE email to the admin inbox; the same Idempotency-Key never opens a second', async () => {
     const key = `${P}-ticket-key-1`
     const first = await call(createTicketRoute(req('/api/organizer/support/tickets', 'POST', ticket, key)))
     expect(first.status).toBe(201)
@@ -182,7 +213,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
     const notices = await outboxDocs(`support-ticket_${first.body.id}`)
     expect(notices).toHaveLength(1)
     expect(await ob.deliverOutboxMessage(notices[0].id)).toBe('sent')
-    expect(h.sent.map(s => s.to.toLowerCase()).sort()).toEqual(['qa.admin@gmail.com', 'qa.support+desk@googlemail.com'])
+    expect(h.sent.map(s => s.to.toLowerCase())).toEqual([ADMIN_INBOX])
 
     // concurrent duplicates (double click) — one ticket, one notice
     const k2 = `${P}-ticket-key-2`
@@ -225,15 +256,15 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
     expect(notices).toHaveLength(3)
     expect(notices.map(n => String(n.data().subject)).filter(s => s.startsWith('New payout profile submitted'))).toHaveLength(1)
 
-    // each notice delivers exactly once per mailbox (two legitimate updates may share a subject)
+    // each notice delivers exactly once, to the admin inbox (two legitimate updates may share a subject)
     for (const n of notices) {
       const before = h.sent.length
       expect(await ob.deliverOutboxMessage(n.id)).toBe('sent')
       const mine = h.sent.slice(before).map(x => x.to.toLowerCase()).sort()
-      expect(mine).toEqual(['qa.admin@gmail.com', 'qa.support+desk@googlemail.com'])
+      expect(mine).toEqual([ADMIN_INBOX])
       expect(await ob.deliverOutboxMessage(n.id)).toBe('done')
     }
-    expect(h.sent).toHaveLength(notices.length * 2)
+    expect(h.sent).toHaveLength(notices.length)
 
     // no key → the previous behaviour (a new save each time)
     await call(payoutPut(req('/api/organizer/payout-profile', 'PUT', payout('Dawn Runners Club'))))
@@ -246,4 +277,88 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
     expect(src.match(/stageOutboxMessage\(/g)).toHaveLength(1)
     expect(src.indexOf('await batch.commit()')).toBeLessThan(src.indexOf('scheduleOutboxDelivery(profileAlert.id)'))
   })
+
+  // ── support ticket replies (RD-NOTIFY-ADMIN-01) ──
+  it('support reply: one Idempotency-Key → ONE reply and ONE admin email (sequential, concurrent); reopen replays are answered', async () => {
+    const opened = await call(createTicketRoute(req('/api/organizer/support/tickets', 'POST', ticket, `${P}-reply-ticket`)))
+    expect(opened.status).toBe(201)
+    const id = String(opened.body.id)
+    const reply = (body: unknown, key?: string) => call(replyRoute(req(`/api/organizer/support/tickets/${id}/replies`, 'POST', body, key), { params: Promise.resolve({ id }) }))
+    const messages = async () => (await db.collection(`supportTickets/${id}/messages`).get()).size
+    const replyAlerts = async () => (await outboxDocs(`support-ticket_${id}_`)).length
+    const text = { body: 'Still failing at gate 2 — tried a fresh phone too.', reopen: false }
+
+    // sequential double tap / network retry
+    const k1 = `${P}-reply-key-1`
+    const first = await reply(text, k1)
+    expect(first).toMatchObject({ status: 200, body: { success: true, replayed: false } })
+    expect(await reply(text, k1)).toMatchObject({ status: 200, body: { success: true, replayed: true } })
+    expect([await messages(), await replyAlerts()]).toEqual([2, 1])            // the ticket's first message + ONE reply
+
+    // concurrent duplicates
+    const k2 = `${P}-reply-key-2`
+    const both = await Promise.all([0, 1].map(() => reply({ ...text, body: 'Second message, sent twice at once.' }, k2)))
+    expect(both.every(b => b.status === 200)).toBe(true)
+    expect(both.map(b => b.body.replayed).sort()).toEqual([false, true])
+    expect([await messages(), await replyAlerts()]).toEqual([3, 2])
+
+    // a different key and no key are separate, legitimate replies
+    expect((await reply(text, `${P}-reply-key-3`)).body.replayed).toBe(false)
+    expect((await reply(text)).body.replayed).toBe(false)
+    expect([await messages(), await replyAlerts()]).toEqual([5, 4])
+    expect(await reply(text, 'bad key!')).toMatchObject({ status: 400 })
+    expect(await messages()).toBe(5)
+
+    // each reply notice → exactly one email, to the admin inbox
+    h.sent = []
+    for (const n of await outboxDocs(`support-ticket_${id}_`)) {
+      expect(await ob.deliverOutboxMessage(n.id)).toBe('sent')
+      expect(await ob.deliverOutboxMessage(n.id)).toBe('done')
+    }
+    expect(h.sent.map(x => x.to.toLowerCase())).toEqual([ADMIN_INBOX, ADMIN_INBOX, ADMIN_INBOX, ADMIN_INBOX])
+    expect(new Set(h.sent.map(x => x.subject)).size).toBe(1)                  // same wording — still four real replies
+
+    // a REOPEN retried after it already reopened the ticket is answered (replayed), not refused as "not resolved"
+    await db.doc(`supportTickets/${id}`).update({ status: 'resolved', resolvedAt: new Date() })
+    const k4 = `${P}-reply-key-4`
+    const reopen = { body: 'It came back this morning — reopening.', reopen: true }
+    expect(await reply(reopen, k4)).toMatchObject({ status: 200, body: { replayed: false } })
+    expect(await reply(reopen, k4)).toMatchObject({ status: 200, body: { replayed: true } })
+    expect([await messages(), await replyAlerts()]).toEqual([6, 5])
+    expect(await reply(reopen, `${P}-reply-key-5`)).toMatchObject({ status: 409 })   // a NEW reopen of an open ticket is still refused
+  }, T)
+
+  // ── feature requests (RD-NOTIFY-ADMIN-01) ──
+  it('feature request: one Idempotency-Key → ONE request, ONE quota use, ONE admin email (sequential, concurrent)', async () => {
+    const mine = async () => (await db.collection('featureRequests').where('workspaceUid', '==', ORG).get()).docs
+    const quota = async () => (await db.collection('featureRequestQuota').get()).docs.filter(d => d.id.startsWith(ORG)).reduce((n, d) => n + (Number(d.data().count) || 0), 0)
+    const submit = (title: string, key?: string) => call(featureRoute(req('/api/organizer/feature-requests', 'POST',
+      { title, problem: 'Editing pass prices one by one takes an hour.', proposal: 'Let me edit several passes at once.', eventId: null, eventType: 'all', organizerPriority: 'medium' }, key)))
+    const before = (await mine()).length, q0 = await quota()
+
+    const k1 = `${P}-feature-key-1`
+    const first = await submit('Bulk-edit pass prices', k1)
+    expect(first).toMatchObject({ status: 201, body: { replayed: false } })
+    expect(await submit('Bulk-edit pass prices', k1)).toMatchObject({ status: 200, body: { id: first.body.id, replayed: true } })
+
+    const k2 = `${P}-feature-key-2`
+    const both = await Promise.all([0, 1].map(() => submit('Bulk-edit pass prices', k2)))
+    expect(new Set(both.map(b => b.body.id)).size).toBe(1)
+    expect(both.map(b => b.status).sort()).toEqual([200, 201])
+    expect([(await mine()).length - before, await quota() - q0]).toEqual([2, 2])
+
+    // identical wording, different key / no key → separate legitimate requests
+    expect((await submit('Bulk-edit pass prices', `${P}-feature-key-3`)).status).toBe(201)
+    expect((await submit('Bulk-edit pass prices')).status).toBe(201)
+    expect(await submit('Bulk-edit pass prices', 'bad key!')).toMatchObject({ status: 400 })
+    const all = await mine()
+    expect([all.length - before, await quota() - q0]).toEqual([4, 4])
+
+    h.sent = []
+    for (const d of all) {
+      expect(await ob.deliverOutboxMessage(`feature-request_${d.id}`)).toBe('sent')
+      expect(await ob.deliverOutboxMessage(`feature-request_${d.id}`)).toBe('done')
+    }
+    expect(h.sent.map(x => x.to.toLowerCase())).toEqual(Array(all.length).fill(ADMIN_INBOX))
+  }, T)
 })

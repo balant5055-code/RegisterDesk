@@ -14,7 +14,7 @@ import { verifyCode } from '@/lib/otp'
 import { ORGANIZER_ROLE } from '@/lib/organizer/identity'
 import { isStaffEmail } from '@/lib/staff/types'
 import { getSecurityConfig } from '@/lib/config/resolveSecurityConfig'
-import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
+import { ADMIN_ALERT_EMAIL } from '@/lib/notifications/adminAlertRecipient'
 import { outboxRef, stageOutboxMessage, scheduleOutboxDelivery, type OutboxMessageInput } from '@/lib/notifications/outbox'
 
 /** EMAIL-REL-1 — one welcome per organizer account (deterministic id). */
@@ -275,14 +275,12 @@ export async function POST(req: Request): Promise<NextResponse> {
       if (outcome.activated) scheduleOutboxDelivery(welcomeOutboxId(uid))
 
       if (outcome.activated) {
-        // The recipient is resolved SERVER-SIDE from the branding config — the same
-        // inbox the operations alerts use. Nothing the signup typed can redirect it.
-        void getBrandingConfig()
-          .then(branding => {
-            const to = branding.supportEmail
-            if (!to) return
+        // RD-NOTIFY-ADMIN-01 — the recipient is the ONE admin alert inbox (lib/notifications/adminAlertRecipient), the
+        // same inbox every other admin alert uses. Server-side; nothing the signup typed can redirect it.
+        void Promise.resolve()
+          .then(() => {
             return notificationEngine.send(NotificationType.ORGANIZER_REGISTERED, {
-              to,
+              to:               ADMIN_ALERT_EMAIL,
               organizerName:    name,
               organizationName: orgName,
               organizerEmail:   email,

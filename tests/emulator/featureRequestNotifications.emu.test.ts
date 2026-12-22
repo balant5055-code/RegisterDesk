@@ -2,9 +2,11 @@
 // through the REAL outbox and the REAL recipient resolvers. Only the email engine is stubbed: no
 // provider is ever contacted, and every "send" is recorded here with the outcome the test chose.
 //
-//   recipients · a new request reaches the support inbox + every ACTIVE ADMIN_UIDS account — never a
-//                disabled one, never a claim-only "admin"; the organizer notice reaches the
-//                workspace owner's address
+//   recipients · RD-NOTIFY-ADMIN-01 — a new request reaches admin@registerdesk.com ONLY: not the support inbox,
+//                not any ADMIN_UIDS account (disabled or not), never a claim-only "admin"; the organizer notice
+//                reaches the workspace owner's address. The per-recipient delivery mechanics (retry only the
+//                unreached one, unconfirmed never re-sent) are policy-independent: those cases pass an explicit
+//                several-recipient list (h.recipients), as the outbox still delivers multi-recipient messages.
 //   queue      · new request → Super Admin feed + outbox; status change / response → organizer inbox
 //                + outbox; internal notes, priority, rollout and duplicate links never notify and
 //                never appear in any notification
@@ -27,7 +29,13 @@ const h = vi.hoisted(() => ({
   sent: [] as { to: string; subject: string; html: string }[],
   attempts: [] as { to: string; subject: string }[],
   outcome: new Map<string, Outcome>(), available: true,
+  /** null ⇒ the REAL recipient resolver; a list ⇒ several recipients, for the per-recipient mechanics only. */
+  recipients: null as string[] | null,
 }))
+vi.mock('@/lib/notifications/superAdminRecipients', async orig => {
+  const real = await orig<typeof import('@/lib/notifications/superAdminRecipients')>()
+  return { ...real, superAdminRecipients: async () => h.recipients ?? real.superAdminRecipients() }
+})
 vi.mock('@/lib/notifications', async orig => {
   const real = await orig<typeof import('@/lib/notifications')>()
   return {
@@ -55,6 +63,7 @@ const T = 180_000
 const P = `frn${process.pid}`
 const ORG = `${P}-org`, ADMIN_A = `${P}-adm-a`, ADMIN_B = `${P}-adm-b`, ADMIN_OFF = `${P}-adm-off`, CLAIM = `${P}-claim`, TEAM = `${P}-team`
 const mail = (uid: string) => `${uid}@rd.test`
+const ADMIN_INBOX = 'admin@registerdesk.com'
 const SECRET_NOTE = 'INTERNAL-ONLY: competitor X pays us for this, do not tell'
 type Json = Record<string, unknown>
 
@@ -101,7 +110,9 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     process.env.ADMIN_UIDS = [ADMIN_A, ADMIN_B, ADMIN_OFF, `${P}-ghost`].join(',')
   }, T)
 
-  beforeEach(() => { h.sent = []; h.attempts = []; h.outcome = new Map(); h.available = true })
+  beforeEach(() => { h.sent = []; h.attempts = []; h.outcome = new Map(); h.available = true; h.recipients = null })
+  /** The per-recipient mechanics need several recipients: a stand-in list (the real policy has one). */
+  const several = () => { h.recipients = ['support@rd.test', mail(ADMIN_A), mail(ADMIN_B)] }
 
   afterAll(async () => {
     if (prevAdminUids === undefined) delete process.env.ADMIN_UIDS; else process.env.ADMIN_UIDS = prevAdminUids
@@ -117,14 +128,13 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     for (const uid of [ORG, ADMIN_A, ADMIN_B, ADMIN_OFF, CLAIM, TEAM]) await auth.deleteUser(uid).catch(() => null)
   }, T)
 
-  it('recipient resolution: support inbox + every active ADMIN_UIDS account; never disabled, unknown or claim-only', async () => {
+  it('recipient resolution: admin@registerdesk.com only — not the support inbox, not any ADMIN_UIDS or claim-only account', async () => {
     const list = (await recipients.superAdminRecipients()).map(e => e.toLowerCase()).sort()
-    expect(list).toEqual(['support@rd.test', mail(ADMIN_A), mail(ADMIN_B)].sort())
-    expect(list).not.toContain(mail(ADMIN_OFF))
-    expect(list).not.toContain(mail(CLAIM))
+    expect(list).toEqual([ADMIN_INBOX])
+    for (const other of ['support@rd.test', mail(ADMIN_A), mail(ADMIN_B), mail(ADMIN_OFF), mail(CLAIM)]) expect(list).not.toContain(other)
   }, T)
 
-  it('a new request queues ONE Super Admin notice (feed + outbox) and emails every Super Admin once', async () => {
+  it('a new request queues ONE Super Admin notice (feed + outbox) and emails the admin inbox once', async () => {
     const id = await submit('Bulk <b>edit</b> pass prices')
     const nid = `feature-request_${id}`
     const feed = (await db.doc(`adminNotifications/${nid}`).get()).data() as Json
@@ -135,18 +145,18 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     expect(allText(o!)).not.toContain(mail(TEAM))
 
     expect(await ob.deliverOutboxMessage(nid)).toBe('sent')
-    expect(h.sent.map(s => s.to.toLowerCase()).sort()).toEqual(['support@rd.test', mail(ADMIN_A), mail(ADMIN_B)].sort())
+    expect(h.sent.map(s => s.to.toLowerCase())).toEqual([ADMIN_INBOX])
     expect(h.sent[0].html).toContain('Bulk &lt;b&gt;edit&lt;/b&gt; pass prices')              // escaped
     expect(h.sent[0].html).toContain(`/admin/feature-requests?id=${id}`)
     const after = await outbox(nid)
     expect(after).toMatchObject({ status: 'sent', lastError: null })
-    expect(Object.keys(after!.delivered as Json)).toHaveLength(3)
+    expect(Object.keys(after!.delivered as Json)).toHaveLength(1)
     expect(after!.nextAttemptAt).toBeUndefined()                                             // off the drain query
 
     // a later drain / a second driver never re-sends a delivered message
     expect(await ob.deliverOutboxMessage(nid)).toBe('done')
     await ob.drainOutbox(50, Date.now() + DAY)
-    expect(sentFor('Bulk <b>edit</b>')).toHaveLength(3)
+    expect(sentFor('Bulk <b>edit</b>')).toHaveLength(1)
   }, T)
 
   it('status change + response → organizer inbox + email; internal notes, priority and rollout never leak; repeats add nothing', async () => {
@@ -169,7 +179,7 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     expect(h.sent.map(s => s.to)).toEqual([mail(ORG)])                                       // the workspace owner only
     for (const text of [allText(n), allText(inbox), h.sent[0].html]) {
       expect(text).not.toContain('INTERNAL-ONLY')
-      expect(text).not.toMatch(/p0|event_types|rollout|adminPriority/i)
+      expect(text).not.toMatch(/\bp0\b|event_types|rollout|adminPriority/i)   // \b: a random doc id may contain "p0"
     }
 
     // an identical save is refused and stages nothing; so is a stale one
@@ -191,6 +201,7 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
 
   it('a definite failure retries only the unreached recipient, with backoff, via the cron drain', async () => {
     const title = `Retry case ${P}`
+    several()
     const id = await submit(title)
     const nid = `feature-request_${id}`
     h.outcome.set(mail(ADMIN_B), 'fail')
@@ -225,7 +236,7 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     expect(await ob.deliverOutboxMessage(nid)).toBe('retry')
     expect(await outbox(nid)).toMatchObject({ status: 'pending', lastError: 'email channel disabled' })
     h.available = true
-    h.outcome.set('support@rd.test', 'throw')
+    h.outcome.set(ADMIN_INBOX, 'throw')
     expect(await ob.deliverOutboxMessage(nid, Date.now() + DAY)).toBe('retry')
     const o = await outbox(nid)
     expect(o).toMatchObject({ status: 'pending', attempts: 2 })
@@ -251,6 +262,7 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
 
   it('suppressed or no-definite-answer recipients end "unconfirmed": never re-sent, never reported sent', async () => {
     const title = `Unconfirmed case ${P}`
+    several()
     const id = await submit(title)
     const nid = `feature-request_${id}`
     h.outcome.set(mail(ADMIN_A), 'suppressed')
@@ -270,6 +282,7 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
   }, T)
 
   it('a no-answer recipient alongside a failing one: the failure is retried, the no-answer is not re-sent', async () => {
+    several()
     const id = await submit()
     const nid = `feature-request_${id}`
     h.outcome.set(mail(ADMIN_A), 'unknown')

@@ -313,10 +313,10 @@ describe('purchase notifications', () => {
     expect(code('lib/licensing/licencePaymentRecovery.ts').match(/scheduleServicePurchaseNotification\(persisted\.orderId\)/g)).toHaveLength(3)   // F-05 — the webhook's recovery moved to the shared module
     expect(code('app/api/licensing/purchase/route.ts')).toContain('scheduleServicePurchaseNotification(`lic_${eventId}`)')
     const n = code('lib/notifications/servicePurchase.ts')
-    // Super Admin email = the support inbox + every ADMIN_UIDS account (never the legacy admin:true claim).
+    // RD-NOTIFY-ADMIN-01 — Super Admin email = the ONE admin alert inbox (never the legacy admin:true claim).
     // RD-NOTIFY-01 — the resolver moved to its own module (shared with the outbox); servicePurchase uses it.
     const r = code('lib/notifications/superAdminRecipients.ts')
-    expect(r).toContain("process.env.ADMIN_UIDS ?? ''")
+    expect(r).toContain('return [ADMIN_ALERT_EMAIL]')
     expect(r).not.toMatch(/customClaims|\.admin === true/)
     expect(n).toContain("import { superAdminRecipients } from './superAdminRecipients'")
     expect(n).toContain('if (!o.exists) stageOutboxMessage(tx, message)')

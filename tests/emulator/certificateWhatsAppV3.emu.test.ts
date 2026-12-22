@@ -1,6 +1,9 @@
-// certificate_ready_v3 — the five-variable certificate WhatsApp, end to end on the Firestore emulator: the REAL delivery
-// route, delivery job, certificate WhatsApp sender, its claim, the message allowance and the template registry. Meta is
-// STUBBED (every payload is captured, nothing leaves the machine); the `whatsappCertificateV3` flag is set per test.
+// RD-CERT-WA-V4 (file name kept from v3: the flag is still `whatsappCertificateV3`) — the corrected certificate WhatsApp,
+// end to end on the Firestore emulator: the REAL delivery route, delivery job, certificate WhatsApp sender, its claim, the
+// message allowance and the template registry. Meta is STUBBED (every payload is captured, nothing leaves the machine);
+// the flag is set per test. {{5}} is the WORKSPACE's organisation name (users/{uid}.organizationName): the event's
+// "Organizer Name" box is set to a PERSON here on purpose and must never appear. No organisation name → the no-org
+// template (four variables, no sign-off).
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest'
 import { NextRequest } from 'next/server'
@@ -64,7 +67,7 @@ vi.mock('@/lib/rateLimit/policies', async orig => ({ ...(await orig<typeof impor
 type Body = Record<string, unknown>
 type Handler = (req: NextRequest, ctx: { params: Promise<Record<string, string>> }) => Promise<Response>
 
-describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firestore, stubbed Meta)', () => {
+describeEmu('certificate_ready_v4 · certificate WhatsApp delivery (real Firestore, stubbed Meta)', () => {
   let db: import('firebase-admin/firestore').Firestore
   let Timestamp: typeof import('firebase-admin/firestore').Timestamp
   let delivery: { POST: Handler }
@@ -84,10 +87,15 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     return { status: res.status, body: await res.json() as Body }
   }
 
-  /** An event with one issued certificate per person. `organizer` is the event's public organizer name. */
+  const ORG = 'Chennai Runners Foundation'
+  const PERSON = 'Ravi Organiser'              // the event's free-text "Organizer Name" box: a person — never sent
+  /** The workspace's organisation name (users/{UID}.organizationName); null = the field is absent. */
+  const workspace = async (organizationName: string | null) =>
+    db.doc(`users/${UID}`).set({ uid: UID, name: 'Ravi Kumar', role: 'organizer', ...(organizationName === null ? {} : { organizationName }) })
+  /** An event with one issued certificate per person. `organizer` is the event's public "Organizer Name" box. */
   async function event(people: { name?: string; phone?: string }[], o: { organizer?: string | null } = {}) {
     const k = ++n, d = `${P}-d${k}`, slug = `${P}-ev${k}`
-    const organizer = o.organizer === null ? {} : { organizer: { name: o.organizer ?? 'Chennai Runners Club' } }
+    const organizer = o.organizer === null ? {} : { organizer: { name: o.organizer ?? PERSON } }
     const shared = { eventDetails: { info: { name: 'Bay Marathon 2026' }, seo: { urlSlug: slug }, ...organizer }, pricing: { whatsappEnabled: true }, lifecycleStatus: 'published', status: 'published' }
     for (const t of [`events/${slug}`, `users/${UID}/eventDrafts/${d}`, `eventServiceAllowances/${d}`, `certificateSettings/${d}`, `certificateDeliveryLocks/${d}`]) trees.add(t)
     await db.doc(`events/${slug}`).set({ uid: UID, draftId: d, slug, ...shared })
@@ -141,7 +149,7 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     phoneKey     = (await import('@/lib/whatsapp/broadcastConsent')).whatsappPhoneKey
     appUrl       = (await import('@/lib/email/appUrl')).getEmailAppUrl()
   }, T)
-  beforeEach(() => { h.wa = []; h.mail = 0; h.v3 = true; h.waResult = () => ({}) })
+  beforeEach(async () => { h.wa = []; h.mail = 0; h.v3 = true; h.waResult = () => ({}); await workspace(ORG) })
   afterAll(async () => {
     const extra = await Promise.all(['certificateEmailJobs', 'certificateDeliveryTargets', 'teamAuditLogs', 'certificateJobs', 'certificateTemplates',
       'certificateTemplateVersions', 'certificateHistory', 'certificateClaims', 'certificateGenerationLocks', 'certificates', 'registrations']
@@ -151,7 +159,7 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     await db.recursiveDelete(db.doc(`users/${UID}`))
   }, T)
 
-  it('1–5 · bulk delivery: one certificate_ready_v3 message each, en, five variables in order, each attendee their own values', async () => {
+  it('1–5 · bulk delivery: one certificate_ready_v4 message each, en, five variables in order, signed with the ORGANISATION', async () => {
     const e = await event([{ name: 'Asha Raman' }, { name: 'Vikram Iyer' }, { name: 'Meena K' }])
     const { job } = await deliver(e.d)
     expect(job.results).toMatchObject({ whatsapp_sent: 3 })
@@ -159,10 +167,11 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     for (const [i, regId] of e.regs.entries()) {
       const m = h.wa.find(x => x.to === e.phones[i].replace(/^\+/, '') || x.to === e.phones[i] || x.to.endsWith(e.phones[i].slice(-10)))!
       expect(m, `message for person ${i}`).toBeDefined()
-      expect([m.templateName, m.languageCode]).toEqual(['certificate_ready_v3', 'en'])
+      expect([m.templateName, m.languageCode]).toEqual(['certificate_ready_v4', 'en'])
       expect(m.bodyParameters.every(p => p.type === 'text')).toBe(true)
-      expect(texts(m)).toEqual([['Asha Raman', 'Vikram Iyer', 'Meena K'][i], 'Bay Marathon 2026', centerUrl(e.slug), regId, 'Chennai Runners Club'])
+      expect(texts(m)).toEqual([['Asha Raman', 'Vikram Iyer', 'Meena K'][i], 'Bay Marathon 2026', centerUrl(e.slug), regId, ORG])
       expect(texts(m).join(' ')).not.toContain('b'.repeat(64))                 // never the permanent download key
+      expect(texts(m).join(' ')).not.toMatch(/Ravi/)                           // neither the event's organiser box nor the account holder
       expect((await cert(e.certs[i])).whatsappStatus).toBe('sent')
     }
     expect(h.mail).toBe(0)
@@ -172,7 +181,7 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     const e = await event([{ name: 'One' }, { name: 'Two' }])
     await deliver(e.d, { scope: { kind: 'ids', ids: [e.certs[1]] }, channels: { email: false, whatsapp: true } })
     expect(h.wa).toHaveLength(1)
-    expect(texts(h.wa[0])).toEqual(['Two', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], 'Chennai Runners Club'])
+    expect(texts(h.wa[0])).toEqual(['Two', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], ORG])
     expect([(await cert(e.certs[0])).whatsappStatus ?? null, (await cert(e.certs[1])).whatsappStatus]).toEqual([null, 'sent'])
   }, T)
 
@@ -185,7 +194,7 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     expect(h.wa).toHaveLength(2)
   }, T)
 
-  it('7 · a definite Meta refusal is recorded as failed, nothing charged twice; the retry sends v3 exactly once', async () => {
+  it('7 · a definite Meta refusal is recorded as failed, nothing charged twice; the retry sends v4 exactly once', async () => {
     const e = await event([{ name: 'Ok' }, { name: 'Refused' }])
     const refused = e.phones[1].slice(-10)
     h.waResult = m => (m.to.endsWith(refused) ? { success: false, error: 'Invalid parameter', httpStatus: 400, code: 132000 } : {})
@@ -199,12 +208,12 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     const retry = await deliver(e.d)
     expect(retry.plan.whatsapp.toSend).toBe(1)
     expect(h.wa).toHaveLength(1)
-    expect([h.wa[0].templateName, ...texts(h.wa[0])]).toEqual(['certificate_ready_v3', 'Refused', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], 'Chennai Runners Club'])
+    expect([h.wa[0].templateName, ...texts(h.wa[0])]).toEqual(['certificate_ready_v4', 'Refused', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], ORG])
     expect((await cert(e.certs[1])).whatsappStatus).toBe('sent')
     expect((await db.doc(`eventServiceAllowances/${e.d}`).get()).get('whatsapp.consumed')).toBe(2)
   }, T)
 
-  it('8 · a number that replied STOP gets no certificate WhatsApp (v3 on)', async () => {
+  it('8 · a number that replied STOP gets no certificate WhatsApp (v4 on)', async () => {
     const e = await event([{}, {}])
     const key = phoneKey(e.phones[0])!
     trees.add(`whatsappBroadcastOptOuts/${key}`)
@@ -215,13 +224,27 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     expect((await cert(e.certs[0])).whatsappStatus ?? null).not.toBe('sent')
   }, T)
 
-  it('missing attendee or organizer names fall back safely; line breaks and runs of spaces are tidied', async () => {
+  it('no organisation name → certificate_ready_v4_no_org: four variables, no sign-off, never the person (absent, blank or spaces)', async () => {
+    for (const org of [null, '', '   \n ']) {
+      await workspace(org); h.wa = []
+      const e = await event([{ name: 'Asha Raman' }])                         // the event's organiser box still says PERSON
+      await deliver(e.d)
+      expect(h.wa).toHaveLength(1)
+      expect([h.wa[0].templateName, h.wa[0].languageCode]).toEqual(['certificate_ready_v4_no_org', 'en'])
+      expect(texts(h.wa[0])).toEqual(['Asha Raman', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[0]])
+      expect(texts(h.wa[0]).join(' ')).not.toMatch(/Ravi|organiser|organizer/i)
+      expect((await cert(e.certs[0])).whatsappStatus).toBe('sent')
+    }
+  }, T)
+
+  it('a missing attendee name falls back safely; line breaks and runs of spaces are tidied (organisation too)', async () => {
+    await workspace('  Chennai\n Runners    Foundation ')
     const e = await event([{ name: '   ' }, { name: 'Ravi\n\tKumar     S' }], { organizer: null })
     await deliver(e.d)
     expect(h.wa).toHaveLength(2)
     const byName = new Map(h.wa.map(m => [texts(m)[0], texts(m)]))
-    expect(byName.get('Participant')).toEqual(['Participant', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[0], 'Event organiser'])
-    expect(byName.get('Ravi Kumar S')).toEqual(['Ravi Kumar S', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], 'Event organiser'])
+    expect(byName.get('Participant')).toEqual(['Participant', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[0], ORG])
+    expect(byName.get('Ravi Kumar S')).toEqual(['Ravi Kumar S', 'Bay Marathon 2026', centerUrl(e.slug), e.regs[1], ORG])
     for (const m of h.wa) for (const t of texts(m)) expect(t).not.toMatch(/[\n\t]| {2,}/)
   }, T)
 
@@ -235,7 +258,7 @@ describeEmu('certificate_ready_v3 · certificate WhatsApp delivery (real Firesto
     }
   }, T)
 
-  it('9 · generating certificates (v3 on) sends no WhatsApp and no email', async () => {
+  it('9 · generating certificates (v4 on) sends no WhatsApp and no email', async () => {
     const e = await event([])
     const tpl = `${P}-tpl`, tplKey = `events/${e.d}/certificates/templates/${tpl}.png`
     h.objects.set(tplKey, PNG)

@@ -5,8 +5,8 @@
 //   • an append-only history entry for any status change (who, when, from → to),
 //   • the admin audit row (stageAdminAudit — commits with the change, or neither does),
 //   • the notification, through the existing durable outbox (lib/notifications/outbox):
-//       – a new request → the Super Admin feed + email (recipients from superAdminRecipients —
-//         ADMIN_UIDS + the platform support inbox; nothing hardcoded here),
+//       – a new request → the Super Admin feed + email (recipients from superAdminRecipients — the ONE
+//         admin alert inbox, RD-NOTIFY-ADMIN-01; nothing hardcoded here),
 //       – a status change, or a new/edited response (or release update once Released) → the
 //         requesting workspace's inbox + email (address resolved from the workspace at delivery
 //         time). The outbox id carries a fresh history-style id, so one save is one notification
@@ -16,6 +16,7 @@
 // single-field equality or single-field order, with any secondary sort done in memory over a
 // bounded page. See the README for the limits that follows from.
 
+import { createHash } from 'node:crypto'
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebase/admin'
 import { stageOutboxMessage, scheduleOutboxDelivery, istNow, type OutboxMessageInput } from '@/lib/notifications/outbox'
@@ -48,10 +49,33 @@ const dayKey = (d = new Date()) => d.toISOString().slice(0, 10).replace(/-/g, ''
 
 // ─── Organizer: create ─────────────────────────────────────────────────────────
 
+/** The request id for an idempotent create: the same workspace + caller + key always names the same request. */
+export function idempotentRequestId(workspaceUid: string, callerUid: string, key: string): string {
+  return `k${createHash('sha256').update(`feature|${workspaceUid}|${callerUid}|${key}`).digest('base64url').slice(0, 27)}`
+}
+
+/** Marker thrown inside the create transaction when the keyed request already exists (a replayed submission). */
+class ReplayedRequest extends Error { constructor() { super('replayed') } }
+
+/**
+ * Submits a request. RD-NOTIFY-ADMIN-01 — with an idempotency key the request id is derived from (workspace, caller,
+ * key), so a repeated submission (a double click, a network retry — sequential or concurrent) returns the request
+ * the first one created with `replayed: true`, and stages NO second request, quota use or Super Admin email.
+ * Without a key every call is a new request (as before).
+ */
 export async function createFeatureRequest(a: {
-  workspaceUid: string; callerUid: string; input: FeatureRequestSubmission
-}): Promise<{ id: string }> {
+  workspaceUid: string; callerUid: string; input: FeatureRequestSubmission; idempotencyKey?: string | null
+}): Promise<{ id: string; replayed: boolean }> {
   const { workspaceUid, callerUid, input } = a
+  const ref = a.idempotencyKey ? col().doc(idempotentRequestId(workspaceUid, callerUid, a.idempotencyKey)) : col().doc()
+  if (a.idempotencyKey) {
+    const prior = await ref.get()
+    if (prior.exists) {
+      const p = prior.data()!
+      if (p.workspaceUid !== workspaceUid || p.submittedBy !== callerUid) throw new FeatureRequestError('IDEMPOTENCY_CONFLICT', 409, 'This request was already used. Please reload and try again.')
+      return { id: ref.id, replayed: true }
+    }
+  }
 
   // The event must be THIS workspace's — read under the workspace's own path, so another
   // organizer's draft id simply does not exist here.
@@ -65,7 +89,6 @@ export async function createFeatureRequest(a: {
   const org = await adminDb.doc(`users/${workspaceUid}`).get().catch(() => null)
   const orgName = str(rec(org?.data()).organizationName) ?? str(rec(org?.data()).name) ?? 'An organizer'
 
-  const ref = col().doc()
   const historyRef = ref.collection('history').doc()
   const quotaRef = adminDb.collection(FEATURE_REQUEST_QUOTA).doc(`${idPart(workspaceUid)}_${dayKey()}`)
   const alert: OutboxMessageInput = {
@@ -85,27 +108,34 @@ export async function createFeatureRequest(a: {
     metadata: { requestId: ref.id, workspaceUid },
   }
 
-  await adminDb.runTransaction(async txn => {
-    const q = await txn.get(quotaRef)
-    const used = typeof q.data()?.count === 'number' ? q.data()!.count as number : 0
-    if (used >= DAILY_REQUEST_LIMIT) {
-      throw new FeatureRequestError('DAILY_LIMIT', 429, `You can send up to ${DAILY_REQUEST_LIMIT} feature requests a day. Please try again tomorrow.`)
-    }
-    const now = FieldValue.serverTimestamp()
-    txn.create(ref, {
-      workspaceUid, submittedBy: callerUid,
-      title: input.title, problem: input.problem, proposal: input.proposal,
-      eventId: input.eventId, eventName, eventType: input.eventType, organizerPriority: input.organizerPriority,
-      status: 'submitted', adminPriority: null, organizerResponse: null, releaseNote: null,
-      duplicateOf: null, rollout: EMPTY_ROLLOUT,
-      createdAt: now, updatedAt: now, statusChangedAt: now, statusChangedBy: callerUid,
+  try {
+    await adminDb.runTransaction(async txn => {
+      const [existing, q] = await Promise.all([txn.get(ref), txn.get(quotaRef)])
+      // A concurrent duplicate (same key) committed first: write nothing, answer with its request.
+      if (existing.exists) throw new ReplayedRequest()
+      const used = typeof q.data()?.count === 'number' ? q.data()!.count as number : 0
+      if (used >= DAILY_REQUEST_LIMIT) {
+        throw new FeatureRequestError('DAILY_LIMIT', 429, `You can send up to ${DAILY_REQUEST_LIMIT} feature requests a day. Please try again tomorrow.`)
+      }
+      const now = FieldValue.serverTimestamp()
+      txn.create(ref, {
+        workspaceUid, submittedBy: callerUid,
+        title: input.title, problem: input.problem, proposal: input.proposal,
+        eventId: input.eventId, eventName, eventType: input.eventType, organizerPriority: input.organizerPriority,
+        status: 'submitted', adminPriority: null, organizerResponse: null, releaseNote: null,
+        duplicateOf: null, rollout: EMPTY_ROLLOUT,
+        createdAt: now, updatedAt: now, statusChangedAt: now, statusChangedBy: callerUid,
+      })
+      txn.create(historyRef, { from: null, to: 'submitted', actorUid: callerUid, actorRole: 'organizer', at: now })
+      txn.set(quotaRef, { workspaceUid, day: dayKey(), count: used + 1, updatedAt: now }, { merge: true })
+      stageOutboxMessage(txn, alert)
     })
-    txn.create(historyRef, { from: null, to: 'submitted', actorUid: callerUid, actorRole: 'organizer', at: now })
-    txn.set(quotaRef, { workspaceUid, day: dayKey(), count: used + 1, updatedAt: now }, { merge: true })
-    stageOutboxMessage(txn, alert)
-  })
+  } catch (err) {
+    if (err instanceof ReplayedRequest) return { id: ref.id, replayed: true }
+    throw err
+  }
   scheduleOutboxDelivery(alert.id)
-  return { id: ref.id }
+  return { id: ref.id, replayed: false }
 }
 
 // ─── Organizer: read ───────────────────────────────────────────────────────────

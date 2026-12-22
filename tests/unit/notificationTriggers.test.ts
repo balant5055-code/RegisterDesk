@@ -72,11 +72,14 @@ describe('RD-NOTIFY-01 · delivery plumbing', () => {
     const c = read('app/api/cron/ops-alerts/route.ts')
     expect(c).toContain('drainOutbox(50, start, deadlineAt).catch(')
   })
-  it('Super Admin recipients come from existing config only (support inbox + ADMIN_UIDS accounts)', () => {
+  it('Super Admin recipients = the ONE admin alert inbox (RD-NOTIFY-ADMIN-01), defined in one module only', () => {
     const r = read('lib/notifications/superAdminRecipients.ts')
-    expect(r).toContain('getBrandingConfig()')
-    expect(r).toContain("process.env.ADMIN_UIDS ?? ''")
-    expect(read('lib/notifications/outbox.ts')).not.toMatch(/['"][^'"\s]+@[^'"\s]+\.[a-z]{2,}['"]/)   // no hardcoded address
+    expect(r).toContain("import { ADMIN_ALERT_EMAIL, ADMIN_ALERT_RECIPIENT_KEY } from './adminAlertRecipient'")
+    expect(r).toContain('return [ADMIN_ALERT_EMAIL]')
+    expect(r).not.toContain('getBrandingConfig()')                 // the support inbox is no longer an admin recipient
+    expect(r).not.toContain('process.env.ADMIN_UIDS')               // nor is each Super Admin account
+    expect(read('lib/notifications/adminAlertRecipient.ts')).toContain("export const ADMIN_ALERT_EMAIL = 'admin@registerdesk.com'")
+    expect(read('lib/notifications/outbox.ts')).not.toMatch(/['"][^'"\s]+@[^'"\s]+\.[a-z]{2,}['"]/)   // no address in the outbox
   })
   it('the drain query needs no composite index (single-field range on nextAttemptAt)', () => {
     const o = read('lib/notifications/outbox.ts')

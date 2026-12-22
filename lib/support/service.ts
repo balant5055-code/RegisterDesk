@@ -312,13 +312,30 @@ function replyRefusal(status: TicketStatus, reopen: boolean, resolvedAtMs: numbe
   return new SupportError('CLOSED', 409, 'This ticket is closed. Please open a new ticket and mention its number.')
 }
 
-export async function organizerReply(a: { caller: OrganizerCaller; id: string; body: string; reopen: boolean; files: CheckedFile[] }): Promise<{ status: TicketStatus }> {
+/** The message id for an idempotent reply: the same ticket + caller + key always names the same message. */
+export function idempotentReplyId(ticketId: string, callerUid: string, key: string): string {
+  return `k${createHash('sha256').update(`reply|${ticketId}|${callerUid}|${key}`).digest('base64url').slice(0, 27)}`
+}
+
+/**
+ * The organizer replies (or reopens). RD-NOTIFY-ADMIN-01 — with an idempotency key the message id is derived from
+ * (ticket, caller, key), so a repeated submission (a double tap, a network retry) returns the ticket's status with
+ * `replayed: true` and writes NO second message, history row or Super Admin notice. A replay is recognised BEFORE
+ * the status rules, so the retry of a reopen that already reopened the ticket is answered, not refused. Without a
+ * key every call is a new reply (as before).
+ */
+export async function organizerReply(a: { caller: OrganizerCaller; id: string; body: string; reopen: boolean; files: CheckedFile[]; idempotencyKey?: string | null }): Promise<{ status: TicketStatus; replayed: boolean }> {
   const { caller, id } = a
   const ref = col().doc(id)
+  const messageRef = a.idempotencyKey ? ref.collection('messages').doc(idempotentReplyId(id, caller.callerUid, a.idempotencyKey)) : ref.collection('messages').doc()
   // Pre-check (authorization + state) BEFORE any bytes are stored; the transaction re-checks.
-  const pre = await ref.get()
+  const [pre, prior] = await Promise.all([ref.get(), a.idempotencyKey ? messageRef.get() : Promise.resolve(null)])
   if (!pre.exists || !visible(caller, pre.data()!)) throw new SupportError('NOT_FOUND', 404, 'Ticket not found.')
   const preStatus: TicketStatus = isTicketStatus(pre.data()!.status) ? pre.data()!.status : 'open'
+  if (prior?.exists) {
+    if (prior.data()?.authorUid !== caller.callerUid) throw new SupportError('IDEMPOTENCY_CONFLICT', 409, 'This request was already used. Please reload and try again.')
+    return { status: preStatus, replayed: true }
+  }
   const early = replyRefusal(preStatus, a.reopen, toMillis(pre.data()!.resolvedAt))
   if (early) throw early
   if (a.files.length && (Number(pre.data()!.attachmentCount) || 0) + a.files.length > LIMITS.filesPerTicket) {
@@ -327,44 +344,53 @@ export async function organizerReply(a: { caller: OrganizerCaller; id: string; b
 
   const authorName = await personName(caller.callerUid)
   const staged = await storeFiles(id, a.files)
-  const messageRef = ref.collection('messages').doc()
   const historyRef = ref.collection('history').doc()
   let alert: OutboxMessageInput | null = null
   let finalStatus: TicketStatus = preStatus
 
-  await withFiles(staged, () => adminDb.runTransaction(async txn => {
-    const snap = await txn.get(ref)
-    if (!snap.exists || !visible(caller, snap.data()!)) throw new SupportError('NOT_FOUND', 404, 'Ticket not found.')
-    const d = snap.data()!
-    const current: TicketStatus = isTicketStatus(d.status) ? d.status : 'open'
-    const refusal = replyRefusal(current, a.reopen, toMillis(d.resolvedAt))
-    if (refusal) throw refusal
-    if ((Number(d.messageCount) || 0) >= LIMITS.messagesPerTicket) throw new SupportError('THREAD_FULL', 409, 'This ticket has reached its message limit. Please open a new ticket and mention its number.')
-    if ((Number(d.attachmentCount) || 0) + staged.length > LIMITS.filesPerTicket) throw new SupportError('TOO_MANY_FILES', 400, `A ticket can hold up to ${LIMITS.filesPerTicket} screenshots.`)
+  try {
+    await withFiles(staged, () => adminDb.runTransaction(async txn => {
+      const [snap, same] = await Promise.all([txn.get(ref), a.idempotencyKey ? txn.get(messageRef) : Promise.resolve(null)])
+      if (!snap.exists || !visible(caller, snap.data()!)) throw new SupportError('NOT_FOUND', 404, 'Ticket not found.')
+      const d = snap.data()!
+      const current: TicketStatus = isTicketStatus(d.status) ? d.status : 'open'
+      // A concurrent duplicate (same key) committed first: answer with the ticket as it is now, write nothing.
+      if (same?.exists) throw new ReplayedReply(current)
+      const refusal = replyRefusal(current, a.reopen, toMillis(d.resolvedAt))
+      if (refusal) throw refusal
+      if ((Number(d.messageCount) || 0) >= LIMITS.messagesPerTicket) throw new SupportError('THREAD_FULL', 409, 'This ticket has reached its message limit. Please open a new ticket and mention its number.')
+      if ((Number(d.attachmentCount) || 0) + staged.length > LIMITS.filesPerTicket) throw new SupportError('TOO_MANY_FILES', 400, `A ticket can hold up to ${LIMITS.filesPerTicket} screenshots.`)
 
-    const now = FieldValue.serverTimestamp()
-    const assigned = !!str(d.assigneeUid)
-    const next: TicketStatus = a.reopen || current === 'waiting_for_organizer' ? backToSupport(assigned) : current
-    const attachments = stageAttachments(txn, id, messageRef.id, staged, caller.callerUid, 'organizer')
-    txn.create(messageRef, { from: 'organizer', authorUid: caller.callerUid, authorName, body: a.body, attachments, at: now })
-    const update: DocumentData = {
-      messageCount: FieldValue.increment(1), attachmentCount: FieldValue.increment(attachments.length),
-      updatedAt: now, lastActivityAt: now, lastOrganizerActivityAt: now,
-    }
-    if (next !== current) {
-      Object.assign(update, { status: next, statusChangedAt: now, statusChangedBy: caller.callerUid, ...(current === 'resolved' ? { resolvedAt: null } : {}) })
-      txn.create(historyRef, { type: a.reopen ? 'reopened' : 'status', from: current, to: next, actorUid: caller.callerUid, actorRole: 'organizer', at: now })
-    } else {
-      txn.create(historyRef, { type: 'reply', from: null, to: null, actorUid: caller.callerUid, actorRole: 'organizer', messageId: messageRef.id, at: now })
-    }
-    txn.update(ref, update)
-    alert = adminAlert(id, historyRef.id, alertFields(d, next), a.reopen ? 'reopened' : 'reply')
-    stageOutboxMessage(txn, alert)
-    finalStatus = next
-  }))
+      const now = FieldValue.serverTimestamp()
+      const assigned = !!str(d.assigneeUid)
+      const next: TicketStatus = a.reopen || current === 'waiting_for_organizer' ? backToSupport(assigned) : current
+      const attachments = stageAttachments(txn, id, messageRef.id, staged, caller.callerUid, 'organizer')
+      txn.create(messageRef, { from: 'organizer', authorUid: caller.callerUid, authorName, body: a.body, attachments, at: now })
+      const update: DocumentData = {
+        messageCount: FieldValue.increment(1), attachmentCount: FieldValue.increment(attachments.length),
+        updatedAt: now, lastActivityAt: now, lastOrganizerActivityAt: now,
+      }
+      if (next !== current) {
+        Object.assign(update, { status: next, statusChangedAt: now, statusChangedBy: caller.callerUid, ...(current === 'resolved' ? { resolvedAt: null } : {}) })
+        txn.create(historyRef, { type: a.reopen ? 'reopened' : 'status', from: current, to: next, actorUid: caller.callerUid, actorRole: 'organizer', at: now })
+      } else {
+        txn.create(historyRef, { type: 'reply', from: null, to: null, actorUid: caller.callerUid, actorRole: 'organizer', messageId: messageRef.id, at: now })
+      }
+      txn.update(ref, update)
+      alert = adminAlert(id, historyRef.id, alertFields(d, next), a.reopen ? 'reopened' : 'reply')
+      stageOutboxMessage(txn, alert)
+      finalStatus = next
+    }))
+  } catch (err) {
+    if (err instanceof ReplayedReply) return { status: err.status, replayed: true }   // its files were discarded
+    throw err
+  }
   if (alert) scheduleOutboxDelivery((alert as OutboxMessageInput).id)
-  return { status: finalStatus }
+  return { status: finalStatus, replayed: false }
 }
+
+/** Marker thrown inside the reply transaction when the same keyed message already exists (a replayed request). */
+class ReplayedReply extends Error { constructor(readonly status: TicketStatus) { super('replayed') } }
 
 // ─── Organizer: Confirm & Close ────────────────────────────────────────────────
 

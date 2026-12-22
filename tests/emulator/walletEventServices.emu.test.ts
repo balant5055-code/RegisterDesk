@@ -275,7 +275,7 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
   }, T)
 
   // ── purchase notifications ────────────────────────────────────────────────────────────────────
-  it('a paid order notifies the organizer, the support inbox, EACH Super Admin and the Super Admin feed — exactly once', async () => {
+  it('a paid order notifies the organizer, the ONE admin inbox and the Super Admin feed — exactly once', async () => {
     await put(`licenseOrders/${P}_notify`, { orderId: `${P}_notify`, eventId: ALL, organizerUid: U, purpose: 'addon', status: 'paid', amountPaise: 1_180, razorpayPaymentId: 'pay_TEST', serviceItems: [item('whatsapp', 10, 1_180)], createdAt: ts(9), paidAt: ts(9) })
     // Two real Super Admin accounts (Auth emulator) + one uid whose email repeats the support inbox
     // (sent once) + one that does not exist (skipped, never guessed).
@@ -317,8 +317,9 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
       }
       expect(status).toBe('sent')
       expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASED').map(s => s.to)).toEqual([`${P}@example.test`])
-      expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASE_ADMIN').map(s => s.to.toLowerCase()).sort())
-        .toEqual([support.toLowerCase(), `${P}-sa1@example.test`, `${P}-sa2@example.test`].sort())
+      // RD-NOTIFY-ADMIN-01 — admin@registerdesk.com only: the support inbox and the Super Admin accounts above are NOT emailed
+      expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASE_ADMIN').map(s => s.to.toLowerCase())).toEqual(['admin@registerdesk.com'])
+      expect(h.sends.map(s => s.to.toLowerCase())).not.toContain(support.toLowerCase())
     } finally {
       process.env.ADMIN_UIDS = prevAdmins
       for (const uid of sa) await adminAuth.deleteUser(uid).catch(() => null)

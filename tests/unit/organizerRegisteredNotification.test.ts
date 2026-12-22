@@ -117,10 +117,11 @@ describe('I · rendering', () => {
 // ═══ 3 · H · the recipient is server-resolved ════════════════════════════════
 
 describe('H · recipient', () => {
-  it('comes from the branding config, and is not hardcoded anywhere', () => {
+  it('is the ONE admin alert inbox (RD-NOTIFY-ADMIN-01), never an address typed into the route', () => {
     const src = code(ROUTE)
-    expect(src).toContain('getBrandingConfig()')
-    expect(src).toContain('const to = branding.supportEmail')
+    expect(src).toContain("import { ADMIN_ALERT_EMAIL } from '@/lib/notifications/adminAlertRecipient'")
+    expect(src).toContain('to:               ADMIN_ALERT_EMAIL,')
+    expect(src).not.toContain('branding.supportEmail')
     // no literal address in the route or the template
     for (const f of [ROUTE, 'lib/notifications/templates/organizer.ts']) {
       expect(code(f), `${f} hardcodes an address`).not.toMatch(/[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}/i)
@@ -191,7 +192,7 @@ describe('G · failure semantics', () => {
 
   it('is fire-and-forget and cannot reject unhandled', () => {
     const dispatch = src.slice(src.indexOf('if (outcome.activated)'), src.indexOf('return NextResponse.json({ verified: true })'))
-    expect(dispatch).toContain('void getBrandingConfig()')
+    expect(dispatch).toContain('void Promise.resolve()')
     expect(dispatch).toContain('.catch(')
     expect(dispatch).not.toContain('await notificationEngine.send(NotificationType.ORGANIZER_REGISTERED')
   })

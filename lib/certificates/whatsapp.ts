@@ -27,7 +27,7 @@ import { getCommunicationConfig } from '@/lib/communications/resolveCommunicatio
 import { WHATSAPP_CAPACITY_REQUIRED } from '@/lib/communications/capacity'
 import { getMetaProvider, resolveWhatsAppTemplate } from '@/lib/whatsapp'
 import { NotificationType } from '@/lib/notifications'
-import { certificateWhatsAppV3Variables, eventOrganizerName, isCertificateWhatsAppV3Enabled } from './whatsappTemplate'
+import { certificateWhatsAppV4, workspaceOrganizationName, isCertificateWhatsAppV4Enabled } from './whatsappTemplate'
 import { writeEmailLog } from '@/lib/email-logs/write'
 import { validatePhoneNumber } from '@/lib/communication/phone'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
@@ -237,13 +237,20 @@ export async function sendCertificateWhatsApp(args: Certificate, opts: Certifica
     // transactional 'certificate ready' and a bulk one link to the identical place.
     const certificateUrl = `${getEmailAppUrl()}/events/${args.eventSlug}/certificates`
 
-    // certificate_ready_v3 (five variables) while its flag is on; otherwise v2, exactly as before (./whatsappTemplate).
-    // The registration ID is this certificate's own — the registration the phone number was just read from.
-    const resolved = await isCertificateWhatsAppV3Enabled()
-      ? resolveWhatsAppTemplate(NotificationType.CERTIFICATE_READY_V3, normalizedPhone, certificateWhatsAppV3Variables({
-          attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl,
-          registrationId: args.registrationId, organizerName: eventOrganizerName(eventData),
-        }))
+    // RD-CERT-WA-V4 — while its flag is on: certificate_ready_v4, signed with the WORKSPACE's organisation name
+    // (users/{organizerUid}.organizationName), or certificate_ready_v4_no_org when it has none — never a person's name.
+    // Otherwise v2, exactly as before (./whatsappTemplate). The registration ID is this certificate's own — the
+    // registration the phone number was just read from.
+    const v4 = await isCertificateWhatsAppV4Enabled()
+      ? certificateWhatsAppV4({
+          attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl, registrationId: args.registrationId,
+          organizationName: workspaceOrganizationName((await adminDb.doc(`users/${args.organizerUid}`).get()).data()),
+        })
+      : null
+    const resolved = v4
+      ? (v4.type === NotificationType.CERTIFICATE_READY_V4
+          ? resolveWhatsAppTemplate(v4.type, normalizedPhone, v4.variables)
+          : resolveWhatsAppTemplate(v4.type, normalizedPhone, v4.variables))
       : resolveWhatsAppTemplate(
           NotificationType.CERTIFICATE_READY,
           normalizedPhone,
