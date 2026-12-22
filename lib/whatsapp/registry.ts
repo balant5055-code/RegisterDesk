@@ -217,6 +217,21 @@ export const WHATSAPP_TEMPLATE_REGISTRY = {
     category:          'utility',
     version:           2,
   },
+  // v3 — another NEW Meta template (five variables), used ONLY by the certificate delivery the organizer starts
+  // (lib/certificates/whatsapp.ts), and only while the `whatsappCertificateV3` flag is on; otherwise v2 above is sent.
+  // Organizer broadcasts keep CERTIFICATE_READY (v2). Meta: Utility, `en`, Active (quality pending, 2026-12-22).
+  // Order IS the contract: {{1}} attendee name · {{2}} event name · {{3}} certificate URL (the event's Certificate
+  // Center — never the permanent download key) · {{4}} registration ID · {{5}} event organiser name.
+  CERTIFICATE_READY_V3: {
+    templateName:      'certificate_ready_v3',
+    language:          'en',
+    languages:         ['en'],
+    channels:          ['whatsapp'],
+    requiredVariables: ['attendeeName', 'eventName', 'certificateUrl', 'registrationId', 'organizerName'],
+    metaStatus:        'active',
+    category:          'utility',
+    version:           3,
+  },
 
   // ── Dormant successor to the live registration confirmation ────────────────
   //

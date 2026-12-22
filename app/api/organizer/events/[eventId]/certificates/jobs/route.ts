@@ -4,11 +4,20 @@
 // Creating a job only enqueues it (status `pending`). Processing is driven by
 // repeated calls to the /process endpoint (resumable). Security: auth + event
 // ownership.
+//
+// One generation at a time per event: while a job is pending or processing, another POST creates nothing and answers
+// 409 GENERATION_IN_PROGRESS with that job (lib/certificates/generationLock — the check and the create are one
+// transaction). `dryRun: true` counts what the run would do for the confirmation (GenerationQuote) and creates nothing.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { organizerStatusGuard }      from '@/lib/admin/organizerStatus'
-import { createJob, getActiveTemplate, getTemplateById, getSettings, listJobs } from '@/lib/certificates/firestore'
+import { getActiveTemplate, getTemplateById, getSettings, listJobs } from '@/lib/certificates/firestore'
+import { activeGenerationJob, createGenerationJob, generationInProgressBody } from '@/lib/certificates/generationLock'
+import { reviewIds, reviewSummary, type ReviewArgs } from '@/lib/certificates/review'
+import type { GenerationQuote } from '@/lib/certificates/generationConfirm'
+import { checkRateLimit }            from '@/lib/rateLimit'
+import { captureError }              from '@/lib/monitoring/sentry'
 import { loadEventContext, countScopeTotal } from '@/lib/certificates/jobs'
 import { validateJobCreate }         from '@/lib/certificates/validation'
 import { ensureTemplateVersion }     from '@/lib/certificates/templateVersions'
@@ -87,6 +96,10 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   if (certificatesSwitchedOff(settings)) {
     return NextResponse.json({ error: CERTIFICATES_SWITCHED_OFF_MESSAGE, code: 'CERTIFICATES_SWITCHED_OFF' }, { status: 409 })
   }
+  // One run at a time: the running job is answered instead of starting another (and again, atomically, at create).
+  const running = await activeGenerationJob(eventId, auth.uid)
+  if (running) return NextResponse.json(generationInProgressBody(running), { status: 409 })
+
   let certificateType: CertificateType = parsed.value.certificateType ?? settings?.defaultType ?? 'participation'
 
   // "Generate by program" (GA-6 S3): when the body names a program rule, the job uses
@@ -120,6 +133,32 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   }
 
   const pinned = parsed.value.applyPrograms || programRuleId ? await pinPrograms(settings?.assignmentRules, eventId, auth.uid) : null
+
+  // The confirmation's numbers, counted here with the eligibility review's rules. Creates, reserves and sends nothing.
+  if ((body as Record<string, unknown>)?.dryRun === true) {
+    const rl = checkRateLimit(`${auth.uid}:${auth.callerUid}`, 'certificate-quote', 60, 60 * 1000)
+    if (rl.limited) return NextResponse.json({ error: 'Too many requests. Please try again in a minute.' }, { status: 429 })
+    // A run for one program only is filtered per page: it cannot be counted ahead.
+    if (programRuleId) return NextResponse.json({ quote: null }, { headers: { 'Cache-Control': 'no-store' } })
+    const args: ReviewArgs = {
+      eventId, eventSlug: ctx.ctx.eventSlug, organizerUid: auth.uid, certificateType, activeTemplateId: template.templateId,
+      scope: scope === 'checked_in' ? 'checked_in' : 'all',
+      rules: parsed.value.applyPrograms && settings?.assignmentRules?.length ? settings.assignmentRules : null,
+    }
+    try {
+      const [counted, capacity] = await Promise.all([
+        registrationIds ? reviewIds(args, registrationIds).then(groups => ({ groups, exact: true })) : reviewSummary(args),
+        readCertificateCapacity(eventId).catch(() => null),
+      ])
+      const toGenerate = counted.groups.eligible ?? 0
+      const alreadyIssued = (counted.groups.already_issued ?? 0) + (counted.groups.revoked ?? 0)
+      const quote: GenerationQuote = { available: capacity?.available ?? null, selected: toGenerate + alreadyIssued, alreadyIssued, toGenerate, exact: counted.exact }
+      return NextResponse.json({ quote }, { headers: { 'Cache-Control': 'no-store' } })
+    } catch (err) {
+      captureError(err, { scope: 'certificate_generation_quote', area: 'certificate', eventId })
+      return NextResponse.json({ error: 'The certificates could not be counted right now. Please try again.' }, { status: 503 })
+    }
+  }
 
   // The job keeps ONE design: the template as it is now, captured as a version and checked before anything starts.
   const versioned = await ensureTemplateVersion(template.templateId)
@@ -172,7 +211,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     ? registrationIds.length
     : await countScopeTotal(auth.uid, ctx.ctx.eventSlug, scope)
 
-  const job = await createJob(
+  const made = await createGenerationJob(
     {
       eventId,
       organizerUid: auth.uid,
@@ -191,9 +230,11 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     },
     total,
   )
+  // Another tab or device started one between the check above and here: that job is the answer.
+  if (!made.created) return NextResponse.json(generationInProgressBody(made.job), { status: 409 })
 
   return NextResponse.json(
-    { success: true, job: serializeCertificateJob(job) },
+    { success: true, job: serializeCertificateJob(made.job) },
     { status: 201 },
   )
 }

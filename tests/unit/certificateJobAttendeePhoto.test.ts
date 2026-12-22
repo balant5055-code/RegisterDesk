@@ -58,6 +58,8 @@ vi.mock('@/lib/firebase/admin', () => ({
 }))
 
 vi.mock('@/lib/certificates/firestore', () => ({ getTemplateById: async () => TEMPLATE }))
+// The takeover check runs once per CHUNK, before the lease (covered on real Firestore); never per registration.
+vi.mock('@/lib/certificates/jobRecovery', () => ({ claimTakeover: async () => 'proceed' }))
 vi.mock('@/lib/notifications/inbox/notify', () => ({ notifyCertificateJobComplete: async () => {} }))
 vi.mock('@/lib/monitoring/sentry', () => ({ captureError: () => {} }))
 vi.mock('@/features/race-operations/services/certificateResults', () => ({

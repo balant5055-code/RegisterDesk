@@ -13,6 +13,7 @@ import type { SerializedCertificateEmailJob } from '@/lib/certificates/types'
 import type { DeliveryReviewResponse } from '@/app/api/organizer/events/[eventId]/certificates/delivery/route'
 import { ErrorBox, btnGhost, btnPrimary } from './ui'
 import { CertApiError, type CertApi } from './api'
+import { DELIVER_LATER } from '@/lib/certificates/lifecycleCopy'
 
 export const num = (n: number) => n.toLocaleString('en-IN')
 export const plural = (n: number, one: string, many = `${one}s`) => `${num(n)} ${n === 1 ? one : many}`
@@ -73,6 +74,8 @@ export function DeliverDialog({ api, scope, title = 'Deliver certificates', who,
   const remaining = channels?.whatsapp.remaining ?? null
   const short = !!plan && plan.whatsapp.toSend > 0 && (remaining === null || plan.whatsapp.toSend > remaining)
   const ready = !!plan && !counting && !busy && plan.messages > 0 && !short
+  // Delivery is optional: with no channel ticked, the dialog finishes without sending anything and without asking the server.
+  const noChannel = !!channels && !DELIVERY_CHANNELS.some(c => channelUsable(channels[c]) && options.channels[c])
   const earlier = plan ? { failed: plan.email.retries + plan.whatsapp.retries, unknown: plan.email.unknown + plan.whatsapp.unknown, sent: plan.email.alreadySent + plan.whatsapp.alreadySent } : null
 
   async function confirm() {
@@ -95,10 +98,14 @@ export function DeliverDialog({ api, scope, title = 'Deliver certificates', who,
       footer={
         <div className="flex w-full flex-col-reverse gap-2 sm:w-auto sm:flex-row">
           <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-4')} disabled={busy} onClick={close}>Cancel</button>
-          <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-9')} disabled={!ready} aria-busy={busy} onClick={() => void confirm()}>
-            {(busy || counting) && <Loader2 className="size-4 animate-spin" aria-hidden />}
-            {busy ? 'Starting…' : counting ? 'Counting…' : plan?.messages ? `Send ${plural(plan.messages, 'message')}` : 'Nothing to send'}
-          </button>
+          {noChannel && !busy ? (
+            <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-9')} data-testid="deliver-finish-without-sending" onClick={close}>Finish without sending</button>
+          ) : (
+            <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-9')} disabled={!ready} aria-busy={busy} onClick={() => void confirm()}>
+              {(busy || counting) && <Loader2 className="size-4 animate-spin" aria-hidden />}
+              {busy ? 'Starting…' : counting ? 'Counting…' : plan?.messages ? `Send ${plural(plan.messages, 'message')}` : 'Nothing to send'}
+            </button>
+          )}
         </div>
       }
     >
@@ -164,6 +171,7 @@ export function DeliverDialog({ api, scope, title = 'Deliver certificates', who,
             )}
 
             {short && <ErrorBox message={remaining === null ? 'Your remaining WhatsApp messages could not be checked. Try again in a moment, or send by email only.' : `This needs ${num(plan.whatsapp.toSend)} WhatsApp messages and ${num(remaining)} are left. Untick WhatsApp, select fewer people, or buy more.`} />}
+            {noChannel && <p role="status" data-testid="deliver-no-channel" className="rounded-lg bg-muted/50 px-3 py-2 text-foreground">No email or WhatsApp messages will be sent. {DELIVER_LATER}</p>}
             <p className="text-muted-foreground">Sending does not change the certificates or use certificate credits.</p>
           </>
         )}

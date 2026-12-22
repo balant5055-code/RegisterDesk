@@ -121,6 +121,23 @@ export async function reviewRows(
   return { rows, nextCursor: cursor }
 }
 
+/**
+ * The review groups of named registrations (a "Selected" or "Single" run): the same classification as the summary.
+ * A registration of another organizer or event is not counted at all.
+ */
+export async function reviewIds(a: ReviewArgs, ids: readonly string[]): Promise<Partial<Record<ReviewGroup, number>>> {
+  const unique = [...new Set(ids)]
+  const usable = await usableProgramTemplates(a.rules, a.eventId, a.organizerUid)
+  const groups: Partial<Record<ReviewGroup, number>> = {}
+  for (let i = 0; i < unique.length; i += READ_PAGE) {
+    const snaps = await adminDb.getAll(...unique.slice(i, i + READ_PAGE).map(id => adminDb.collection('registrations').doc(id)))
+    const regs = snaps.filter(s => s.exists).map(s => ({ ...(s.data() as RegistrationDocument), id: s.id }))
+      .filter(r => r.organizerUid === a.organizerUid && r.eventSlug === a.eventSlug)
+    for (const r of await classify(a, regs, usable)) groups[r.group] = (groups[r.group] ?? 0) + 1
+  }
+  return groups
+}
+
 const count = async (q: FirebaseFirestore.Query) => (await q.count().get()).data().count
 
 export async function reviewSummary(a: ReviewArgs): Promise<ReviewSummary> {

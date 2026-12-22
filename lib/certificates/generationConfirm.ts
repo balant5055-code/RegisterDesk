@@ -52,6 +52,85 @@ export function generationFacts(req: GenerationRequest, programs = false): strin
   ]
 }
 
+/** The server's answer while a generation job is still running for the event (lib/certificates/generationLock.ts). */
+export const GENERATION_IN_PROGRESS_CODE = 'GENERATION_IN_PROGRESS'
+export const GENERATION_IN_PROGRESS_MESSAGE = 'Certificate generation is already in progress for this event. Please wait until the current process is complete before starting another generation.'
+/** A run that was taken over again and again without moving on: it is held, never resumed by itself (generationLock). */
+export const GENERATION_STALLED_MESSAGE = 'This certificate generation stopped and could not be resumed safely, so it is on hold and no other generation can start yet. Certificates already generated are kept, and no credit is used twice. Cancel the run under Bulk Jobs to start again, or contact support if this happens again.'
+/** A cancelled run whose worker is still finishing the page it was on. */
+export const GENERATION_FINISHING_MESSAGE = 'The cancelled certificate generation is finishing the certificates it was already making. Please try again in a minute.'
+
+/** What to tell the organizer about the run that holds the event. */
+export function generationBusyMessage(job: { status?: string; stalled?: boolean } | null | undefined): string {
+  if (job?.stalled) return GENERATION_STALLED_MESSAGE
+  if (job?.status === 'cancelled') return GENERATION_FINISHING_MESSAGE
+  return GENERATION_IN_PROGRESS_MESSAGE
+}
+
+/**
+ * What a run would do, counted by the server just before the confirmation is shown (POST …/certificates/jobs with
+ * `dryRun`), with the eligibility review's own rules. The job route counts again before it creates anything, and each
+ * certificate's credit is still reserved in a transaction: these numbers inform the organizer, they decide nothing.
+ */
+export interface GenerationQuote {
+  /** Credits a new certificate may use now; null when the ledger could not be read. */
+  available:     number | null
+  /** People in the run who may hold a certificate: the new ones plus those who already have one. */
+  selected:      number
+  /** Already have this certificate (valid or revoked): left as they are, no credit. */
+  alreadyIssued: number
+  /** New certificates the run would generate, each using one credit. */
+  toGenerate:    number
+  /** false ⇒ a large event, counted with aggregates: the numbers are close, not exact. */
+  exact:         boolean
+}
+
+export interface QuoteView {
+  rows:      [string, string][]
+  /** Credits the run uses: every new certificate, or as many as there are when the organizer generates what credits allow. */
+  consume:   number
+  /** More credits needed than there are; 0 when there are enough (or the balance is unknown). */
+  shortage:  number
+  /** Nobody in the run needs a new certificate. Only said when the count is exact. */
+  nothingNew: boolean
+  /** The sentence to read before confirming. */
+  message:   string
+}
+
+const fmt = (v: number) => v.toLocaleString('en-IN')
+const credits = (v: number) => `${fmt(v)} credit${v === 1 ? '' : 's'}`
+
+/** The confirmation's table and its warning, from the server's count. */
+export function quoteView(q: GenerationQuote): QuoteView {
+  const about = q.exact ? '' : 'About '
+  const shortage = q.available === null ? 0 : Math.max(0, q.toGenerate - q.available)
+  const nothingNew = q.exact && q.toGenerate === 0
+  const available: [string, string] = ['Available credits', q.available === null ? 'Could not be read' : fmt(q.available)]
+  if (shortage) {
+    const now = q.available ?? 0
+    return {
+      rows: [available, ['Eligible certificates requested', about + fmt(q.toGenerate)], ['Already issued', about + fmt(q.alreadyIssued)], ['Credit shortage', fmt(shortage)]],
+      consume: now, shortage, nothingNew: false,
+      message: now > 0
+        ? `More certificate credits are required. ${fmt(q.toGenerate)} new certificates are needed, but only ${credits(now)} ${now === 1 ? 'is' : 'are'} available. You can generate ${fmt(now)} now and the rest after you buy more credits.`
+        : `More certificate credits are required. ${fmt(q.toGenerate)} new certificates are needed and no credits are available. Buy certificate credits in License & Services, then generate again.`,
+    }
+  }
+  const rows: [string, string][] = [
+    available,
+    ['Eligible attendees selected', about + fmt(q.selected)],
+    ['Already issued', about + fmt(q.alreadyIssued)],
+    ['Credits to consume', about + fmt(q.toGenerate)],
+    ...(q.available === null ? [] : [['Remaining after generation', about + fmt(q.available - q.toGenerate)] as [string, string]]),
+  ]
+  return {
+    rows, consume: q.toGenerate, shortage: 0, nothingNew,
+    message: nothingNew
+      ? 'Everyone selected already has this certificate. No new certificates will be generated and no credits will be used.'
+      : `Generating these certificates will consume ${about.toLowerCase()}${credits(q.toGenerate)}. Please review before continuing.`,
+  }
+}
+
 /** The server's answer when a run would give people a second certificate, of another type (lib/certificates/typeConflict.ts). */
 export const DIFFERENT_TYPE_CODE = 'DIFFERENT_CERTIFICATE_TYPE'
 

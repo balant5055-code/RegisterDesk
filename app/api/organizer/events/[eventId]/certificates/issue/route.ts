@@ -16,6 +16,7 @@ import { authorizeWorkspace }        from '@/lib/team/workspace'
 import { getFeatureFlags }           from '@/lib/config/resolveFeatureFlags'
 import { checkRateLimit }            from '@/lib/rateLimit'
 import { getActiveTemplate, getSettings, CertificateIneligibleError } from '@/lib/certificates/firestore'
+import { activeGenerationJob, generationInProgressBody } from '@/lib/certificates/generationLock'
 import {
   generateCertificate, CertificateInProgressError, CertificateTemplateNotDesignedError, CertificateAllowanceExhaustedError,
 } from '@/lib/certificates/generate'
@@ -104,6 +105,10 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
   if (certificatesSwitchedOff(settings)) {
     return NextResponse.json({ error: CERTIFICATES_SWITCHED_OFF_MESSAGE, code: 'CERTIFICATES_SWITCHED_OFF' }, { status: 409 })
   }
+
+  // One generation at a time per event: a single issue waits for a running bulk job too (generationLock).
+  const running = await activeGenerationJob(eventId, uid)
+  if (running) return NextResponse.json(generationInProgressBody(running), { status: 409 })
 
   // ── Active template ──────────────────────────────────────────────────────────
   const template = await getActiveTemplate(eventId, uid)

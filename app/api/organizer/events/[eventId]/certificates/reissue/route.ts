@@ -1,6 +1,6 @@
 // POST /api/organizer/events/[eventId]/certificates/reissue
 //
-// Replaces ONE issued certificate with a new one (lib/certificates/reissue).
+// Replaces ONE issued certificate (lib/certificates/reissue): 'correction' makes a new one; 'design' updates it in place.
 // Body: { certificateId, kind: 'correction' | 'design', reason?, preview?, approvedVersionIds? }
 //   preview: true — what would change, for the confirmation dialog, with the design version to approve. Nothing is created.
 //   approvedVersionIds — required for 'design': the version previewed and approved. Any other version ⇒ 409, nothing replaced.

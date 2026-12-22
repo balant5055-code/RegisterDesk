@@ -27,6 +27,7 @@ import { getCommunicationConfig } from '@/lib/communications/resolveCommunicatio
 import { WHATSAPP_CAPACITY_REQUIRED } from '@/lib/communications/capacity'
 import { getMetaProvider, resolveWhatsAppTemplate } from '@/lib/whatsapp'
 import { NotificationType } from '@/lib/notifications'
+import { certificateWhatsAppV3Variables, eventOrganizerName, isCertificateWhatsAppV3Enabled } from './whatsappTemplate'
 import { writeEmailLog } from '@/lib/email-logs/write'
 import { validatePhoneNumber } from '@/lib/communication/phone'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
@@ -163,7 +164,7 @@ export async function sendCertificateWhatsApp(args: Certificate, opts: Certifica
       adminDb.collection('events').doc(args.eventSlug).get(),
       adminDb.collection('registrations').doc(args.registrationId).get(),
     ])
-    const eventData = eventSnap.exists ? eventSnap.data() as { pricing?: { whatsappEnabled?: boolean }; draftId?: unknown } : undefined
+    const eventData = eventSnap.exists ? eventSnap.data() as { pricing?: { whatsappEnabled?: boolean }; draftId?: unknown; eventDetails?: unknown } : undefined
     const pricing = eventData?.pricing
     // RD-INTEG — owner-checked ledger key (draftIdForEventSlug), never the raw events.draftId.
     const allowanceDraftId = typeof eventData?.draftId === 'string' && eventData.draftId ? await draftIdForEventSlug(args.eventSlug) : null
@@ -236,11 +237,18 @@ export async function sendCertificateWhatsApp(args: Certificate, opts: Certifica
     // transactional 'certificate ready' and a bulk one link to the identical place.
     const certificateUrl = `${getEmailAppUrl()}/events/${args.eventSlug}/certificates`
 
-    const resolved = resolveWhatsAppTemplate(
-      NotificationType.CERTIFICATE_READY,
-      normalizedPhone,
-      { attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl },
-    )
+    // certificate_ready_v3 (five variables) while its flag is on; otherwise v2, exactly as before (./whatsappTemplate).
+    // The registration ID is this certificate's own — the registration the phone number was just read from.
+    const resolved = await isCertificateWhatsAppV3Enabled()
+      ? resolveWhatsAppTemplate(NotificationType.CERTIFICATE_READY_V3, normalizedPhone, certificateWhatsAppV3Variables({
+          attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl,
+          registrationId: args.registrationId, organizerName: eventOrganizerName(eventData),
+        }))
+      : resolveWhatsAppTemplate(
+          NotificationType.CERTIFICATE_READY,
+          normalizedPhone,
+          { attendeeName: args.attendeeName, eventName: args.eventName, certificateUrl },
+        )
     if (!resolved.ok) {
       await giveBack()
       await record('failed', { error: 'The WhatsApp message could not be prepared.' })

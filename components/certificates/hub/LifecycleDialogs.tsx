@@ -144,7 +144,10 @@ export function ReissueDialog({ api, certificate, onClose, onDone }: {
   )
 }
 
-const TONE = { issued: 'green', reissued: 'blue', design_replaced: 'blue', revoked: 'red', restored: 'green', deleted: 'gray' } as const
+const TONE = {
+  issued: 'green', reissued: 'blue', design_replaced: 'blue', revoked: 'red', restored: 'green', deleted: 'gray',
+  design_replacement_requested: 'amber', design_replacement_approved: 'green', design_replacement_rejected: 'red',
+} as const
 
 function HistoryList({ entries, withName }: { entries: CertificateHistoryRow[]; withName: boolean }) {
   return (
@@ -157,6 +160,7 @@ function HistoryList({ entries, withName }: { entries: CertificateHistoryRow[]; 
           </div>
           <p className="mt-1.5 break-words text-foreground">{withName && <span className="font-medium">{e.participantName} · </span>}{CERTIFICATE_TYPE_LABELS[e.certificateType]} · <span className="text-muted-foreground">{e.certificateId}</span></p>
           {e.previousCertificateId && e.action !== 'deleted' && <p className="text-[12.5px] text-muted-foreground">Took the place of {e.previousCertificateId}</p>}
+          {e.action === 'design_replaced' && !e.previousCertificateId && <p className="text-[12.5px] text-muted-foreground">Same certificate, updated in place: its ID, link and QR code were kept.</p>}
           {e.changes?.map(c => <p key={c.label} className="break-words text-[12.5px] text-muted-foreground">{c.label}: {c.from || 'blank'} → {c.to}</p>)}
           {e.reason && <p className="break-words text-[12.5px] text-muted-foreground">{e.reason}</p>}
           <p className="text-[12.5px] text-muted-foreground">By {e.by ?? 'a team member whose name is not on record'}</p>

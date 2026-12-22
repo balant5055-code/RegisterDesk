@@ -106,6 +106,15 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
     return (r.body.job as { jobId: string }).jobId
   }
   const generate = async (d: string, body: Body = {}) => run(await start(d, body), d)
+  /**
+   * A second run BESIDE a running one, made by the engine directly. The route starts one at a time per event
+   * (generationLock), but the engine must stay safe when runs coexist — a job queued before that rule, or the cron.
+   */
+  const beside = async (jobId: string, over: Body = {}) => {
+    const { eventId, organizerUid, createdBy, templateId, templateVersionId, templateVersion, templateName, limitToCredits, certificateType, scope, registrationIds, autoEmail, assignmentFilter, programs, counts } = await job(jobId) as never as Record<string, never>
+    const input = { eventId, organizerUid, createdBy, templateId, templateVersionId, templateVersion, templateName, limitToCredits: limitToCredits ?? false, certificateType, scope, registrationIds, autoEmail, assignmentFilter: assignmentFilter ?? null, ...(programs ? { programs } : {}), ...over }
+    return (await store.createJob(input as never, (input.registrationIds as unknown as string[] | null)?.length ?? (counts as unknown as { total: number }).total)).jobId
+  }
   const drawn = async (fileKey: unknown) => pageContent(h.objects.get(fileKey as string)!)
 
   beforeAll(async () => {
@@ -125,7 +134,7 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
   }, T)
   beforeEach(() => { h.reserveFails = 0; h.onUpload = null; h.uploads = 0 })
   afterAll(async () => {
-    for (const c of ['certificates', 'certificateJobs', 'certificateTemplates', 'certificateTemplateVersions', 'eventServiceAllowances', 'registrations']) {
+    for (const c of ['certificates', 'certificateJobs', 'certificateTemplates', 'certificateTemplateVersions', 'eventServiceAllowances', 'registrations', 'certificateGenerationLocks']) {
       for (const x of (await db.collection(c).where('organizerUid', '==', UID).get()).docs) await db.recursiveDelete(x.ref)
     }
     for (const x of (await db.collection('events').where('uid', '==', UID).get()).docs) await db.recursiveDelete(x.ref)
@@ -167,14 +176,12 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
     const replace = (more: Body) => call(routes.regenerate, { eventId: ev.d }, { certificateIds: [before.certificateId], design: 'current', ...more })
     const approvedVersionIds = ((await replace({ preview: true })).body.designs as Body[]).map(x => x.versionId)
     expect((await replace({ approvedVersionIds })).body).toMatchObject({ succeeded: 1 })
-    // CERT-P3 — another design is a NEW certificate; the issued one keeps its file, ID and design and is marked replaced.
+    // Another design updates the SAME certificate in place: its ID, token, file key and status stay; its file now has design B.
     const after = await certsOf(ev.d)
-    const old = after.find(c => c.certificateId === before.certificateId)!, replaced = after.find(c => c.certificateId !== before.certificateId)!
-    expect(old).toMatchObject({ status: 'replaced', replacedBy: replaced.certificateId, templateVersionId: before.templateVersionId })
-    expect(await drawn(old.fileKey)).toContain(hexOf('DESIGN A'))
-    expect(await drawn(replaced.fileKey)).toContain(hexOf('DESIGN B'))
-    expect(replaced).toMatchObject({ replaces: before.certificateId, registrationId: before.registrationId, status: 'generated' })
-    expect(replaced.verificationToken).not.toBe(before.verificationToken)
+    expect(after).toHaveLength(1)
+    expect(after[0]).toMatchObject({ certificateId: before.certificateId, verificationToken: before.verificationToken, fileKey: before.fileKey, status: 'generated', registrationId: before.registrationId })
+    expect(after[0].templateVersionId).not.toBe(before.templateVersionId)
+    expect(await drawn(after[0].fileKey)).toContain(hexOf('DESIGN B'))
     expect(await consumed(ev.d)).toBe(1)
   }, T)
 
@@ -377,7 +384,9 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
 
   it('two runs at once, repeated calls and calls after the end: one certificate and one credit each', async () => {
     const ev = await event(people(12), 20)
-    const [a, b] = await Promise.all([start(ev.d), start(ev.d)])
+    const a = await start(ev.d)
+    expect(await create(ev.d)).toMatchObject({ status: 409, body: { code: 'GENERATION_IN_PROGRESS', job: { jobId: a } } })   // the route: one at a time
+    const b = await beside(a)                                                                   // the engine, with two anyway
     const [ra, rb] = await Promise.all([run(a, ev.d), run(b, ev.d), run(a, ev.d)])
     const rows = await Promise.all([job(a), job(b)])
     void ra; void rb
@@ -395,10 +404,8 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
     const before = new Map((await certsOf(ev.d)).map(c => [c.certificateId, c]))
     const pdfs = new Map([...before.values()].map(c => [c.fileKey, h.objects.get(c.fileKey)]))
 
-    const [a, b] = await Promise.all([
-      start(ev.d, { scope: 'selected', registrationIds: ev.ids.slice(0, 30) }),
-      start(ev.d, { scope: 'selected', registrationIds: ev.ids.slice(10, 40) }),                     // 10–29 are in both
-    ])
+    const a = await start(ev.d, { scope: 'selected', registrationIds: ev.ids.slice(0, 30) })
+    const b = await beside(a, { registrationIds: ev.ids.slice(10, 40) })                              // 10–29 are in both
     await Promise.all([run(a, ev.d), run(b, ev.d)])
     const [ra, rb] = await Promise.all([job(a), job(b)])
     const all = JSON.stringify([ra.results, rb.results, ra.failures, rb.failures])
@@ -419,10 +426,13 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
     for (const [id, c] of before) expect(certs.find(x => x.certificateId === id)).toEqual(c)
     for (const [k, pdf] of pdfs) expect(h.objects.get(k)).toBe(pdf)
 
-    // Trying again, both at once, uses nothing more.
-    const again = await Promise.all([create(ev.d, { scope: 'selected', registrationIds: ev.ids.slice(0, 30) }), create(ev.d)])
-    expect(again.map(r => r.status)).toEqual([201, 201])
-    const rows = await Promise.all(again.map(r => run((r.body.job as { jobId: string }).jobId, ev.d)))
+    // Trying again uses nothing more: both at once start one run, then the other after it.
+    const both = await Promise.all([create(ev.d, { scope: 'selected', registrationIds: ev.ids.slice(0, 30) }), create(ev.d)])
+    expect(both.map(r => r.status).sort()).toEqual([201, 409])
+    const first = both.find(r => r.status === 201)!
+    const firstRow = await run((first.body.job as { jobId: string }).jobId, ev.d)
+    const second = await create(ev.d, both[0] === first ? {} : { scope: 'selected', registrationIds: ev.ids.slice(0, 30) })
+    const rows = both[0] === first ? [firstRow, await run((second.body.job as { jobId: string }).jobId, ev.d)] : [await run((second.body.job as { jobId: string }).jobId, ev.d), firstRow]
     expect(rows.map(j => j.results)).toEqual([{ alreadyIssued: 30, creditsRemaining: 0 }, { alreadyIssued: 40, creditsRemaining: 0 }])
     expect(await consumed(ev.d)).toBe(40)
     expect(await certsOf(ev.d)).toHaveLength(40)
@@ -434,7 +444,9 @@ describeEmu('CERT-P2 · template and generation safety (real Firestore)', () => 
     const ev = await event(people(3), 10)
     await generate(ev.d, { scope: 'selected', registrationIds: ev.ids.slice(0, 2) })
     expect(await create(ev.d, { certificateType: 'winner' })).toMatchObject({ status: 409, body: { code: 'DIFFERENT_CERTIFICATE_TYPE', conflict: { participants: 2, types: ['participation'] } } })
-    expect(await create(ev.d, { scope: 'selected', registrationIds: [ev.ids[2]], certificateType: 'winner' })).toMatchObject({ status: 201 })   // has none
+    const other = await create(ev.d, { scope: 'selected', registrationIds: [ev.ids[2]], certificateType: 'winner' })
+    expect(other).toMatchObject({ status: 201 })   // has none
+    await store.cancelJob((other.body.job as { jobId: string }).jobId)              // not run: the rest asks about the type, not about a running job
     const single = (more: Body) => call(routes.issue, { eventId: ev.d }, { registrationId: ev.ids[0], certificateType: 'winner', ...more })
     expect(await single({})).toMatchObject({ status: 409, body: { code: 'DIFFERENT_CERTIFICATE_TYPE' } })
     expect(await consumed(ev.d)).toBe(2)

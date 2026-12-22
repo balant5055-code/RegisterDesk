@@ -2,6 +2,7 @@
 // Safe to import from both client and server — no SDK dependencies.
 
 import type { Job, JobStatus, JobCounts } from '@/lib/jobs/types'
+import type { DesignRequestRef } from './designAllowance'
 
 /**
  * Certificate categories supported across every RegisterDesk event family —
@@ -365,6 +366,8 @@ export type RevocationReason =
 export type ReplacementKind = 'correction' | 'design'
 
 export type CertificateHistoryAction = 'issued' | 'reissued' | 'design_replaced' | 'revoked' | 'restored' | 'deleted'
+  /** The design replacement allowance (lib/certificates/designAllowance.ts): a request for the 3rd one, and its decision. */
+  | 'design_replacement_requested' | 'design_replacement_approved' | 'design_replacement_rejected'
 
 /** certificateHistory — one lifecycle change (lib/certificates/history.ts). Organizer-only; never shown publicly. */
 export interface CertificateHistoryEntry {
@@ -374,6 +377,8 @@ export interface CertificateHistoryEntry {
   rootCertificateId: string
   /** On a replacement: the certificate it took the place of. */
   previousCertificateId?: string
+  /** On a design update in place: the design version the certificate had before. */
+  previousTemplateVersionId?: string | null
   eventId:           string
   organizerUid:      string
   registrationId:    string
@@ -385,6 +390,8 @@ export interface CertificateHistoryEntry {
   changes?:          { label: string; from: string; to: string }[]
   templateVersionId?: string
   jobId?:            string
+  /** On a design replacement request or its decision: the request (certificateReplacementRequests). */
+  requestId?:        string
   at:                unknown            // Firestore Timestamp (server time)
 }
 
@@ -591,6 +598,22 @@ export interface Certificate {
    * and the certificate renders exactly as it always did.
    */
   attendeePhotoKey?: string
+  /**
+   * An in-place design update in progress (lib/certificates/reissue.ts): one writer per certificate at a time. It expires by
+   * itself, so a request that died midway never blocks the certificate. Server-only; never sent to a browser.
+   */
+  designUpdateLock?: { owner: string; untilMs: number } | null
+  /** The last in-place design update that was saved: lets a request whose answer was lost see that it succeeded. Server-only. */
+  designUpdateId?:   string
+  /**
+   * The design replacement allowance (lib/certificates/designAllowance.ts). Server-written only, in the same transactions
+   * as the replacement (commitDesignUpdate) and the Super Admin decision (replacementRequests.ts). Absent ⇒ 0 / none.
+   *   designReplacements — in-place design replacements saved; designReplacementGrants — approved extra ones;
+   *   designReplacementRequest — the latest approval request, for the organizer's view.
+   */
+  designReplacements?:       number
+  designReplacementGrants?:  number
+  designReplacementRequest?: DesignRequestRef | null
   schemaVersion:     number
   /** True only when this object was adapted from a legacy certificateRecord. */
   legacy?:           boolean
@@ -849,6 +872,13 @@ export interface CertificateJob extends Job {
   failures?:       CertificateJobFailure[]
   /** The organizer confirmed issuing only as many as the credits allow. */
   limitToCredits?: boolean
+  /**
+   * Takeovers after a worker's lease ran out without a commit (a crashed or stopped worker), keyed by that lease's expiry, so
+   * two recoverers of the same lapse write one entry (lib/certificates/generationLock claimTakeover). The job's recovery history.
+   */
+  recoveries?:     Record<string, CertificateJobRecovery>
+  /** On hold: taken over repeatedly without any progress. Not resumed again; the event stays locked until it is cancelled. */
+  stalled?:        boolean
   certificateType: CertificateType
   scope:           CertificateJobScope
   /** Explicit targets for `single`/`selected`; null for `all`/`checked_in`. */
@@ -888,6 +918,9 @@ export interface CertificateJobResults {
 
 export interface CertificateJobFailure { registrationId: string; name: string; reason: string }
 
+/** One takeover of a job whose worker stopped holding its lease. `held` ⇒ it was not resumed (the job is put on hold). */
+export interface CertificateJobRecovery { at: number; leaseExpiredAt: number; processed: number; cursor: string | null; action: 'resumed' | 'held' }
+
 /** Shape used to enqueue a job; server fills id/status/counts/timestamps. */
 export type CertificateJobInput = Pick<CertificateJob,
   | 'eventId' | 'organizerUid' | 'createdBy' | 'templateId'
@@ -897,7 +930,8 @@ export type CertificateJobInput = Pick<CertificateJob,
 
 /** Serialized for API responses (Timestamps → ISO strings). */
 export interface SerializedCertificateJob
-  extends Omit<CertificateJob, 'createdAt' | 'startedAt' | 'updatedAt' | 'completedAt'> {
+  extends Omit<CertificateJob, 'createdAt' | 'startedAt' | 'updatedAt' | 'completedAt' | 'lockedUntil'> {
+  lockedUntil: string | null
   createdAt:   string | null
   startedAt:   string | null
   updatedAt:   string | null
@@ -952,8 +986,8 @@ export function certificateEmailSkipReason(c: { emailStatus?: unknown; emailHist
 }
 
 export function serializeCertificate(c: Certificate): SerializedCertificate {
-  const { verificationToken: _permanentKey, replacedAt: _ts, whatsappUnitKey: _unit, ...record } = c
-  void _permanentKey; void _ts; void _unit
+  const { verificationToken: _permanentKey, replacedAt: _ts, whatsappUnitKey: _unit, designUpdateLock: _lock, designUpdateId: _update, ...record } = c
+  void _permanentKey; void _ts; void _unit; void _lock; void _update
   return {
     ...record,
     generatedAt:      toIsoString(c.generatedAt),
@@ -986,6 +1020,8 @@ export function serializeCertificateJob(j: CertificateJob): SerializedCertificat
     startedAt:   toIsoString(j.startedAt),
     updatedAt:   toIsoString(j.updatedAt),
     completedAt: toIsoString(j.completedAt),
+    // The worker's lease, as a time: the panel tells a working run from one waiting to be resumed.
+    lockedUntil: toIsoString(j.lockedUntil),
   }
 }
 

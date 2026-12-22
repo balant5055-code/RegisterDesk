@@ -12,6 +12,7 @@ import { Timestamp } from 'firebase-admin/firestore'
 import { certificateExclusion } from './eligibility'
 import { MAX_DELIVERY_ATTEMPTS } from './delivery'
 import { rootCertificateId, stageHistory } from './history'
+import { designAllowance, designAllowanceRefusal } from './designAllowance'
 import { generateTemplateId, generateCertificateId, certificateClaimId, generateJobId } from './id'
 import { txnReadUsage, txnTrimUnits } from '@/lib/licensing/serviceAllowanceLedger'
 import { listTemplateVersions, templateVersionRef, txnCaptureVersion } from './templateVersions'
@@ -59,6 +60,14 @@ export class CertificateServiceError extends Error {
   constructor(public code: CertificateErrorCode, message: string) {
     super(message)
     this.name = 'CertificateServiceError'
+  }
+}
+
+/** A design replacement the certificate's allowance does not cover (lib/certificates/designAllowance.ts). Nothing changed. */
+export class DesignAllowanceError extends CertificateServiceError {
+  constructor(message: string) {
+    super('conflict', message)
+    this.name = 'DesignAllowanceError'
   }
 }
 
@@ -1265,6 +1274,95 @@ export async function issueReplacement(args: {
     })
     return { created: true as const }
   })
+}
+
+/** How long one in-place design update may hold its certificate. Rendering and one upload take seconds. */
+export const DESIGN_UPDATE_LOCK_MS = 120_000
+
+/**
+ * Starts an in-place design update (lib/certificates/reissue.ts): the ONLY writer of this certificate's file until it is
+ * committed or released. Refused while another update holds it, and for a certificate that is no longer valid. A
+ * certificate that already has the target version (another request got there first) is returned as `done`, unclaimed.
+ */
+export async function claimDesignUpdate(args: {
+  certificateId: string; organizerUid: string; eventId: string; owner: string; targetVersionId: string
+}): Promise<{ done: true; certificate: Certificate } | { done: false }> {
+  const ref = certificatesCol().doc(args.certificateId)
+  return adminDb.runTransaction(async tx => {
+    const snap = await tx.get(ref)
+    const c = snap.exists ? snap.data() as Certificate : null
+    if (!c || c.organizerUid !== args.organizerUid || c.eventId !== args.eventId) throw new CertificateServiceError('not_found', 'Certificate not found')
+    if (c.status === 'replaced') throw new CertificateServiceError('conflict', 'This certificate was already replaced.')
+    if (!certificateStands(c)) throw new CertificateServiceError('conflict', 'This certificate is revoked. Restore it before replacing it.')
+    if (c.designUpdateLock && c.designUpdateLock.untilMs > Date.now() && c.designUpdateLock.owner !== args.owner) {
+      throw new CertificateServiceError('conflict', 'This certificate is being updated right now. Try again in a minute.')
+    }
+    if (c.templateVersionId === args.targetVersionId) return { done: true as const, certificate: c }
+    // The allowance, from the record (never from the request): 2 free, a 3rd only once approved, nothing agreed after that.
+    const refusal = designAllowanceRefusal(designAllowance(c))
+    if (refusal) throw new DesignAllowanceError(refusal)
+    tx.update(ref, { designUpdateLock: { owner: args.owner, untilMs: Date.now() + DESIGN_UPDATE_LOCK_MS } })
+    return { done: false as const }
+  })
+}
+
+/**
+ * Saves an in-place design update, in ONE transaction: the file pointer, the design version, the details printed, the
+ * regeneration log and the history entry. Only while this update still holds the certificate and it is still valid; the
+ * certificate keeps its ID, verification token, issue date, status and delivery history. NO CREDIT is read or written.
+ */
+export async function commitDesignUpdate(args: {
+  certificateId: string; owner: string; actorUid: string; reason?: string
+  fileKey: string; fileSize: number; templateId: string; templateVersionId: string; previousVersionId: string | null
+  data: Record<string, string | number>
+}): Promise<void> {
+  const ref = certificatesCol().doc(args.certificateId)
+  await adminDb.runTransaction(async tx => {
+    const [snap, versionSnap] = await Promise.all([tx.get(ref), tx.get(templateVersionRef(args.templateVersionId))])
+    const c = snap.exists ? snap.data() as Certificate : null
+    if (!c) throw new CertificateServiceError('not_found', 'Certificate not found')
+    if (c.designUpdateLock?.owner !== args.owner) throw new CertificateServiceError('conflict', 'This certificate was changed at the same moment. Try again.')
+    if (!certificateStands(c)) throw new CertificateServiceError('conflict', 'This certificate was revoked or replaced meanwhile. Nothing was changed.')
+    if (!versionSnap.exists) throw new CertificateServiceError('conflict', 'The certificate template was deleted. Choose another active template.')
+    // Checked again where it is counted: this replacement is one of the free ones, or the one a Super Admin approved.
+    const allowance = designAllowance(c)
+    const refusal = designAllowanceRefusal(allowance)
+    if (refusal) throw new DesignAllowanceError(refusal)
+    const grant = allowance.state === 'approved' ? allowance.request?.requestId ?? null : null
+    if (grant) {
+      const requestRef = adminDb.collection(COLLECTIONS.REPLACEMENT_REQUESTS).doc(grant)
+      const r = await tx.get(requestRef)
+      if (!r.exists || r.data()?.status !== 'approved' || r.data()?.certificateId !== c.certificateId) {
+        throw new DesignAllowanceError('The approval for this replacement could not be confirmed. Nothing was changed.')
+      }
+      tx.update(requestRef, { status: 'used', usedAt: FieldValue.serverTimestamp(), usedBy: args.actorUid })
+    }
+    tx.update(ref, {
+      fileKey: args.fileKey, fileSize: args.fileSize, templateId: args.templateId, templateVersionId: args.templateVersionId, data: args.data,
+      designUpdateLock: FieldValue.delete(), designUpdateId: args.owner,
+      designReplacements: FieldValue.increment(1),
+      ...(grant ? { 'designReplacementRequest.status': 'used' } : {}),
+      regeneratedAt: FieldValue.serverTimestamp(), regenerationCount: FieldValue.increment(1),
+      regenerationHistory: FieldValue.arrayUnion({
+        at: new Date().toISOString(), templateId: args.templateId, actorUid: args.actorUid,
+        design: 'current', templateVersionId: args.templateVersionId, previousVersionId: args.previousVersionId,
+      }),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+    stageHistory(tx, c, 'design_replaced', args.actorUid, {
+      templateVersionId: args.templateVersionId, previousTemplateVersionId: args.previousVersionId, ...(args.reason ? { reason: args.reason } : {}),
+      ...(grant ? { requestId: grant } : {}),
+    })
+  })
+}
+
+/** Ends an in-place design update that did not commit. Only its own claim; best effort (the claim expires anyway). */
+export async function releaseDesignUpdate(certificateId: string, owner: string): Promise<void> {
+  const ref = certificatesCol().doc(certificateId)
+  await adminDb.runTransaction(async tx => {
+    const snap = await tx.get(ref)
+    if (snap.exists && (snap.data() as Certificate).designUpdateLock?.owner === owner) tx.update(ref, { designUpdateLock: FieldValue.delete() })
+  }).catch(() => { /* expires by itself */ })
 }
 
 /**

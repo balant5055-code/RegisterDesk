@@ -91,7 +91,7 @@ describe('the two legitimate workflows are intact', () => {
 
   it('the jobs endpoint still exists and only ENQUEUES — it does not generate inline', () => {
     const jobs = read('app/api/organizer/events/[eventId]/certificates/jobs/route.ts')
-    expect(jobs).toMatch(/createJob\(/)
+    expect(jobs).toMatch(/createGenerationJob\(/)   // one run at a time per event (generationLock)
     // Inline generation is what made the legacy route dangerous.
     expect(jobs).not.toMatch(/createCertificateRecord\(/)
     expect(jobs).not.toMatch(/generateCertificate\(/)

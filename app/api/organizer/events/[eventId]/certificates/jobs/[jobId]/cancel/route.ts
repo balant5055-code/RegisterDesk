@@ -5,7 +5,9 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { authorizeWorkspace }        from '@/lib/team/workspace'
-import { getJob, cancelJob }         from '@/lib/certificates/firestore'
+import { getJob }                   from '@/lib/certificates/firestore'
+// A worker that is mid-page keeps its lease and finishes that page; the event stays locked until it has.
+import { cancelGenerationJob }      from '@/lib/certificates/generationLock'
 import type { CertificateJob }       from '@/lib/certificates/types'
 
 type Params = { params: Promise<{ eventId: string; jobId: string }> }
@@ -28,7 +30,7 @@ export async function POST(req: NextRequest, { params }: Params): Promise<NextRe
     return NextResponse.json({ error: 'Job not found' }, { status: 404 })
   }
 
-  const status = await cancelJob(jobId)
+  const status = await cancelGenerationJob(jobId)
   if (!status) return NextResponse.json({ error: 'Job not found' }, { status: 404 })
 
   return NextResponse.json({ status } satisfies JobCancelResponse)

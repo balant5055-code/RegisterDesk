@@ -40,7 +40,7 @@ vi.mock('@/components/ui', () => ({
 import IssueBulkPanel from '@/components/certificates/hub/IssueBulkPanel'
 import GenerateConfirmDialog from '@/components/certificates/hub/GenerateConfirmDialog'
 import { makeCertApi } from '@/components/certificates/hub/api'
-import { CHECKIN_GENERATION_FACTS, NOTHING_IS_SENT_FACT, claimSubmission, generationCountText, generationFacts, type GenerationRequest } from '@/lib/certificates/generationConfirm'
+import { CHECKIN_GENERATION_FACTS, GENERATION_IN_PROGRESS_MESSAGE, NOTHING_IS_SENT_FACT, claimSubmission, generationCountText, generationFacts, type GenerationRequest } from '@/lib/certificates/generationConfirm'
 import { validateJobCreate } from '@/lib/certificates/validation'
 
 type Props = Record<string, unknown> & { children?: ReactNode }
@@ -48,6 +48,11 @@ type El = ReactElement<Props>
 
 const calls: { path: string; method: string; body: unknown }[] = []
 let postReply: () => Promise<{ status: number; body: unknown }>
+/** The server's count for the confirmation (POST …/jobs with dryRun). Not a generation request. */
+let quoteReply: () => Promise<{ status: number; body: unknown }>
+const QUOTE = { available: 9, selected: 4, alreadyIssued: 1, toGenerate: 3, exact: true }
+let jobsList: object[] = []
+let processReply: () => Promise<{ status: number; body: unknown }>
 let preferences: object = {}
 const JOB = { jobId: 'J1', status: 'completed', scope: 'all', counts: { total: 3, processed: 3, succeeded: 3, failed: 0 } }
 const people = ['r1', 'r2', 'r3'].map(id => ({ registrationId: id, name: `Person ${id}`, ticketCode: `T-${id}`, passName: '', group: 'eligible', certificateType: 'participation', program: null, templateId: 'T1', otherTypes: [] }))
@@ -59,17 +64,21 @@ beforeEach(() => {
   rt.cells = []; rt.i = 0; rt.effects = []; calls.length = 0; preferences = {}
   review = { blocked: null, hasPrograms: false, emailsOn: true, designs: [DESIGN], summary: { exact: true, registrations: 4, holdOtherType: 0, groups: { eligible: 3, already_issued: 1 } } }
   postReply = async () => ({ status: 200, body: { success: true, created: true, job: JOB } })
+  quoteReply = async () => ({ status: 200, body: { quote: QUOTE } })
+  jobsList = []
+  processReply = async () => ({ status: 200, body: { result: { done: true }, job: JOB } })
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const path = String(url).replace('/api/organizer/events/E1', ''), method = init?.method ?? 'GET'
     calls.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : null })
-    const r = path.endsWith('/process') ? { status: 200, body: { result: { done: true }, job: JOB } }
+    const r = path.endsWith('/process') ? await processReply()
+      : method === 'POST' && init?.body && JSON.parse(String(init.body)).dryRun ? await quoteReply()
       : method === 'POST' ? await postReply()
       : path === '/whatsapp-preferences' ? { status: 200, body: preferences }
       : path.startsWith('/registrations') ? { status: 200, body: { registrations: [], stats: { confirmed: 1234, checkedIn: 56 } } }
       : path.includes('/eligibility?') ? { status: 200, body: path.includes('list=1') ? { rows: people, nextCursor: null } : review }
       : path.endsWith('/templates') ? { status: 200, body: { templates: [TEMPLATE] } }
       : path.endsWith('/stats') ? { status: 200, body: { certificateCapacity: { state: 'available', purchased: 10, available: 9, manageHref: '/x' } } }
-      : { status: 200, body: { jobs: [] } }
+      : { status: 200, body: { jobs: jobsList } }
     return { ok: r.status < 400, status: r.status, json: async () => r.body } as Response
   })
 })
@@ -103,7 +112,9 @@ const text = (node: ReactNode): string => Array.isArray(node) ? node.map(text).j
 const settle = () => new Promise(r => setTimeout(r, 0))
 const click = (label: string) => (all(view()).find(e => e.type === 'button' && text(e).trim() === label)!.props.onClick as () => void)()
 const dialog = () => all(view()).find(e => e.type === GenerateConfirmDialog) as ReactElement<Parameters<typeof GenerateConfirmDialog>[0]> | undefined
-const posts = () => calls.filter(c => c.method !== 'GET')
+/** Requests that could change something. The confirmation's count (dryRun) reads only. */
+const posts = () => calls.filter(c => c.method !== 'GET' && !(c.body as { dryRun?: boolean } | null)?.dryRun)
+const quotes = () => calls.filter(c => (c.body as { dryRun?: boolean } | null)?.dryRun)
 /** Generation requests only — the job driver's /process calls come after a job exists. */
 const started = () => posts().filter(c => !c.path.endsWith('/process'))
 
@@ -144,11 +155,11 @@ describe.each(openers)('%s', (_name, open, expected) => {
     postReply = async () => { await gate; return { status: 200, body: { success: true, created: true, job: JOB } } }
     await open(); await settle()
     const first = dialog()!
-    first.props.onConfirm(); first.props.onConfirm()             // same frame
+    first.props.onConfirm({}); first.props.onConfirm({})             // same frame
     expect(dialog()!.props.processing).toBe(true)                // busy state shown, dialog stays
-    dialog()!.props.onConfirm()                                  // and after the re-render
+    dialog()!.props.onConfirm({})                                  // and after the re-render
     answer(); await settle(); await settle()
-    first.props.onConfirm()                                      // a stale click after it finished
+    first.props.onConfirm({})                                      // a stale click after it finished
     await settle()
     expect(started()).toEqual([{ ...expected, method: 'POST' }])
     expect(dialog()).toBeUndefined()
@@ -157,7 +168,7 @@ describe.each(openers)('%s', (_name, open, expected) => {
     await open(); await settle(); await settle()
     expect(dialog()!.props).not.toHaveProperty('sendWhatsApp')
     expect(renderToStaticMarkup(createElement(GenerateConfirmDialog, dialog()!.props))).not.toContain('role="switch"')
-    dialog()!.props.onConfirm(); await settle(); await settle()
+    dialog()!.props.onConfirm({}); await settle(); await settle()
     expect(started()).toHaveLength(1)
     expect(JSON.stringify(started()[0].body)).not.toMatch(/sendWhatsApp|deliver/)
     expect(calls.filter(c => c.method === 'PUT' || c.method === 'PATCH')).toEqual([])
@@ -166,14 +177,14 @@ describe.each(openers)('%s', (_name, open, expected) => {
   it('a refusal is shown as before, and the organizer can confirm again', async () => {
     postReply = async () => ({ status: 402, body: { error: 'Capacity required' } })
     await open(); await settle()
-    dialog()!.props.onConfirm(); await settle(); await settle()
+    dialog()!.props.onConfirm({}); await settle(); await settle()
     expect(dialog()).toBeUndefined()
     expect(all(view()).some(e => e.props.message === 'Capacity required')).toBe(true)
     expect(started()).toHaveLength(1)
     if (_name === 'Selected') click('Generate for 2 selected')   // the selection survived the refusal
     else if (_name === 'Single') click('Generate certificate')
     else click(_name)
-    dialog()!.props.onConfirm(); await settle()
+    dialog()!.props.onConfirm({}); await settle()
     expect(started()).toHaveLength(2)
   })
 })
@@ -184,7 +195,8 @@ describe('the guided flow', () => {
 
   it('walking through every step reads only: nothing is generated, emailed, messaged or saved', async () => {
     view(); await settle(); await walk()
-    expect(calls.filter(c => c.method !== 'GET')).toEqual([])
+    expect(posts()).toEqual([])
+    expect(quotes()).toEqual([])
     expect(calls.filter(c => c.path.includes('/eligibility?'))).toHaveLength(1)     // read once, when first needed
     expect(calls.some(c => c.path.includes('all=true'))).toBe(false)                 // never the whole roster
   })
@@ -199,7 +211,7 @@ describe('the guided flow', () => {
     await ready()
     postReply = async () => ({ status: 409, body: { error: 'The design changed', code: 'DESIGN_NOT_APPROVED' } })
     click('All confirmed'); await settle()
-    dialog()!.props.onConfirm(); await settle(); await settle()
+    dialog()!.props.onConfirm({}); await settle(); await settle()
     expect(part('ApproveStep')).toBeDefined()
     expect(part('ApproveStep')!.props.approved).toEqual([])
   })
@@ -217,18 +229,29 @@ describe('the guided flow', () => {
     await ready(); goTo('participants'); view()
     ;(part('ParticipantsStep')!.props.onToggle as (id: string) => void)('r2')
     goTo('generate'); click('Selected…'); await settle(); click('Generate for 1 selected'); await settle()
-    dialog()!.props.onConfirm(); await settle()
+    dialog()!.props.onConfirm({}); await settle()
     expect(started()[0].body).toMatchObject({ scope: 'selected', registrationIds: ['r2'] })
   })
-  it('the confirmation states how many are new and what is left', async () => {
+  it('the confirmation shows the server\'s count: credits, people, already issued, to consume, remaining', async () => {
     await ready(); click('All confirmed'); await settle()
-    expect(dialog()!.props.expected).toEqual({ created: 3, exact: true, creditsLeft: 6 })
+    expect(dialog()!.props.quote).toEqual(QUOTE)
+    expect(quotes().map(c => c.body)).toEqual([{ scope: 'all', certificateType: 'participation', registrationIds: null, ...APPROVED, dryRun: true }])
     const shown = renderToStaticMarkup(createElement(GenerateConfirmDialog, dialog()!.props))
-    expect(shown).toMatch(/New certificates.*>3<.*Credits left afterwards.*>6</)
+    expect(shown).toMatch(/Available credits.*>9<.*Eligible attendees selected.*>4<.*Already issued.*>1<.*Credits to consume.*>3<.*Remaining after generation.*>6</)
+    expect(shown).toContain('Generating these certificates will consume 3 credits. Please review before continuing.')
+    expect(shown).toContain('Yes, generate')
   })
-  it('with fewer credits than people it promises only what the credits cover', () => {
-    const props = { request: { kind: 'all' }, certificateType: 'participation', totals: null, templateName: 'T', processing: false, onCancel() {}, onConfirm() {}, expected: { created: 5, exact: true, creditsLeft: 0, short: 50 } } as never
-    expect(renderToStaticMarkup(createElement(GenerateConfirmDialog, props))).toMatch(/New certificates.*>5 now\. 50 more need credits\.<.*Credits left afterwards.*>0</)
+  it('with fewer credits than people it shows the shortage and offers only the existing “Generate X now”', () => {
+    const onConfirm = vi.fn()
+    const props = { request: { kind: 'all' }, certificateType: 'participation', templateName: 'T', processing: false, onCancel() {}, onConfirm,
+      quote: { available: 5, selected: 55, alreadyIssued: 0, toGenerate: 55, exact: true } } as never
+    const shown = renderToStaticMarkup(createElement(GenerateConfirmDialog, props))
+    expect(shown).toMatch(/Available credits.*>5<.*Eligible certificates requested.*>55<.*Credit shortage.*>50</)
+    expect(shown).toContain('More certificate credits are required.')
+    expect(shown).toContain('Generate 5 now')
+    const footer = (GenerateConfirmDialog(props) as El).props.footer as El
+    ;(all(footer).find(e => e.props['data-testid'] === 'generation-confirm')!.props.onClick as () => void)()
+    expect(onConfirm).toHaveBeenCalledWith({ limitToCredits: true })
   })
   it('the last step sends nothing by itself; it links to Recipients', async () => {
     await ready(); goTo('deliver'); view(); await settle()
@@ -241,12 +264,13 @@ describe('the guided flow', () => {
 describe('what the dialog says', () => {
   beforeEach(ready)
   const html = (request: GenerationRequest, o: Partial<Parameters<typeof GenerateConfirmDialog>[0]> = {}) =>
-    renderToStaticMarkup(createElement(GenerateConfirmDialog, { request, certificateType: 'runner_up', totals: undefined, processing: false, onCancel() {}, onConfirm() {}, ...o }))
+    renderToStaticMarkup(createElement(GenerateConfirmDialog, { request, certificateType: 'runner_up', quote: undefined, processing: false, onCancel() {}, onConfirm() {}, ...o }))
 
   it('shows scope, count and certificate type', async () => {
     click('Checked-in'); await settle()
-    expect(html({ kind: 'checked_in' }, { totals: dialog()!.props.totals })).toMatch(/Checked-in registrations.*>56<.*Runner-up/)
-    expect(calls.map(c => c.path)).toContain('/registrations?view=summary')   // totals only, never the roster
+    expect(html({ kind: 'checked_in' }, { quote: dialog()!.props.quote })).toMatch(/Checked-in registrations.*Runner-up.*Eligible attendees selected.*>4</)
+    expect(quotes().map(c => (c.body as { scope: string }).scope)).toEqual(['checked_in'])   // counted on the server
+    expect(calls.some(c => c.path.includes('all=true'))).toBe(false)                          // never the roster
     expect(html({ kind: 'single', registrationId: 'r2', attendeeName: 'Person r2' })).toContain('Person r2')
   })
   it('an unknown count is never shown as a number', () => {
@@ -295,7 +319,7 @@ describe('what the dialog says', () => {
     expect(busy.match(/<button[^>]*disabled=""/g)).toHaveLength(2)                  // Cancel and Yes
     const onCancel = vi.fn()
     for (const processing of [true, false]) {
-      const el = GenerateConfirmDialog({ request: { kind: 'all' }, certificateType: 'custom', totals: null, processing, onCancel, onConfirm() {} }) as El
+      const el = GenerateConfirmDialog({ request: { kind: 'all' }, certificateType: 'custom', quote: null, processing, onCancel, onConfirm() {} }) as El
       ;(el.props.onClose as () => void)()                         // Escape, backdrop and the X
       expect(onCancel).toHaveBeenCalledTimes(processing ? 0 : 1)
     }
@@ -303,5 +327,93 @@ describe('what the dialog says', () => {
   it('claimSubmission allows one submission per opened dialog', () => {
     const ref = { current: null }, a: GenerationRequest = { kind: 'all' }
     expect([claimSubmission(ref, a), claimSubmission(ref, a), claimSubmission(ref, { kind: 'all' })]).toEqual([true, false, true])
+  })
+})
+
+// RD-CERT-GEN-SAFETY — one generation at a time per event, and the server's count in the confirmation.
+describe('one generation at a time', () => {
+  const ACTIVE = { ...JOB, jobId: 'J2', status: 'processing', counts: { total: 10, processed: 4, succeeded: 4, failed: 0 }, results: { created: 3, alreadyIssued: 1 } }
+  const DONE = { ...ACTIVE, status: 'completed', counts: { total: 10, processed: 10, succeeded: 10, failed: 0 }, results: { created: 8, alreadyIssued: 1, failed: 1, creditsReturned: 1, creditsRemaining: 1 } }
+  const IN_PROGRESS = { status: 409, body: { error: GENERATION_IN_PROGRESS_MESSAGE, code: 'GENERATION_IN_PROGRESS', job: ACTIVE } }
+  const generateButtons = () => all(view()).filter(e => e.type === 'button' && ['All confirmed', 'Checked-in', 'Selected…', 'Single…'].includes(text(e).trim()))
+  const byTestId = (id: string) => all(view()).find(e => e.props['data-testid'] === id)
+  const never = () => new Promise<never>(() => {})
+
+  it('a run found on the server (reload, another tab) locks all four options, shows its progress, and is followed to the end', async () => {
+    jobsList = [ACTIVE]
+    let finish!: () => void
+    const gate = new Promise<void>(r => { finish = r })
+    processReply = async () => { await gate; return { status: 200, body: { result: { done: true }, job: DONE } } }
+    await ready(); view(); await settle()
+    expect(generateButtons().map(b => b.props.disabled)).toEqual([true, true, true, true])
+    const panel = text(byTestId('generation-running'))
+    expect(panel).toContain(GENERATION_IN_PROGRESS_MESSAGE)
+    expect(panel).toMatch(/Status.*Processing.*Progress.*40%.*Total selected.*10.*Successfully issued.*3.*Failed.*0.*Remaining.*6.*Credits consumed.*3.*Current available credits.*9/)
+    expect(calls.filter(c => c.path.endsWith('/process'))).toHaveLength(1)     // followed from this tab, once
+    expect(started()).toEqual([])                                               // and nothing new started
+    jobsList = [DONE]; finish(); await settle(); await settle(); view(); await settle()
+    expect(byTestId('generation-running')).toBeUndefined()
+    expect(generateButtons().map(b => b.props.disabled)).toEqual([false, false, false, false])   // available again
+    expect(text(view())).toContain('Partly completed: 8 generated, 1 already issued or skipped, 1 failed. 8 credits consumed, 1 returned for failed certificates, 1 remaining.')
+  })
+  it('while a run is known, the options do not even open a confirmation', async () => {
+    jobsList = [ACTIVE]; processReply = never
+    await ready(); view(); await settle()
+    click('All confirmed'); await settle()
+    expect(dialog()).toBeUndefined()
+    expect(quotes()).toEqual([])
+    expect(all(view()).some(e => e.props.message === GENERATION_IN_PROGRESS_MESSAGE)).toBe(true)
+  })
+  it('another tab started one meanwhile: the server answers with it, nothing new starts, and it is followed', async () => {
+    await ready()
+    jobsList = [ACTIVE]; processReply = never
+    postReply = async () => IN_PROGRESS
+    click('All confirmed'); await settle()
+    dialog()!.props.onConfirm({}); await settle(); await settle(); view(); await settle()
+    expect(dialog()).toBeUndefined()
+    expect(started()).toHaveLength(1)
+    expect(all(view()).some(e => e.props.message === GENERATION_IN_PROGRESS_MESSAGE)).toBe(true)
+    expect(generateButtons().map(b => b.props.disabled)).toEqual([true, true, true, true])
+    expect(byTestId('generation-running')).toBeDefined()
+  })
+  it('the count itself can say a run is going: the confirmation closes and nothing starts', async () => {
+    await ready()
+    quoteReply = async () => IN_PROGRESS
+    click('Checked-in'); await settle(); await settle()
+    expect(dialog()).toBeUndefined()
+    expect(posts()).toEqual([])
+    expect(all(view()).some(e => e.props.message === GENERATION_IN_PROGRESS_MESSAGE)).toBe(true)
+  })
+  it('Selected and Single are counted for exactly the people chosen', async () => {
+    await ready()
+    click('Selected…'); await choose('r1', 'r3'); click('Generate for 2 selected'); await settle()
+    dialog()!.props.onCancel(); await settle()
+    click('Single…'); await choose('r2'); click('Generate certificate'); await settle()
+    expect(quotes().map(c => c.body)).toEqual([
+      { scope: 'selected', certificateType: 'participation', registrationIds: ['r1', 'r3'], ...APPROVED, dryRun: true },
+      { scope: 'single', certificateType: 'participation', registrationIds: ['r2'], ...APPROVED, dryRun: true },
+    ])
+    expect(posts()).toEqual([])
+  })
+  it('when everyone already has one it says so, and the confirmation cannot start a run', async () => {
+    review = { ...review, summary: { exact: true, registrations: 4, holdOtherType: 0, groups: { eligible: 0, already_issued: 4 } } }
+    quoteReply = async () => ({ status: 200, body: { quote: { available: 9, selected: 4, alreadyIssued: 4, toGenerate: 0, exact: true } } })
+    await ready()
+    expect(text(byTestId('generation-nothing-new'))).toContain('There are no new certificates to generate')
+    click('All confirmed'); await settle()
+    const shown = renderToStaticMarkup(createElement(GenerateConfirmDialog, dialog()!.props))
+    expect(shown).toContain('Nothing new to generate')
+    expect(shown).toMatch(/data-testid="generation-confirm"[^>]*disabled=""|disabled=""[^>]*data-testid="generation-confirm"/)
+  })
+  it('while the count is loading the confirmation cannot be accepted', () => {
+    const shown = renderToStaticMarkup(createElement(GenerateConfirmDialog, { request: { kind: 'all' }, certificateType: 'participation', quote: undefined, processing: false, onCancel() {}, onConfirm() {} }))
+    expect(shown).toContain('Checking credits and attendees…')
+    expect(shown).toMatch(/disabled=""[^>]*data-testid="generation-confirm"|data-testid="generation-confirm"[^>]*disabled=""/)
+  })
+  it('one person cannot be generated in part: a shortage for Single offers no partial run', () => {
+    const shown = renderToStaticMarkup(createElement(GenerateConfirmDialog, { request: { kind: 'single', registrationId: 'r', attendeeName: 'A' }, certificateType: 'participation',
+      quote: { available: 1, selected: 3, alreadyIssued: 0, toGenerate: 3, exact: true }, processing: false, onCancel() {}, onConfirm() {} }))
+    expect(shown).toContain('More credits needed')
+    expect(shown).not.toContain('now</button>')
   })
 })

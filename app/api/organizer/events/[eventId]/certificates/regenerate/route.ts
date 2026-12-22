@@ -1,8 +1,8 @@
 // POST /api/organizer/events/[eventId]/certificates/regenerate
 //
 // 'original' (default) — makes each certificate's file again in place (GA-4 S2): same id, same details, same design.
-// 'current' — the organizer explicitly chose the current design: each certificate is REPLACED by a new one, with its
-// own id, and the old one is kept as "Replaced" (lib/certificates/reissue). Neither uses a credit. Security: auth +
+// 'current' — the organizer explicitly chose the current design: each certificate is updated IN PLACE in that design, with
+// the same id, link, QR code and storage object (lib/certificates/reissue). Neither uses a credit nor sends anything. Security: auth +
 // event ownership; each certificate is re-checked to belong to this event/workspace.
 //
 // Body: { certificateIds: string[], design?: 'original' | 'current', preview?, approvedVersionIds? }   (bounded per request)

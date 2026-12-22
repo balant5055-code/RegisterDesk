@@ -35,6 +35,8 @@ export const COLLECTIONS = {
   ZIP_JOBS: 'certificateZipJobs',
   /** certificateBackfillJobs/{jobId} — artifact backfill for legacy fileKey=null records. */
   BACKFILL_JOBS: 'certificateBackfillJobs',
+  /** certificateGenerationLocks/{eventId} — the event's latest generation job: one runs at a time (generationLock.ts). Server only. */
+  GENERATION_LOCKS: 'certificateGenerationLocks',
   /**
    * certificateEmailJobs/{jobId} — asynchronous bulk EMAIL DELIVERY (RD-CERT-EMAIL-BULK).
    *
@@ -49,6 +51,11 @@ export const COLLECTIONS = {
   DELIVERY_LOCKS: 'certificateDeliveryLocks',
   /** certificateHistory — append-only lifecycle audit; outlives the certificates it describes (history.ts). */
   HISTORY: 'certificateHistory',
+  /**
+   * certificateReplacementRequests/{certificateId}~3~{attempt} — an organizer's request for the 3rd design replacement of
+   * one certificate, and the Super Admin's decision (lib/certificates/replacementRequests.ts). Server-only: no client rules.
+   */
+  REPLACEMENT_REQUESTS: 'certificateReplacementRequests',
 } as const
 
 export type CertificateCollection = (typeof COLLECTIONS)[keyof typeof COLLECTIONS]

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Loader2, Users, UserCheck, ListChecks, User, Play, RefreshCw, Ban, X } from 'lucide-react'
 import { CERTIFICATE_TYPE_LABELS } from '@/lib/certificates/constants'
-import { certificateJobOutcome } from '@/lib/certificates/jobOutcome'
+import { certificateJobOutcome, jobFinishedText, runningJobRows } from '@/lib/certificates/jobOutcome'
 import { cn } from '@/lib/utils/cn'
 import { Dialog, IconButton } from '@/components/ui'
 import { ErrorBox, Badge, btnGhost, btnPrimary, inputCls } from './ui'
@@ -12,7 +12,8 @@ import { generationBlocker, GUIDED_STEPS, type GuidedState, type GuidedStep } fr
 import { DESIGN_NOT_APPROVED_CODE } from '@/lib/certificates/eligibility'
 import GenerateConfirmDialog from './GenerateConfirmDialog'
 import {
-  claimSubmission, generationQuestion, type GenerationAcceptance, type GenerationQuestion, type GenerationRequest, type ScopeTotals,
+  claimSubmission, generationBusyMessage, generationQuestion, GENERATION_IN_PROGRESS_CODE,
+  type GenerationAcceptance, type GenerationQuestion, type GenerationQuote, type GenerationRequest,
 } from '@/lib/certificates/generationConfirm'
 import { CertApiError, type CertApi, type EligibilityQuery, type HubTab } from './api'
 import type { CertificateType, CertificateJobScope, SerializedCertificateJob, SerializedCertificateTemplateDoc } from '@/lib/certificates/types'
@@ -92,6 +93,8 @@ export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; 
 
   const refreshJobs = useCallback(() => api.listJobs().then(r => setJobs(r.jobs)).catch(() => {}), [api])
   useEffect(() => { refreshJobs() }, [refreshJobs])
+  /** The event's running generation, read from the server: a reload or another tab finds it too. One runs at a time. */
+  const activeJob = jobs.find(j => j.status === 'pending' || j.status === 'processing') ?? null
 
   // RD-CERT-CAPACITY-UX-01 — certificate capacity, from the same stats endpoint the Overview reads.
   // undefined = loading · null = could not be read (unknown, never "available").
@@ -114,20 +117,48 @@ export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; 
   const drive = useCallback(async (jobId: string) => {
     if (running.current.has(jobId)) return
     running.current.add(jobId)
+    let last: SerializedCertificateJob | null = null
     try {
       for (let i = 0; i < 100000; i++) {
         const { result, job } = await api.processJob(jobId)
+        last = job
         setJobs(prev => prev.map(j => j.jobId === jobId ? job : j))
         if (result.done) break
+        if (result.reason === 'stalled') break      // held: it is not resumed, and the panel says why
+        if (i % 5 === 4) void refreshCapacity()   // the balance shown while it runs
         if (result.reason === 'busy') { await sleep(1500); continue }
         await sleep(300)
       }
     } catch { /* surfaced via job status on next refresh */ }
-    finally { running.current.delete(jobId); setReviewed(null); void refreshCapacity(); void refreshJobs() }
+    finally {
+      running.current.delete(jobId); setReviewed(null); void refreshCapacity(); void refreshJobs()
+      if (last && last.status !== 'pending' && last.status !== 'processing') setNotice(jobFinishedText(last))
+    }
   }, [api, refreshCapacity, refreshJobs])
+
+  // A run found on the server (after a reload, or started in another tab) is followed here until it ends. Each job once
+  // per visit; several tabs driving one job is safe (its lease answers "busy").
+  const resumed = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (!activeJob || resumed.current.has(activeJob.jobId)) return
+    resumed.current.add(activeJob.jobId)
+    void drive(activeJob.jobId)
+  }, [activeJob, drive])
+
+  /** The server answered that a run is already going: show it and follow it, never start another. */
+  function inProgress(e: unknown): boolean {
+    const body = e instanceof CertApiError ? e.body as { code?: string; job?: SerializedCertificateJob } | null : null
+    if (body?.code !== GENERATION_IN_PROGRESS_CODE) return false
+    const job = body.job
+    setConfirming(null); setNotice(null); setErr(generationBusyMessage(job))
+    if (job) setJobs(prev => [job, ...prev.filter(j => j.jobId !== job.jobId)])
+    void refreshJobs()
+    return true
+  }
 
   /** Shows a refusal: as a question when the organizer can answer it, otherwise as an error. */
   function refused(e: unknown, bulk: boolean, fallback: string, again: (accept: GenerationAcceptance) => Promise<void>) {
+    if (inProgress(e)) return
     const question = e instanceof CertApiError ? generationQuestion(e.body, bulk) : null
     if (e instanceof CertApiError && (e.body as { code?: string } | null)?.code === DESIGN_NOT_APPROVED_CODE) {
       setApproved([]); setReviewed(null); setStep('approve')
@@ -167,38 +198,33 @@ export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; 
   // Every generate control asks first. Opening or cancelling the dialog starts nothing; confirming runs the
   // existing flow above exactly once (claimSubmission), and its result or error is shown as before.
   const [confirming, setConfirming] = useState<GenerationRequest | null>(null)
-  const [totals, setTotals] = useState<ScopeTotals>(undefined)
+  /** The server's count for the open confirmation. undefined = counting · null = could not be counted. */
+  const [quote, setQuote] = useState<GenerationQuote | null | undefined>(undefined)
   const submitted = useRef<GenerationRequest | null>(null)
+  const quoted = useRef<GenerationRequest | null>(null)
 
   function askToGenerate(request: GenerationRequest) {
     // Switched off: the note above the buttons explains it; nothing opens (the server refuses as well).
     if (!defaults.enabled) return
-    setConfirming(request)
-    if (request.kind === 'all' || request.kind === 'checked_in') {
-      setTotals(undefined)
-      api.getRegistrationTotals().then(r => setTotals(r.stats)).catch(() => setTotals(null))
-    }
+    if (activeJob) { setErr(generationBusyMessage(activeJob)); return }
+    setConfirming(request); setQuote(undefined); quoted.current = request
+    const ids = request.kind === 'single' ? [request.registrationId] : request.kind === 'selected' ? request.registrationIds : null
+    api.quoteJob({ scope: request.kind, certificateType: certType, registrationIds: ids, applyPrograms: programs, approvedVersionIds: approved })
+      .then(r => { if (quoted.current === request) setQuote(r.quote) })
+      .catch(e => { if (quoted.current === request && !inProgress(e)) setQuote(null) })
   }
 
-  async function confirmGeneration(request: GenerationRequest) {
+  async function confirmGeneration(request: GenerationRequest, accept: GenerationAcceptance = {}) {
     if (!claimSubmission(submitted, request)) return
-    if (request.kind === 'single')        await issueSingle(request.registrationId)
-    else if (request.kind === 'selected') await createJob('selected', request.registrationIds)
-    else                                  await createJob(request.kind)
+    if (request.kind === 'single')        await issueSingle(request.registrationId, accept)
+    else if (request.kind === 'selected') await createJob('selected', request.registrationIds, accept)
+    else                                  await createJob(request.kind, undefined, accept)
     setConfirming(null)
   }
 
   /** Moves between steps. Reads at most; generates and sends nothing. */
   function goTo(next: GuidedStep) {
     setStep(next); setErr(null); setNotice(null)
-  }
-
-  /** What the review says a run over a whole scope would do. Unknown for a hand-made selection or another scope. */
-  function expectedFor(request: GenerationRequest) {
-    if (request.kind !== scope || !review) return undefined
-    const eligible = review.summary.groups.eligible ?? 0
-    const created  = capacity ? Math.min(eligible, capacity.available) : eligible
-    return { created, exact: review.summary.exact, creditsLeft: capacity ? capacity.available - created : null, short: eligible - created || undefined }
   }
 
   function askForChosen() {
@@ -270,11 +296,29 @@ export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; 
                   {capacity && <> {capacity.available.toLocaleString('en-IN')} credit{capacity.available === 1 ? '' : 's'} available{capacity.available < (review.summary.groups.eligible ?? 0) ? ', so only that many can be generated now; the rest can follow when you buy more' : ''}.</>}
                 </p>
               )}
+              {!blocker && !activeJob && review?.summary.exact && !(review.summary.groups.eligible ?? 0) && (
+                <div className="mb-4" data-testid="generation-nothing-new">
+                  <Note>Everyone here already has this certificate. There are no new certificates to generate, and no credits will be used.</Note>
+                </div>
+              )}
+              {activeJob && (
+                <div className="mb-4 space-y-3" data-testid="generation-running">
+                  <Note tone={activeJob.stalled ? 'warning' : 'info'}>{generationBusyMessage(activeJob)}</Note>
+                  <dl className="grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-border bg-muted/30 p-3 text-[13px] sm:grid-cols-4">
+                    {runningJobRows(activeJob, capacity === undefined ? undefined : capacity?.available ?? null).map(([label, value]) => (
+                      <div key={label} className="min-w-0">
+                        <dt className="text-[12px] text-muted-foreground">{label}</dt>
+                        <dd className="font-semibold tabular-nums text-foreground">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )}
               <div className="grid gap-2 sm:flex sm:flex-wrap">
-                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => askToGenerate({ kind: 'all' })}><Users className="size-3.5" /> All confirmed</button>
-                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => askToGenerate({ kind: 'checked_in' })}><UserCheck className="size-3.5" /> Checked-in</button>
-                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => openPicker('selected')}><ListChecks className="size-3.5" /> Selected…</button>
-                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked} onClick={() => openPicker('single')}><User className="size-3.5" /> Single…</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked || !!activeJob} onClick={() => askToGenerate({ kind: 'all' })}><Users className="size-3.5" /> All confirmed</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked || !!activeJob} onClick={() => askToGenerate({ kind: 'checked_in' })}><UserCheck className="size-3.5" /> Checked-in</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked || !!activeJob} onClick={() => openPicker('selected')}><ListChecks className="size-3.5" /> Selected…</button>
+                <button type="button" className={cn(btnGhost, 'min-h-11 sm:min-h-9 sm:px-3')} disabled={busy || locked || !!activeJob} onClick={() => openPicker('single')}><User className="size-3.5" /> Single…</button>
               </div>
 
               {/* Attendee picker */}
@@ -302,7 +346,7 @@ export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; 
                         ))}
                       </div>
                       <div className="mt-3 flex flex-wrap items-center gap-3">
-                        <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-9')} disabled={busy || locked || chosen.size === 0} onClick={askForChosen}>
+                        <button type="button" className={cn(btnPrimary, 'min-h-11 sm:min-h-9')} disabled={busy || locked || !!activeJob || chosen.size === 0} onClick={askForChosen}>
                           {busy ? <Loader2 className="size-4 animate-spin" /> : null}
                           {picker === 'single' ? 'Generate certificate' : `Generate for ${chosen.size} selected`}
                         </button>
@@ -325,8 +369,8 @@ export default function IssueBulkPanel({ api, eventId, onNav }: { api: CertApi; 
 
       {confirming && (
         <GenerateConfirmDialog
-          request={confirming} certificateType={certType} totals={totals} templateName={templateName} programs={programs && !!review?.hasPrograms} expected={expectedFor(confirming)} processing={busy}
-          onCancel={() => setConfirming(null)} onConfirm={() => void confirmGeneration(confirming)}
+          request={confirming} certificateType={certType} templateName={templateName} programs={programs && !!review?.hasPrograms} quote={quote} purchaseHref={gate.href ?? capacity?.manageHref ?? null} processing={busy}
+          onCancel={() => { quoted.current = null; setConfirming(null) }} onConfirm={accept => void confirmGeneration(confirming, accept)}
         />
       )}
 

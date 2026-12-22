@@ -17,7 +17,7 @@ import { ReplaceDesignDialog } from './ReplaceDesignDialog'
 import { DeliverDialog, num, plural } from './DeliverDialog'
 import { DeliveryChannels } from './DeliveryChannels'
 import { DeliveryProgress, jobActive, type DeliveryJobRow } from './DeliveryProgress'
-import { DELETE_CREDIT_FACT, ORIGINAL_REGENERATION_FACTS, REVOKE_FACTS } from '@/lib/certificates/lifecycleCopy'
+import { DELETE_CREDIT_FACT, DELIVER_LATER, DESIGN_UPDATED_NOTICE, ORIGINAL_REGENERATION_FACTS, REVOKE_FACTS } from '@/lib/certificates/lifecycleCopy'
 import { CHANNEL_LABEL, DELIVERY_CHANNELS, DELIVERY_STATE_LABEL, isFiltering, OVERALL_DELIVERY_LABEL, overallDelivery, type DeliveryState, type OverallDelivery, type RecipientFilter } from '@/lib/certificates/delivery'
 import { DeliverySummaryView } from './DeliverySummary'
 import type { DeliveryScope } from '@/lib/certificates/deliveryJob'
@@ -216,9 +216,10 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
   /** The route answers 200 even when every item failed: `results[].ok` is what says whether anything worked. */
   function reportRegenerated(r: CertificateRegenerateResponse, ids: string[], design: 'original' | 'current') {
     const failures = r.results.filter(x => !x.ok)
-    const done = design === 'current' ? 'replaced by new ones. Nobody was notified' : 'regenerated'
+    const done = design === 'current' ? 'updated in the new design. No email or WhatsApp messages were sent' : 'regenerated'
     if (failures.length === 0) {
-      setNotice(ids.length === 1 && design === 'original' ? 'Certificate regenerated successfully.' : `${plural(r.succeeded, 'certificate')} ${done}.`)
+      setNotice(ids.length === 1 && design === 'original' ? 'Certificate regenerated successfully.'
+        : design === 'current' ? `${DESIGN_UPDATED_NOTICE} ${DELIVER_LATER}` : `${plural(r.succeeded, 'certificate')} ${done}.`)
       return
     }
     const detail = failures.map(f => `${f.certificateId}: ${regenerateError(f.error)}`).join('; ')
@@ -445,11 +446,12 @@ export default function RecipientsPanel({ api }: { api: CertApi }) {
         <ReplaceDesignDialog
           api={api} certificateIds={redesigning} onClose={() => setRedesigning(null)}
           certificate={redesigning.length === 1 ? certs.find(c => c.certificateId === redesigning[0]) : undefined}
+          onRequested={() => { setRedesigning(null); setNotice('Request sent. A Super Admin will review it; the certificate is not replaced until it is approved.'); void loadFirst() }}
           onConfirm={async (approved, reason) => {
             setErr(null); setNotice(null)
             if (redesigning.length === 1) {
               const { certificate: made } = await api.reissue(redesigning[0], 'design', reason, approved)
-              setNotice(`New certificate ${made.certificateId} made for ${made.attendeeName}. It has not been sent.`)
+              setNotice(`Certificate ${made.certificateId} for ${made.attendeeName} is now in the new design. ${DESIGN_UPDATED_NOTICE} ${DELIVER_LATER}`)
             } else {
               reportRegenerated(await api.regenerate(redesigning, 'current', approved), redesigning, 'current')
             }
@@ -534,6 +536,7 @@ const REGENERATE_ERRORS: Record<string, string> = {
   revoked:                     'it is revoked',
   replaced:                    'it was already replaced',
   not_found:                   'it no longer exists',
+  busy:                        'it is being updated right now — try again in a minute',
 }
 const regenerateError = (code?: string) => (code && REGENERATE_ERRORS[code]) ?? code ?? 'failed'
 
@@ -564,7 +567,7 @@ function RegenerateDialog({
           <legend className="sr-only">Design</legend>
           {([
             ['original', 'Make the same file again', 'Same details and the design it was issued with, even if the template was edited later.'],
-            ['current', 'Replace with the current design', 'A new certificate takes the place of the current one, which stops being valid.'],
+            ['current', 'Replace with the current design', 'The same certificate, in the design you approve: its ID, link and QR code stay the same. Nothing is sent.'],
           ] as const).map(([value, label, hint]) => (
             <label key={value} className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border px-3 py-2 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
               <input type="radio" name="regenerate-design" className="mt-1" checked={design === value} onChange={() => setDesign(value)} />

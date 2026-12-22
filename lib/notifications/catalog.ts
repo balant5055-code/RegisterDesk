@@ -190,6 +190,11 @@ export const NotificationType = {
   // off until Meta approves the template and the `whatsappTicketQr` flag is turned on.
   EVENT_TICKET_QR:          'EVENT_TICKET_QR',
 
+  // The five-variable certificate WhatsApp (Meta `certificate_ready_v3`), sent by lib/certificates/whatsapp.ts in place
+  // of CERTIFICATE_READY only while the `whatsappCertificateV3` flag is on. WhatsApp-only; organizer broadcasts keep
+  // CERTIFICATE_READY.
+  CERTIFICATE_READY_V3:     'CERTIFICATE_READY_V3',
+
   // Organizer → attendee OPERATIONAL broadcasts (RD-WA-BROADCAST-02). WhatsApp-only:
   // they exist to give the broadcast composer an approved-template contract, and have
   // no email counterpart — see the payload note below.
@@ -250,6 +255,15 @@ export interface EventTicketQrParams {
   eventName:    string
 }
 
+/** Meta `certificate_ready_v3` — {{1}}…{{5}} in this order (registry CERTIFICATE_READY_V3.requiredVariables). */
+export interface CertificateReadyV3Params {
+  attendeeName:   string
+  eventName:      string
+  certificateUrl: string
+  registrationId: string
+  organizerName:  string
+}
+
 /** Where and when an attendee collects their kit / race t-shirt. */
 export interface KitCollectionParams {
   attendeeName:       string
@@ -296,6 +310,7 @@ export type NotificationPayloadMap = {
   CERTIFICATE_READY:         CertificateEmailParams
   REGISTRATION_CONFIRMATION_V2: RegistrationEmailParams
   EVENT_TICKET_QR:           EventTicketQrParams
+  CERTIFICATE_READY_V3:      CertificateReadyV3Params
   KIT_COLLECTION:            KitCollectionParams
   EVENT_LOCATION:            EventLocationParams
 
@@ -359,6 +374,7 @@ export const NOTIFICATION_META: Record<NotificationType, NotificationMeta> = {
   CERTIFICATE_READY:         ATTENDEE(),
   REGISTRATION_CONFIRMATION_V2: ATTENDEE(),
   EVENT_TICKET_QR:           ATTENDEE(),
+  CERTIFICATE_READY_V3:      ATTENDEE(),
   KIT_COLLECTION:            ATTENDEE(),
   EVENT_LOCATION:            ATTENDEE(),
   DONATION_RECEIPT:          ATTENDEE(),

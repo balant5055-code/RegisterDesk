@@ -49,3 +49,43 @@ export function certificateJobOutcome(job: Pick<CertificateJob, 'status' | 'coun
   if (r && !made)        return of('gray', 'Nothing new to generate')
   return of('green', CERTIFICATE_JOB_STATUS_LABELS.completed)
 }
+
+/** The running job's progress, for the panel above the Generate buttons. `available` = the event's credits now (null = unknown). */
+export function runningJobRows(
+  job: Pick<CertificateJob, 'status' | 'counts' | 'results' | 'stalled'>, available: number | null | undefined,
+): [string, string][] {
+  const r = job.results ?? {}
+  const total = job.counts.total
+  const pct = total ? Math.min(100, Math.round((job.counts.processed / total) * 100)) : 0
+  return [
+    ['Status', job.stalled ? 'On hold — needs attention' : CERTIFICATE_JOB_STATUS_LABELS[job.status]],
+    ['Progress', `${pct}%`],
+    ['Total selected', num(total)],
+    ['Successfully issued', num(n(r.created))],
+    ['Failed', num(n(r.failed))],
+    ...(n(r.noCredits) ? [['Not generated — no credits left', num(n(r.noCredits))] as [string, string]] : []),
+    ['Remaining', num(Math.max(0, total - job.counts.processed))],
+    ['Credits consumed', num(n(r.created))],
+    ['Current available credits', available === undefined ? 'Checking…' : available === null ? 'Could not be read' : num(available)],
+  ]
+}
+
+/** One sentence when a run this tab followed has ended. Its label is the outcome's: never "Completed" with failures. */
+export function jobFinishedText(job: Pick<CertificateJob, 'status' | 'counts' | 'results' | 'limitToCredits'>): string {
+  const o = certificateJobOutcome(job)
+  const r = job.results
+  if (!r) return `${o.label}.`
+  const skipped = n(r.alreadyIssued) + n(r.alreadyRevoked) + n(r.notEligible)
+  const parts = [
+    `${num(n(r.created))} generated`,
+    `${num(skipped)} already issued or skipped`,
+    `${num(n(r.failed))} failed`,
+    ...(n(r.noCredits) ? [`${num(n(r.noCredits))} not generated because no credits were left`] : []),
+  ]
+  const money = [
+    `${num(n(r.created))} credit${n(r.created) === 1 ? '' : 's'} consumed`,
+    ...(n(r.creditsReturned) ? [`${num(n(r.creditsReturned))} returned for failed certificates`] : []),
+    ...(r.creditsRemaining !== undefined ? [`${num(r.creditsRemaining)} remaining`] : []),
+  ]
+  return `${o.label}: ${parts.join(', ')}. ${money.join(', ')}.`
+}

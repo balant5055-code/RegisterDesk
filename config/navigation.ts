@@ -11,7 +11,7 @@ import {
   ListOrdered,
   Scale,
   Rocket,
-  Banknote, GitCompareArrows,
+  Banknote, GitCompareArrows, Award,
 } from 'lucide-react'
 
 // ─── Route constants ─────────────────────────────────────────────────────────
@@ -82,6 +82,8 @@ export const ROUTES = {
   // RD-SUPPORT-01 · Super Admin Support Desk (organizer support tickets).
   ADMIN_SUPPORT_DESK:          '/admin/support-desk',
   ADMIN_WHATSAPP_TEMPLATES:    '/admin/whatsapp-templates',
+  // Super Admin review of organizers' requests for a 3rd certificate design replacement.
+  ADMIN_CERTIFICATE_REPLACEMENTS: '/admin/certificate-replacements',
 
   // Dashboard
   DASHBOARD:                  '/dashboard',
@@ -335,6 +337,9 @@ export const ADMIN_SIDEBAR_NAV: AdminNavGroup[] = [
       // claim-only admin reaches the page's access-denied state and no data.
       { label: 'Feature Requests',  href: ROUTES.ADMIN_FEATURE_REQUESTS, icon: Lightbulb,
         description: "Organizer feature requests — triage, responses, duplicates and rollout plans", keywords: "feature request idea roadmap suggestion organizer feedback" },
+      // Super Admin ONLY — every API behind it uses requireSuperAdmin.
+      { label: 'Certificate Approvals', href: ROUTES.ADMIN_CERTIFICATE_REPLACEMENTS, icon: Award,
+        description: "Organizer requests for another certificate design replacement — approve or reject with a reason", keywords: "certificate design replacement approval request redesign" },
       { label: 'Global Search',     href: ROUTES.ADMIN_SEARCH,  icon: Search,
         description: "Search across the platform", keywords: "search find lookup global" },
     ],

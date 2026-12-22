@@ -207,3 +207,28 @@ export function payoutProfileChangesNotice(a: { organizerUid: string; note: stri
     ctaLabel: 'Update payout profile',
   }
 }
+
+// ─── Super Admin: a 3rd design replacement of a certificate ───────────────────
+// lib/certificates/replacementRequests.ts stages it with the request. Ids and the event only: the participant and the
+// organizer's reason are shown on the review page, not in the email.
+
+export function certificateReplacementAlert(a: {
+  requestId: string; certificateId: string; attempt: number; eventId: string; eventName: string
+  organizer: OrganizerIdentity; when: string
+}): OutboxMessageInput {
+  const name = a.eventName || 'event'
+  return {
+    id: `cert-replace_${idPart(a.certificateId)}_3_${a.attempt}`,
+    audience: { kind: 'super_admins' }, adminKind: 'certificate_replacement',
+    subject: `Certificate design replacement needs approval: ${name}`,
+    heading: 'Certificate design replacement needs approval',
+    intro: 'An organizer used the 2 free design replacements of a certificate and asked to replace its design once more. Nothing is replaced until a Super Admin approves it.',
+    facts: [
+      { label: 'Event', value: name }, organizerFact(a.organizer), { label: 'Certificate', value: a.certificateId },
+      { label: 'Replacement', value: '3rd (2 free used)' }, { label: 'Status', value: 'Pending approval' }, { label: 'When', value: a.when },
+    ],
+    path: `/admin/certificate-replacements?id=${encodeURIComponent(a.requestId)}`,
+    ctaLabel: 'Review request',
+    metadata: { requestId: a.requestId, certificateId: a.certificateId, eventId: a.eventId, organizerUid: a.organizer.uid },
+  }
+}

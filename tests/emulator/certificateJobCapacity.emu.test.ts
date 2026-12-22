@@ -72,6 +72,8 @@ describeEmu('RD-CERT-JOB-CAPACITY-01 · bulk job capacity pre-check (real Firest
     return { d, slug, ids }
   }
   const jobsFor = async (d: string) => (await db.collection('certificateJobs').where('eventId', '==', d).get()).docs
+  /** One generation runs at a time per event (generationLock): the next check starts after this one has ended. */
+  const endRuns = async (d: string) => { for (const j of await jobsFor(d)) await j.ref.update({ status: 'cancelled' }) }
   const create = async (d: string, body: Body) => {
     const res = await POST(new NextRequest(`http://localhost/api/organizer/events/${d}/certificates/jobs`, {
       method: 'POST', headers: { authorization: 'Bearer t', 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -87,6 +89,7 @@ describeEmu('RD-CERT-JOB-CAPACITY-01 · bulk job capacity pre-check (real Firest
   afterAll(async () => {
     for (const p of paths) await db.recursiveDelete(db.doc(p)).catch(() => null)
     for (const j of (await db.collection('certificateJobs').where('organizerUid', '==', UID).get()).docs) await j.ref.delete()
+    for (const j of (await db.collection('certificateGenerationLocks').where('organizerUid', '==', UID).get()).docs) await j.ref.delete()
   }, T)
 
   it('zero capacity ⇒ 402 with a structured body and the purchase link; no job created', async () => {
@@ -127,23 +130,28 @@ describeEmu('RD-CERT-JOB-CAPACITY-01 · bulk job capacity pre-check (real Firest
   it('checked-in scope counts only checked-in registrations', async () => {
     const ev = await event({ confirmed: 5, checkedIn: 1, purchased: 1 })
     expect((await create(ev.d, { scope: 'checked_in', certificateType: 'participation' })).status).toBe(201)
+    await endRuns(ev.d)
     expect((await create(ev.d, { scope: 'all', certificateType: 'participation' })).status).toBe(402)
   }, T)
 
   it('explicit ids are counted exactly (already-certified and foreign ids need nothing)', async () => {
     const ev = await event({ confirmed: 3, existing: 1, purchased: 1 })
     expect((await create(ev.d, { scope: 'selected', certificateType: 'participation', registrationIds: [ev.ids[0], ev.ids[1], 'not-a-registration'] })).status).toBe(201)
+    await endRuns(ev.d)
     expect((await create(ev.d, { scope: 'selected', certificateType: 'participation', registrationIds: [ev.ids[1], ev.ids[2]] }))
       .body).toMatchObject({ code: 'CERTIFICATE_CAPACITY_REQUIRED', capacity: { required: 2, available: 1, shortfall: 1 } })
   }, T)
 
-  it('concurrency: two jobs may both pass the pre-check, but the reservation never exceeds capacity', async () => {
+  it('concurrency: two requests at once start ONE job; the reservation never exceeds capacity either way', async () => {
     const ev = await event({ confirmed: 3, purchased: 3 })
     const [a, b] = await Promise.all([
       create(ev.d, { scope: 'all', certificateType: 'participation' }),
       create(ev.d, { scope: 'all', certificateType: 'participation' }),
     ])
-    expect([a.status, b.status]).toEqual([201, 201])                       // the pre-check is not the authority
+    expect([a.status, b.status].sort()).toEqual([201, 409])               // one run at a time (generationLock)
+    expect((a.status === 409 ? a : b).body).toMatchObject({ code: 'GENERATION_IN_PROGRESS' })
+    expect(await jobsFor(ev.d)).toHaveLength(1)
+    // and the pre-check is still not the authority: the per-certificate reservation is
     const { reserveServiceUnits } = await import('@/lib/licensing/serviceAllowanceLedger')
     const outcomes = await Promise.all(Array.from({ length: 8 }, (_, i) =>
       reserveServiceUnits({ draftId: ev.d, service: 'certificates', unitKey: `cert_cjc_${P}_${i}`, source: 'test' })))

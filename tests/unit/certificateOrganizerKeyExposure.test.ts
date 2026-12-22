@@ -31,6 +31,8 @@ vi.mock('@/lib/certificates/generate', () => ({
   generateCertificate: async () => ({ certificate: stored, created: true }),
   CertificateInProgressError: class extends Error {}, CertificateTemplateNotDesignedError: class extends Error {}, CertificateAllowanceExhaustedError: class extends Error {},
 }))
+// No generation job is running for the event (generationLock is covered on real Firestore).
+vi.mock('@/lib/certificates/generationLock', () => ({ activeGenerationJob: async () => null, generationInProgressBody: () => ({}) }))
 vi.mock('@/lib/certificates/templateVersions', () => ({ ensureTemplateVersion: async () => ({ templateId: 't', versionId: 't_1' }) }))
 vi.mock('@/lib/certificates/templateValidation', () => ({ templateDesignIssues: () => [], TEMPLATE_INVALID_CODE: 'x' }))
 vi.mock('@/lib/certificates/typeConflict', () => ({ findTypeConflict: async () => null, typeConflictBody: () => ({}) }))

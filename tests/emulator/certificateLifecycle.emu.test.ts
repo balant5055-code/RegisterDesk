@@ -279,8 +279,9 @@ describeEmu('CERT-P3 · certificate lifecycle (real Firestore)', () => {
     expect(await redesign(ev.d, certificateId)).toMatchObject({ status: 409, body: { error: expect.stringMatching(/already has the current design/) } })
     await store.saveTemplateLayout(ev.d, ev.tpl, UID, design('DESIGN B'))
     const one = (await redesign(ev.d, certificateId)).body.certificate as Body
-    expect(await drawn((await cert(one.certificateId as string)).fileKey)).toContain(hexOf('DESIGN B'))
-    expect(await cert(certificateId)).toMatchObject({ status: 'replaced', replacedBy: one.certificateId })
+    expect(one.certificateId).toBe(certificateId)                                       // in place: the same certificate
+    expect(await drawn((await cert(certificateId)).fileKey)).toContain(hexOf('DESIGN B'))
+    expect(await cert(certificateId)).toMatchObject({ status: 'generated' })
 
     await db.doc(`certificateTemplates/${ev.tpl}`).update({ certificateType: 'winner', layout: design('WINNER') })
     expect(await redesign(ev.d, one.certificateId)).toMatchObject({ status: 409, body: { error: expect.stringMatching(/cannot be replaced with another type/) } })
@@ -321,8 +322,9 @@ describeEmu('CERT-P3 · certificate lifecycle (real Firestore)', () => {
 
     const again = await redesign(ev.d, certificateId)
     expect(again.status, JSON.stringify(again.body)).toBe(200)
-    expect(await drawn((await cert((again.body.certificate as Body).certificateId as string)).fileKey)).toContain(hexOf('DESIGN C'))
-    expect([(await cert(certificateId)).status, await consumed(ev.d), h.sent]).toEqual(['replaced', 1, 0])
+    expect((again.body.certificate as Body).certificateId).toBe(certificateId)
+    expect(await drawn((await cert(certificateId)).fileKey)).toContain(hexOf('DESIGN C'))
+    expect([(await cert(certificateId)).status, await consumed(ev.d), h.sent]).toEqual(['generated', 1, 0])
   }, T)
 
   it('the preview shows the listed version or refuses: a design edited meanwhile is never shown as the one to approve', async () => {
@@ -387,11 +389,10 @@ describeEmu('CERT-P3 · certificate lifecycle (real Firestore)', () => {
     for (const r of ev.ids) ids.push((await issued(ev.d, r)).certificateId)
     await store.saveTemplateLayout(ev.d, ev.tpl, UID, design('APPROVED'))
     const approved = (await bulkDialog(ev.d, ids)).map(x => x.versionId)
-    const files = h.objects.size
     const running = bulkReplace(ev.d, ids, approved)
-    while (h.objects.size === files) await new Promise(r => setTimeout(r, 2))             // the first new file is stored
+    while (!(await certsOf(ev.d)).some(c => c.templateVersionId === approved[0])) await new Promise(r => setTimeout(r, 2))   // the first is updated
     await store.saveTemplateLayout(ev.d, ev.tpl, UID, design('EDITED DURING'))
-    const left = (await certsOf(ev.d)).filter(c => c.status === 'generated' && ids.includes(c.certificateId)).length
+    const left = (await certsOf(ev.d)).filter(c => c.templateVersionId !== approved[0] && ids.includes(c.certificateId)).length
     expect(left).toBeGreaterThan(0)                                                       // it really was mid-batch
     expect((await running).body).toMatchObject({ succeeded: 14, failed: 0 })
     const now = (await certsOf(ev.d)).filter(c => c.status === 'generated')
@@ -409,12 +410,12 @@ describeEmu('CERT-P3 · certificate lifecycle (real Firestore)', () => {
       ...ids.map(id => reissue(ev.d, id, { kind: 'design', approvedVersionIds })), reissue(ev.d, ids[0], { kind: 'design', approvedVersionIds }),
     ])
     const certs = await certsOf(ev.d)
-    expect(certs.map(c => c.status).sort()).toEqual(['generated', 'generated', 'replaced', 'replaced'])
-    expect(new Set(certs.filter(c => c.status === 'generated').map(c => c.registrationId)).size).toBe(2)
+    expect(certs.map(c => [c.status, c.templateVersionId])).toEqual(certs.map(() => ['generated', approvedVersionIds[0]]))
+    expect(new Set(certs.map(c => c.registrationId)).size).toBe(2)
     expect((await historyOf(ev.d)).map(x => x.action).sort()).toEqual(['design_replaced', 'design_replaced', 'issued', 'issued'])
     expect(await consumed(ev.d)).toBe(2)
     const repeat = await reissue(ev.d, ids[0], { kind: 'design', approvedVersionIds })      // a repeat returns the same one
-    expect(repeat.body).toMatchObject({ created: false, certificate: { certificateId: certs.find(c => c.certificateId === ids[0])!.replacedBy } })
+    expect(repeat.body).toMatchObject({ created: false, certificate: { certificateId: ids[0] } })
   }, T)
 
   it('a chain keeps one history, and only its last certificate is valid', async () => {

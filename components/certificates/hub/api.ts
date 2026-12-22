@@ -23,11 +23,12 @@ import type {
 } from '@/lib/certificates/types'
 // Type-only, so both are erased at build — no server module is pulled into the bundle. Same
 // idiom the route-type imports above already rely on.
-import type { GenerationAcceptance, GenerationChoices } from '@/lib/certificates/generationConfirm'
+import type { GenerationAcceptance, GenerationChoices, GenerationQuote } from '@/lib/certificates/generationConfirm'
 import type { EligibilityListResponse, EligibilitySummaryResponse } from '@/app/api/organizer/events/[eventId]/certificates/eligibility/route'
 import type { CertificateHistoryResponse } from '@/app/api/organizer/events/[eventId]/certificates/history/route'
 import type { ReissuePreviewResponse, ReissueResponse } from '@/app/api/organizer/events/[eventId]/certificates/reissue/route'
 import type { ReplacementDesignsResponse } from '@/app/api/organizer/events/[eventId]/certificates/regenerate/route'
+import type { ReplacementRequestResponse } from '@/app/api/organizer/events/[eventId]/certificates/replacement-requests/route'
 import { DESIGN_NOT_APPROVED_CODE, type ReviewGroup } from '@/lib/certificates/eligibility'
 import type { ProcessResult } from '@/lib/jobs/runner'
 import type { JobCounts, JobStatus } from '@/lib/jobs/types'
@@ -356,6 +357,10 @@ export function makeCertApi(eventId: string, token: string) {
     createJob: (body: { scope: CertificateJobScope; certificateType?: CertificateType; registrationIds?: string[] | null } & GenerationAcceptance & GenerationChoices) =>
       fetch(`${B}/jobs`, { method: 'POST', headers: jsonAuth, body: JSON.stringify(body) })
         .then(jsonOrThrow<{ success: boolean; job: SerializedCertificateJob }>),
+    /** What a run would do, counted by the server for the confirmation. Creates nothing. null ⇒ it cannot be counted ahead. */
+    quoteJob: (body: { scope: CertificateJobScope; certificateType?: CertificateType; registrationIds?: string[] | null } & GenerationChoices) =>
+      fetch(`${B}/jobs`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ ...body, dryRun: true }) })
+        .then(jsonOrThrow<{ quote: GenerationQuote | null }>),
     listJobs: () => fetch(`${B}/jobs`, { headers: auth }).then(jsonOrThrow<JobsListResponse>),
     processJob: (jobId: string) =>
       fetch(`${B}/jobs/${jobId}/process`, { method: 'POST', headers: auth }).then(jsonOrThrow<JobProcessResponse>),
@@ -393,6 +398,10 @@ export function makeCertApi(eventId: string, token: string) {
     reissue: (certificateId: string, kind: ReplacementKind, reason?: string, approvedVersionIds?: string[]) =>
       fetch(`${B}/reissue`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId, kind, reason, approvedVersionIds }) })
         .then(jsonOrThrow<ReissueResponse>),
+    /** Asks a Super Admin to allow the 3rd design replacement of one certificate. The server decides whether it can be asked. */
+    requestDesignReplacement: (certificateId: string, reason: string) =>
+      fetch(`${B}/replacement-requests`, { method: 'POST', headers: jsonAuth, body: JSON.stringify({ certificateId, reason }) })
+        .then(jsonOrThrow<ReplacementRequestResponse>),
     getHistory: (opts: { certificateId?: string; cursor?: string | null } = {}) => {
       const p = new URLSearchParams()
       if (opts.certificateId) p.set('certificateId', opts.certificateId)

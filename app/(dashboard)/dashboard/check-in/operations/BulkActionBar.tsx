@@ -16,7 +16,7 @@
 // Selection is IDs only (owned by the parent). Large work runs as background jobs;
 // progress lives in the existing surfaces (Print Operations Center / Activity feed).
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { auth } from '@/lib/firebase/auth'
 import { useToast } from '@/components/ui/Toast'
@@ -28,14 +28,21 @@ import type { SerializedRegistration } from '@/app/api/organizer/events/[eventId
 import type { PrintTemplate } from '@/lib/printAssets/types'
 import { isPrintableTemplateStatus, printTemplatePickerLabel } from '@/lib/printAssets/types'
 import { csvCell } from '@/lib/utils/csv'
-import { CHECKIN_GENERATION_FACTS, generationQuestion, type GenerationAcceptance } from '@/lib/certificates/generationConfirm'
+import { CHECKIN_GENERATION_FACTS, GENERATION_IN_PROGRESS_CODE, generationQuestion, type GenerationAcceptance, type GenerationQuote } from '@/lib/certificates/generationConfirm'
+import { GenerationQuoteSummary } from '@/components/certificates/hub/GenerateConfirmDialog'
 import { CERTIFICATES_SWITCHED_OFF_MESSAGE } from '@/lib/certificates/types'
 import { useFocusTrap } from '@/lib/hooks/useFocusTrap'
 import { useWorkspacePermissions } from '@/lib/hooks/useWorkspacePermissions'
 import { useBadgeGeneration } from '@/components/print-assets/badges/useBadgeGeneration'
 import { BadgeQuoteDialog } from '@/components/print-assets/badges/BadgeQuoteDialog'
 
-interface ConfirmState { title: string; body: React.ReactNode; confirmLabel: string; onConfirm: () => void }
+interface ConfirmState {
+  title: string; body: React.ReactNode; confirmLabel: string; onConfirm: () => void
+  /** Generating certificates: the confirm button waits for the server's answer (certGate). */
+  certificates?: true
+}
+/** What the server said about generating now: still counting · free to start · a run holds the event. */
+type CertGate = 'checking' | 'ready' | 'busy'
 
 const estimate = (n: number) => (n < 50 ? 'a few seconds' : n < 500 ? '1–2 minutes' : 'several minutes')
 
@@ -50,6 +57,7 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
   const [busy, setBusy] = useState('')
   const [progress, setProgress] = useState('')
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
+  const [certGate, setCertGate] = useState<CertGate>('checking')
   // RD-ORGANIZER-02 P1: trap focus in the confirm modal while it is open + restore on close.
   const confirmRef = useFocusTrap<HTMLDivElement>(!!confirm)
   const [templates, setTemplates] = useState<PrintTemplate[] | null>(null)
@@ -166,16 +174,19 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
 
   // ── Generate Certificates — BACKGROUND JOB (RD-CERT-SCALE P1-1) ──────────────
   // Generating sends nothing: delivery is confirmed separately in the event's certificate Recipients.
-  const certificates = () => certificatesDisabled ? undefined : setConfirm({
-    title: 'Generate certificates', confirmLabel: 'Generate',
+  const certificates = () => certificatesDisabled ? undefined : (setCertGate('checking'), setConfirm({
+    title: 'Generate certificates', confirmLabel: 'Generate', certificates: true,
     // Scrolls inside the dialog on a short screen, so Cancel and Generate always stay reachable.
     body: <div className="max-h-[55dvh] overflow-y-auto">
       <p>Generate certificates for <b>all eligible</b> registrations in this event that don’t have one yet? (The certificate engine is event-wide; the current selection is not used.)</p>
+      <div className="mt-3"><CheckinCertificateQuote eventId={eventId} headers={headers} onGate={setCertGate} /></div>
       <ul className="mt-3 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed">{CHECKIN_GENERATION_FACTS.map(fact => <li key={fact}>{fact}</li>)}</ul>
     </div>,
     onConfirm: () => startCertificates({}),
-  })
-  const startCertificates = (accepted: GenerationAcceptance) => { setConfirm(null); void run('certs', async () => {
+  }))
+  // One request per confirmation: a second click in the same frame, before the dialog has closed, starts nothing.
+  const certsStarting = useRef(false)
+  const startCertificates = (accepted: GenerationAcceptance) => { if (certsStarting.current) return; certsStarting.current = true; setConfirm(null); void run('certs', async () => {
       // This used to POST /certificates/generate, which loads EVERY confirmed registration
       // with an unbounded .get() and then generates synchronously inside the request. At 10k
       // that is 10,000 documents in one function and a loop that cannot finish within the
@@ -191,7 +202,7 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
         method:  'POST',
         headers: { ...(await headers()), 'Content-Type': 'application/json' },
         body:    JSON.stringify({ scope: 'all', ...accepted }),
-      })
+      }).finally(() => { certsStarting.current = false })
       const data = await res.json().catch(() => ({})) as
         { success?: boolean; job?: { counts?: { total?: number } }; error?: string }
       // A second certificate type, or fewer credits than needed: asked, never assumed.
@@ -201,6 +212,12 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
         return
       }
       if (res.status === 409 && (data as { code?: string }).code === 'CERTIFICATES_SWITCHED_OFF') { setCertsOff({ eventId, off: true }); return }
+      // One run at a time per event: the running one is followed in the Certificate Center.
+      if (res.status === 409 && (data as { code?: string }).code === GENERATION_IN_PROGRESS_CODE) {
+        showToast(data.error ?? 'Certificate generation is already in progress for this event.', 'info')
+        setJobLink({ href: `/dashboard/events/${eventId}?tab=certificates`, label: 'Track in Certificate Center' })
+        return
+      }
       if (!res.ok || !data.success) { showToast(data.error ?? 'Certificate generation failed', 'error'); return }
       const total = data.job?.counts?.total ?? 0
       showToast(`Certificate generation started for ${total} registration${total === 1 ? '' : 's'}`, 'success')
@@ -276,13 +293,48 @@ export function BulkActionBar({ eventId, selectedIds, regs, onClear, onRefresh }
             <div className="text-[13.5px] text-muted-foreground">{confirm.body}</div>
             <div className="mt-5 flex justify-end gap-2">
               <button onClick={() => setConfirm(null)} className={buttonVariants({ variant: 'outline', size: 'sm' })}>Cancel</button>
-              <button onClick={confirm.onConfirm} className={buttonVariants({ variant: 'primary', size: 'sm' })}>{confirm.confirmLabel}</button>
+              <button onClick={confirm.onConfirm} disabled={confirm.certificates && certGate !== 'ready'} data-testid="bab-confirm"
+                className={`${buttonVariants({ variant: 'primary', size: 'sm' })} disabled:cursor-not-allowed disabled:opacity-50`}>
+                {confirm.certificates && certGate === 'checking' ? 'Checking…' : confirm.confirmLabel}
+              </button>
             </div>
           </div>
         </div>
       )}
     </>
   )
+}
+
+/** The credits and counts a run for every confirmed registration would use, counted by the server. Creates nothing. */
+/** While a run holds the event the server is asked again this often, so Generate comes back by itself when it ends. */
+const RECHECK_MS = 5000
+
+function CheckinCertificateQuote({ eventId, headers, onGate }: { eventId: string; headers: () => Promise<Record<string, string>>; onGate: (g: CertGate) => void }) {
+  const [state, setState] = useState<{ quote?: GenerationQuote | null; running?: string }>({})
+  useEffect(() => {
+    let on = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const check = async () => {
+      try {
+        const res = await fetch(`/api/organizer/events/${encodeURIComponent(eventId)}/certificates/jobs`, {
+          method: 'POST', headers: await headers(), body: JSON.stringify({ scope: 'all', dryRun: true }),
+        })
+        const data = await res.json().catch(() => ({})) as { quote?: GenerationQuote | null; code?: string; error?: string }
+        if (!on) return
+        if (res.status === 409 && data.code === GENERATION_IN_PROGRESS_CODE) {
+          setState({ running: data.error }); onGate('busy')
+          timer = setTimeout(() => void check(), RECHECK_MS)
+        } else {
+          // Not counted (an error, a refusal) ⇒ still allowed: the job route checks everything again and answers.
+          setState({ quote: res.ok ? data.quote ?? null : null }); onGate('ready')
+        }
+      } catch { if (on) { setState({ quote: null }); onGate('ready') } }
+    }
+    void check()
+    return () => { on = false; if (timer) clearTimeout(timer) }
+  }, [eventId, headers, onGate])
+  if (state.running) return <p role="alert" data-testid="checkin-generation-running" className="rounded-lg bg-amber-50 px-3 py-2.5 text-[13px] text-amber-900">{state.running}</p>
+  return <GenerationQuoteSummary quote={'quote' in state ? state.quote : undefined} />
 }
 
 function BAB({ icon: Icon, label, onClick, busy, disabled, describedBy }: {

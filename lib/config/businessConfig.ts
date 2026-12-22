@@ -457,6 +457,13 @@ export interface FeatureFlagsConfig {
    * as before. It changes only how a ticket looks — it never sends a message or turns whatsappTicketQr on.
    */
   brandedTickets:    boolean
+  /**
+   * Certificate WhatsApp deliveries the organizer starts use the five-variable Meta template `certificate_ready_v3`
+   * (attendee, event, certificate link, registration ID, organizer) instead of `certificate_ready_v2`. Default FALSE:
+   * v2 stays the live template — the fallback — until v3 has been verified with Meta. Organizer broadcasts are not
+   * affected, and generating certificates never sends anything either way.
+   */
+  whatsappCertificateV3: boolean
 }
 
 export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
@@ -464,7 +471,7 @@ export const FEATURE_FLAG_KEYS: (keyof FeatureFlagsConfig)[] = [
   'customDomains', 'whiteLabel', 'publicApi', 'sms', 'whatsapp',
   'pushNotifications', 'analytics', 'marketing', 'betaFeatures', 'aiAssistant',
   'whatsappInbox', 'organizerOnboardingReminders', 'teamMembersV2',
-  'whatsappTicketQr', 'brandedTickets',
+  'whatsappTicketQr', 'brandedTickets', 'whatsappCertificateV3',
 ]
 
 /** Non-secret integration OPERATIONAL policy (RD-CONF-12). Secrets/tokens/keys
@@ -945,6 +952,7 @@ export const BUSINESS_CONFIG_DEFAULTS: BusinessConfigSections = {
     teamMembersV2: false,
     whatsappTicketQr: false,
     brandedTickets: false,
+    whatsappCertificateV3: false,
   },
   integrations: {
     paymentGateway:   'razorpay',

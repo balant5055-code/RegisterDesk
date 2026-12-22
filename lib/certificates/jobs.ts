@@ -22,6 +22,7 @@ import { notifyCertificateJobComplete } from '@/lib/notifications/inbox/notify'
 import { isServiceRestricted, ServiceRestrictedError } from '@/lib/events/serviceRestrictionGate'
 import { SERVICE_RESTRICTED_MESSAGE } from '@/lib/events/serviceRestrictions'
 import { runJobChunk } from '@/lib/jobs/runner'
+import { claimTakeover } from './jobRecovery'
 import { captureError } from '@/lib/monitoring/sentry'
 import type { JobStrategy } from '@/lib/jobs/runner'
 import {
@@ -54,7 +55,7 @@ export interface ProcessResult {
   done:        boolean                 // job reached a terminal state
   status:      CertificateJob['status']
   processed:   number                  // certificates handled THIS call
-  reason?:     'busy' | 'completed' | 'cancelled' | 'not_found'
+  reason?:     'busy' | 'completed' | 'cancelled' | 'not_found' | 'stalled'   // stalled: held, not resumed (generationLock)
 }
 
 /** `missing` — an explicitly chosen id that no longer exists: still counted, as not eligible. */
@@ -427,6 +428,8 @@ export async function processJobChunk(
   jobId: string,
   ctx: JobEventContext,
 ): Promise<ProcessResult> {
+  // A run whose worker stopped is taken over here, and recorded; one that keeps stopping at the same point is held.
+  if (await claimTakeover(jobId) === 'stalled') return { done: false, status: 'processing', processed: 0, reason: 'stalled' }
   return runJobChunk(jobId, certificateJobStrategy(ctx), {
     collection:  COLLECTIONS.JOBS,
     pageSize:    BULK_PAGE_SIZE,

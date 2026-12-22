@@ -62,7 +62,8 @@ describe('Issue & Bulk', () => {
     expect(ISSUE).toMatch(/const blocked = gate\.blocked \|\| !defaults\.enabled/)
     expect(ISSUE).toMatch(/const locked = blocked \|\| !!blocker/)
     // All confirmed, Checked-in, Selected…, Single… and the picker's Generate
-    expect(ISSUE.match(/disabled=\{busy \|\| locked( \|\| chosen\.size === 0)?\}/g)).toHaveLength(5)
+    // (and while a generation job is running: one at a time per event)
+    expect(ISSUE.match(/disabled=\{busy \|\| locked \|\| !!activeJob( \|\| chosen\.size === 0)?\}/g)).toHaveLength(5)
     expect(ISSUE).toMatch(/function askToGenerate\(request: GenerationRequest\) \{\n(\s*\/\/.*\n)?\s*if \(!defaults\.enabled\) return/)
   })
 
@@ -79,7 +80,7 @@ describe('Check-in bulk bar', () => {
 
   it('disables the Certificates action and shows the message beside it — no confirmation, no toast', () => {
     expect(CHECKIN).toMatch(/<BAB icon=\{Award\} label="Certificates"[^\n]*disabled=\{certificatesDisabled\}/)
-    expect(CHECKIN).toContain('const certificates = () => certificatesDisabled ? undefined : setConfirm({')
+    expect(CHECKIN).toContain("const certificates = () => certificatesDisabled ? undefined : (setCertGate('checking'), setConfirm({")
     expect(CHECKIN).toMatch(/data-testid="checkin-certificates-disabled"[\s\S]{0,300}\{CERTIFICATES_SWITCHED_OFF_MESSAGE\}/)
   })
 

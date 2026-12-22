@@ -6,12 +6,14 @@ import { SERVICE_RESTRICTED_CODE } from '@/lib/events/serviceRestrictions'
 import { CertificateTextError } from './certificateText'
 import { CERTIFICATE_EXCLUSION_REASONS, DESIGN_NOT_APPROVED_CODE, EVENT_CANCELLED_CODE, type CertificateExclusion } from './eligibility'
 import { EventCancelledError } from './eventGate'
-import { CertificateIneligibleError, CertificateServiceError } from './firestore'
+import { CertificateIneligibleError, CertificateServiceError, DesignAllowanceError } from './firestore'
+import { DESIGN_REPLACEMENT_LIMIT_CODE } from './designAllowance'
 import { CertificateImageError } from './render'
 import { DesignNotApprovedError } from './reissue'
 
 export function replacementError(err: unknown, ctx: Record<string, string>): { status: number; error: string; code?: string } {
   if (err instanceof DesignNotApprovedError) return { status: 409, error: err.message, code: DESIGN_NOT_APPROVED_CODE }
+  if (err instanceof DesignAllowanceError) return { status: 409, error: err.message, code: DESIGN_REPLACEMENT_LIMIT_CODE }
   if (err instanceof CertificateServiceError) return { status: err.code === 'not_found' ? 404 : err.code === 'forbidden' ? 403 : 409, error: err.message }
   if (err instanceof CertificateIneligibleError) {
     const why = CERTIFICATE_EXCLUSION_REASONS[err.reason as CertificateExclusion] ?? 'The registration no longer exists.'

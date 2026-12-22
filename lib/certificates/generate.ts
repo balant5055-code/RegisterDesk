@@ -562,7 +562,7 @@ export async function generateCertificate(
 }
 
 /** Rebuild the placeholder context from a certificate's stored value snapshot. */
-function contextFromSnapshot(data: Record<string, string | number> | undefined, certificateId: string): PlaceholderContext {
+export function contextFromSnapshot(data: Record<string, string | number> | undefined, certificateId: string): PlaceholderContext {
   const g = (k: string): string => {
     const v = data?.[k]
     return v === undefined || v === null ? '' : String(v)
@@ -702,6 +702,8 @@ export async function regenerateCertificate(
   if (!existing) return { ok: false, error: 'not_found' }
   if (existing.status === 'revoked') return { ok: false, error: 'revoked' }
   if (existing.status === 'replaced') return { ok: false, error: 'replaced' }
+  // An in-place design update holds the file right now: it must not be overwritten underneath it.
+  if (existing.designUpdateLock && existing.designUpdateLock.untilMs > Date.now()) return { ok: false, error: 'busy' }
   // RD-E360-P5 — regeneration replaces the issued file: refused while certificates are restricted.
   if (await isServiceRestricted(existing.eventSlug, 'certificates')) return { ok: false, error: SERVICE_RESTRICTED_MESSAGE.certificates }
 

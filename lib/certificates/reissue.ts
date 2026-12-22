@@ -7,23 +7,36 @@
 //                another type is refused, so a replacement can never become a free certificate of a new type. It is made
 //                with exactly the design version the organizer previewed and approved, or not at all.
 //
-// Both make a NEW certificate (id, verification link, file) and mark the old one `replaced`, in one transaction
-// (issueReplacement). The old record, file and history are kept; its id never becomes the new one. No credit is taken:
-// the first certificate's credit covers the chain, of which only one is ever valid. Nothing is sent to anyone.
+// A correction makes a NEW certificate (id, verification link, file) and marks the old one `replaced`, in one transaction
+// (issueReplacement). The old record, file and history are kept; its id never becomes the new one.
+//
+// A design replacement changes the certificate IN PLACE (updateDesignInPlace): the same ID, verification link, QR code,
+// issue date and download route, and the same object in storage, overwritten — so replacing never adds a file. It prints
+// the certificate's saved details; corrections to them still go through a correction. The current file is replaced only by
+// a complete new one, and is put back if the record cannot be saved. One update at a time per certificate (claimDesignUpdate).
+//
+// Neither takes a credit: the first certificate's credit covers the chain, of which only one is ever valid. Nothing is sent
+// to anyone; delivery is a separate, explicit step.
 
 import { adminDb } from '@/lib/firebase/admin'
 import { captureError } from '@/lib/monitoring/sentry'
 import { getEmailAppUrl } from '@/lib/email/appUrl'
 import { isServiceRestricted, ServiceRestrictedError } from '@/lib/events/serviceRestrictionGate'
 import type { RegistrationDocument } from '@/lib/registrations/types'
-import { deleteCertificateArtifact, uploadCertificateArtifact } from './artifact'
+import { randomUUID } from 'crypto'
+import {
+  certificateArtifactExists, certificateObjectKey, deleteCertificateArtifact, isCompletePdf, readCertificateArtifact, uploadCertificateArtifact,
+} from './artifact'
 import { CERTIFICATE_TYPE_LABELS } from './constants'
 import {
   certificateExclusion, correctedDetails, REPLACEMENT_DESIGN_CHANGED_MESSAGE, REPLACEMENT_NOT_REVIEWED_MESSAGE, type DetailChange,
 } from './eligibility'
 import { EventCancelledError, isEventCancelled } from './eventGate'
-import { CertificateIneligibleError, CertificateServiceError, getActiveTemplate, getCertificate, getSettings, issueReplacement } from './firestore'
-import { buildContext, cachedRenderAssets, formatToday, loadAttendeePhotoBytes, snapshotData } from './generate'
+import {
+  CertificateIneligibleError, CertificateServiceError, claimDesignUpdate, commitDesignUpdate, getActiveTemplate, getCertificate, getSettings,
+  issueReplacement, releaseDesignUpdate,
+} from './firestore'
+import { buildContext, cachedRenderAssets, contextFromSnapshot, formatToday, loadAttendeePhotoBytes, snapshotData } from './generate'
 import { generateCertificateId, generateVerificationToken } from './id'
 import { loadEventContext, participantInput } from './jobs'
 import { memberCertificateInput, memberCertificateTargets } from './memberCertificates'
@@ -51,12 +64,13 @@ export class DesignNotApprovedError extends CertificateServiceError {
 export interface ReplacementPlan {
   certificate: Certificate
   kind:        ReplacementKind
-  /** What the new certificate will say differently, limited to what its design prints. */
+  /** What the new certificate will say differently, limited to what its design prints. Always empty for a design update,
+   *  which prints the saved details. */
   changes:     DetailChange[]
   template:    { name: string; version: number | null; versionId: string | null }
   /** What has to be previewed and approved first. Empty for a correction, which keeps the issued design. */
   designs:     ReplacementDesign[]
-  /** A photo the attendee added themselves stays with the old certificate. */
+  /** A photo the attendee added themselves stays with the old certificate. Never for a design update: it is the same one. */
   losesPhoto:  boolean
 }
 
@@ -135,7 +149,7 @@ async function prepare(cert: Certificate, kind: ReplacementKind, pinned?: Versio
     throw conflict('Nothing printed on this certificate has changed. Correct the participant’s registration first, then reissue the certificate.')
   }
   return {
-    certificate: cert, kind, changes: visible, design, merged, base, losesPhoto: !!cert.attendeePhotoKey,
+    certificate: cert, kind, changes: kind === 'design' ? [] : visible, design, merged, base, losesPhoto: kind === 'correction' && !!cert.attendeePhotoKey,
     template: { name: design.name, version: design.version ?? null, versionId: design.versionId ?? null },
     designs: kind === 'design' && design.versionId ? [describeDesign({ ...design, versionId: design.versionId }, cert.certificateType)] : [],
     ...(cert.memberId ? {} : { registrationName: reg.attendee.name }),
@@ -228,10 +242,16 @@ export async function replaceCertificate(args: {
     const now = await getCertificate(old.replacedBy)
     if (now) return { certificate: now, created: false }
   }
+  // A repeat of a design update that already happened (a double click, a lost answer): the certificate as it is now.
+  if (kind === 'design' && certificateStands(old) && old.templateVersionId && args.approvedVersionIds?.includes(old.templateVersionId)
+      && old.designUpdateId) {
+    return { certificate: old, created: false }
+  }
   const p = await prepare(old, kind, args.pinned)
   const { design, base } = p
   // The design is read once, above: what is compared here is what is drawn below, whatever happens to the template meanwhile.
   if (kind === 'design' && !(design.versionId && args.approvedVersionIds?.includes(design.versionId))) throw new DesignNotApprovedError(args.approvedVersionIds)
+  if (kind === 'design') return updateDesignInPlace(old, p, actorUid, args.reason)
 
   const newId     = generateCertificateId()
   const context   = { ...p.merged, registrationId: old.registrationId, certificateId: newId, issueDate: formatToday() }
@@ -277,4 +297,66 @@ export async function replaceCertificate(args: {
     throw err
   }
   return { certificate: (await getCertificate(newId))!, created: true }
+}
+
+/** The date the certificate was issued, as it was printed, for a saved snapshot that has none. */
+function issuedOn(c: Certificate): string {
+  const ts = c.generatedAt as { toDate?: () => Date } | null
+  const d = typeof ts?.toDate === 'function' ? ts.toDate() : null
+  return d ? d.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }) : formatToday()
+}
+
+/**
+ * Another design for an issued certificate, in place. The order is what keeps a downloadable file at every moment:
+ *   claim → render → check the PDF → keep the current file → overwrite the same object → check it is there → save the record.
+ * Storage replaces an object whole, so a failed upload leaves the current file as it was. If the record cannot be saved the
+ * current file is written back; a certificate deleted meanwhile gets no file. A save whose answer was lost is recognised.
+ */
+async function updateDesignInPlace(old: Certificate, p: Prepared, actorUid: string, reason?: string): Promise<{ certificate: Certificate; created: boolean }> {
+  const { design, base } = p
+  const versionId = design.versionId!
+  const owner = randomUUID()
+  const claim = await claimDesignUpdate({ certificateId: old.certificateId, organizerUid: old.organizerUid, eventId: old.eventId, owner, targetVersionId: versionId })
+  if (claim.done) return { certificate: claim.certificate, created: false }
+  const key = certificateObjectKey(old.eventSlug, old.certificateId)
+  let original: Uint8Array | null = null
+  let touched = false
+  try {
+    // The saved details and the original issue date. A detail the new design prints that was never saved is taken from the
+    // registration as it is now; a saved one is never changed here (corrected details make a new certificate).
+    const context = { ...contextFromSnapshot(old.data, old.certificateId) } as Record<string, string>
+    for (const k of printedKeys(design.layout)) if (!context[k] && p.merged[k]) context[k] = p.merged[k]
+    if (!context.issueDate) context.issueDate = issuedOn(old)
+    const photoKey = typeof old.data?.attendeePhotoKey === 'string' ? old.data.attendeePhotoKey : base.attendeePhotoKey
+    const { templateBytes, assets } = await cachedRenderAssets(design)
+    const pdf = await renderCertificatePdf({
+      templateBytes, assets, context, templateType: design.templateType, dimensions: design.dimensions, layout: design.layout ?? null,
+      verifyUrl: `${getEmailAppUrl()}/verify/certificate/${old.certificateId}`, attendeePhoto: await loadAttendeePhotoBytes(design.layout, photoKey),
+    })
+    if (!isCompletePdf(pdf)) throw conflict('The new certificate file could not be made. Nothing was changed.')
+
+    original = await readCertificateArtifact(key)
+    touched = true
+    const { fileKey, fileSize } = await uploadCertificateArtifact(old.eventSlug, old.certificateId, pdf)
+    if (!(await certificateArtifactExists(fileKey))) throw new Error('The new certificate file is not readable after upload.')
+    await commitDesignUpdate({
+      certificateId: old.certificateId, owner, actorUid, reason, fileKey, fileSize,
+      templateId: design.templateId, templateVersionId: versionId, previousVersionId: old.templateVersionId ?? null,
+      data: { ...(old.data ?? {}), ...snapshotData(context), ...(photoKey ? { attendeePhotoKey: photoKey } : {}) },
+    })
+  } catch (err) {
+    const now = await getCertificate(old.certificateId).catch(() => undefined)
+    if (now && now.designUpdateId === owner) return { certificate: now, created: true }   // saved; only the answer was lost
+    if (touched && now !== undefined) {
+      if (now === null || !original) await deleteCertificateArtifact(key)                 // deleted meanwhile, or had no file before
+      else await uploadCertificateArtifact(old.eventSlug, old.certificateId, original).catch(e =>
+        captureError(e, { scope: 'certificate_design_update_restore', area: 'certificate', certificateId: old.certificateId, eventId: old.eventId }))
+    }
+    await releaseDesignUpdate(old.certificateId, owner)
+    if (!(err instanceof CertificateServiceError || err instanceof CertificateIneligibleError)) {
+      captureError(err, { scope: 'certificate_design_update', area: 'certificate', certificateId: old.certificateId, eventId: old.eventId })
+    }
+    throw err
+  }
+  return { certificate: (await getCertificate(old.certificateId))!, created: true }
 }

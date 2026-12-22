@@ -322,6 +322,9 @@ export const AUDIT_ACTIONS = [
   // RD-SRCH-NTF WP2 · CP5 — a Super Admin resolved a service-purchase admin email review (acknowledged, or re-sent
   // manually OUTSIDE RegisterDesk with an operator attestation). Nothing is ever sent by RegisterDesk for it.
   'purchase_email.review_resolved',
+  // A Super Admin decision on an organizer's request for the 3rd design replacement of one certificate (reason required).
+  'certificate_replacement.approved',
+  'certificate_replacement.rejected',
 ] as const
 
 export type AdminAuditAction = typeof AUDIT_ACTIONS[number]
@@ -374,6 +377,8 @@ export const AUDIT_ENTITY_TYPES = [
   'dispute',
   // RD-SRCH-NTF WP2 · CP5 — a purchaseNotifications claim (the admin-email record of one order; not financial)
   'purchase_notification',
+  // A certificateReplacementRequests record (not financial)
+  'certificate_replacement_request',
 ] as const
 
 export type AdminAuditEntityType = typeof AUDIT_ENTITY_TYPES[number]

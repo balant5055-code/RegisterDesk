@@ -4,9 +4,11 @@
 
 import { describe, it, expect } from 'vitest'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { resolve, join } from 'node:path'
+import { resolve, join, relative } from 'node:path'
 
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8')
+/** A source path relative to the project root, with forward slashes — whatever the checkout folder is called. */
+const rel = (f: string) => relative(process.cwd(), f).replace(/\\/g, '/')
 const code = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
 const { certificateEmailsDisabled, CERTIFICATE_EMAILS_DISABLED_MESSAGE } = await import('@/lib/certificates/firestore')
 
@@ -40,8 +42,8 @@ describe('the preference rule', () => {
 describe('one enforcement point that no path can bypass', () => {
   it('the certificate email is sent in exactly one place, and only three callers reach it', () => {
     const senders = sources.filter(f => /NotificationType\.CERTIFICATE_READY/.test(code(readFileSync(f, 'utf8'))) && /notificationEngine\.send\(/.test(code(readFileSync(f, 'utf8'))))
-    expect(senders.map(f => f.replace(/\\/g, '/').split('/rdp1/')[1])).toEqual(['lib/certificates/email.ts'])
-    const callers = sources.filter(f => /emailCertificate\(/.test(code(readFileSync(f, 'utf8')))).map(f => f.replace(/\\/g, '/').split('/rdp1/')[1]).sort()
+    expect(senders.map(rel)).toEqual(['lib/certificates/email.ts'])
+    const callers = sources.filter(f => /emailCertificate\(/.test(code(readFileSync(f, 'utf8')))).map(rel).sort()
     expect(callers).toEqual([
       'app/api/admin/certificates/[certificateId]/resend-email/route.ts',
       'app/api/organizer/events/[eventId]/certificates/email/route.ts',
@@ -97,7 +99,7 @@ describe('what the preference never touches', () => {
     expect(wa).toContain('isWhatsAppNumberOptedOut(normalizedPhone)')
   })
   it('no download, verification or attendee certificate route reads it', () => {
-    const readers = sources.filter(f => /sendCertificateEmails/.test(readFileSync(f, 'utf8'))).map(f => f.replace(/\\/g, '/').split('/rdp1/')[1]).sort()
+    const readers = sources.filter(f => /sendCertificateEmails/.test(readFileSync(f, 'utf8'))).map(rel).sort()
     expect(readers).toEqual([
       'app/(dashboard)/dashboard/settings/page.tsx',
       'app/api/organizer/settings/route.ts',

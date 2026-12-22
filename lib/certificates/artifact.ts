@@ -145,6 +145,23 @@ export async function certificateArtifactExists(fileKey: string, timeoutMs = ART
   }
 }
 
+/**
+ * The canonical PDF as it is stored now, or null when there is none. Used by an in-place design update to put the original
+ * file back if its new file is written but the record cannot be saved. Throws StorageError when storage cannot answer.
+ */
+export async function readCertificateArtifact(fileKey: string): Promise<Uint8Array | null> {
+  if (!(await certificateArtifactExists(fileKey))) return null
+  return (await storage.download(fileKey)).body
+}
+
+/** A rendered certificate is a whole PDF: its header, some content and its end marker. Checked before it replaces a file. */
+export function isCompletePdf(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 200) return false
+  const head = Buffer.from(bytes.subarray(0, 5)).toString('latin1')
+  const tail = Buffer.from(bytes.subarray(Math.max(0, bytes.byteLength - 1024))).toString('latin1')
+  return head === '%PDF-' && tail.includes('%%EOF')
+}
+
 /** Best-effort removal of a canonical artifact. Never throws. */
 export async function deleteCertificateArtifact(fileKey: string): Promise<void> {
   await storage.delete(fileKey).catch(() => { /* orphan; a retry overwrites the same key */ })

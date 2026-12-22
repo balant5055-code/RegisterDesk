@@ -28,6 +28,7 @@ export type AdminNotificationKind =
   | 'feature_request'       // RD-FEATURE-REQ-01 — an organizer submitted a feature request
   | 'support_ticket'        // RD-SUPPORT-01 — a support ticket opened, replied to or reopened by an organizer
   | 'whatsapp_template'     // RD-WA-TEMPLATES-01 — a WhatsApp template awaits review, failed submission, or Meta rejected / paused it
+  | 'certificate_replacement' // an organizer asked for a 3rd design replacement of a certificate (lib/certificates/replacementRequests)
 
 export interface AdminNotificationInput {
   dedupeId: string

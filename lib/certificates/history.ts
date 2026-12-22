@@ -24,7 +24,7 @@ const historyId = (eventId: string) => `${eventId}~${String(1e14 - Date.now()).p
 
 export function stageHistory(
   tx: FirebaseFirestore.Transaction, cert: Subject, action: CertificateHistoryAction, actorUid: string | null,
-  extra: Partial<Pick<CertificateHistoryEntry, 'reason' | 'previousCertificateId' | 'changes' | 'templateVersionId' | 'jobId'>> = {},
+  extra: Partial<Pick<CertificateHistoryEntry, 'reason' | 'previousCertificateId' | 'changes' | 'templateVersionId' | 'previousTemplateVersionId' | 'jobId' | 'requestId'>> = {},
 ): void {
   tx.create(col().doc(historyId(cert.eventId)), {
     action, certificateId: cert.certificateId, rootCertificateId: rootCertificateId(cert),
