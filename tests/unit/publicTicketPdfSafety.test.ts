@@ -1,5 +1,5 @@
 // M2-10 — the ticket PDF route and generator for every registration state, through the REAL route, the REAL
-// ticketValidity / publicTicketAccess and the REAL pdf-lib generator. The QR drawer is wrapped (the real one still runs)
+// ticketValidity / publicTicketAccess and the REAL pdf-lib generator. The QR module generator is wrapped (the real one still runs)
 // so the test can see whether a QR was drawn at all; page text is read back with the shared geometry helper.
 // Firestore, rate limiting and the event are doubles (same harness as attendeeTicketPdfVoid).
 
@@ -16,7 +16,7 @@ const h = vi.hoisted(() => ({ registration: {} as Record<string, unknown> | null
 
 vi.mock('@/lib/qr/draw', async orig => {
   const real = await orig<typeof import('@/lib/qr/draw')>()
-  return { ...real, drawQrToPdf: (...a: Parameters<typeof real.drawQrToPdf>) => { h.qrDraws.push(String(a[1])); return real.drawQrToPdf(...a) } }
+  return { ...real, qrModules: (...a: Parameters<typeof real.qrModules>) => { h.qrDraws.push(String(a[0])); return real.qrModules(...a) } }
 })
 vi.mock('@/lib/firebase/admin', () => ({
   adminDb: { collection: () => ({ doc: () => ({ get: async () => ({ exists: h.registration !== null, data: () => h.registration }) }) }) },
@@ -151,9 +151,9 @@ describe('M2-10 · authorization and privacy', () => {
 })
 
 describe('M2-10 · generator null-safety (ascii(null) and every other field)', () => {
-  const base: TicketData = { qrValue: QR, ticketCode: TICKET, registrationId: REG, attendeeName: 'Asha', passName: '10K', eventName: 'M210 Marathon', status: 'confirmed' }
+  const base: TicketData = { qrValue: QR, ticketCode: TICKET, attendeeName: 'Asha', passName: '10K', eventName: 'M210 Marathon', status: 'confirmed' }
   it('every text field may be null / undefined / non-string: no throw, nothing printed as "null" / "undefined"', async () => {
-    const holes = { ticketCode: null, registrationId: undefined, attendeeName: null, passName: 42, eventName: undefined, eventDate: null, eventTime: {}, venue: null, registeredOn: undefined, status: null }
+    const holes = { ticketCode: null, attendeeName: null, passName: 42, eventName: undefined, eventDate: null, eventTime: {}, venue: null, registeredOn: undefined, status: null }
     const text = geometryText(await readPdfGeometry(await generateTicketPdf({ ...base, ...holes, voided: true } as unknown as TicketData)))
     expect(text).toContain('NOT VALID')
     expect(text).not.toMatch(/undefined|null|\[object Object\]|NaN/)
@@ -163,10 +163,10 @@ describe('M2-10 · generator null-safety (ascii(null) and every other field)', (
   })
   it('a valid ticket\'s layout and wording are unchanged; voided swaps the instruction box only', async () => {
     const ok = geometryText(await readPdfGeometry(await generateTicketPdf(base)))
-    expect(ok).toContain('KEEP THIS TICKET READY')
+    expect(ok).toContain('Keep this ticket ready')
     expect(ok).toContain('Show this QR code at the event entrance for check-in.')
     const v = geometryText(await readPdfGeometry(await generateTicketPdf({ ...base, status: 'cancelled', voided: true })))
-    expect(v).not.toContain('KEEP THIS TICKET READY')
+    expect(v).not.toContain('Keep this ticket ready')
     expect(v).toContain('This ticket cannot be used for check-in. Please contact the organizer.')
   })
 })

@@ -65,7 +65,7 @@ export async function GET(req: NextRequest, context: Ctx): Promise<NextResponse>
   const pdf = branded ?? await generateTicketPdf({
     qrValue:        v.qrValue,
     ticketCode:     v.ticketCode,
-    registrationId,
+    // RD-TICKET-PAYMENT — the registration id is no longer printed on a ticket.
     attendeeName:   v.name,
     // The team line rides in the pass row: the renderer is shared, and the member's place in the team is the point.
     passName:       `${v.passName} · ${v.teamName || 'Team'} · Member ${v.memberIndex} of ${v.teamSize}${v.role === 'leader' ? ' (leader)' : ''}`,

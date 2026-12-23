@@ -25,7 +25,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { readPdfGeometry, findLayoutProblems, geometryText } from '../helpers/pdfGeometry'
+import { readPdfGeometry, findLayoutProblems, geometryText, embeddedFontNames } from '../helpers/pdfGeometry'
 
 const REG    = 'reg_7Kd91mQb3x'
 const TICKET = 'RD-AN6FWNCA'
@@ -33,8 +33,8 @@ const SLUG   = 'vanathukkul-noyyal-marathon-2026'
 const ORG    = 'org_abc123'
 const QR     = `RD:${SLUG}:${REG}:${TICKET}`
 
-/** A4 with the generator's print-safe margin. */
-const A4_W = 595, A4_H = 842, MARGIN = 48
+/** RD-TICKET-MOBILE — a 9:16 portrait page (405×720pt = 1080×1920px reference) with a 16pt safe margin. */
+const PAGE_W = 405, PAGE_H = 720, MARGIN = 16
 
 type Doc = Record<string, unknown>
 
@@ -120,7 +120,7 @@ async function download(opts: { auth?: string } = { auth: 'Bearer organizer-toke
   if (res.status !== 200) return { res, geo: null, text: '' }
   const bytes = new Uint8Array(await res.arrayBuffer())
   const geo = await readPdfGeometry(bytes)
-  return { res, geo, text: geometryText(geo) }
+  return { res, geo, text: geometryText(geo), bytes }
 }
 
 beforeEach(() => {
@@ -132,12 +132,22 @@ beforeEach(() => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 describe('the ticket renders', () => {
-  it('returns exactly one A4 portrait page', async () => {
+  it('returns exactly one 9:16 portrait page', async () => {
     const { res, geo } = await download()
     expect(res.status).toBe(200)
     expect(geo!.pageCount).toBe(1)
-    expect(Math.round(geo!.width)).toBe(A4_W)
-    expect(Math.round(geo!.height)).toBe(A4_H)
+    expect(Math.round(geo!.width)).toBe(PAGE_W)
+    expect(Math.round(geo!.height)).toBe(PAGE_H)
+    expect(geo!.height / geo!.width).toBeCloseTo(16 / 9, 3)
+  })
+
+  it('embeds the brand faces — Fraunces, Geist and Geist Mono — as vector fonts', async () => {
+    const { bytes } = await download()
+    const names = await embeddedFontNames(bytes!)
+    expect(names.some(n => /^Fraunces/.test(n))).toBe(true)
+    expect(names.some(n => /^Geist-/.test(n))).toBe(true)
+    expect(names.some(n => /^GeistMono/.test(n))).toBe(true)
+    expect(names.some(n => /Helvetica|Courier/.test(n))).toBe(false)
   })
 
   it('carries every required field', async () => {
@@ -148,7 +158,6 @@ describe('the ticket renders', () => {
       'VANATHUKKUL NOYYAL MARATHON',     // event
       'CONFIRMED',                       // status
       TICKET,                            // ticket code
-      REG,                               // registration id
     ]) expect(text).toContain(expected)
   })
 
@@ -160,11 +169,20 @@ describe('the ticket renders', () => {
     expect(text).toContain('Tirupur')
   })
 
+  it('a 24-hour stored start time prints in 12-hour form', async () => {
+    eventDetails = freshEvent({ schedule: { startDate: '2026-08-22', startTime: '17:30' } })
+    const { text } = await download()
+    expect(text).toContain('5:30 PM')
+    expect(text).not.toContain('17:30')
+  })
+
   it('carries the RegisterDesk branding and entry instruction', async () => {
     const { text } = await download()
-    expect(text).toContain('REGISTERDESK')
+    expect(text).toContain('Register Desk')        // wordmark: "Register" + violet "Desk"
+    expect(text).toContain('Create. Connect. Celebrate.')
     expect(text).toContain('EVENT TICKET')
-    expect(text).toContain('KEEP THIS TICKET READY')
+    expect(text).toContain('Ticket Details')
+    expect(text).toContain('Keep this ticket ready')
     expect(text).toContain('registerdesk.in')
   })
 })
@@ -384,8 +402,189 @@ describe('the generator cannot crash on unrenderable text', () => {
       eventName: 'சென்னை Marathon — 2026',
     })
     eventDetails = freshEvent({ venue: { type: 'physical', physical: { name: 'Marina · Beach', city: 'சென்னை' } } })
-    const { res, geo } = await download()
+    const { res, geo, text } = await download()
     expect(res.status).toBe(200)
     expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+    // The Latin and typographic characters survive as real text (Geist covers – “ ” ·).
+    expect(text).toContain('10K – Timed “Elite”')
+    expect(text).toContain('Marina · Beach')
+  })
+
+  // RD-TICKET-MOBILE language scope: Tamil, Hindi, Telugu, Kannada, Bengali (shaped Noto outlines) and Cyrillic (Geist).
+  it.each([
+    ['Tamil',   'பிரதீப் குமார்',         'சென்னை மாரத்தான் 2026'],
+    ['Hindi',   'प्रिया शर्मा',            'दिल्ली मैराथन 2026'],
+    ['Telugu',  'వెంకట లక్ష్మి నారాయణ',   'హైదరాబాద్ మారథాన్ 2026'],
+    ['Kannada', 'ರಾಜ್‌ಕುಮಾರ್ ಶಿವಣ್ಣ',       'ಬೆಂಗಳೂರು ಮ್ಯಾರಥಾನ್ 2026'],
+    ['Bengali', 'সৌমিত্র চট্টোপাধ্যায়',     'কলকাতা ম্যারাথন ২০২৬'],
+  ])('%s names and event titles render on one clean page as shaped outlines', async (_s, name, event) => {
+    registration = freshRegistration({ attendee: { name, email: 'x@y.com' }, eventName: event })
+    const { res, geo, text } = await download()
+    expect(res.status).toBe(200)
+    expect(geo!.pageCount).toBe(1)
+    expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+    expect(text).not.toContain(name)                // the script itself is vector outlines, never a text run in a font lacking it
+  })
+
+  it('Cyrillic renders as real text in Geist', async () => {
+    registration = freshRegistration({ attendee: { name: 'Иван Петров', email: 'x@y.com' }, eventName: 'Московский марафон 2026' })
+    const { geo, text } = await download()
+    expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+    expect(text).toContain('Иван Петров')
+    expect(text).toContain('Московский марафон 2026')
+  })
+
+  it('right-to-left scripts are out of scope: never shaped, letters left out, the ticket still renders', async () => {
+    registration = freshRegistration({ attendee: { name: 'محمد عمران', email: 'x@y.com' } })
+    const { res, geo, text } = await download()
+    expect(res.status).toBe(200)
+    expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+    expect(text).not.toMatch(/[\u0600-\u06FF]/)
+    expect(text).toContain(TICKET)
+    const gen = readFileSync(resolve(process.cwd(), 'lib/tickets/pdf.ts'), 'utf8')
+    expect(gen).not.toMatch(/shapeRightToLeftLines/)
+  })
+
+  it('a long name is never silently truncated when the layout has room to wrap it', async () => {
+    registration = freshRegistration({ attendee: { name: 'Venkataraman Subrahmanyan Balasubramanian Krishnamurthy Iyer', email: 'x@y.com' } })
+    const { text } = await download()
+    for (const part of ['Venkataraman', 'Subrahmanyan', 'Balasubramanian', 'Krishnamurthy', 'Iyer']) expect(text).toContain(part)
+  })
+})
+
+// ── RD-TICKET-PAYMENT ───────────────────────────────────────────────────────
+describe('the registration id is never printed', () => {
+  it('appears nowhere on the page, in any status, with or without payment details', async () => {
+    for (const over of [{}, { status: 'cancelled' }, { paymentStatus: 'not_required', amount: 0 }, { paymentId: 'pay_Abc123XYZ', paidAt: { toDate: () => new Date('2026-06-02T09:20:00Z') } }]) {
+      registration = freshRegistration(over)
+      const { text, bytes } = await download()
+      expect(text).not.toContain(REG)
+      expect(text).not.toContain('Registration ID')
+      expect(Buffer.from(bytes!).toString('latin1')).not.toContain(REG)   // not in metadata either
+    }
+  })
+})
+
+describe('no gateway identifier anywhere in the PDF file (M2-10)', () => {
+  it('payment, order and refund ids are absent from the text, the content streams and the metadata', async () => {
+    const ids = { paymentId: 'pay_GATEWAYID0001', razorpayOrderId: 'order_GATEWAYID0002', paymentOrderId: 'order_GATEWAYID0002', refundId: 'rfnd_GATEWAYID0003' }
+    const paidAt = { toDate: () => new Date('2026-06-02T09:20:00Z') }
+    for (const over of [{}, { paymentStatus: 'pending', status: 'pending' }, { paymentStatus: 'refund_pending' }, { paymentStatus: 'refunded', refundAmount: 50000 }, { gatewayRefundedPaise: 20000 }]) {
+      registration = freshRegistration({ ...ids, paidAt, ...over })
+      const { text, bytes } = await download()
+      expect(text).toContain('Payment Details')
+      const { inflateSync } = await import('node:zlib')
+      const raw = Buffer.from(bytes!).toString('latin1')
+      // every FlateDecode stream inflated, so nothing hides in compressed content
+      const inflated = [...raw.matchAll(/stream\r?\n([\s\S]*?)endstream/g)].map(m => { try { return inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1') } catch { return '' } }).join('\n')
+      for (const id of ['GATEWAYID0001', 'GATEWAYID0002', 'GATEWAYID0003']) {
+        expect(text, JSON.stringify(over)).not.toContain(id)
+        expect(raw, JSON.stringify(over)).not.toContain(id)
+        expect(inflated, JSON.stringify(over)).not.toContain(id)
+      }
+    }
+  })
+})
+
+describe('the organizer in the header', () => {
+  it('shows the event organizer by name, right of the RegisterDesk brand', async () => {
+    const { geo, text } = await download()
+    expect(text).toContain('ORGANISED BY')
+    const first = geo!.runs.find(r => r.text === 'Vanathukkul')!, name = geo!.runs.find(r => r.text === 'Trust')!
+    const brand = geo!.runs.find(r => r.text === 'Register')!
+    expect(first.x).toBeGreaterThan(brand.x + 100)
+    expect(name.x + name.width).toBeLessThanOrEqual(PAGE_W - MARGIN + 0.5)
+    expect(Math.abs(name.y - brand.y)).toBeLessThan(14)          // one brand line
+  })
+
+  it('no organizer ⇒ the RegisterDesk brand alone, no caption, no placeholder', async () => {
+    eventDetails = freshEvent({ organizer: {} })
+    const { text } = await download()
+    expect(text).not.toContain('ORGANISED BY')
+    expect(text).toContain('Register Desk')
+  })
+
+  it('a very long organizer name wraps or truncates inside the page and never collides', async () => {
+    eventDetails = freshEvent({ organizer: { name: 'The Greater Chennai Metropolitan Sports and Wellness Promotion Trust (Registered Society No. 1234/2026)' } })
+    const { geo } = await download()
+    expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+  })
+})
+
+describe('Payment Details — shown only when true', () => {
+  const paidAt = { toDate: () => new Date('2026-06-02T09:20:00Z') }
+  it('a free registration has NO Payment Details section', async () => {
+    registration = freshRegistration({ paymentStatus: 'not_required', amount: 0 })
+    const { text } = await download()
+    expect(text).not.toContain('Payment Details')
+    expect(text).not.toMatch(/\bPAID\b|Amount Paid/)
+  })
+
+  it('a captured payment shows PAID, the amount and the date — and no gateway id of any kind (M2-10)', async () => {
+    registration = freshRegistration({ paymentId: 'pay_PqR7sT2uVw9XyZ', razorpayOrderId: 'order_SECRETORDER1', paymentOrderId: 'order_SECRETORDER1', paidAt })
+    const { text, geo } = await download()
+    expect(text).toContain('Payment Details')
+    expect(text).toContain('PAID')
+    expect(text).toContain('₹500')
+    expect(text).toContain('2 Jun 2026')
+    expect(text).not.toMatch(/pay_|order_|rfnd_|Payment ID/)
+    expect(text).not.toContain('Payment Method')            // a gateway checkout stores no method: never guessed
+    expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+    // Ticket Details come first, Payment Details below them, the check-in panel last (pdf y grows upward)
+    const y = (s: string) => geo!.runs.find(r => r.text.includes(s))!.y
+    expect(y('Ticket Details')).toBeGreaterThan(y('Payment Details'))
+    expect(y('Payment Details')).toBeGreaterThan(y('Keep this ticket ready'))
+  })
+
+  it('a pending payment never says PAID and states no payment id or date', async () => {
+    registration = freshRegistration({ status: 'pending', paymentStatus: 'pending', paymentId: 'pay_NotCaptured01', paidAt })
+    const { text } = await download()
+    expect(text).toContain('PAYMENT PENDING')
+    expect(text).not.toMatch(/\bPAID\b|Amount Paid/)
+    expect(text).not.toContain('pay_NotCaptured01')
+    expect(text).not.toContain('Payment Date')
+  })
+
+  it('a refunded payment says REFUNDED with the refunded amount, and the ticket is void', async () => {
+    registration = freshRegistration({ paymentStatus: 'refunded', refundAmount: 50000, paymentId: 'pay_PqR7sT2uVw9XyZ', paidAt })
+    const { text } = await download()
+    expect(text).toContain('REFUNDED')
+    expect(text).toContain('Refunded ₹500')
+    expect(text).not.toMatch(/\bPAID\b/)
+    expect(text).toContain('NOT VALID')
+  })
+
+  it('a partially refunded payment says so, with the counted refunds only', async () => {
+    registration = freshRegistration({ paymentId: 'pay_PqR7sT2uVw9XyZ', gatewayRefundedPaise: 20000, paidAt })
+    const { text } = await download()
+    expect(text).toContain('PARTIALLY REFUNDED')
+    expect(text).toContain('Refunded ₹200')
+    expect(text).not.toMatch(/\bPAID\b/)
+  })
+
+  it('a walk-in payment shows its recorded method and no gateway id', async () => {
+    registration = freshRegistration({ registrationSource: 'walkin', paymentMethod: 'cash', paymentId: undefined, paidAt })
+    const { text } = await download()
+    expect(text).toContain('Cash (at venue)')
+    expect(text).not.toContain('Payment ID')
+  })
+
+  it('the worst case — every long field plus a refunded payment — stays on one clean page', async () => {
+    registration = freshRegistration({
+      attendee: { name: 'Venkataraman Subrahmanyan Balasubramanian Krishnamurthy Iyer', email: 'x@y.com' },
+      passName: 'Premium All-Access Weekend Marathon Pass With Breakfast And Finisher Medal',
+      eventName: 'The Greater Chennai Metropolitan Annual Charity Marathon and Community Wellness Festival 2026',
+      paymentStatus: 'refunded', refundAmount: 50000, paymentId: 'pay_PqR7sT2uVw9XyZ', paidAt,
+    })
+    eventDetails = freshEvent({
+      organizer: { name: 'The Greater Chennai Metropolitan Sports and Wellness Promotion Trust' },
+      venue: { type: 'physical', physical: { name: 'Jawaharlal Nehru Indoor Stadium, Sydenhams Road, Periamet, Park Town', city: 'Chennai, Tamil Nadu 600003' } },
+    })
+    const { geo } = await download()
+    expect(geo!.pageCount).toBe(1)
+    expect(findLayoutProblems(geo!, MARGIN)).toEqual([])
+    // nothing above the footer reaches into it: the footer band starts 66 pt above the bottom edge
+    const footer = new Set(['Powered by', 'RegisterDesk', 'registerdesk.in', 'Create. Connect. Celebrate.'])
+    for (const r of geo!.runs) if (!footer.has(r.text.trim())) expect(r.y, r.text).toBeGreaterThan(66)
   })
 })

@@ -23,9 +23,9 @@ vi.mock('@/lib/qr/draw', async orig => {
   const real = await orig<typeof import('@/lib/qr/draw')>()
   return {
     ...real,
-    drawQrToPdf: (...args: Parameters<typeof real.drawQrToPdf>) => {
-      h.qrDraws.push(String(args[1]))
-      return real.drawQrToPdf(...args)
+    qrModules: (...args: Parameters<typeof real.qrModules>) => {
+      h.qrDraws.push(String(args[0]))
+      return real.qrModules(...args)
     },
   }
 })
@@ -61,7 +61,7 @@ async function download() {
 beforeEach(() => { h.qrDraws = []; h.registration = registration() })
 
 describe('generateTicketPdf — voided: true', () => {
-  const data = { qrValue: QR, ticketCode: TICKET, registrationId: REG, attendeeName: 'Asha', passName: '10K', eventName: 'M0 Marathon' }
+  const data = { qrValue: QR, ticketCode: TICKET, attendeeName: 'Asha', passName: '10K', eventName: 'M0 Marathon' }
 
   it('prints NOT VALID / FOR ENTRY and draws NO QR', async () => {
     const text = geometryText(await readPdfGeometry(await generateTicketPdf({ ...data, status: 'refunded', voided: true })))

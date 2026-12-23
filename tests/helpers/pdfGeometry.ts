@@ -8,7 +8,9 @@
 // against the page box can tell them apart.
 
 import { inflateSync } from 'node:zlib'
-import { PDFDocument, StandardFonts, type PDFFont } from 'pdf-lib'
+import {
+  PDFDocument, StandardFonts, PDFDict, PDFName, PDFArray, PDFNumber, PDFRawStream, decodePDFRawStream, type PDFFont,
+} from 'pdf-lib'
 
 export interface TextRun {
   x: number
@@ -51,10 +53,69 @@ const fromHex = (hex: string): string => {
   return s
 }
 
+/**
+ * An EMBEDDED (Type0 / CID) font, as pdf-lib writes one: 2-byte glyph codes, decoded through the font's own ToUnicode
+ * map and measured with its own `W` widths — so a run's text and width are the real ones, whatever the font.
+ */
+interface CidFont { decode(hex: string): string; width(hex: string, size: number): number }
+
+function cidFonts(doc: PDFDocument): Map<string, CidFont> {
+  const out = new Map<string, CidFont>()
+  const page = doc.getPage(0)
+  const fonts = page.node.Resources()?.lookupMaybe(PDFName.of('Font'), PDFDict)
+  if (!fonts) return out
+  for (const [name, ref] of fonts.entries()) {
+    const font = doc.context.lookup(ref, PDFDict)
+    if (font.lookupMaybe(PDFName.of('Subtype'), PDFName)?.asString() !== '/Type0') continue
+    // ToUnicode: <code> <unicode> pairs (bfchar) and <lo> <hi> <unicode> ranges (bfrange)
+    const toUni = new Map<number, string>()
+    const cmapStream = font.lookupMaybe(PDFName.of('ToUnicode'), PDFRawStream)
+    if (cmapStream) {
+      const cmap = Buffer.from(decodePDFRawStream(cmapStream).decode()).toString('latin1')
+      const uni = (h: string) => String.fromCodePoint(...(h.match(/.{4}/g) ?? []).map(u => parseInt(u, 16)))
+      for (const block of cmap.match(/beginbfchar([\s\S]*?)endbfchar/g) ?? []) {
+        for (const m of block.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) toUni.set(parseInt(m[1], 16), uni(m[2]))
+      }
+      for (const block of cmap.match(/beginbfrange([\s\S]*?)endbfrange/g) ?? []) {
+        for (const m of block.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+          const lo = parseInt(m[1], 16), hi = parseInt(m[2], 16), base = parseInt(m[3], 16)
+          for (let c = lo; c <= hi; c++) toUni.set(c, String.fromCodePoint(base + c - lo))
+        }
+      }
+    }
+    // Widths: W = [ c [w w …]  c_first c_last w … ], in 1/1000 em; DW otherwise.
+    const widths = new Map<number, number>()
+    const desc = font.lookup(PDFName.of('DescendantFonts'), PDFArray).lookup(0, PDFDict)
+    const dw = desc.lookupMaybe(PDFName.of('DW'), PDFNumber)?.asNumber() ?? 1000
+    const w = desc.lookupMaybe(PDFName.of('W'), PDFArray)
+    if (w) {
+      for (let i = 0; i < w.size();) {
+        const first = w.lookup(i, PDFNumber).asNumber()
+        const next = w.lookup(i + 1)
+        if (next instanceof PDFArray) {
+          for (let k = 0; k < next.size(); k++) widths.set(first + k, next.lookup(k, PDFNumber).asNumber())
+          i += 2
+        } else {
+          const last = (next as PDFNumber).asNumber(), wv = w.lookup(i + 2, PDFNumber).asNumber()
+          for (let c = first; c <= last; c++) widths.set(c, wv)
+          i += 3
+        }
+      }
+    }
+    const codes = (hex: string) => (hex.replace(/\s+/g, '').match(/.{4}/g) ?? []).map(c => parseInt(c, 16))
+    out.set(name.asString().slice(1), {
+      decode: hex => codes(hex).map(c => toUni.get(c) ?? '').join(''),
+      width: (hex, size) => codes(hex).reduce((s, c) => s + (widths.get(c) ?? dw), 0) / 1000 * size,
+    })
+  }
+  return out
+}
+
 /** Parses text placement operators and measures each run in its actual font. */
 export async function readPdfGeometry(pdf: Uint8Array): Promise<PageGeometry> {
   const doc  = await PDFDocument.load(pdf)
   const page = doc.getPage(0)
+  const embedded = cidFonts(doc)
 
   // A measuring document — embedding here does not touch the PDF under test.
   const probe = await PDFDocument.create()
@@ -64,17 +125,28 @@ export async function readPdfGeometry(pdf: Uint8Array): Promise<PageGeometry> {
   const runs: TextRun[] = []
   for (const stream of contentStreams(pdf)) {
     let size = 10, isBold = false, x = 0, y = 0
+    let cid: CidFont | undefined
     for (const line of stream.split(/\r?\n/)) {
       let m: RegExpExecArray | null
-      if ((m = /^\/(\S+)\s+([\d.]+)\s+Tf$/.exec(line))) { isBold = /Bold/i.test(m[1]); size = parseFloat(m[2]); continue }
+      if ((m = /^\/(\S+)\s+([\d.]+)\s+Tf$/.exec(line))) { isBold = /Bold/i.test(m[1]); size = parseFloat(m[2]); cid = embedded.get(m[1]); continue }
       if ((m = /^1 0 0 1 ([\d.-]+) ([\d.-]+) Tm$/.exec(line))) { x = parseFloat(m[1]); y = parseFloat(m[2]); continue }
       if ((m = /^<([0-9A-Fa-f]*)>\s*Tj$/.exec(line))) {
+        if (cid) { runs.push({ x, y, size, bold: isBold, text: cid.decode(m[1]), width: cid.width(m[1], size) }); continue }
         const text = fromHex(m[1])
         runs.push({ x, y, size, bold: isBold, text, width: (isBold ? bold : reg).widthOfTextAtSize(text, size) })
       }
     }
   }
   return { width: page.getWidth(), height: page.getHeight(), pageCount: doc.getPageCount(), runs }
+}
+
+/** The base font names embedded in a PDF (e.g. "Geist-Bold"), subset prefixes removed. */
+export async function embeddedFontNames(pdf: Uint8Array): Promise<string[]> {
+  const doc = await PDFDocument.load(pdf)
+  const fonts = doc.getPage(0).node.Resources()?.lookupMaybe(PDFName.of('Font'), PDFDict)
+  if (!fonts) return []
+  return [...fonts.values()].map(ref => doc.context.lookup(ref, PDFDict).lookupMaybe(PDFName.of('BaseFont'), PDFName)?.asString() ?? '')
+    .map(n => n.replace(/^\/([A-Z]{6}\+)?/, ''))
 }
 
 export interface LayoutProblem { kind: string; detail: string }

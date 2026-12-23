@@ -25,7 +25,9 @@ import { RATE_POLICY, checkPolicy }     from '@/lib/rateLimit/policies'
 import { getEventBySlug }               from '@/lib/firebase/firestore/events'
 import { buildQrValue, verifyTicketToken } from '@/lib/tickets/generate'
 import { generateTicketPdf } from '@/lib/tickets/pdf'
-import { brandedTicketPdfOrNull } from '@/lib/tickets/brandedTicket'
+import { brandedTicketPdfOrNull, resolveOrganizerBranding, LOGO_WAIT_MS } from '@/lib/tickets/brandedTicket'
+import { ticketTime } from '@/lib/tickets/ticketBranding'
+import { ticketPaymentDetails } from '@/lib/tickets/ticketPayment'
 import { publicTicketAccess, pdfStatusWord, TICKET_UNAVAILABLE } from '@/lib/tickets/publicTicketAccess'
 import { isValidDocId }       from '@/lib/attendee/listCursor'
 import type { RegistrationDocument }    from '@/lib/registrations/types'
@@ -51,6 +53,29 @@ function toIso(val: unknown): string | null {
     return (val as { toDate: () => Date }).toDate().toISOString()
   }
   return null
+}
+
+/** "17 Dec 2026" from a stored Timestamp, or '' — the one date style the ticket uses. */
+function dayOf(val: unknown): string {
+  const iso = toIso(val)
+  return iso ? new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''
+}
+
+/**
+ * RD-TICKET-PAYMENT — the organizer for the standard ticket's header: the event's organizer name, and the logo the
+ * organizer-branded ticket already resolves (event logo, else the account's; PNG/JPEG checked). A missing or unusable
+ * logo leaves the name alone; a missing name leaves the header to RegisterDesk. Never a reason to fail the ticket.
+ */
+async function headerOrganizer(event: unknown, name: string): Promise<{ name: string; logo: { bytes: Uint8Array; type: 'png' | 'jpeg' } | null } | null> {
+  if (!name) return null
+  try {
+    const b = await resolveOrganizerBranding(event, LOGO_WAIT_MS.pdf)
+    const m = b.ok ? /^data:image\/(png|jpeg);base64,(.+)$/.exec(b.organizer.logoDataUri) : null
+    return { name, logo: m ? { bytes: new Uint8Array(Buffer.from(m[2], 'base64')), type: m[1] as 'png' | 'jpeg' } : null }
+  } catch (err) {
+    console.error('[tickets/pdf] organizer logo unavailable — name only:', err instanceof Error ? err.name : 'error')
+    return { name, logo: null }
+  }
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -136,8 +161,10 @@ export async function GET(
   // Venue as one display string; the generator wraps it against real font metrics.
   const venueLabel = [venueName, venueCity].filter(Boolean).join(', ')
 
-  const registeredAt = toIso(reg.registeredAt)
-  const registeredOn = registeredAt ? new Date(registeredAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''
+  const registeredOn = dayOf(reg.registeredAt)
+  // RD-TICKET-PAYMENT — only what the stored, verified registration states (lib/tickets/ticketPayment); free → no section.
+  const payment = ticketPaymentDetails(reg, dayOf(reg.paidAt))
+  const organizerName = text(ed?.organizer?.name).trim()
 
   // ── Build PDF ─────────────────────────────────────────────────────────────
   // RD-TICKET-REDESIGN: the layout moved to lib/tickets/pdf.ts, mirroring how the receipt
@@ -153,19 +180,22 @@ export async function GET(
     pdfBytes = branded ?? await generateTicketPdf({
     qrValue,
     ticketCode:     access.ticketCode,
-    registrationId,
+    // RD-TICKET-PAYMENT — the registration id is not printed on the ticket, so it is not passed.
     // M2-10 — stored documents can lack these; the generator omits an absent value, never prints "undefined"
     attendeeName:   reg.attendee.name ?? '',
     passName:       text(reg.passName),
     eventName:      text(reg.eventName),
     ...(startDate ? { eventDate: fmt(startDate) } : {}),
-    ...(startTime ? { eventTime: startTime } : {}),
+    // RD-TICKET-MOBILE — 12-hour "10:00 AM" (the wizard stores "10:00"; an older "05:00 AM" is printed as stored)
+    ...(startTime ? { eventTime: ticketTime(startTime) } : {}),
     ...(venueLabel ? { venue: venueLabel } : {}),
     ...(registeredOn ? { registeredOn } : {}),
     // PL-A7 · P2-13 — the gate's verdict: a refunded / cancelled ticket prints its status and NO scannable QR.
     // M2-10 — and so does every other registration that is not a usable ticket (pending, rejected, waitlisted…).
     status:         pdfStatusWord(access, validity.pdfStatus),
     voided:         !access.usable,
+    organizer:      await headerOrganizer(event, organizerName),
+    payment,
     })
   } catch (err) {
     // Internal detail stays in the server log; the caller gets a generic answer.
