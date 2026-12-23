@@ -111,7 +111,8 @@ describe('RD-COMM-03 · sent, delivered and failed still mean what they meant', 
 
   it('delivered is written ONLY by a provider webhook, never by sending', () => {
     for (const [name, src] of [['ses', SES], ['resend', RESEND]] as const) {
-      expect(src, name).toContain("updateEmailLog(logId, 'delivered')")
+      // EMAIL-DELIV-1 — the SES webhook also passes the provider event (`, { providerEvent }`), so match the call's start.
+      expect(src, name).toContain("updateEmailLog(logId, 'delivered'")
       // A bounce already recorded must never be overwritten by a late delivery.
       expect(src, name).toContain("d.status !== 'failed'")
     }

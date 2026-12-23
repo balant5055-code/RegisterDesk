@@ -115,6 +115,7 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
   let emailFailureReason: string | undefined
   let emailDeliveryUnknown = false
   let emailSuppressed = false
+  let providerMessageId: string | undefined   // EMAIL-DELIV-1 — see sendConfirmationEmail
 
   try {
     const result = await notificationEngine.send(NotificationType.REGISTRATION_APPROVED, {
@@ -136,6 +137,7 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
       teamTickets,
     }, emailProviderName, { eventSlug: reg.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
+    providerMessageId = result.messageId || undefined
     if (!result.success) {
       emailFailureReason = result.error
       emailDeliveryUnknown = result.deliveryUnknown === true
@@ -165,6 +167,7 @@ export async function sendApprovalEmailOutcome(registrationId: string): Promise<
     subject:        `You're registered: ${reg.eventName}`,   // EMAIL-REL-1 — REGISTRATION_APPROVED renders the confirmation template's subject
     status:         emailStatus === 'sent' ? 'sent' : 'failed',
     provider:       emailProviderName,
+    providerMessageId,
     error:          emailFailureReason,
     registrationId,
     ...(emailDeliveryUnknown ? { deliveryUnknown: true } : {}),

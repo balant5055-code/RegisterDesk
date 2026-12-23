@@ -5,6 +5,21 @@ import { WHATSAPP_CAPACITY_REQUIRED } from '@/lib/communications/capacity'
 
 export type EmailLogStatus = 'queued' | 'sent' | 'delivered' | 'failed' | 'skipped'
 
+/**
+ * EMAIL-DELIV-1 — the last delivery event the provider reported for a log (the SES/SNS webhook). Kept beside `status`, not
+ * in it: `status` keeps its five values for every existing consumer, while this says WHY a 'failed' row failed (a hard
+ * bounce, an address on the SES suppression list) and records a complaint or a transient bounce, which do not fail it.
+ */
+export type ProviderEventKind = 'delivery' | 'bounce' | 'transient_bounce' | 'complaint'
+export interface ProviderEventRecord {
+  kind:           ProviderEventKind
+  bounceType?:    string   // SES: Permanent | Transient | Undetermined
+  bounceSubType?: string   // SES: General | NoEmail | Suppressed | OnAccountSuppressionList | MailboxFull | …
+  complaintType?: string   // SES complaintFeedbackType: abuse | fraud | not-spam | …
+  diagnostic?:    string   // the provider's SMTP status / diagnostic, truncated
+  at?:            string   // ISO time the provider reported for the event
+}
+
 export const EMAIL_LOG_STATUS_LABELS: Record<EmailLogStatus, string> = {
   queued:    'Queued',
   sent:      'Sent',
@@ -54,6 +69,9 @@ export interface EmailLog {
    * instead of asserting non-delivery. Absent on every existing row.
    */
   deliveryUnknown?:  boolean
+  /** EMAIL-DELIV-1 — see ProviderEventRecord. Absent until the provider reports an event. */
+  lastProviderEvent?: ProviderEventKind
+  providerEvent?:    ProviderEventRecord
   waStatus?:         WhatsAppDeliveryStatus
   deliveredAt?:      string   // ISO 8601
   readAt?:           string   // ISO 8601

@@ -11,7 +11,7 @@ import {
   ListOrdered,
   Scale,
   Rocket,
-  Banknote, GitCompareArrows, Award,
+  Banknote, GitCompareArrows, Award, MailWarning,
 } from 'lucide-react'
 
 // ─── Route constants ─────────────────────────────────────────────────────────
@@ -84,6 +84,8 @@ export const ROUTES = {
   ADMIN_WHATSAPP_TEMPLATES:    '/admin/whatsapp-templates',
   // Super Admin review of organizers' requests for a 3rd certificate design replacement.
   ADMIN_CERTIFICATE_REPLACEMENTS: '/admin/certificate-replacements',
+  // EMAIL-DELIV-1 · Super Admin recovery of failed emails (classified; safe, audited resend).
+  ADMIN_EMAIL_RECOVERY:        '/admin/email-recovery',
 
   // Dashboard
   DASHBOARD:                  '/dashboard',
@@ -302,6 +304,9 @@ export const ADMIN_SIDEBAR_NAV: AdminNavGroup[] = [
         description: "Channel health and providers", keywords: "provider health email whatsapp sms push status" },
       { label: 'Comms Usage',          href: ROUTES.ADMIN_COMMUNICATIONS,       icon: Radio,
         description: "Usage, failures, costs and broadcasts", keywords: "email whatsapp broadcast usage cost failure" },
+      // EMAIL-DELIV-1 · Super Admin ONLY — every API behind it uses requireSuperAdmin.
+      { label: 'Email Recovery',       href: ROUTES.ADMIN_EMAIL_RECOVERY,       icon: MailWarning,
+        description: "Failed emails, why they failed, and a safe resend", keywords: "email failed bounce suppression complaint resend retry ses delivery" },
       // WhatsApp Inbox (Phase 1c). Super Admin ONLY — every API behind it uses
       // resolveSuperAdminUid, so a claim-only admin who opens it gets the page's access-denied
       // state and no data. The admin nav has no per-item Super Admin gate to hide the row.

@@ -30,11 +30,13 @@ export async function sendRefundEmailForRefund(a: { registrationId: string; refu
   if (!notificationEngine.isAvailable(NotificationChannel.EMAIL, emailProviderName)) return { kind: 'skip', reason: 'email_not_configured' }
   const branding = resolveEmailBranding(await loadOrganizerEmailBranding(reg.organizerUid))
   let outcome: AttendeeEmailOutcome
+  let providerMessageId: string | undefined   // EMAIL-DELIV-1 — so the delivery webhook finds this row
   try {
     const result = await notificationEngine.send(NotificationType.REFUND_SUCCESS, {
       to: reg.attendee.email, attendeeName: reg.attendee.name, eventName: reg.eventName, ticketCode: reg.ticketCode,
       passName: reg.passName, refundAmount: a.amountPaise, refundId: a.refundId, branding,
     }, emailProviderName, { eventSlug: reg.eventSlug })
+    providerMessageId = result.messageId || undefined
     outcome = result.success ? { kind: 'sent' }
       : result.suppressed ? { kind: 'suppressed' }
       : result.deliveryUnknown ? { kind: 'unknown' }
@@ -46,7 +48,9 @@ export async function sendRefundEmailForRefund(a: { registrationId: string; refu
     organizerUid: reg.organizerUid, eventId: reg.eventSlug, eventSlug: reg.eventSlug, eventName: reg.eventName,
     templateKey: 'refund_confirmed', recipientEmail: reg.attendee.email, recipientName: reg.attendee.name,
     subject: `Refund confirmed for ${reg.eventName}`, status: outcome.kind === 'sent' ? 'sent' : 'failed',
-    provider: emailProviderName, registrationId: a.registrationId,
+    provider: emailProviderName, registrationId: a.registrationId, providerMessageId,
+    // EMAIL-DELIV-1 — WHY it was not sent (a suppressed address is never resent; it used to be stored without a reason)
+    ...(outcome.kind === 'suppressed' ? { error: 'Recipient is suppressed' } : outcome.kind === 'failed' ? { error: outcome.error } : {}),
     ...(outcome.kind === 'unknown' ? { deliveryUnknown: true } : {}),
   })
   return outcome
@@ -67,6 +71,10 @@ export async function sendRefundEmail(registrationId: string): Promise<void> {
   }
 
   let emailStatus: 'sent' | 'failed' = 'failed'
+  // EMAIL-DELIV-1 — the message id, the reason and an ambiguous result are logged (the row used to carry none of them).
+  let providerMessageId: string | undefined
+  let emailFailureReason: string | undefined
+  let emailDeliveryUnknown = false
   const branding = resolveEmailBranding(await loadOrganizerEmailBranding(reg.organizerUid))   // RD-PRODUCT-01C
 
   try {
@@ -81,10 +89,14 @@ export async function sendRefundEmail(registrationId: string): Promise<void> {
       branding,
     }, emailProviderName, { eventSlug: reg.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
+    providerMessageId = result.messageId || undefined
     if (!result.success) {
+      emailFailureReason = result.error
+      emailDeliveryUnknown = result.deliveryUnknown === true
       console.error(`[refund-email] Failed for ${registrationId}:`, result.error)
     }
   } catch (err) {
+    emailFailureReason = err instanceof Error ? err.message : 'Unknown error'
     console.error(`[refund-email] Unexpected error for ${registrationId}:`, err)
   }
 
@@ -99,6 +111,9 @@ export async function sendRefundEmail(registrationId: string): Promise<void> {
     subject:        `Refund confirmed for ${reg.eventName}`,
     status:         emailStatus === 'sent' ? 'sent' : 'failed',
     provider:       emailProviderName,
+    providerMessageId,
+    error:          emailFailureReason,
     registrationId,
+    ...(emailDeliveryUnknown ? { deliveryUnknown: true } : {}),
   })
 }

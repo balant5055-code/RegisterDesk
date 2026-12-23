@@ -212,6 +212,8 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
   // log, which the manual retry then refuses to resend blindly.
   let emailDeliveryUnknown = false
   let emailSuppressed = false
+  // EMAIL-DELIV-1 — the SES MessageId, stored on the log so the delivery webhook updates THIS message's row.
+  let providerMessageId: string | undefined
 
   try {
     const result = await notificationEngine.send(NotificationType.REGISTRATION_CONFIRMATION, {
@@ -238,6 +240,7 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
     }, emailProviderName, { eventSlug: eventSlug })
 
     emailStatus = result.success ? 'sent' : 'failed'
+    providerMessageId = result.messageId || undefined
     if (!result.success) {
       emailFailureReason = result.error
       emailDeliveryUnknown = result.deliveryUnknown === true
@@ -271,6 +274,7 @@ async function sendConfirmationEmailOnly(args: ConfirmationEmailArgs): Promise<A
     subject:        `You're registered: ${eventName}`,   // EMAIL-REL-1 — the subject REGISTRATION_CONFIRMATION renders (templates/registration.ts)
     status:         emailStatus === 'sent' ? 'sent' : 'failed',
     provider:       emailProviderName,
+    providerMessageId,
     error:          emailFailureReason,
     registrationId,
     ...(emailDeliveryUnknown ? { deliveryUnknown: true } : {}),

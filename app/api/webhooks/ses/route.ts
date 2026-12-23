@@ -17,7 +17,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import crypto from 'crypto'
 import { Timestamp } from 'firebase-admin/firestore'
 import { adminDb }              from '@/lib/firebase/admin'
-import { updateEmailLog }       from '@/lib/email-logs/write'
+import { updateEmailLog, providerEventFields } from '@/lib/email-logs/write'
+import type { ProviderEventRecord } from '@/lib/email-logs/types'
 import { addToSuppressionList, suppressEmailPlatformWide } from '@/lib/firebase/firestore/emailSuppressionList'
 import { applyCertificateEmailEvent } from '@/lib/certificates/emailEvents'
 import { snsUrl, isValidSigningCertUrl, allowedSesTopics, snsSignatureAlgorithm } from '@/lib/email/snsSecurity'
@@ -87,7 +88,7 @@ async function verifySnsSignature(msg: Record<string, unknown>): Promise<boolean
 interface SesEvent {
   notificationType?: string   // 'Bounce' | 'Complaint' | 'Delivery'
   eventType?:        string   // some SES configs use eventType instead
-  mail?:      { messageId?: string; destination?: string[] }
+  mail?:      { messageId?: string; destination?: string[]; timestamp?: string }
   bounce?: {
     bounceType?:    string    // 'Permanent' | 'Transient' | 'Undetermined'
     bounceSubType?: string    // 'General' | 'NoEmail' | 'Suppressed' | …
@@ -105,9 +106,26 @@ interface SesEvent {
 
 /** SES diagnostic for one recipient, truncated so a provider string cannot bloat the doc. */
 function diagnosticFor(event: SesEvent, address: string): string | undefined {
-  const hit = event.bounce?.bouncedRecipients?.find(r => r.emailAddress === address)
+  // EMAIL-DELIV-1 — case-insensitive: the log stores the address as the sender wrote it, SES may report it differently.
+  const a = address.trim().toLowerCase()
+  const hit = event.bounce?.bouncedRecipients?.find(r => (r.emailAddress ?? '').trim().toLowerCase() === a)
   const raw = hit?.diagnosticCode ?? hit?.status
   return raw ? String(raw).slice(0, 300) : undefined
+}
+
+/** EMAIL-DELIV-1 — what this SES event says about ONE recipient's message, for the log (see ProviderEventRecord). */
+function providerEventFor(event: SesEvent, kind: string, isPermanent: boolean, address: string | undefined): ProviderEventRecord {
+  if (kind === 'Delivery') return { kind: 'delivery', at: event.mail?.timestamp }
+  if (kind === 'Complaint') {
+    return { kind: 'complaint', complaintType: event.complaint?.complaintFeedbackType, at: event.complaint?.timestamp }
+  }
+  return {
+    kind:          isPermanent ? 'bounce' : 'transient_bounce',
+    bounceType:    event.bounce?.bounceType,
+    bounceSubType: event.bounce?.bounceSubType,
+    diagnostic:    address ? diagnosticFor(event, address) : undefined,
+    at:            event.bounce?.timestamp,
+  }
 }
 
 type LogData = { organizerUid?: string; recipientEmail?: string; status?: string }
@@ -118,18 +136,28 @@ type LogData = { organizerUid?: string; recipientEmail?: string; status?: string
  * the newest such log per address. It used to update EVERY log for the address (up to the query
  * limit), so one bounce flipped an organizer's unrelated historical messages to failed.
  */
-function newestUnlinked<T extends FirebaseFirestore.QueryDocumentSnapshot>(docs: T[]): T | null {
+/**
+ * EMAIL-DELIV-1 — when SES says when the message was sent (mail.timestamp), the fallback also requires the log to have
+ * been written around then: a log is written right after the send, so an unlinked log from another day is provably a
+ * different message (before, a bounce of today's message could flip last month's unlinked log to failed).
+ */
+const FALLBACK_BEFORE_MS = 5 * 60_000
+const FALLBACK_AFTER_MS  = 30 * 60_000
+function newestUnlinked<T extends FirebaseFirestore.QueryDocumentSnapshot>(docs: T[], mailMs: number | null): T | null {
   let best: T | null = null, bestMs = -1
   for (const d of docs) {
     const x = d.data() as { providerMessageId?: unknown; createdAt?: { toMillis?: () => number } }
     if (typeof x.providerMessageId === 'string' && x.providerMessageId) continue
     const ms = typeof x.createdAt?.toMillis === 'function' ? x.createdAt.toMillis() : 0
+    if (mailMs !== null && (ms < mailMs - FALLBACK_BEFORE_MS || ms > mailMs + FALLBACK_AFTER_MS)) continue
     if (ms >= bestMs) { best = d; bestMs = ms }
   }
   return best
 }
 
-async function matchLogs(messageId: string, recipients: string[]): Promise<Map<string, LogData>> {
+async function matchLogs(messageId: string, recipients: string[], mailTimestamp?: string): Promise<Map<string, LogData>> {
+  const parsed = mailTimestamp ? Date.parse(mailTimestamp) : NaN
+  const mailMs = Number.isFinite(parsed) ? parsed : null
   const col = adminDb.collection('emailLogs')
   const matched = new Map<string, LogData>()
   if (messageId) {
@@ -139,7 +167,7 @@ async function matchLogs(messageId: string, recipients: string[]): Promise<Map<s
   if (matched.size === 0) {
     for (const email of recipients.slice(0, 5)) {
       const snap = await col.where('recipientEmail', '==', email).limit(LOG_QUERY_LIMIT).get()
-      const d = newestUnlinked(snap.docs.filter(x => (x.data() as { provider?: unknown }).provider !== 'resend'))
+      const d = newestUnlinked(snap.docs.filter(x => (x.data() as { provider?: unknown }).provider !== 'resend'), mailMs)
       if (d) matched.set(d.id, d.data() as LogData)
     }
   }
@@ -286,13 +314,17 @@ async function handleNotification(sns: Record<string, unknown>): Promise<NextRes
     // fallback is not used (it would mark some unrelated message to the same person as failed).
     const certificate = await certificateEvent(messageId, kind === 'Complaint' ? 'delivered' : isPermanent ? 'bounced' : null)
     if (certificate && isPermanent) await addToSuppressionList(certificate.email, certificate.organizerUid, reason).catch(() => { /* best-effort */ })
-    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients)
+    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients, event.mail?.timestamp)
     for (const [logId, d] of matched) {
       // RD-INTEG — only a PERMANENT bounce is a failed delivery. A transient bounce (mailbox
       // full, throttled) is retried by SES, and a complaint means the mail WAS delivered: both
       // are recorded on the log without turning it into "Failed".
-      if (isPermanent && kind === 'Bounce') await updateEmailLog(logId, 'failed', { error: reason })
-      else await adminDb.collection('emailLogs').doc(logId).update({ lastProviderEvent: kind === 'Complaint' ? 'complaint' : 'transient_bounce' }).catch(() => { /* best-effort */ })
+      // EMAIL-DELIV-1 — `error` stays 'bounce' (analytics counts it); WHY it bounced (bounce type and sub-type —
+      // OnAccountSuppressionList = the address is on the SES account suppression list — and the SMTP diagnostic) is kept
+      // in providerEvent, so the failure can be classified and is never resent blindly.
+      const pe = providerEventFor(event, kind, isPermanent, d.recipientEmail)
+      if (isPermanent && kind === 'Bounce') await updateEmailLog(logId, 'failed', { error: reason, providerEvent: pe })
+      else await adminDb.collection('emailLogs').doc(logId).update(providerEventFields(pe)).catch(() => { /* best-effort */ })
       if (isPermanent && d.recipientEmail && d.organizerUid) {
         await addToSuppressionList(d.recipientEmail, d.organizerUid, reason).catch(() => { /* best-effort */ })
       }
@@ -306,9 +338,9 @@ async function handleNotification(sns: Record<string, unknown>): Promise<NextRes
   if (kind === 'Delivery') {
     const recipients = event.delivery?.recipients ?? event.mail?.destination ?? []
     const certificate = await certificateEvent(messageId, 'delivered')
-    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients)
+    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients, event.mail?.timestamp)
     for (const [logId, d] of matched) {
-      if (d.status !== 'failed') await updateEmailLog(logId, 'delivered')   // never override a bounce
+      if (d.status !== 'failed') await updateEmailLog(logId, 'delivered', { providerEvent: providerEventFor(event, kind, false, d.recipientEmail) })   // never override a bounce
     }
     return NextResponse.json({ ok: true, kind, matched: matched.size })
   }

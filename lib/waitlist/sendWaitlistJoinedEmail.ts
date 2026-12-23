@@ -19,6 +19,9 @@ export async function sendWaitlistJoinedEmail(
 
   let emailStatus: 'sent' | 'failed' = 'failed'
   let emailFailureReason: string | undefined
+  // EMAIL-DELIV-1 — the message id (delivery webhook) and an ambiguous result (never resent blindly) are logged.
+  let providerMessageId: string | undefined
+  let emailDeliveryUnknown = false
 
   try {
     const result = await notificationEngine.send(NotificationType.WAITLIST_JOINED, {
@@ -29,7 +32,8 @@ export async function sendWaitlistJoinedEmail(
       eventPageUrl,
     }, emailProviderName, { eventSlug: entry.eventSlug })
     emailStatus = result.success ? 'sent' : 'failed'
-    if (!result.success) emailFailureReason = result.error
+    providerMessageId = result.messageId || undefined
+    if (!result.success) { emailFailureReason = result.error; emailDeliveryUnknown = result.deliveryUnknown === true }
   } catch (err) {
     emailFailureReason = err instanceof Error ? err.message : 'Unknown error'
     console.error(`[waitlist-joined-email] Unexpected error for ${entry.id}:`, err)
@@ -47,7 +51,9 @@ export async function sendWaitlistJoinedEmail(
     subject:        `You're on the waitlist for ${entry.eventName}`,
     status:         emailStatus === 'sent' ? 'sent' : 'failed',
     provider:       emailProviderName,
+    providerMessageId,
     error:          emailFailureReason,
+    ...(emailDeliveryUnknown ? { deliveryUnknown: true } : {}),
   }).catch(() => undefined)
   return emailStatus
 }

@@ -63,21 +63,31 @@ export const EMAIL_PROVIDER_NAME: EmailProviderName = DEFAULT_EMAIL_PROVIDER
 // undefined = not yet resolved · null = that provider is not configured.
 const _cache = new Map<EmailProviderName, EmailProvider | null>()
 
-/** Builds the SES transport, or null when no verified sender is configured. */
-function buildSesProvider(): EmailProvider | null {
-  // No verified sender ⇒ email is disabled (all sends are skipped silently).
-  if (!SES_FROM_EMAIL) return null
+// EMAIL-DELIV-1 — ONE SES client per process, shared by the transport and the read-only suppression lookup
+// (lib/email/sesSuppression), so both use exactly the same region and credentials.
+let _sesClient: SESv2Client | null | undefined
 
+/** The SES client, or null when no verified sender is configured (SES email disabled). */
+export function getSesClient(): SESv2Client | null {
+  if (_sesClient !== undefined) return _sesClient
+  // No verified sender ⇒ email is disabled (all sends are skipped silently).
+  if (!SES_FROM_EMAIL) return (_sesClient = null)
   // Explicit static credentials when provided; otherwise fall back to the SDK's
   // default credential chain (IAM role / instance profile). maxAttempts: 1
   // disables the SDK's built-in retries — retry is out of scope for this phase.
-  const client = new SESv2Client({
+  return (_sesClient = new SESv2Client({
     region:      AWS_REGION || SES_REGION,
     maxAttempts: 1,
     ...(AWS_ACCESS_KEY_ID && AWS_SECRET_ACCESS_KEY
       ? { credentials: { accessKeyId: AWS_ACCESS_KEY_ID, secretAccessKey: AWS_SECRET_ACCESS_KEY } }
       : {}),
-  })
+  }))
+}
+
+/** Builds the SES transport, or null when no verified sender is configured. */
+function buildSesProvider(): EmailProvider | null {
+  const client = getSesClient()
+  if (!client || !SES_FROM_EMAIL) return null
 
   reportSenderProblem('ses', SES_FROM_EMAIL)
   return new SESProvider(client, SES_FROM_EMAIL, SES_FROM_NAME || 'RegisterDesk')

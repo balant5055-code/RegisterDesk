@@ -3,7 +3,7 @@
 
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { adminDb }     from '@/lib/firebase/admin'
-import type { WriteEmailLogInput, EmailLogStatus } from './types'
+import type { WriteEmailLogInput, EmailLogStatus, ProviderEventRecord } from './types'
 import { recipientPhoneKeyFields } from '@/lib/whatsapp/recipientKey'
 
 const COLLECTION = 'emailLogs'
@@ -49,6 +49,8 @@ export async function updateEmailLog(
     providerMessageId?: string; error?: string; deliveryUnknown?: boolean
     /** EMAIL-REL-1 — one entry appended to the log's `retries` history (who retried, how, with what outcome). */
     retry?: { by: string; via: 'outbox'; outcome: string; outboxId?: string }
+    /** EMAIL-DELIV-1 — the provider's delivery event (webhook): stored as `providerEvent` + `lastProviderEvent`. */
+    providerEvent?: ProviderEventRecord
   },
 ): Promise<void> {
   if (!logId) return
@@ -60,9 +62,17 @@ export async function updateEmailLog(
       // RD-COMMS-P2-D — set only when the provider gave no definite answer (never cleared here).
       ...(opts?.deliveryUnknown   ? { deliveryUnknown:   true                   } : {}),
       ...(opts?.retry ? { retries: FieldValue.arrayUnion({ ...opts.retry, at: Timestamp.now() }) } : {}),
+      ...(opts?.providerEvent ? providerEventFields(opts.providerEvent) : {}),
       updatedAt: FieldValue.serverTimestamp(),
     })
   } catch (err) {
     console.error('[emailLogs] update failed:', err)
   }
+}
+
+/** EMAIL-DELIV-1 — the fields a provider event writes on a log (never an undefined value: the Admin SDK rejects it). */
+export function providerEventFields(e: ProviderEventRecord): { lastProviderEvent: ProviderEventRecord['kind']; providerEvent: Record<string, string> } {
+  const providerEvent: Record<string, string> = {}
+  for (const [k, v] of Object.entries(e)) if (typeof v === 'string' && v) providerEvent[k] = v
+  return { lastProviderEvent: e.kind, providerEvent }
 }

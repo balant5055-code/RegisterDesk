@@ -104,6 +104,7 @@ describe('coverage: every sender checks', () => {
       'lib/broadcasts/send.ts': 'resolves the provider for the job; lib/broadcasts/emailJob sends',
       'app/api/organizer/broadcasts/test/route.ts': 'a test message to the operator’s own address',
       'lib/certificates/deliveryJob.ts': 'only says whether email can be used; lib/certificates/email sends',
+      'lib/email-recovery/server.ts': 'only says whether the SES suppression list applies; the outbox delivery (sendConfirmationEmail) sends, with the event',
     }
     const users = all.filter(([, s]) => s.includes('resolveEventEmailProvider(')).map(([f]) => f)
     expect(users.length).toBeGreaterThan(15)
