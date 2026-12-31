@@ -153,8 +153,9 @@ describe('source contracts', () => {
   })
   it('recipient sources: the ONE admin alert inbox under the source key "admin" — the same recipient as superAdminRecipients', () => {
     const r = src('lib/notifications/superAdminRecipients.ts')
-    expect(r).toContain('return [{ key: ADMIN_ALERT_RECIPIENT_KEY, email: ADMIN_ALERT_EMAIL }]')
-    expect(r).toContain('return [ADMIN_ALERT_EMAIL]')
+    // RD-NOTIFY-ADMIN-02 — both read the validating helper
+    expect(r).toContain('return to ? [{ key: ADMIN_ALERT_RECIPIENT_KEY, email: to }] : []')
+    expect(r).toContain('return to ? [to] : []')
     expect(src('lib/notifications/adminAlertRecipient.ts')).toContain("export const ADMIN_ALERT_RECIPIENT_KEY = 'admin'")
   })
 })

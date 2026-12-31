@@ -29,6 +29,7 @@ export type AdminNotificationKind =
   | 'support_ticket'        // RD-SUPPORT-01 — a support ticket opened, replied to or reopened by an organizer
   | 'whatsapp_template'     // RD-WA-TEMPLATES-01 — a WhatsApp template awaits review, failed submission, or Meta rejected / paused it
   | 'certificate_replacement' // an organizer asked for a 3rd design replacement of a certificate (lib/certificates/replacementRequests)
+  | 'ops_critical_alert'      // RD-NOTIFY-ADMIN-02 — a NEW critical operations alert set (lib/operations/alertDelivery), once per incident
 
 export interface AdminNotificationInput {
   dedupeId: string

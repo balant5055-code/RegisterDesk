@@ -6,7 +6,7 @@
 //                mid-send stops, and the takeover neither repeats the in-flight recipient nor the
 //                ones already delivered · a crash after the provider accepted (in-flight left
 //                behind) is settled 'unconfirmed', never re-sent · ambiguous answers stay unconfirmed
-//   recipients · RD-NOTIFY-ADMIN-01 — admin alerts go to admin@registerdesk.com ONLY (not the support inbox,
+//   recipients · RD-NOTIFY-ADMIN-01 — admin alerts go to admin@registerdesk.in ONLY (not the support inbox,
 //                not the ADMIN_UIDS accounts); mailbox canonicalisation (Gmail dots, +tags, googlemail.com,
 //                case) is still what the outbox de-duplicates by. The outbox-mechanics cases pass an explicit
 //                two-recipient list (h.recipients) — the outbox still delivers multi-recipient messages.
@@ -41,7 +41,7 @@ vi.mock('@/lib/notifications/superAdminRecipients', async orig => {
   const real = await orig<typeof import('@/lib/notifications/superAdminRecipients')>()
   return { ...real, superAdminRecipients: async () => h.recipients ?? real.superAdminRecipients() }
 })
-const ADMIN_INBOX = 'admin@registerdesk.com'
+const ADMIN_INBOX = 'admin@registerdesk.in'
 /** Two recipients for the outbox mechanics (the spellings the old support + admin pair used). */
 const TWO = ['QA.Support+Desk@googlemail.com', 'QA.Admin@gmail.com']
 vi.mock('@/lib/notifications', async orig => {
@@ -145,7 +145,7 @@ describeEmu('duplicate emails — outbox, recipients, support tickets, payout pr
   }, T)
 
   // ── recipients ──
-  it('admin alerts have ONE recipient, admin@registerdesk.com; mailbox canonicalisation is unchanged', async () => {
+  it('admin alerts have ONE recipient, admin@registerdesk.in; mailbox canonicalisation is unchanged', async () => {
     const { superAdminRecipients, canonicalMailbox } = await import('@/lib/notifications/superAdminRecipients')
     expect(canonicalMailbox('Bala.NT5055+ops@GoogleMail.com')).toBe('balant5055@gmail.com')
     expect(canonicalMailbox('team+x@example.org')).toBe('team@example.org')

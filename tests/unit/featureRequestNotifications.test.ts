@@ -41,12 +41,12 @@ describe('Super Admin recipients', () => {
     ]
   })
 
-  // RD-NOTIFY-ADMIN-01 (owner decision 2026-12-22) — every admin alert goes to ONE address, admin@registerdesk.com:
+  // RD-NOTIFY-ADMIN-01 (owner decision 2026-12-22) — every admin alert goes to ONE address, admin@registerdesk.in:
   // not the support inbox, not each ADMIN_UIDS account (the support inbox forwards to an admin, so both meant two copies).
-  it('exactly one recipient, admin@registerdesk.com — the support inbox and ADMIN_UIDS accounts are not emailed', async () => {
+  it('exactly one recipient, admin@registerdesk.in — the support inbox and ADMIN_UIDS accounts are not emailed', async () => {
     vi.stubEnv('ADMIN_UIDS', ' a1, a2 ,a3,a4,a1,ghost')
     const list = await superAdminRecipients()
-    expect(list).toEqual(['admin@registerdesk.com'])
+    expect(list).toEqual(['admin@registerdesk.in'])
     expect(h.asked).toEqual([])                                   // no Auth lookup of admin accounts any more
     expect(list.join()).not.toMatch(/support@|admin\.one@|off@|claim@/)
     vi.unstubAllEnvs()
@@ -56,10 +56,10 @@ describe('Super Admin recipients', () => {
     h.supportEmail = 'Support.Desk@gmail.com'
     h.users = [{ uid: 'a1', email: 'supportdesk+admin@googlemail.com' }, { uid: 'a2', email: 'two@rd.test' }]
     vi.stubEnv('ADMIN_UIDS', 'a1,a2')
-    expect(await superAdminRecipients()).toEqual(['admin@registerdesk.com'])
+    expect(await superAdminRecipients()).toEqual(['admin@registerdesk.in'])
     vi.stubEnv('ADMIN_UIDS', '')
     h.supportEmail = undefined
-    expect(await superAdminRecipients()).toEqual(['admin@registerdesk.com'])
+    expect(await superAdminRecipients()).toEqual(['admin@registerdesk.in'])
     vi.unstubAllEnvs()
   })
 

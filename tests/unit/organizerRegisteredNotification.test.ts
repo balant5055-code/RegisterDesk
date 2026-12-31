@@ -119,8 +119,11 @@ describe('I · rendering', () => {
 describe('H · recipient', () => {
   it('is the ONE admin alert inbox (RD-NOTIFY-ADMIN-01), never an address typed into the route', () => {
     const src = code(ROUTE)
-    expect(src).toContain("import { ADMIN_ALERT_EMAIL } from '@/lib/notifications/adminAlertRecipient'")
-    expect(src).toContain('to:               ADMIN_ALERT_EMAIL,')
+    // RD-NOTIFY-ADMIN-02 — through the validating helper; no send when it refuses the configured address
+    expect(src).toContain("import { adminAlertRecipient, ADMIN_ALERT_RECIPIENT_KEY } from '@/lib/notifications/adminAlertRecipient'")
+    expect(src).toContain('const adminTo = adminAlertRecipient()')
+    expect(src).toContain('if (outcome.activated && adminTo) {')
+    expect(src).toContain('to:               adminTo,')
     expect(src).not.toContain('branding.supportEmail')
     // no literal address in the route or the template
     for (const f of [ROUTE, 'lib/notifications/templates/organizer.ts']) {

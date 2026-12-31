@@ -317,8 +317,8 @@ describeEmu('Event-wise Wallet · capacity, photos, valuation, refund-all, notif
       }
       expect(status).toBe('sent')
       expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASED').map(s => s.to)).toEqual([`${P}@example.test`])
-      // RD-NOTIFY-ADMIN-01 — admin@registerdesk.com only: the support inbox and the Super Admin accounts above are NOT emailed
-      expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASE_ADMIN').map(s => s.to.toLowerCase())).toEqual(['admin@registerdesk.com'])
+      // RD-NOTIFY-ADMIN-01 — admin@registerdesk.in only: the support inbox and the Super Admin accounts above are NOT emailed
+      expect(h.sends.filter(s => s.type === 'SERVICE_PURCHASE_ADMIN').map(s => s.to.toLowerCase())).toEqual(['admin@registerdesk.in'])
       expect(h.sends.map(s => s.to.toLowerCase())).not.toContain(support.toLowerCase())
     } finally {
       process.env.ADMIN_UIDS = prevAdmins

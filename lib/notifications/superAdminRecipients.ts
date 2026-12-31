@@ -8,7 +8,9 @@
 // unchanged; only the list they return changed. ADMIN_UIDS still decides who IS a Super Admin — it no longer decides
 // who is emailed.
 
-import { ADMIN_ALERT_EMAIL, ADMIN_ALERT_RECIPIENT_KEY } from './adminAlertRecipient'
+// RD-NOTIFY-ADMIN-02 — read through adminAlertRecipient(): an address outside the platform's own mail domains yields NO
+// recipient (the outbox then records "no recipient email address" and retries — visible, never mailed elsewhere).
+import { adminAlertRecipient, ADMIN_ALERT_RECIPIENT_KEY } from './adminAlertRecipient'
 
 // Re-exported for callers that already import them from here.
 export { canonicalMailbox, uniqueMailboxes } from './mailbox'
@@ -20,9 +22,10 @@ export interface SuperAdminRecipientSource {
   email: string
 }
 
-/** The admin alert recipients: exactly one, ADMIN_ALERT_EMAIL. */
+/** The admin alert recipients: exactly one, ADMIN_ALERT_EMAIL — or none when it is not on a platform domain. */
 export async function superAdminRecipients(): Promise<string[]> {
-  return [ADMIN_ALERT_EMAIL]
+  const to = adminAlertRecipient()
+  return to ? [to] : []
 }
 
 /**
@@ -30,5 +33,6 @@ export async function superAdminRecipients(): Promise<string[]> {
  * recipient mode (the service-purchase admin email), whose delivery records carry this key instead of the address.
  */
 export async function superAdminRecipientSources(): Promise<SuperAdminRecipientSource[]> {
-  return [{ key: ADMIN_ALERT_RECIPIENT_KEY, email: ADMIN_ALERT_EMAIL }]
+  const to = adminAlertRecipient()
+  return to ? [{ key: ADMIN_ALERT_RECIPIENT_KEY, email: to }] : []
 }

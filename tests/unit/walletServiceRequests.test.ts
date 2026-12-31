@@ -316,7 +316,7 @@ describe('purchase notifications', () => {
     // RD-NOTIFY-ADMIN-01 — Super Admin email = the ONE admin alert inbox (never the legacy admin:true claim).
     // RD-NOTIFY-01 — the resolver moved to its own module (shared with the outbox); servicePurchase uses it.
     const r = code('lib/notifications/superAdminRecipients.ts')
-    expect(r).toContain('return [ADMIN_ALERT_EMAIL]')
+    expect(r).toContain('return to ? [to] : []')   // RD-NOTIFY-ADMIN-02 — through the validating helper
     expect(r).not.toMatch(/customClaims|\.admin === true/)
     expect(n).toContain("import { superAdminRecipients } from './superAdminRecipients'")
     expect(n).toContain('if (!o.exists) stageOutboxMessage(tx, message)')

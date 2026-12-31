@@ -66,6 +66,7 @@ import { ATTENDEE_RECIPIENT_KEY, readAttendeeAudience, scrubPersonalData, type A
 import type { AttendeeEmailOutcome } from '@/lib/registrations/sendConfirmationEmail'
 import { isOrganizerNoticeTemplate, type OrganizerNoticeTemplate, type NoticeRef } from './organizerNotice'
 import { canonicalJson, deferOutboxReplay } from './replay'
+import { recordPlatformEmailAttempt } from './platformEmailDelivery'
 import type { DeadlineResultFlags } from './engine'
 import { captureError } from '@/lib/monitoring/sentry'
 
@@ -150,6 +151,8 @@ function outboxDoc(m: OutboxMessageInput): Record<string, unknown> {
     ...(isAdminPurchaseTemplate(m.audience, m.template) ? { template: m.template, templateRef: m.templateRef ?? {} } : {}),
     ...(m.recipientKeying === 'source' ? { recipientKeying: 'source' } : {}),
     ...(m.feedMirror === false ? { feedMirror: false } : {}),
+    // RD-NOTIFY-ADMIN-02 — the notice type, for its platform delivery record (not an immutable/conflict field)
+    ...(m.audience.kind === 'super_admins' && m.adminKind ? { adminKind: m.adminKind } : {}),
     status: 'pending', attempts: 0, delivered: {}, skipped: {}, lastError: null,
     nextAttemptAt: Timestamp.now(), createdAt: FieldValue.serverTimestamp(),
   }
@@ -359,7 +362,7 @@ export async function deliverOutboxMessage(id: string, now = Date.now(), deadlin
       audience: OutboxAudience; subject: string; heading: string; intro: string; facts: OutboxFact[]
       path: string; ctaLabel: string; attempts?: number; delivered?: Record<string, boolean>
       skipped?: Record<string, SkipReason>; leaseId?: string; template?: OutboxTemplate; templateRef?: NoticeRef
-      recipientKeying?: string
+      recipientKeying?: string; adminKind?: string
     }
     const d = (await r.get()).data() as Doc
     // PL-A8B — an attendee message: one pseudo-recipient, personal data read at delivery (never stored here)
@@ -471,11 +474,17 @@ export async function deliverOutboxMessage(id: string, now = Date.now(), deadlin
       if (go === 'settled') continue
       // 3. Send OUTSIDE any transaction; record the outcome and clear the in-flight mark together.
       let outcome: Record<string, unknown>
+      // RD-NOTIFY-ADMIN-02 — a Super Admin email gets a platform delivery record (MessageId kept; "accepted" is never
+      // "delivered"). Best-effort: it never changes the outcome below, which alone drives this message's idempotency.
+      const track = d.audience.kind === 'super_admins'
+        ? { source: 'outbox' as const, sourceId: id, recipientKey: key, recipientEmail: email, kind: d.adminKind ?? 'super_admin_notice', subject: d.subject ?? '' }
+        : null
       try {
         const sendOpts = deadlineAt !== undefined ? { deadlineAt } : undefined
         const res = plan
           ? await notificationEngine.send(plan.type, { ...plan.payload, to: email } as never, undefined, sendOpts)
           : await notificationEngine.send(NotificationType.CUSTOM_EMAIL, { to: email, subject: d.subject, html }, undefined, sendOpts)
+        if (track) await recordPlatformEmailAttempt(track, res as never)
         if (res && (res as DeadlineResultFlags).deferred) {
           // The engine did NOT call the provider (the deadline left too little time): not attempted — clear the
           // in-flight mark and stop; the recipient stays due for the next run.
@@ -488,6 +497,7 @@ export async function deliverOutboxMessage(id: string, now = Date.now(), deadlin
         } else outcome = { [`delivered.${key}`]: true }
       } catch (e) {
         errors.push(`${who(email)}: ${scrubbed(e instanceof Error ? e.message : 'send failed')}`); outcome = {}
+        if (track) await recordPlatformEmailAttempt(track, null, e)
       }
       await r.update({ ...outcome, [`inflight.${key}`]: FieldValue.delete() })
       if (deferredStop) break

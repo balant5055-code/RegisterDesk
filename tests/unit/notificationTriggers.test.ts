@@ -74,11 +74,12 @@ describe('RD-NOTIFY-01 · delivery plumbing', () => {
   })
   it('Super Admin recipients = the ONE admin alert inbox (RD-NOTIFY-ADMIN-01), defined in one module only', () => {
     const r = read('lib/notifications/superAdminRecipients.ts')
-    expect(r).toContain("import { ADMIN_ALERT_EMAIL, ADMIN_ALERT_RECIPIENT_KEY } from './adminAlertRecipient'")
-    expect(r).toContain('return [ADMIN_ALERT_EMAIL]')
+    // RD-NOTIFY-ADMIN-02 — through the validating helper (null = refused, never a fallback address)
+    expect(r).toContain("import { adminAlertRecipient, ADMIN_ALERT_RECIPIENT_KEY } from './adminAlertRecipient'")
+    expect(r).toContain('return to ? [to] : []')
     expect(r).not.toContain('getBrandingConfig()')                 // the support inbox is no longer an admin recipient
     expect(r).not.toContain('process.env.ADMIN_UIDS')               // nor is each Super Admin account
-    expect(read('lib/notifications/adminAlertRecipient.ts')).toContain("export const ADMIN_ALERT_EMAIL = 'admin@registerdesk.com'")
+    expect(read('lib/notifications/adminAlertRecipient.ts')).toContain("export const ADMIN_ALERT_EMAIL = 'admin@registerdesk.in'")
     expect(read('lib/notifications/outbox.ts')).not.toMatch(/['"][^'"\s]+@[^'"\s]+\.[a-z]{2,}['"]/)   // no address in the outbox
   })
   it('the drain query needs no composite index (single-field range on nextAttemptAt)', () => {

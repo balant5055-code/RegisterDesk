@@ -158,4 +158,33 @@ describeEmu('EMAIL-DELIV-1 · SES delivery events → the right log, the right s
     expect(r2.json).toMatchObject({ matched: 0, suppressed: 1 })      // suppression still happens — from SES's own list
     expect((await log(stale)).status).toBe('sent')
   }, T)
+
+  // RD-NOTIFY-ADMIN-02 — a Super Admin email is tracked on its own platform record, matched by the SES MessageId.
+  it('a platform (admin) email: matched by MessageId, never by address; DNS expiry → soft-bounced + dns_failure; Delivery → delivered', async () => {
+    const pe = await import('@/lib/notifications/platformEmailDelivery')
+    const email = address('admin')
+    const a = { source: 'ops_alert' as const, sourceId: `${P}-claim-${++n}`, recipientKey: 'admin', recipientEmail: email, kind: 'ops_critical_alert', subject: 'Critical operations alert (2)' }
+    const id = pe.platformDeliveryId(a.source, a.sourceId, a.recipientKey)
+    cleanup.push(`${pe.PLATFORM_EMAIL_DELIVERIES}/${id}`)
+    expect(await pe.recordPlatformEmailAttempt(a, { success: true, messageId: `${P}-m-admin` })).toBe('accepted')
+    const near = await seedLog({ email, messageId: null })            // same address, no message id — must stay untouched
+
+    const r = await post(notification({ notificationType: 'Bounce', mail: { messageId: `${P}-m-admin`, destination: [email], timestamp: new Date().toISOString() },
+      bounce: { bounceType: 'Transient', bounceSubType: 'General', timestamp: new Date().toISOString(), bouncedRecipients: [{ emailAddress: email, status: '4.4.7', diagnosticCode: 'smtp; 421 4.4.0 Unable to lookup DNS · 4.4.7 Message expired' }] } }))
+    expect(r.status).toBe(200)
+    expect(r.json).toMatchObject({ kind: 'Bounce', matched: 0, platform: true })
+    expect((await log(near)).status).toBe('sent')
+    expect(await platformSuppressed(email)).toBe(false)                // transient: nothing suppressed
+    const rec = pe.toPlatformEmailRecord(id, (await db.doc(`${pe.PLATFORM_EMAIL_DELIVERIES}/${id}`).get()).data() as never)
+    expect(rec).toMatchObject({ status: 'soft_bounced', providerMessageId: `${P}-m-admin`, attempts: 1 })
+    expect(pe.diagnosePlatformEmail(rec)).toMatchObject({ category: 'dns_failure', retryable: false })
+    expect(JSON.stringify(rec)).not.toContain(email)                    // the full address is never stored
+
+    const b = { ...a, sourceId: `${P}-claim-${++n}` }
+    const id2 = pe.platformDeliveryId(b.source, b.sourceId, b.recipientKey)
+    cleanup.push(`${pe.PLATFORM_EMAIL_DELIVERIES}/${id2}`)
+    await pe.recordPlatformEmailAttempt(b, { success: true, messageId: `${P}-m-admin2` })
+    expect((await post(notification({ notificationType: 'Delivery', mail: { messageId: `${P}-m-admin2` }, delivery: { recipients: [email] } }))).json).toMatchObject({ platform: true })
+    expect((await db.doc(`${pe.PLATFORM_EMAIL_DELIVERIES}/${id2}`).get()).data()).toMatchObject({ status: 'delivered', lastProviderEvent: 'delivery' })
+  }, T)
 })

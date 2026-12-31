@@ -22,7 +22,13 @@ export type FailureCategory =
   | 'invalid_address'        // the provider refused the address as malformed — never sent
   | 'hard_bounce'            // accepted, then the receiving server permanently rejected it — ONLY with SES's bounce type / sub-type
   | 'bounce_unknown'         // a bounce was reported, but the record holds no bounce type, sub-type or diagnostic
-  | 'soft_bounce'            // a transient bounce (mailbox full, throttled by the receiver)
+  | 'soft_bounce'            // a transient bounce the record gives no more specific reason for
+  // RD-NOTIFY-ADMIN-02 — the receiving side, ONLY from SES's own bounce sub-type or SMTP diagnostic (never guessed):
+  | 'null_mx'                // the recipient DOMAIN publishes a null MX (RFC 7505): it accepts no email at all
+  | 'dns_failure'            // the recipient domain's mail servers could not be found (DNS lookup failed / no such domain)
+  | 'recipient_server_temporary' // the recipient's mail server answered with a temporary (4xx) failure, or SES gave up retrying
+  | 'mailbox_full'           // the recipient mailbox is full / over quota
+  | 'invalid_recipient'      // the receiving server says the mailbox does not exist (user unknown / NoEmail)
   | 'ses_suppression'        // SES did not send: the address is on the SES suppression list (not a new bounce)
   | 'platform_suppression'   // RegisterDesk did not send: the address is on its own suppression list
   | 'complaint'              // the recipient reported the email as spam
@@ -73,6 +79,11 @@ export const CATEGORY_LABEL: Record<FailureCategory, string> = {
   hard_bounce:          'Hard bounce',
   bounce_unknown:       'Bounce – type unknown',
   soft_bounce:          'Soft / transient bounce',
+  null_mx:              'Recipient domain accepts no email (null MX)',
+  dns_failure:          'Recipient domain DNS lookup failed',
+  recipient_server_temporary: 'Temporary recipient mail-server failure',
+  mailbox_full:         'Mailbox full',
+  invalid_recipient:    'Invalid recipient (mailbox does not exist)',
   ses_suppression:      'SES suppression',
   platform_suppression: 'RegisterDesk suppression',
   complaint:            'Recipient complaint',
@@ -92,6 +103,13 @@ const SPEC: Record<FailureCategory, { group: FailureGroup; permanent: boolean | 
   hard_bounce:          { group: 'B', permanent: true,  retryable: false },
   bounce_unknown:       { group: 'U', permanent: null,  retryable: false },   // delivery status cannot be safely established
   soft_bounce:          { group: 'D', permanent: false, retryable: true  },
+  // A domain with no mail service, or one whose DNS SES could not resolve after hours of retries: a resend cannot
+  // succeed until the domain is fixed, so it is never retried from here. Permanence is set from the event (below).
+  null_mx:              { group: 'B', permanent: true,  retryable: false },
+  dns_failure:          { group: 'B', permanent: null,  retryable: false },
+  recipient_server_temporary: { group: 'D', permanent: false, retryable: true },
+  mailbox_full:         { group: 'D', permanent: false, retryable: true  },
+  invalid_recipient:    { group: 'B', permanent: true,  retryable: false },
   ses_suppression:      { group: 'E', permanent: true,  retryable: false },
   platform_suppression: { group: 'E', permanent: true,  retryable: false },
   complaint:            { group: 'E', permanent: true,  retryable: false },
@@ -144,6 +162,14 @@ const CREDENTIAL_CODES = new Set([
 const ACCOUNT_CODES = new Set(['AccountSuspendedException', 'SendingPausedException'])
 const ADDRESS_HINT = /\b(address|domain|recipient|mailbox|local[- ]part|dot-dot)\b|`to`|\bto\b field/i
 
+// RD-NOTIFY-ADMIN-02 — receiving-side evidence in an SES bounce diagnostic / status. Matched ONLY against what SES
+// recorded (bouncedRecipients[].diagnosticCode / status); with no diagnostic none of these is ever chosen.
+const NULL_MX_DIAG      = /null\s*MX|\b5\.1\.10\b|does not accept (e-?)?mail/i
+const DNS_FAIL_DIAG     = /unable to (look ?up|resolve) DNS|DNS (lookup|resolution) (failed|error)|host or domain name not found|domain (name )?not found|NXDOMAIN|no (MX|mail exchanger)|\b5\.1\.2\b|\b[45]\.4\.4\b/i
+const MAILBOX_FULL_DIAG = /mailbox (is )?full|over quota|quota exceeded|insufficient (system )?storage|\b[45]\.2\.2\b/i
+const NO_MAILBOX_DIAG   = /\b5\.1\.1\b|user unknown|unknown user|no such (user|mailbox|recipient)|mailbox (unavailable|not found|does not exist)|recipient (address )?(rejected|not found|unknown)|address rejected/i
+const TEMP_SERVER_DIAG  = /(^|[^0-9.])4\d\d([^0-9]|$)|\b4\.\d{1,3}\.\d{1,3}\b|message expired/i
+
 // ─── the diagnosis ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface DiagnosableLog {
@@ -182,7 +208,33 @@ export function diagnoseEmailFailure(log: DiagnosableLog): FailureDiagnosis {
       bounceType: ev.bounceType ?? null, bounceSubType: ev.bounceSubType ?? null, providerEventAt: ev.at ?? null,
     }
     if (ev.kind === 'complaint') return out('complaint', 'The recipient marked this email as spam (reported by Amazon SES). Never resent.', extra)
-    if (ev.kind === 'transient_bounce') return out('soft_bounce', `The receiving server temporarily refused the email (${ev.bounceSubType ?? 'transient'}). Amazon SES has already retried it.`, extra)
+    // RD-NOTIFY-ADMIN-02 — what the RECEIVING side said, from SES's sub-type / diagnostic only. Suppression sub-types
+    // keep their meaning (checked first below for permanent bounces; never a transient sub-type).
+    const diag = ev.diagnostic ?? ''
+    const permanentEv = ev.kind === 'bounce'
+    if (ev.bounceSubType !== 'OnAccountSuppressionList' && ev.bounceSubType !== 'Suppressed') {
+      if (diag && NULL_MX_DIAG.test(diag)) {
+        return out('null_mx', 'The recipient’s domain publishes a “null MX” record: it does not accept email at all. The address cannot receive mail until the domain owner configures a mail server. Not resent.', extra)
+      }
+      if (diag && DNS_FAIL_DIAG.test(diag)) {
+        return out('dns_failure', permanentEv
+          ? 'The recipient’s domain could not be found in DNS, so Amazon SES could not locate its mail server. Check the domain in the address. Not resent.'
+          : 'Amazon SES could not look up the recipient domain’s mail servers in DNS and gave up after retrying. Usually the domain has no working mail service, or its DNS is broken. Not resent until the domain is checked.',
+          { ...extra, permanent: permanentEv ? true : false })
+      }
+      if (ev.bounceSubType === 'MailboxFull' || (diag && MAILBOX_FULL_DIAG.test(diag))) {
+        return out('mailbox_full', 'The recipient’s mailbox is full (over quota). Temporary — a resend may succeed once they free space.', extra)
+      }
+      if (permanentEv && (ev.bounceSubType === 'NoEmail' || (diag && NO_MAILBOX_DIAG.test(diag)))) {
+        return out('invalid_recipient', 'The receiving server says this mailbox does not exist (user unknown). The address is wrong or closed. Never resent.', extra)
+      }
+    }
+    if (ev.kind === 'transient_bounce') {
+      if (diag && TEMP_SERVER_DIAG.test(diag)) {
+        return out('recipient_server_temporary', 'The recipient’s mail server answered with a temporary failure, and Amazon SES has already retried it. A later resend may succeed.', extra)
+      }
+      return out('soft_bounce', `The receiving server temporarily refused the email (${ev.bounceSubType ?? 'transient'}). Amazon SES has already retried it.`, extra)
+    }
     if (ev.bounceSubType === 'OnAccountSuppressionList') {
       return out('ses_suppression', 'Amazon SES did not send this email: the address is on the SES account suppression list from an EARLIER bounce or complaint. This is not a new bounce. Verify the address and the suppression reason before any resend.', extra)
     }

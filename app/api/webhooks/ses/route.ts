@@ -21,6 +21,7 @@ import { updateEmailLog, providerEventFields } from '@/lib/email-logs/write'
 import type { ProviderEventRecord } from '@/lib/email-logs/types'
 import { addToSuppressionList, suppressEmailPlatformWide } from '@/lib/firebase/firestore/emailSuppressionList'
 import { applyCertificateEmailEvent } from '@/lib/certificates/emailEvents'
+import { applyPlatformEmailEvent } from '@/lib/notifications/platformEmailDelivery'
 import { snsUrl, isValidSigningCertUrl, allowedSesTopics, snsSignatureAlgorithm } from '@/lib/email/snsSecurity'
 
 export const dynamic     = 'force-dynamic'
@@ -314,7 +315,10 @@ async function handleNotification(sns: Record<string, unknown>): Promise<NextRes
     // fallback is not used (it would mark some unrelated message to the same person as failed).
     const certificate = await certificateEvent(messageId, kind === 'Complaint' ? 'delivered' : isPermanent ? 'bounced' : null)
     if (certificate && isPermanent) await addToSuppressionList(certificate.email, certificate.organizerUid, reason).catch(() => { /* best-effort */ })
-    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients, event.mail?.timestamp)
+    // RD-NOTIFY-ADMIN-02 — a PLATFORM (Super Admin) email has no log row: its MessageId is on its platform delivery
+    // record. Found there, the address fallback is skipped (it could only reach an unrelated message).
+    const platform = !certificate && await applyPlatformEmailEvent(messageId, providerEventFor(event, kind, isPermanent, recipients[0]))
+    const matched = certificate || platform ? new Map<string, LogData>() : await matchLogs(messageId, recipients, event.mail?.timestamp)
     for (const [logId, d] of matched) {
       // RD-INTEG — only a PERMANENT bounce is a failed delivery. A transient bounce (mailbox
       // full, throttled) is retried by SES, and a complaint means the mail WAS delivered: both
@@ -332,17 +336,19 @@ async function handleNotification(sns: Record<string, unknown>): Promise<NextRes
     return NextResponse.json({
       ok: true, kind, matched: matched.size,
       suppressed: suppressedCount, duplicates: duplicateCount,
+      ...(platform ? { platform: true } : {}),
     })
   }
 
   if (kind === 'Delivery') {
     const recipients = event.delivery?.recipients ?? event.mail?.destination ?? []
     const certificate = await certificateEvent(messageId, 'delivered')
-    const matched = certificate ? new Map<string, LogData>() : await matchLogs(messageId, recipients, event.mail?.timestamp)
+    const platform = !certificate && await applyPlatformEmailEvent(messageId, providerEventFor(event, kind, false, undefined))   // RD-NOTIFY-ADMIN-02
+    const matched = certificate || platform ? new Map<string, LogData>() : await matchLogs(messageId, recipients, event.mail?.timestamp)
     for (const [logId, d] of matched) {
       if (d.status !== 'failed') await updateEmailLog(logId, 'delivered', { providerEvent: providerEventFor(event, kind, false, d.recipientEmail) })   // never override a bounce
     }
-    return NextResponse.json({ ok: true, kind, matched: matched.size })
+    return NextResponse.json({ ok: true, kind, matched: matched.size, ...(platform ? { platform: true } : {}) })
   }
 
   return NextResponse.json({ ok: true, kind })

@@ -43,8 +43,18 @@ describe('diagnoseEmailFailure — every category, the provider code kept, nothi
     // SES suppression vs a NEW bounce (webhook-confirmed)
     ['SES account suppression (not a new bounce)', { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'OnAccountSuppressionList', diagnostic: 'Amazon SES did not send the message to this address because it is on the suppression list for your account.' } }, 'ses_suppression', 'E', true, false, 'OnAccountSuppressionList', true],
     ['SES global suppression',               { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'Suppressed' } }, 'ses_suppression', 'E', true, false, 'Suppressed', false],
-    ['hard bounce — valid address, no mailbox', { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'General', diagnostic: 'smtp; 550 5.1.1 user unknown' } }, 'hard_bounce', 'B', true, false, 'General', true],
-    ['soft / transient bounce',              { error: 'bounce', providerEvent: { kind: 'transient_bounce', bounceType: 'Transient', bounceSubType: 'MailboxFull', diagnostic: 'smtp; 452 4.2.2 mailbox full' } }, 'soft_bounce', 'D', false, true, 'MailboxFull', true],
+    // RD-NOTIFY-ADMIN-02 — "user unknown" is now named for what it is (was hard_bounce); still permanent, never retried
+    ['invalid recipient — 550 5.1.1 user unknown', { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'General', diagnostic: 'smtp; 550 5.1.1 user unknown' } }, 'invalid_recipient', 'B', true, false, 'General', true],
+    ['invalid recipient — NoEmail sub-type', { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'NoEmail' } }, 'invalid_recipient', 'B', true, false, 'NoEmail', false],
+    ['hard bounce — other permanent rejection', { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'General', diagnostic: 'smtp; 554 5.7.1 message rejected by policy' } }, 'hard_bounce', 'B', true, false, 'General', true],
+    // RD-NOTIFY-ADMIN-02 — the receiving DOMAIN, only from SES diagnostics
+    ['null MX domain',                       { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'General', diagnostic: 'smtp; 556 5.1.10 Recipient address has null MX' } }, 'null_mx', 'B', true, false, 'General', true],
+    ['DNS lookup failed, SES gave up (29-Dec)', { status: 'sent', providerEvent: { kind: 'transient_bounce', bounceType: 'Transient', bounceSubType: 'General', diagnostic: 'smtp; 421 4.4.0 Unable to lookup DNS · 4.4.7 Message expired' } }, 'dns_failure', 'B', false, false, 'General', true],
+    ['DNS — domain not found (permanent)',  { error: 'bounce', providerEvent: { kind: 'bounce', bounceType: 'Permanent', bounceSubType: 'General', diagnostic: 'smtp; 550 5.1.2 Host or domain name not found' } }, 'dns_failure', 'B', true, false, 'General', true],
+    ['temporary recipient mail-server failure', { status: 'sent', providerEvent: { kind: 'transient_bounce', bounceType: 'Transient', bounceSubType: 'General', diagnostic: 'smtp; 451 4.3.0 Temporary server error' } }, 'recipient_server_temporary', 'D', false, true, 'General', true],
+    // RD-NOTIFY-ADMIN-02 — a full mailbox is named (was soft_bounce); a transient bounce with no specific reason stays soft
+    ['soft bounce — no specific reason',     { error: 'bounce', providerEvent: { kind: 'transient_bounce', bounceType: 'Transient', bounceSubType: 'General' } }, 'soft_bounce', 'D', false, true, 'General', false],
+    ['mailbox full',              { error: 'bounce', providerEvent: { kind: 'transient_bounce', bounceType: 'Transient', bounceSubType: 'MailboxFull', diagnostic: 'smtp; 452 4.2.2 mailbox full' } }, 'mailbox_full', 'D', false, true, 'MailboxFull', true],
     ['complaint (webhook)',                  { status: 'sent', providerEvent: { kind: 'complaint', complaintType: 'abuse' } }, 'complaint', 'E', true, false, 'abuse', false],
     ['complaint (lastProviderEvent only)',   { status: 'sent', lastProviderEvent: 'complaint' }, 'complaint', 'E', true, false, null, false],
     ['legacy complaint error',               { error: 'complaint' }, 'complaint', 'E', true, false, null, false],
@@ -102,7 +112,7 @@ describe('diagnoseEmailFailure — every category, the provider code kept, nothi
   })
   it('never retries a hard bounce, invalid address, complaint, suppression, provider rejection or ambiguous outcome', () => {
     for (const [, log, category] of cases) {
-      if (['hard_bounce', 'bounce_unknown', 'invalid_address', 'complaint', 'ses_suppression', 'platform_suppression', 'provider_rejection', 'delivery_unknown', 'unknown'].includes(category)) {
+      if (['hard_bounce', 'bounce_unknown', 'invalid_address', 'invalid_recipient', 'null_mx', 'dns_failure', 'complaint', 'ses_suppression', 'platform_suppression', 'provider_rejection', 'delivery_unknown', 'unknown'].includes(category)) {
         expect(diagnoseEmailFailure(log).retryable, category).toBe(false)
       }
     }

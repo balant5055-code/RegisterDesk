@@ -43,6 +43,11 @@ export default function AdminEmailRecoveryPage() {
   return (
     <div className="space-y-5">
       <AdminToolbar icon={MailWarning} title="Email Recovery" description="Why an event's emails failed, and a safe, audited retry for the ones that can be fixed." />
+      {/* RD-NOTIFY-ADMIN-02 — admin notification email has no event: it has its own read-only view. */}
+      <p className="text-[12.5px] text-muted-foreground">
+        Admin notification email (operations alerts, review and payout notices) is not tied to an event — see{' '}
+        <a href="/admin/platform-email" className="font-semibold text-primary hover:underline">Platform Email</a>.
+      </p>
       {eventSlug ? <EventWorkspace key={eventSlug} eventSlug={eventSlug} onChange={() => select('')} /> : <EventPicker onSelect={select} />}
     </div>
   )

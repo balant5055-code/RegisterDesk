@@ -7,14 +7,16 @@
 // NO new alerting subsystem. De-duplicated via a single state doc so it emails on a
 // NEW critical condition or a periodic re-reminder, not every tick.
 
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { FieldValue } from 'firebase-admin/firestore'
 import { adminDb }    from '@/lib/firebase/admin'
 import { getOperationsHealth, evaluateAlerts, type OperationalAlert } from './healthMetrics'
 import { getBrandingConfig } from '@/lib/config/resolveBrandingConfig'
 import { notificationEngine, NotificationType, NotificationChannel } from '@/lib/notifications'
 import { emailShell, escHtml } from '@/lib/email/templates/base'
-import { ADMIN_ALERT_EMAIL } from '@/lib/notifications/adminAlertRecipient'
+import { adminAlertRecipient, ADMIN_ALERT_RECIPIENT_KEY } from '@/lib/notifications/adminAlertRecipient'
+import { recordPlatformEmailAttempt } from '@/lib/notifications/platformEmailDelivery'
+import { ADMIN_NOTIFICATIONS, writeAdminNotification } from '@/lib/notifications/adminInbox'
 import { OPS_ALERT_WEBHOOK_URL } from '@/lib/env'
 import type { DeadlineResultFlags } from '@/lib/notifications/engine'
 
@@ -89,6 +91,45 @@ export function planAlertDelivery(prev: AlertState | undefined, signature: strin
 }
 
 /**
+ * RD-NOTIFY-ADMIN-02 — PURE. Whether `signature` holds an alert id the last delivered set did not (the same "new alert"
+ * rule planAlertDelivery applies, without the reminder clock). Decides the ONE Super Admin bell item per incident: a
+ * reminder or a retry of the same set is not news.
+ */
+export function alertSetIsNew(prev: AlertState | undefined, signature: string): boolean {
+  const c = prev?.claim
+  const eff = c && c.phase === 'sending' ? c.signature : prev?.signature
+  const sent = new Set((eff ?? '').split('|').filter(Boolean))
+  return signature.split('|').filter(Boolean).some(id => !sent.has(id))
+}
+
+/**
+ * RD-NOTIFY-ADMIN-02 — PURE. The bell item id for an alert set within one incident: the same set before the next clear
+ * gets the same id (no duplicate on retries or reminders); after the set has cleared (lastClearedAt moves) a recurrence
+ * gets a new one.
+ */
+export function opsAlertFeedId(signature: string, lastClearedAtMs: number | null): string {
+  const h = createHash('sha256').update(signature).digest('hex').slice(0, 20)
+  return `ops-alert_${h}_${lastClearedAtMs ?? 0}`
+}
+
+/** Best-effort: the critical set in the Super Admin bell, independent of email. Never throws. */
+async function postAlertFeedItem(critical: OperationalAlert[], feedId: string): Promise<boolean> {
+  try {
+    if ((await adminDb.collection(ADMIN_NOTIFICATIONS).doc(feedId).get()).exists) return false
+    return await writeAdminNotification({
+      dedupeId: feedId, kind: 'ops_critical_alert',
+      title: `Critical operations alert (${critical.length})`,
+      body: critical.map(a => a.message).join(' · ').slice(0, 1000),
+      href: '/admin/platform-monitor',
+      metadata: { alerts: critical.length },
+    })
+  } catch (err) {
+    console.error('[ops-alerts] bell item failed:', err instanceof Error ? err.message : 'unknown error')
+    return false
+  }
+}
+
+/**
  * RD-NOTIFY-ADMIN-01 — PURE. What a run with NO critical alert writes. The alerted set is forgotten (so a later
  * recurrence alerts again) only after it has stayed empty for ALERT_CLEAR_GRACE_MS; the first empty run just records
  * when the emptiness began. null ⇒ nothing to write.
@@ -151,10 +192,16 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
   // channel is called leaves a 'claimed' claim, which expires and is retried normally (no loss).
   const claimId = randomUUID()
   let plan: ReturnType<typeof planAlertDelivery>
+  // RD-NOTIFY-ADMIN-02 — read with the claim: is this set news (a bell item), and which incident is it?
+  let isNewSet = false
+  let lastClearedAtMs: number | null = null
   try {
     plan = await adminDb.runTransaction(async txn => {
       const prev = (await txn.get(stateRef)).data() as AlertState | undefined
       const p = planAlertDelivery(prev, signature, now)
+      isNewSet = alertSetIsNew(prev, signature)
+      const cleared = (prev as { lastClearedAt?: { toMillis?: () => number } } | undefined)?.lastClearedAt
+      lastClearedAtMs = cleared && typeof cleared.toMillis === 'function' ? cleared.toMillis() : null
       if (p.action === 'in_flight') return p
       // RD-NOTIFY-ADMIN-01 — an alert is open again: any emptiness that had begun is over.
       const reopened = typeof prev?.emptySince === 'number' ? { emptySince: null } : {}
@@ -192,13 +239,19 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
 
   const branding = await getBrandingConfig()
 
+  // RD-NOTIFY-ADMIN-02 — the Super Admin bell, once per incident, before any channel (a mail failure cannot hide it).
+  // Not a delivery channel: it does not change when the email / webhook is retried or reminded.
+  if (isNewSet) await postAlertFeedItem(critical, opsAlertFeedId(signature, lastClearedAtMs))
+
   // Out-of-band channel FIRST — independent of SES so a mail outage can't suppress the page.
   const webhookSent = await postAlertWebhook(critical, branding.platformName, health.generatedAt)
 
   // Email channel (best-effort).
   let emailSent = false
-  // RD-NOTIFY-ADMIN-01 — the ONE admin alert inbox (was branding.supportEmail).
-  const to = ADMIN_ALERT_EMAIL
+  let emailMessageId: string | null = null
+  // RD-NOTIFY-ADMIN-01 — the ONE admin alert inbox (was branding.supportEmail). RD-NOTIFY-ADMIN-02 — null when the
+  // configured address is not on a platform mail domain: never sent anywhere else.
+  const to = adminAlertRecipient()
   if (notificationEngine.isAvailable(NotificationChannel.EMAIL) && to) {
     const subject = `[${branding.platformName}] Critical operations alert (${critical.length})`
     const body =
@@ -212,9 +265,20 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
       // RD-SRCH-NTF WP2 — a DEFINITE rejection (incl. a suppressed recipient) is not a delivery either: the alert stays
       // un-sent so the next tick retries it (when no webhook delivered it). An UNCERTAIN outcome (deliveryUnknown — the
       // email may have gone out) still counts as delivered: never re-sent, so an alert is never duplicated.
-      const r = res as ({ success?: boolean; deliveryUnknown?: boolean } & DeadlineResultFlags) | undefined
+      const r = res as ({ success?: boolean; deliveryUnknown?: boolean; messageId?: string } & DeadlineResultFlags) | undefined
       emailSent = !r || (!r.deferred && (r.success !== false || r.deliveryUnknown === true))
-    } catch { emailSent = false }
+      // RD-NOTIFY-ADMIN-02 — `emailSent` means "handed to the provider" (the dedupe/reminder clock), not "delivered":
+      // the platform delivery record keeps the MessageId and learns the real outcome from the SES webhook.
+      emailMessageId = r?.messageId ?? null
+      await recordPlatformEmailAttempt(
+        { source: 'ops_alert', sourceId: claimId, recipientKey: ADMIN_ALERT_RECIPIENT_KEY, recipientEmail: to, kind: 'ops_critical_alert', subject },
+        res as never)
+    } catch (e) {
+      emailSent = false
+      await recordPlatformEmailAttempt(
+        { source: 'ops_alert', sourceId: claimId, recipientKey: ADMIN_ALERT_RECIPIENT_KEY, recipientEmail: to, kind: 'ops_critical_alert', subject },
+        null, e)
+    }
   }
 
   // Delivery succeeds if AT LEAST ONE channel worked. Either way the claim is released — but only
@@ -225,13 +289,14 @@ export async function deliverCriticalAlerts(now: number, deadlineAt?: number): P
     if (cur?.claim?.id !== claimId) return
     txn.set(stateRef, {
       ...(delivered ? { signature, lastSentAt: now } : {}),
+      ...(emailMessageId ? { lastEmailMessageId: emailMessageId, lastEmailClaimId: claimId } : {}),
       claim: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true })
   }).catch(err => console.error('[ops-alerts] settle failed', err))
 
   if (!delivered) {
     // RD-SRCH-NTF WP2 — 'email_failed': the email was attempted and definitely not delivered (retried next tick).
-    const reason = !notificationEngine.isAvailable(NotificationChannel.EMAIL) || !to ? 'email_unavailable' : 'email_failed'
+    const reason = !to ? 'no_recipient' : !notificationEngine.isAvailable(NotificationChannel.EMAIL) ? 'email_unavailable' : 'email_failed'
     return { critical: critical.length, delivered: false, email: false, webhook: false, reason }
   }
   return { critical: critical.length, delivered: true, email: emailSent, webhook: webhookSent, reason: 'sent' }

@@ -2,7 +2,7 @@
 // through the REAL outbox and the REAL recipient resolvers. Only the email engine is stubbed: no
 // provider is ever contacted, and every "send" is recorded here with the outcome the test chose.
 //
-//   recipients · RD-NOTIFY-ADMIN-01 — a new request reaches admin@registerdesk.com ONLY: not the support inbox,
+//   recipients · RD-NOTIFY-ADMIN-01 — a new request reaches admin@registerdesk.in ONLY: not the support inbox,
 //                not any ADMIN_UIDS account (disabled or not), never a claim-only "admin"; the organizer notice
 //                reaches the workspace owner's address. The per-recipient delivery mechanics (retry only the
 //                unreached one, unconfirmed never re-sent) are policy-independent: those cases pass an explicit
@@ -63,7 +63,7 @@ const T = 180_000
 const P = `frn${process.pid}`
 const ORG = `${P}-org`, ADMIN_A = `${P}-adm-a`, ADMIN_B = `${P}-adm-b`, ADMIN_OFF = `${P}-adm-off`, CLAIM = `${P}-claim`, TEAM = `${P}-team`
 const mail = (uid: string) => `${uid}@rd.test`
-const ADMIN_INBOX = 'admin@registerdesk.com'
+const ADMIN_INBOX = 'admin@registerdesk.in'
 const SECRET_NOTE = 'INTERNAL-ONLY: competitor X pays us for this, do not tell'
 type Json = Record<string, unknown>
 
@@ -128,7 +128,7 @@ describeEmu('feature request notifications — recipients, queue, delivery, retr
     for (const uid of [ORG, ADMIN_A, ADMIN_B, ADMIN_OFF, CLAIM, TEAM]) await auth.deleteUser(uid).catch(() => null)
   }, T)
 
-  it('recipient resolution: admin@registerdesk.com only — not the support inbox, not any ADMIN_UIDS or claim-only account', async () => {
+  it('recipient resolution: admin@registerdesk.in only — not the support inbox, not any ADMIN_UIDS or claim-only account', async () => {
     const list = (await recipients.superAdminRecipients()).map(e => e.toLowerCase()).sort()
     expect(list).toEqual([ADMIN_INBOX])
     for (const other of ['support@rd.test', mail(ADMIN_A), mail(ADMIN_B), mail(ADMIN_OFF), mail(CLAIM)]) expect(list).not.toContain(other)

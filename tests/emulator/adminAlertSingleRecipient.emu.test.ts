@@ -1,4 +1,4 @@
-// RD-NOTIFY-ADMIN-01 · one admin alert = ONE email, to admin@registerdesk.com only — on real Firestore (emulator).
+// RD-NOTIFY-ADMIN-01 · one admin alert = ONE email, to admin@registerdesk.in only — on real Firestore (emulator).
 //
 // Root cause it guards: every Super Admin alert went to the support inbox AND each ADMIN_UIDS account; the support
 // inbox forwards to an admin, so each alert arrived twice (different To: lines). And the critical operations alert
@@ -11,7 +11,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 
 const T = 120_000
 const P = `aar${process.pid}`
-const ADMIN = 'admin@registerdesk.com'
+const ADMIN = 'admin@registerdesk.in'
 
 type Res = { success: boolean; messageId?: string; error?: string; deliveryUnknown?: boolean }
 const h = vi.hoisted(() => ({
@@ -106,7 +106,7 @@ describe('RD-NOTIFY-ADMIN-01 · admin alerts: one email, one recipient', () => {
       input: { title, problem: 'The problem.', proposal: 'The proposal.', eventId: null, eventType: 'all', organizerPriority: 'medium' },
     })
 
-    it('one action → ONE email, to admin@registerdesk.com only (not the support inbox, not each Super Admin)', async () => {
+    it('one action → ONE email, to admin@registerdesk.in only (not the support inbox, not each Super Admin)', async () => {
       const { id } = await newRequest(`${P} one`)
       outboxIds.add(`feature-request_${id}`)
       expect(await outbox.deliverOutboxMessage(`feature-request_${id}`)).toBe('sent')
@@ -179,7 +179,7 @@ describe('RD-NOTIFY-ADMIN-01 · admin alerts: one email, one recipient', () => {
     const t0 = Date.UTC(2026, 11, 22, 6, 0, 0)
     const run = (t: number) => ops.deliverCriticalAlerts(t)
 
-    it('goes to admin@registerdesk.com only, once, however many runs overlap', async () => {
+    it('goes to admin@registerdesk.in only, once, however many runs overlap', async () => {
       h.alerts = crit('failed_refunds')
       const runs = await Promise.all(Array.from({ length: 5 }, () => run(t0)))
       expect(recipients()).toEqual([ADMIN])
@@ -227,6 +227,45 @@ describe('RD-NOTIFY-ADMIN-01 · admin alerts: one email, one recipient', () => {
       expect((await run(t0 + 10 * 60_000)).reason).toBe('sent')
       expect((await run(t0 + 20 * 60_000)).reason).toBe('deduped')
       expect(recipients()).toEqual([ADMIN])
+    }, T)
+
+    // RD-NOTIFY-ADMIN-02 — the critical alert also appears on the Super Admin bell, ONCE per incident; the email attempt
+    // is tracked with its SES MessageId as "accepted" (never "delivered" until SES says so).
+    it('bell: one item per incident (not per run, retry or reminder); a new incident after a real clear is a new item; the attempt keeps its MessageId', async () => {
+      const pe = await import('@/lib/notifications/platformEmailDelivery')
+      const tag = `${P}-bell-${Date.now()}`
+      const items = async () => (await db.collection('adminNotifications').where('kind', '==', 'ops_critical_alert').get()).docs
+        .filter(d => String(d.data().body).includes(tag))
+      const tracked: string[] = []
+      try {
+        h.alerts = crit(tag)
+        await Promise.all(Array.from({ length: 3 }, () => run(t0)))
+        expect((await run(t0 + 10 * 60_000)).reason).toBe('deduped')
+        expect((await run(t0 + 7 * HOUR)).reason).toBe('sent')       // the 6-hour reminder still emails…
+        const first = await items()
+        expect(first).toHaveLength(1)                                  // …but the bell holds ONE item for the incident
+        expect(first[0].data()).toMatchObject({ title: 'Critical operations alert (1)', href: '/admin/platform-monitor', readBy: {} })
+
+        const state = (await db.doc(STATE).get()).data() as { lastEmailClaimId?: string; lastEmailMessageId?: string }
+        expect(state.lastEmailMessageId).toMatch(/^m-\d+$/)
+        const recId = pe.platformDeliveryId('ops_alert', state.lastEmailClaimId!, 'admin')
+        tracked.push(recId)
+        expect((await db.doc(`${pe.PLATFORM_EMAIL_DELIVERIES}/${recId}`).get()).data()).toMatchObject({
+          source: 'ops_alert', kind: 'ops_critical_alert', status: 'accepted', providerMessageId: state.lastEmailMessageId, recipientDomain: 'registerdesk.in', attempts: 1,
+        })
+
+        h.alerts = []
+        await run(t0 + 7 * HOUR + 10 * 60_000)
+        await run(t0 + 7 * HOUR + 10 * 60_000 + ops.ALERT_CLEAR_GRACE_MS)   // genuinely resolved
+        h.alerts = crit(tag)
+        expect((await run(t0 + 10 * HOUR)).reason).toBe('sent')
+        expect(await items()).toHaveLength(2)                           // a recurrence is a new incident
+        tracked.push(pe.platformDeliveryId('ops_alert', ((await db.doc(STATE).get()).data() as { lastEmailClaimId: string }).lastEmailClaimId, 'admin'))
+        expect(recipients().every(r => r === ADMIN)).toBe(true)
+      } finally {
+        for (const d of await items()) await d.ref.delete().catch(() => null)
+        for (const id of tracked) await db.doc(`${pe.PLATFORM_EMAIL_DELIVERIES}/${id}`).delete().catch(() => null)
+      }
     }, T)
 
     it('planAlertClear: forgets the set only after the grace window', () => {

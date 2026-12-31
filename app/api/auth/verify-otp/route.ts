@@ -14,7 +14,8 @@ import { verifyCode } from '@/lib/otp'
 import { ORGANIZER_ROLE } from '@/lib/organizer/identity'
 import { isStaffEmail } from '@/lib/staff/types'
 import { getSecurityConfig } from '@/lib/config/resolveSecurityConfig'
-import { ADMIN_ALERT_EMAIL } from '@/lib/notifications/adminAlertRecipient'
+import { adminAlertRecipient, ADMIN_ALERT_RECIPIENT_KEY } from '@/lib/notifications/adminAlertRecipient'
+import { recordPlatformEmailAttempt } from '@/lib/notifications/platformEmailDelivery'
 import { outboxRef, stageOutboxMessage, scheduleOutboxDelivery, type OutboxMessageInput } from '@/lib/notifications/outbox'
 
 /** EMAIL-REL-1 — one welcome per organizer account (deterministic id). */
@@ -274,20 +275,28 @@ export async function POST(req: Request): Promise<NextResponse> {
       // EMAIL-REL-1 — the welcome is no longer sent here: it was staged on the outbox in the activation transaction.
       if (outcome.activated) scheduleOutboxDelivery(welcomeOutboxId(uid))
 
-      if (outcome.activated) {
+      // RD-NOTIFY-ADMIN-02 — null when the configured admin address is not on a platform mail domain: refused, logged.
+      const adminTo = adminAlertRecipient()
+      if (outcome.activated && adminTo) {
         // RD-NOTIFY-ADMIN-01 — the recipient is the ONE admin alert inbox (lib/notifications/adminAlertRecipient), the
         // same inbox every other admin alert uses. Server-side; nothing the signup typed can redirect it.
+        // RD-NOTIFY-ADMIN-02 — the attempt (and its SES MessageId) is recorded on the platform delivery record.
+        const track = {
+          source: 'organizer_registered' as const, sourceId: uid, recipientKey: ADMIN_ALERT_RECIPIENT_KEY,
+          recipientEmail: adminTo, kind: 'organizer_registered', subject: 'New organizer registered',
+        }
         void Promise.resolve()
-          .then(() => {
-            return notificationEngine.send(NotificationType.ORGANIZER_REGISTERED, {
-              to:               ADMIN_ALERT_EMAIL,
-              organizerName:    name,
-              organizationName: orgName,
-              organizerEmail:   email,
-              uid,
-              registeredAt:     new Date().toISOString(),
-            })
-          })
+          .then(() => notificationEngine.send(NotificationType.ORGANIZER_REGISTERED, {
+            to:               adminTo,
+            organizerName:    name,
+            organizationName: orgName,
+            organizerEmail:   email,
+            uid,
+            registeredAt:     new Date().toISOString(),
+          }).then(
+            async res => { await recordPlatformEmailAttempt(track, res); return res },
+            async (err: unknown) => { await recordPlatformEmailAttempt(track, null, err); throw err },
+          ))
           // Logged, never thrown: an admin notice that does not arrive must not turn a
           // completed registration into a failed one, and an unhandled rejection here
           // would take the process down rather than the email.
