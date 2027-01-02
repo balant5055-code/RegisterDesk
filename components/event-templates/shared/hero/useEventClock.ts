@@ -9,6 +9,7 @@
 // Phase and countdown are pure-derived — no effects, no layout shift.
 
 import { useSyncExternalStore } from 'react'
+import { countdownTargetMs } from './countdownTarget'
 
 export const pad2 = (n: number) => String(n).padStart(2, '0')
 
@@ -61,6 +62,11 @@ export function useEventClock(timing: EventTiming): EventClock {
     registrationOpen, salesCloseDate = '', lifecycleStatus, startLabel,
   } = timing
 
+  // RD-CD-01 — the sales close as a real instant (countdownTarget.ts). A datetime sales end
+  // (YYYY-MM-DDTHH:mm, how the pass editor stores it) used to become "…T23:00T23:59:59" — NaN — so the
+  // closing-soon phase could never be reached. A date-only close still means 23:59:59 that day.
+  const closeMs = salesCloseDate ? countdownTargetMs(salesCloseDate, undefined, '23:59:59') : null
+
   const phase: EventPhase = (() => {
     if (lifecycleStatus === 'cancelled') return 'cancelled'
     if (lifecycleStatus === 'completed') return 'completed'
@@ -71,16 +77,17 @@ export function useEventClock(timing: EventTiming): EventClock {
     if (end && today > end) return 'completed'
     if (startDate && today >= startDate && (!end || today <= end)) return 'live'
     if (!registrationOpen) return 'closed'
-    if (salesCloseDate && salesCloseDate >= today) {
-      const days = Math.ceil((new Date(`${salesCloseDate}T23:59:59`).getTime() - now) / 86_400_000)
+    // A close that has already passed (possible today with a datetime close) is not "closing".
+    if (salesCloseDate && salesCloseDate >= today && closeMs !== null && closeMs > now) {
+      const days = Math.ceil((closeMs - now) / 86_400_000)
       if (days <= 3) return 'closing'
     }
     return 'upcoming'
   })()
 
   const targetMs =
-    phase === 'upcoming' ? new Date(`${startDate}T${startTime || '00:00'}:00`).getTime()
-      : phase === 'closing' ? new Date(`${salesCloseDate}T23:59:59`).getTime()
+    phase === 'upcoming' ? countdownTargetMs(startDate, startTime, '00:00') ?? NaN
+      : phase === 'closing' ? closeMs ?? NaN
         : NaN
 
   const cd = (now !== null && !Number.isNaN(targetMs))

@@ -12,6 +12,7 @@ import { MapPin, Clock, Coffee } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
 import type { AgendaSession, Speaker, ConferenceTrack } from '@/components/wizard/eventDetailsConfig'
 import { ConfSection, SectionHead, Aside, CARD, HEAD_GAP, initialsOf, type Tone } from './editorial/primitives'
+import { parseCalendarDate } from '@/components/event-templates/shared/utils/format'
 
 const sessionsLabel = (n: number) => `${n} ${n === 1 ? 'session' : 'sessions'}`
 
@@ -19,8 +20,11 @@ const sessionsLabel = (n: number) => `${n} ${n === 1 ? 'session' : 'sessions'}`
 
 function fmtDate(d: string) {
   if (!d) return ''
-  const [y, mo, day] = d.split('-').map(Number)
-  return new Date(y!, mo! - 1, day!).toLocaleDateString('en-IN', {
+  // RD-CD-02 — pass sales dates are stored 'YYYY-MM-DDTHH:mm' (datetime-local); splitting on '-' made
+  // the day NaN and printed "Invalid Date". parseCalendarDate reads both shapes; anything else → ''.
+  const date = parseCalendarDate(d)
+  if (!date) return ''
+  return date.toLocaleDateString('en-IN', {
     weekday: 'short', day: 'numeric', month: 'short',
   })
 }

@@ -5,7 +5,6 @@
 // countdown target (sales close, else the start), the same #tickets anchor, the open/closed
 // branches and the price label.
 
-import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import { ArrowRight, CalendarDays, ChevronRight, MapPin, MonitorPlay, Ticket } from 'lucide-react'
@@ -13,9 +12,10 @@ import { buildEventBreadcrumbs } from '@/lib/events/breadcrumbs'
 import { cn } from '@/lib/utils/cn'
 import { hiddenPassNotice, type HiddenPasses } from '@/components/event-templates/shared/registration/hiddenPassNotice'
 import type { PassPublic } from '@/components/event-templates/types'
-import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
+import { passDisplayPrice, parseCalendarDate } from '@/components/event-templates/shared/utils/format'
 import { AddToCalendarButton } from '@/components/event-templates/shared/ui/AddToCalendarButton'
 import { EVENT_CONTAINER } from '@/components/event-templates/shared/ui/framework'
+import { useHeroCountdown } from '@/components/event-templates/shared/hero/useHeroCountdown'
 import type {
   PhysicalVenueConfig, Speaker, AgendaSession, ConferenceTrack,
 } from '@/components/wizard/eventDetailsConfig'
@@ -27,9 +27,10 @@ import { hallName, joinPlace } from './editorial/place'
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
 function fmtDate(d: string, withYear = true) {
-  if (!d) return ''
-  const [y, mo, day] = d.split('-').map(Number)
-  return new Date(y!, mo! - 1, day!).toLocaleDateString('en-IN', {
+  // RD-CD-02 — an unreadable date renders nothing, never "Invalid Date".
+  const date = parseCalendarDate(d)
+  if (!date) return ''
+  return date.toLocaleDateString('en-IN', {
     day: 'numeric', month: 'short', ...(withYear ? { year: 'numeric' as const } : {}),
   })
 }
@@ -38,24 +39,6 @@ function fmtTime(t: string) {
   if (!t) return ''
   const [h, m] = t.split(':').map(Number)
   return `${h! % 12 || 12}:${String(m ?? 0).padStart(2, '0')} ${h! < 12 ? 'AM' : 'PM'}`
-}
-
-function useCountdown(target: string, time?: string) {
-  const [s, set] = useState({ d: 0, h: 0, m: 0, s: 0, done: false })
-  useEffect(() => {
-    const end = target ? new Date(`${target}T${time ?? '23:59:00'}`) : null
-    const tick = () => {
-      const diff = end ? end.getTime() - Date.now() : 0
-      if (diff <= 0) { set({ d: 0, h: 0, m: 0, s: 0, done: true }); return }
-      const ts = Math.floor(diff / 1000)
-      set({ d: Math.floor(ts / 86400), h: Math.floor((ts % 86400) / 3600), m: Math.floor((ts % 3600) / 60), s: ts % 60, done: false })
-    }
-    // First tick from a timer callback (not synchronously in the effect), then every second.
-    const first = setTimeout(tick, 0)
-    const id    = setInterval(tick, 1000)
-    return () => { clearTimeout(first); clearInterval(id) }
-  }, [target, time])
-  return s
 }
 
 // ─── Props ─────────────────────────────────────────────────────────────────────
@@ -114,9 +97,16 @@ export function ConferenceHero({
   // Nothing is left to close when every pass is sold out: the countdown runs to the event instead.
   const closeDate = soldOut ? undefined : activePasses.find(p => p.salesEndDate)?.salesEndDate
   const hasClose  = !!closeDate
-  const cd        = useCountdown(closeDate ?? startDate, hasClose ? undefined : startTime)
+  // RD-CD-01 — the shared, NaN-safe target (countdownTarget.ts): a datetime sales end keeps its own time, a
+  // date-only one closes at end of day (as before), and an empty start time counts to the start of the day.
+  const cd        = useHeroCountdown(closeDate ?? startDate, hasClose ? undefined : startTime, hasClose ? '23:59' : '00:00')
 
-  const multiDay  = !!endDate && endDate !== startDate
+  // RD-CD-02 — both ends must be real calendar dates, in order, before the page claims a date RANGE or a
+  // day count: a blank / unreadable start used to print " – 9 Jun" and "NaN days", an end before it "-1 days".
+  const startDay  = parseCalendarDate(startDate)
+  const endDay    = parseCalendarDate(endDate)
+  const dayCount  = startDay && endDay ? Math.round((endDay.getTime() - startDay.getTime()) / 86_400_000) + 1 : 0
+  const multiDay  = dayCount > 1
   const dateLabel = multiDay ? `${fmtDate(startDate, false)} – ${fmtDate(endDate)}` : fmtDate(startDate)
   const timeLabel = [startTime && fmtTime(startTime), endTime && fmtTime(endTime)].filter(Boolean).join(' – ')
 
@@ -133,7 +123,7 @@ export function ConferenceHero({
     speakers.length > 0 && { val: speakers.length, label: speakers.length === 1 ? 'Speaker' : 'Speakers' },
     sessionCount > 0    && { val: sessionCount,    label: sessionCount === 1 ? 'Session' : 'Sessions' },
     tracks.length > 0   && { val: tracks.length,   label: tracks.length === 1 ? 'Track' : 'Tracks' },
-    multiDay            && { val: Math.round((Date.parse(endDate) - Date.parse(startDate)) / 86_400_000) + 1, label: 'Days' },
+    multiDay            && { val: dayCount, label: 'Days' },
     showAttendeeCount && totalAttendees > 0 && { val: totalAttendees, label: 'Attending' },
   ].filter(Boolean) as { val: number; label: string }[]
 
@@ -142,7 +132,7 @@ export function ConferenceHero({
   const longTitle = title.length > 70
 
   const rail = [
-    { Icon: CalendarDays, label: multiDay ? 'Dates' : 'Date', value: dateLabel, sub: timeLabel },
+    dateLabel ? { Icon: CalendarDays, label: multiDay ? 'Dates' : 'Date', value: dateLabel, sub: timeLabel } : null,
     locationText ? { Icon: MapPin, label: 'Venue', value: locationText, sub: physical?.state ?? '' } : null,
     { Icon: MonitorPlay, label: 'Format', value: formatLabel, sub: doorsOpenTime ? `Doors open ${fmtTime(doorsOpenTime)}` : '' },
   ].filter(Boolean) as { Icon: typeof CalendarDays; label: string; value: string; sub: string }[]

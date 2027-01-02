@@ -1,6 +1,6 @@
 'use client'
 
-import { motion } from 'framer-motion'
+import { motion, MotionConfig } from 'framer-motion'
 import { cn } from '@/lib/utils/cn'
 import type { EventDetailProps } from '@/components/event-templates/types'
 import { LinkedCampaignSection } from '@/components/event-templates/shared/donation/LinkedCampaignSection'
@@ -17,12 +17,11 @@ import { ConferenceSectionNav, type ConfNavItem } from './ConferenceSectionNav'
 import { ConferenceSpeakers }    from './ConferenceSpeakers'
 import { ConferenceAgenda }      from './ConferenceAgenda'
 import { ConferenceTickets }     from './ConferenceTickets'
-import { ConferenceNetworking }  from './ConferenceNetworking'
 import { ConferenceGallery }     from './ConferenceGallery'
 import { ConferenceVenue }       from './ConferenceVenue'
 import { ConferenceSponsors }    from './ConferenceSponsors'
 import { ConferenceOrganizer }   from './ConferenceOrganizer'
-import { ConferenceFAQ }         from './ConferenceFAQ'
+import { ConferenceFAQ, conferenceFaqs } from './ConferenceFAQ'
 import { ConferenceDownloads }   from './ConferenceDownloads'
 import { ConfSection, SectionHead, CARD, FIELD, HEAD_GAP, type Tone } from './editorial/primitives'
 
@@ -84,14 +83,18 @@ export function ConferenceTemplate(props: EventDetailProps) {
   const showVenueB   = ((venueType === 'physical' || venueType === 'hybrid') && !!hallName(venueType, venueName ?? '', physical))
     || ((venueType === 'online' || venueType === 'hybrid') && !!online?.platform)
   const showOrgB     = showOrg && !!organizer?.name?.trim()
-  const showFaqB     = !!(faqUrl || supportEmail || supportPhone || termsUrl || refundPolicyUrl || privacyPolicyUrl)
+  // RD-CONF-FAQ-01 — the organiser's own questions count; an FAQ link alone is a support route.
+  const hasFaqs      = conferenceFaqs(props.faq).length > 0
+  const showFaqB     = hasFaqs || !!(faqUrl || supportEmail || supportPhone || termsUrl || refundPolicyUrl || privacyPolicyUrl)
 
   // A fact reads label — value across a narrow card, and label over value across the full width.
   const fact      = hasStory ? 'flex items-baseline justify-between gap-4' : 'space-y-1'
   const factValue = cn('min-w-0 break-words text-fs-sm font-semibold text-hero-ink', hasStory && 'text-right')
 
   const order = [
-    'tickets', showSpeakerB && 'speakers', showAbout && 'about', showAgendaB && 'schedule', 'networking',
+    'tickets', showSpeakerB && 'speakers', showAbout && 'about', showAgendaB && 'schedule',
+    // RD-CONF-NET-01 — no "who you will meet" band: its personas were hard-coded claims, and no event
+    // stores its own (ConferenceNetworking renders only organiser-provided personas).
     showGalleryB && 'gallery', showVenueB && 'venue', showSponsorB && 'sponsors', showOrgB && 'organizer',
     // RD-DOWNLOADS-01: always rendered — links to the ticket and certificate lookup pages.
     'downloads',
@@ -106,7 +109,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
   const NAV_LABEL: Record<string, string> = {
     about: 'Overview', speakers: 'Speakers', schedule: 'Programme', tickets: 'Passes',
     // Without questions that band is the organizer's support contacts (see ConferenceFAQ).
-    venue: 'Venue', sponsors: 'Partners', downloads: 'Downloads', faq: faqUrl ? 'FAQ' : 'Support',
+    venue: 'Venue', sponsors: 'Partners', downloads: 'Downloads', faq: hasFaqs ? 'FAQ' : 'Support',
   }
   const navItems: ConfNavItem[] = order.filter(k => NAV_LABEL[k]).map(k => ({ id: k, label: NAV_LABEL[k]! }))
   const activePassCount = passes.filter(p => p.status !== 'inactive').length
@@ -124,6 +127,8 @@ export function ConferenceTemplate(props: EventDetailProps) {
       registrationTargetId="tickets"
       showStickyCta={!soldOut}
     >
+      {/* RD-CONF-A11Y-01 — every framer-motion entrance below honours prefers-reduced-motion. */}
+      <MotionConfig reducedMotion="user">
       <ConferenceHero
         eventType={props.eventType}
         title={title}
@@ -259,7 +264,6 @@ export function ConferenceTemplate(props: EventDetailProps) {
       )}
 
 
-      <ConferenceNetworking index={n('networking')} tone={tone('networking')} />
 
       {showGalleryB && (
         <ConferenceGallery gallery={gallery} index={n('gallery')} tone={tone('gallery')} />
@@ -287,6 +291,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
       <ConferenceDownloads slug={slug} lifecycleStatus={props.lifecycleStatus} index={n('downloads')} tone={tone('downloads')} />
 
       <ConferenceFAQ
+        items={props.faq}
         faqUrl={faqUrl}
         supportEmail={supportEmail}
         supportPhone={supportPhone}
@@ -300,6 +305,7 @@ export function ConferenceTemplate(props: EventDetailProps) {
       {props.linkedCampaign && (
         <LinkedCampaignSection campaign={props.linkedCampaign} eventSlug={slug} />
       )}
+      </MotionConfig>
     </EventDetailsFramework>
   )
 }

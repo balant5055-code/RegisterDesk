@@ -7,7 +7,7 @@ import { CheckCircle2, ArrowRight, Lock, Infinity, AlertCircle } from 'lucide-re
 import type { PassPublic } from '@/components/event-templates/types'
 import type { PassAvailability } from '@/lib/registrations/types'
 import { AvailabilityBadge } from '@/components/event-templates/shared/registration/AvailabilityBadge'
-import { passDisplayPrice } from '@/components/event-templates/shared/utils/format'
+import { passDisplayPrice, parseCalendarDate } from '@/components/event-templates/shared/utils/format'
 import { resolveFeaturedPassId } from '@/components/event-templates/shared/utils/featuredPass'
 import { MilestoneNotice } from '@/components/event-templates/shared/registration/MilestoneNotice'
 import { formatBenefits } from '@/components/event-templates/shared/registration/benefitLabels'
@@ -21,8 +21,11 @@ function fmtINR(n: number) {
 
 function fmtDate(d: string) {
   if (!d) return ''
-  const [y, mo, day] = d.split('-').map(Number)
-  return new Date(y!, mo! - 1, day!).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+  // RD-CD-02 — pass sales dates are stored 'YYYY-MM-DDTHH:mm' (datetime-local); splitting on '-' made
+  // the day NaN and printed "Invalid Date". parseCalendarDate reads both shapes; anything else → ''.
+  const date = parseCalendarDate(d)
+  if (!date) return ''
+  return date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
 }
 
 // ─── Props ─────────────────────────────────────────────────────────────────────

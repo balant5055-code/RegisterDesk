@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useRef, useEffect } from 'react'
+import { useHeroCountdown } from '@/components/event-templates/shared/hero/useHeroCountdown'
 import { motion, AnimatePresence } from 'framer-motion'
 import { HeroIn } from '@/components/event-templates/shared/ui/HeroIn'
 import {
@@ -53,22 +54,6 @@ function triggerIcs(title: string, start: string, end: string, loc: string, url:
   document.body.appendChild(a); a.click(); document.body.removeChild(a)
 }
 
-function useCountdown(target: string, time?: string) {
-  const [s, set] = useState({ d: 0, h: 0, m: 0, s: 0, done: false })
-  useEffect(() => {
-    if (!target) { set({ d: 0, h: 0, m: 0, s: 0, done: true }); return }
-    const end = new Date(`${target}T${time ?? '23:59:00'}`)
-    const tick = () => {
-      const diff = end.getTime() - Date.now()
-      if (diff <= 0) { set({ d: 0, h: 0, m: 0, s: 0, done: true }); return }
-      const ts = Math.floor(diff / 1000)
-      set({ d: Math.floor(ts / 86400), h: Math.floor((ts % 86400) / 3600), m: Math.floor((ts % 3600) / 60), s: ts % 60, done: false })
-    }
-    tick(); const id = setInterval(tick, 1000); return () => clearInterval(id)
-  }, [target, time])
-  return s
-}
-
 // ─── Component ────────────────────────────────────────────────────────────
 export function CommunityHero({
   title, tagline, eventSubtype,
@@ -105,8 +90,9 @@ export function CommunityHero({
 
   const closeDate   = active.reduce((a, p) => (!p.salesEndDate ? a : !a || p.salesEndDate < a ? p.salesEndDate : a), '' as string) || startDate
   const hasClose    = active.some(p => p.salesEndDate)
-  const cdLabel     = hasClose ? 'Registration closes in' : 'Event starts in'
-  const cd          = useCountdown(registrationOpen ? closeDate : '', startTime)
+  // RD-CD-01 — the shared, NaN-safe target (countdownTarget.ts). The time passed is unchanged (startTime); a
+  // datetime sales end now keeps its own time, and an empty startTime falls back to the context default.
+  const cd          = useHeroCountdown(registrationOpen ? closeDate : '', startTime, hasClose ? '23:59' : '00:00')
 
   const calLoc   = venueType === 'online' ? 'Online Event' : [physical?.addressLine1, physical?.city, physical?.state].filter(Boolean).join(', ') || venueName
   const calStart = fmtCal(startDate, startTime)

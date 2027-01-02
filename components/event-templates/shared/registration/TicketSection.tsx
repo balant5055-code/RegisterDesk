@@ -1,5 +1,5 @@
 import Link from 'next/link'
-import { Lock, Ticket, Users, Clock, CheckCircle2, ShieldCheck, ArrowRight } from 'lucide-react'
+import { Lock, Ticket, Users, Clock, CheckCircle2, ArrowRight } from 'lucide-react'
 import { buildRegisterHref } from '@/lib/events/registerHref'
 import { cn } from '@/lib/utils/cn'
 import { marketingButton } from '@/lib/marketing/theme'
@@ -185,10 +185,7 @@ export function TicketSection({ passes, isFreeEvent, attendeePaysFees = false, s
             })}
           </div>
 
-          <p className="mt-4 flex items-center justify-center gap-1 text-center text-[10.5px] text-muted-foreground">
-            <ShieldCheck className="size-3.5 shrink-0 text-action/60" aria-hidden />
-            Group discounts available for 10+ participants
-          </p>
+          {/* RD-CONF-PASS-01 — the "Group discounts available for 10+" line is gone: no such feature exists. */}
         </>
       )}
 

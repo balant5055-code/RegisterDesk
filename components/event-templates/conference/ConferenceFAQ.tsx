@@ -4,16 +4,24 @@
 // beneath it on the left, the questions as RULED rows (plus / minus) on the right —
 // instead of a bordered accordion beside two grey boxes. Which questions show, and when
 // the section renders at all, are unchanged.
+//
+// RD-CONF-FAQ-01 (2027-01-02): the questions are the ORGANISER'S faq[] — the same items (enabled, with a
+// question and an answer, in displayOrder) the shared FAQShowcase renders. Five generic answers used to be
+// shown instead whenever an FAQ link was set, and they promised things no event had configured (group
+// discounts, a hybrid-mode choice at registration). An FAQ link is now exactly that: a link.
 
 import { useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Plus, Minus, Mail, Phone, FileText, ShieldCheck, ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils/cn'
+import type { FaqItem } from '@/components/wizard/eventDetailsConfig'
 import { ConfSection, SectionHead, FIELD, CARD, type Tone } from './editorial/primitives'
 
 // ─── Props ─────────────────────────────────────────────────────────────────────
 
 interface ConferenceFAQProps {
+  /** The organiser's questions (EventDetailProps.faq). Absent ⇒ none. */
+  items?:           FaqItem[]
   faqUrl:           string
   supportEmail:     string
   supportPhone:     string
@@ -24,48 +32,31 @@ interface ConferenceFAQProps {
   tone?:            Tone
 }
 
-// ─── FAQ data ──────────────────────────────────────────────────────────────────
-
-const CONFERENCE_FAQS = [
-  {
-    q: 'How will I receive my registration confirmation?',
-    a: 'You\'ll receive an email confirmation immediately after completing your registration. The email will include your ticket/QR code, event details, and any logistical information.',
-  },
-  {
-    q: 'Is the event in-person, online, or hybrid?',
-    a: 'Please check the event details at the top of this page for the format. If it\'s hybrid, you\'ll be asked to select your preferred mode during registration.',
-  },
-  {
-    q: 'Can I transfer my pass to a colleague?',
-    a: 'Pass transfers may be available depending on the organiser\'s policy. Please contact the organiser directly using the contact details below if you need to make a transfer.',
-  },
-  {
-    q: 'Will sessions be recorded and available after the event?',
-    a: 'Recording availability varies by session and organiser permission. Check the event communications or reach out to the organiser for details on post-event access.',
-  },
-  {
-    q: 'Is there a group discount for multiple registrations?',
-    a: 'Group discounts are typically available for 10 or more attendees from the same organisation. Contact the organiser directly to arrange group pricing.',
-  },
-]
+/** PURE — the organiser questions that render: enabled, with a question and an answer, in display order. */
+export function conferenceFaqs(items: FaqItem[] | undefined): { id: string; q: string; a: string }[] {
+  return (items ?? [])
+    .map((it, i) => ({ it, i }))
+    .filter(({ it }) => it && it.enabled !== false && !!it.question?.trim() && !!it.answer?.trim())
+    .sort((x, y) => (x.it.displayOrder ?? x.i) - (y.it.displayOrder ?? y.i) || x.i - y.i)
+    .map(({ it, i }) => ({ id: it.id || `faq_${i}`, q: it.question.trim(), a: it.answer.trim() }))
+}
 
 const LINK = 'group flex min-h-10 items-center gap-2.5 [overflow-wrap:anywhere] text-fs-sm text-hero-ink-soft transition-colors hover:text-action'
 const ICON = 'size-4 shrink-0 text-hero-accent-rule group-hover:text-action'
 
 // ─── Component ─────────────────────────────────────────────────────────────────
 
-export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, refundPolicyUrl, privacyPolicyUrl, index, tone = 'white' }: ConferenceFAQProps) {
+export function ConferenceFAQ({ items, faqUrl, supportEmail, supportPhone, termsUrl, refundPolicyUrl, privacyPolicyUrl, index, tone = 'white' }: ConferenceFAQProps) {
   const [openIdx, setOpenIdx] = useState<number | null>(null)
 
   const hasContact  = !!(supportEmail || supportPhone)
   const hasPolicies = !!(termsUrl || refundPolicyUrl || privacyPolicyUrl)
-  if (!faqUrl && !hasContact && !hasPolicies) return null
-
-  const faqs = faqUrl ? CONFERENCE_FAQS : []
+  const faqs = conferenceFaqs(items)
+  if (faqs.length === 0 && !faqUrl && !hasContact && !hasPolicies) return null
 
   // With no questions to show, the band is the support routes alone: it says so, and it uses
   // the full width instead of leaving the questions' column empty.
-  const heading = faqs.length > 0 ? 'Questions, answered' : hasContact ? 'Need help?' : 'Policies'
+  const heading = faqs.length > 0 ? 'Questions, answered' : hasContact || faqUrl ? 'Need help?' : 'Policies'
 
   return (
     <ConfSection id="faq" tone={tone}>
@@ -120,10 +111,10 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
         {/* Questions */}
         {faqs.length > 0 ? (
           <ul className="space-y-3 self-start">
-            {faqs.map(({ q, a }, i) => {
+            {faqs.map(({ id, q, a }, i) => {
               const open = openIdx === i
               return (
-                <li key={i} className={cn(CARD, 'overflow-hidden transition-colors', open && 'border-action/40')}>
+                <li key={id} className={cn(CARD, 'overflow-hidden transition-colors', open && 'border-action/40')}>
                   <button
                     type="button"
                     onClick={() => setOpenIdx(open ? null : i)}
@@ -148,7 +139,7 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
                         transition={{ duration: 0.22, ease: [0.25, 0, 0, 1] }}
                         className="overflow-hidden"
                       >
-                        <p className="max-w-[62ch] border-t border-border/70 px-5 py-4 text-fs-sm leading-relaxed text-hero-ink-soft sm:px-6">{a}</p>
+                        <p className="max-w-[62ch] whitespace-pre-line border-t border-border/70 px-5 py-4 text-fs-sm leading-relaxed text-hero-ink-soft sm:px-6">{a}</p>
                       </motion.div>
                     )}
                   </AnimatePresence>
@@ -156,11 +147,6 @@ export function ConferenceFAQ({ faqUrl, supportEmail, supportPhone, termsUrl, re
               )
             })}
           </ul>
-        ) : faqUrl ? (
-          <a href={faqUrl} target="_blank" rel="noopener noreferrer" className="group inline-flex items-center gap-2 self-start text-fs-md font-semibold text-action hover:underline">
-            View the full FAQ
-            <ArrowRight className="size-4" aria-hidden />
-          </a>
         ) : null}
       </div>
     </ConfSection>
